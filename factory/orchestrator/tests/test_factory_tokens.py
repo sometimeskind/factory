@@ -1,0 +1,148 @@
+"""A run's GitHub token: the body per stage, the check of GitHub's answer, and that the token
+shows nowhere. The token call is a fake; `gh-app-token` is a fake script."""
+
+import dataclasses
+import stat
+
+import pytest
+from helpers_factory import (
+    HEAD,
+    HOMELAB,
+    MERGE,
+    MUSIC,
+    STAGES,
+    assess_item,
+    config,
+    pr_assess_item,
+    pr_item,
+)
+
+from factory.orchestrator import tokens
+from factory.orchestrator.config import Repo
+from factory.orchestrator.secret import Secret
+
+CFG = config()
+TOKEN = "ghs_s3cretGitHubToken0123456789"
+
+
+def granted(request, *, extra=None, repos=None):
+    """GitHub's answer, narrowed as asked unless told otherwise."""
+    return {
+        "token": TOKEN,
+        "expires_at": "2026-11-24T13:00:00Z",
+        "permissions": {**request["permissions"], "metadata": "read", **(extra or {})},
+        "repositories": [{"full_name": f"sometimeskind/{name}"} for name in (request["repositories"] if repos is None else repos)],
+    }
+
+
+def body(stage, item):
+    return tokens.body(STAGES[stage], item, CFG)
+
+
+def test_assess_reaches_every_configured_repo_with_issues_write():
+    assert body("assess", assess_item(101)) == {
+        "repositories": ["homelab", "music-pipeline"],
+        "permissions": {"issues": "write", "contents": "read", "pull_requests": "read", "actions": "read"},
+    }
+
+
+def test_an_assess_item_on_a_pr_gets_the_same_token():
+    assert body("assess", pr_assess_item(202, repo=MUSIC)) == body("assess", assess_item(101))
+
+
+def test_work_reaches_its_items_repo_only():
+    item = pr_item("work", repo=MUSIC, cause="conflict")
+    assert body("work", item) == {
+        "repositories": ["music-pipeline"],
+        "permissions": {"contents": "write", "pull_requests": "write", "actions": "read"},
+    }
+
+
+def test_review_reaches_its_prs_repo_only():
+    assert body("review", pr_item("review"))["repositories"] == ["homelab"]
+    assert body("review", pr_item("review", repo=MUSIC, head_sha=HEAD))["repositories"] == ["music-pipeline"]
+
+
+def test_a_deploy_check_reaches_its_prs_repo_and_homelab():
+    satellite = pr_item("deploy-check", repo=MUSIC, merge_sha=MERGE)
+    assert body("deploy-check", satellite) == {
+        "repositories": ["homelab", "music-pipeline"],
+        "permissions": {"contents": "read", "pull_requests": "read", "actions": "read"},
+    }
+    assert body("deploy-check", pr_item("deploy-check", merge_sha=MERGE))["repositories"] == ["homelab"]
+
+
+def test_an_item_about_a_repo_the_factory_does_not_know_gets_no_token():
+    item = pr_item("work", repo="someone/else", cause="conflict")
+    with pytest.raises(tokens.TokenError, match="not in"):
+        body("work", item)
+    with pytest.raises(tokens.TokenError, match="names no repo"):
+        body("work", {"id": "wrk00001", "kind": "work", "fields": {"kind": "work"}})
+
+
+def test_a_token_never_reaches_two_owners():
+    cfg = dataclasses.replace(CFG, repos=(*CFG.repos, Repo("someone/else", deploys_through=HOMELAB)))
+    with pytest.raises(tokens.TokenError, match="one owner"):
+        tokens.body(STAGES["assess"], assess_item(101), cfg)
+
+
+def test_a_stage_without_a_token_gets_none_and_no_call_is_made():
+    calls = []
+    stage = dataclasses.replace(STAGES["deploy-check"], token=None)
+    assert tokens.mint(stage, pr_item("deploy-check", merge_sha=MERGE), CFG, calls.append) is None
+    assert calls == []
+
+
+def test_a_minted_token_is_a_secret():
+    minted = tokens.mint(STAGES["work"], pr_item("work", cause="conflict"), CFG, granted)
+    assert minted.token == Secret(TOKEN) and minted.token.reveal() == TOKEN
+    assert minted.repositories == (HOMELAB,) and minted.permissions["metadata"] == "read"
+    assert TOKEN not in repr(minted) and TOKEN not in str(minted.token)
+
+
+@pytest.mark.parametrize(
+    ("answer", "says"),
+    [
+        (lambda request: granted(request, extra={"workflows": "write"}), "more than was asked"),
+        (lambda request: granted(request, extra={"contents": "admin"}), "more than was asked"),
+        (lambda request: granted(request, extra={"metadata": "write"}), "more than was asked"),
+        (lambda request: granted(request, repos=["homelab", "factory-board"]), "other repositories"),
+        (lambda request: granted(request, repos=[]), "other repositories"),
+        (lambda request: {**granted(request), "token": ""}, "without a token"),
+        (lambda request: {k: v for k, v in granted(request).items() if k != "repositories"}, "without its permissions"),
+        (lambda request: [], "without a token"),
+    ],
+)
+def test_an_answer_wider_than_the_body_or_without_a_token_is_refused(answer, says):
+    with pytest.raises(tokens.TokenError, match=says) as raised:
+        tokens.mint(STAGES["work"], pr_item("work", cause="conflict"), CFG, answer)
+    assert TOKEN not in str(raised.value)
+
+
+def fake_gh_app_token(tmp_path, monkeypatch, script):
+    path = tmp_path / "gh-app-token"
+    path.write_text("#!/bin/sh\n" + script)
+    path.chmod(path.stat().st_mode | stat.S_IXUSR)
+    monkeypatch.setattr(tokens, "GH_APP_TOKEN", path)
+    return path
+
+
+def test_gh_app_token_narrow_gets_the_body_on_stdin(tmp_path, monkeypatch):
+    seen = tmp_path / "seen"
+    fake_gh_app_token(tmp_path, monkeypatch, f'[ "$1" = narrow ] || exit 9\ncat > {seen}\necho \'{{"token": "t"}}\'\n')
+    assert tokens.gh_app_token({"repositories": ["homelab"], "permissions": {"contents": "read"}}) == {"token": "t"}
+    assert seen.read_text() == '{"repositories": ["homelab"], "permissions": {"contents": "read"}}'
+
+
+def test_a_failed_gh_app_token_says_its_stderr_and_never_its_stdout(tmp_path, monkeypatch):
+    fake_gh_app_token(tmp_path, monkeypatch, f"echo '{TOKEN}'\necho 'gh-app-token: narrowed token request failed' >&2\nexit 1\n")
+    with pytest.raises(tokens.TokenError, match="narrowed token request failed") as raised:
+        tokens.gh_app_token({"repositories": ["homelab"], "permissions": {"contents": "read"}})
+    assert TOKEN not in str(raised.value)
+
+
+def test_gh_app_token_output_that_is_not_json_is_not_quoted(tmp_path, monkeypatch):
+    fake_gh_app_token(tmp_path, monkeypatch, f"echo 'token: {TOKEN}'\n")
+    with pytest.raises(tokens.TokenError, match="no JSON") as raised:
+        tokens.gh_app_token({"repositories": ["homelab"], "permissions": {"contents": "read"}})
+    assert TOKEN not in str(raised.value) and raised.value.__cause__ is None

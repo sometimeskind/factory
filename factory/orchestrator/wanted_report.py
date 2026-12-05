@@ -1,0 +1,166 @@
+"""`python -m factory.orchestrator wanted`: what the runs of a week said they lacked (#3326).
+
+Every stage's result may carry `wanted`, a list of `{capability, effect, why}` (#3263). The
+runner writes `wanted=<capability>:<effect>,…` on the run's `event=run` line (runner.py,
+`_wanted`), and the board keeps the whole list, `why` included, on the item's `result`.
+
+This report reads a week of `event=run` lines from `factory-tick`'s journal and prints, per
+stage and per `capability:effect`, the count and the run IDs. Each run's `why` comes from the
+board item it closed (`list_pipeline_items`), cut to one line. Then one line a capability
+across stages: three runs or more in the window is a pattern the retro stage must answer
+(#3001, build step 7), marked `pattern=yes`.
+
+It runs on pilot as `core`, by hand or from a later report (#3259), and only prints: it
+writes nothing to the board or anywhere else. Without the board (`--no-board`, or a board
+that does not answer) the counts are printed with no `why`.
+"""
+
+import re
+import subprocess
+from collections.abc import Iterable
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Any
+
+# A capability asked for by this many runs in the window is a pattern retro answers.
+PATTERN_RUNS = 3
+# A `why` is printed on one line of at most this many characters.
+WHY_CHARS = 160
+
+
+@dataclass(frozen=True)
+class RunWants:
+    """One `event=run` line: its run, item and stage, and the `capability:effect` pairs it
+    named, in the line's order."""
+
+    run: str
+    item: str
+    stage: str
+    wants: tuple[tuple[str, str], ...]
+
+
+def fields(line: str) -> dict[str, str]:
+    """The `key=value` words of a journal line. A prefix journalctl adds (time, host, unit)
+    has no `=` and is skipped."""
+    said: dict[str, str] = {}
+    for word in line.split():
+        key, sep, value = word.partition("=")
+        if sep and key and key not in said:
+            said[key] = value
+    return said
+
+
+def parse_wanted(value: str) -> tuple[tuple[str, str], ...]:
+    """`run-code:slower,metrics:blocked` as pairs; a malformed entry is left out."""
+    pairs = []
+    for entry in value.split(","):
+        capability, sep, effect = entry.partition(":")
+        if sep and capability and effect:
+            pairs.append((capability, effect))
+    return tuple(pairs)
+
+
+def runs(lines: Iterable[str]) -> list[RunWants]:
+    """Every `event=run` line, with or without `wanted`. A run is counted once, at its first
+    line: the runner writes one a run, and a journal read twice must not count it twice."""
+    found: list[RunWants] = []
+    seen: set[str] = set()
+    for line in lines:
+        said = fields(line)
+        if said.get("event") != "run" or not said.get("run") or said["run"] in seen:
+            continue
+        seen.add(said["run"])
+        found.append(RunWants(said["run"], said.get("item", ""), said.get("stage", "-"), parse_wanted(said.get("wanted", ""))))
+    return found
+
+
+def one_line(text: str, limit: int = WHY_CHARS) -> str:
+    """A `why` on one line: whitespace and control characters made single spaces, cut."""
+    flat = re.sub(r"[\s\x00-\x1f\x7f]+", " ", text).strip()
+    return flat if len(flat) <= limit else flat[: limit - 1].rstrip() + "…"
+
+
+def whys(items: Iterable[dict[str, Any]]) -> dict[str, dict[str, list[str]]]:
+    """For each item whose result names `wanted`: the item's ID, then `capability:effect`, then
+    the `why` texts the result gave for it. An item's result is its closing run's, so the
+    report takes a why only for the run the item's last claim names, when the item says."""
+    found: dict[str, dict[str, list[str]]] = {}
+    for item in items:
+        result = item.get("result")
+        wanted = result.get("wanted") if isinstance(result, dict) else None
+        if not isinstance(wanted, list) or not isinstance(item.get("id"), str):
+            continue
+        by_want: dict[str, list[str]] = {}
+        for want in wanted:
+            if not isinstance(want, dict):
+                continue
+            key = f"{want.get('capability')}:{want.get('effect')}"
+            why = want.get("why")
+            by_want.setdefault(key, []).append(one_line(why) if isinstance(why, str) else "")
+        found[item["id"]] = by_want
+    return found
+
+
+def _closer(item: dict[str, Any]) -> str | None:
+    """The run of an item's last claim: the run that closed it. None when the item does not
+    list its claims."""
+    claims = item.get("claims")
+    if not isinstance(claims, list) or not claims or not isinstance(claims[-1], dict):
+        return None
+    run = claims[-1].get("run")
+    return run if isinstance(run, str) else None
+
+
+def report(found: list[RunWants], items: list[dict[str, Any]] | None, since: datetime) -> list[str]:
+    """The report's lines. `items` None is a report without the board: no `why`."""
+    closers = {item["id"]: _closer(item) for item in items or [] if isinstance(item.get("id"), str)}
+    texts = whys(items or [])
+    asking = [run for run in found if run.wants]
+    lines = [f"wanted since={since.isoformat(timespec='seconds')} runs={len(found)} with_wanted={len(asking)}"]
+    if items is None:
+        lines.append("whys=unavailable")
+    # stage → capability:effect → run IDs, each in the order first seen.
+    table: dict[str, dict[str, list[str]]] = {}
+    for run in asking:
+        for capability, effect in run.wants:
+            ids = table.setdefault(run.stage, {}).setdefault(f"{capability}:{effect}", [])
+            if run.run not in ids:
+                ids.append(run.run)
+    by_run = {run.run: run for run in asking}
+    for stage in sorted(table):
+        for want in sorted(table[stage], key=lambda want: (-len(table[stage][want]), want)):
+            ids = table[stage][want]
+            lines.append(f"stage={stage} want={want} runs={len(ids)} ids={','.join(ids)}")
+            if items is None:
+                continue
+            for run_id in ids:
+                item_id = by_run[run_id].item
+                closer = closers.get(item_id)
+                said = texts.get(item_id, {}).get(want) if closer in (None, run_id) else None
+                if said:
+                    lines.extend(f"  {run_id}: {why or '(no why)'}" for why in said)
+                else:
+                    lines.append(f"  {run_id}: (no why on the board)")
+    # capability → the runs that asked for it, in any stage and with either effect.
+    capabilities: dict[str, list[RunWants]] = {}
+    for run in asking:
+        for capability in dict.fromkeys(capability for capability, _ in run.wants):
+            capabilities.setdefault(capability, []).append(run)
+    for capability in sorted(capabilities, key=lambda name: (-len(capabilities[name]), name)):
+        asked = capabilities[capability]
+        stages = ",".join(sorted({run.stage for run in asked}))
+        pattern = "yes" if len(asked) >= PATTERN_RUNS else "no"
+        lines.append(f"capability={capability} runs={len(asked)} stages={stages} pattern={pattern} ids={','.join(run.run for run in asked)}")
+    return lines
+
+
+def journal(since: datetime, unit: str = "factory-tick") -> list[str]:
+    """The tick's journal since `since`, messages only, as `core` reads it."""
+    done = subprocess.run(
+        ["journalctl", "--user", "-u", unit, "--since", f"{since.astimezone(UTC):%Y-%m-%d %H:%M:%S} UTC", "--output", "cat", "--no-pager"],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return done.stdout.splitlines()

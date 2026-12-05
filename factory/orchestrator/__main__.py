@@ -1,0 +1,583 @@
+"""`python -m factory.orchestrator tick`: one pass of the reconciler, then the dispatcher's
+decision, from the repo root.
+
+Prints key=value lines (journald keeps them: `journalctl --user -u factory-tick`). One
+`event=tick` line a pass with what the poll cost (`written` counts the board's items and the
+commit statuses of verdicts.py); one `event=action` line per action the first time it is
+decided, so a mode that writes nothing does not repeat itself every minute;
+and, unless the dispatcher is off, one `event=dispatch` line a pass: the item the next run
+would be started on and its seat, or the gate that stops it. In `run` mode a start adds one
+`event=start` line: the run's ID and how the claim and the start went; and a run that ended
+gets one `event=run` line in the tick that submits its result (runner.py).
+The merge script (merge.py) runs after the dispatcher's read of the pause: one `event=merge`
+line per `merge` item, every time for a merge, a refusal or an error, and the first time for
+a dry run's "would merge" and for a condition that does not hold; while the factory is
+paused, one line a tick that says so.
+Lines name issues and PRs by number only, never by title, and never show a token.
+
+`python -m factory.orchestrator wanted`: what a week's runs said they lacked, by stage and
+`capability:effect`, read from the tick's `event=run` lines and the board (wanted_report.py).
+It prints and writes nothing.
+"""
+
+import argparse
+import asyncio
+import dataclasses
+import json
+import os
+import secrets
+import sys
+import time
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+from . import config as config_module
+from . import (
+    dependencies,
+    dispatcher,
+    pull_requests,
+    ticket_caps,
+    tickets,
+    tokens,
+    usage,
+    verdicts,
+    wanted_report,
+)
+from . import merge as merge_module
+from .board import (
+    Board,
+    DispatcherBoard,
+    McpBoard,
+    McpDispatcherBoard,
+    McpRunBoard,
+    NoBoard,
+    NotClaimed,
+    TokenCache,
+)
+from .github import (
+    CLOSED_CUT,
+    GitHub,
+    issue_closed,
+    issue_file,
+    issue_files,
+    pr_author,
+    pr_branch,
+    pr_lines,
+)
+from .reconciler import Action, apply, decide, decide_orphans, issue_hash
+from .runner import START_FAILED, Run, Runner, SystemdRunner
+
+
+@dataclass(frozen=True)
+class Starter:
+    """What the `run` mode needs besides the board: the runner, where the start limit's file
+    is (`starts.json`; a deploy check's starts go to `deploy-check-starts.json` beside it),
+    and the call that mints a GitHub token. Without one nothing is claimed, and no run's
+    result is submitted."""
+
+    runner: Runner
+    starts_path: Path
+    mint: tokens.Mint = tokens.gh_app_token
+    # Where the last reading of the usage windows is kept, and how a new one is taken.
+    # Without a path no reading is taken, and the `usage-share` gate rests on the stored one.
+    usage_path: Path | None = None
+    usage_probe: usage.Probe = usage.probe
+
+
+def _state_dir() -> Path:
+    return Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "factory"
+
+
+def _runtime_dir() -> Path:
+    return Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")) / "factory"
+
+
+def _line(**fields: object) -> None:
+    print(" ".join(f"{key}={value}" for key, value in fields.items()), flush=True)
+
+
+def _new_actions(actions: list[Action], path: Path) -> list[Action]:
+    """The actions not decided in the last tick, and remember this tick's."""
+    try:
+        seen = set(json.loads(path.read_text()))
+    except (OSError, ValueError):
+        seen = set()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(sorted(action.key for action in actions)))
+    return [action for action in actions if action.key not in seen]
+
+
+def new_run_id(stage: str, now: datetime) -> str:
+    """A run's ID, as the board takes one (letters, digits, '.', '_', '-'): the stage, the
+    UTC time, and a few random characters, since an ID claims once, ever."""
+    return f"{stage}-{now.astimezone(UTC):%Y%m%dT%H%M%SZ}-{secrets.token_hex(3)}"
+
+
+def _scrubbed(text: str, *values: str | None) -> str:
+    """`text` with each value in it replaced: an error a runner raises must not carry a token
+    into the journal."""
+    for value in values:
+        if value:
+            text = text.replace(value, "***")
+    return text
+
+
+async def _start(
+    cfg: config_module.Config,
+    board: DispatcherBoard,
+    decision: dispatcher.Decision,
+    starter: Starter | None,
+    now: datetime,
+    reading: usage.Reading | None = None,
+    alongside: dict[str, list[dict]] | None = None,
+) -> int:
+    """Claim the decision's item from its seat, then mint the run's GitHub token and hand both
+    to the runner. A claimed run that can't be started is released at once as `start-failed`,
+    so the item goes back to the queue instead of waiting for the claim to run out.
+    `alongside`: the bumps each dependency PR's deploy check names beside its own, by item
+    ID (`pull_requests.alongside`, #3413)."""
+    item, seat = decision.item, decision.seat
+    assert item is not None and seat is not None and decision.cap_minutes is not None
+    if starter is None:
+        _line(event="error", error=json.dumps("dispatcher: run mode with no runner: nothing is claimed"))
+        return 1
+    run_id = new_run_id(item["kind"], now)
+    claim = await board.claim(item["id"], run_id, decision.cap_minutes, seat.name, seat.type, decision.input_hash)
+    if isinstance(claim, NotClaimed):
+        # A race (the seat, the pause, the item changed since the queue was read) or a stale
+        # work item the board closed: nothing was claimed, and the next tick decides again.
+        _line(event="start", run=run_id, item=item["id"], outcome=claim.why)
+        return 0
+    github_token = None
+    step = "record"
+    try:
+        # Counted at the claim: a run that then fails to start still uses one of the hour's. A
+        # deploy check is counted in a file of its own, beside starts.json (#3414).
+        starts = starter.starts_path
+        if item["kind"] == dispatcher.DEPLOY_CHECK:
+            starts = starts.with_name(dispatcher.DEPLOY_CHECK_STARTS_FILE)
+        dispatcher.record_start(starts, now)
+        step = "mint"
+        github_token = tokens.mint(cfg.stages[item["kind"]], item, cfg, starter.mint)
+        step = "start"
+        named = tuple((alongside or {}).get(item["id"], ()))
+        await starter.runner.start(Run(item, run_id, claim.token, seat, github_token, decision.cap_minutes, reading, named))
+    except Exception as exc:  # noqa: BLE001 - every failure after the claim releases it
+        said = _scrubbed(
+            f"{type(exc).__name__}: {exc}",
+            claim.token.reveal(),
+            None if github_token is None else github_token.token.reveal(),
+        )
+        try:
+            await board.release(item["id"], START_FAILED)
+            released = "yes"
+        except Exception as release_exc:  # noqa: BLE001 - the claim then runs out by itself
+            released = "no"
+            _line(event="error", error=json.dumps(f"release {run_id}: {str(release_exc)[:200]}"))
+        _line(event="start", run=run_id, item=item["id"], outcome=f"{step}-failed", released=released)
+        _line(event="error", error=json.dumps(f"start {run_id}: {said[:300]}"))
+        return 1
+    _line(event="start", run=run_id, item=item["id"], outcome="started", seat=seat.name)
+    return 0
+
+
+async def _with_reading(gates: dispatcher.Gates, starter: Starter, now: datetime) -> dispatcher.Gates:
+    """The gates with a reading of the usage windows taken in this tick. The tick's probe
+    answers once (`usage.once`), so a run collected a moment ago and this start share the
+    reading. No reading closes the gate."""
+    assert starter.usage_path is not None
+    if "usage-share" in gates.unreadable:
+        # A health or a digest start, which the gate does not hold: no reading for its run.
+        return gates
+    try:
+        usage.load(starter.usage_path)
+    except usage.Unreadable:
+        return dataclasses.replace(gates, unreadable=(*gates.unreadable, "usage-share"))
+    reading = await asyncio.to_thread(starter.usage_probe, now)
+    if reading is None:
+        return dataclasses.replace(gates, usage=None, usage_unknown=True)
+    try:
+        usage.store(starter.usage_path, reading)
+    except OSError as exc:
+        # The reading is good for this tick's start; only the next tick's cache is lost. Not
+        # caught, it ended the dispatch with no `event=dispatch` line and no merges (#3248).
+        _line(event="error", error=json.dumps(f"dispatcher: usage.json not written: {str(exc)[:120]}"))
+    return dataclasses.replace(gates, usage=reading)
+
+
+async def dispatch(
+    cfg: config_module.Config,
+    board: DispatcherBoard | None,
+    hashes: dict[tuple[str, int], str],
+    gates: dispatcher.Gates,
+    *,
+    reconciled: bool,
+    now: datetime,
+    starter: Starter | None = None,
+    merges: Callable[[bool], Awaitable[int]] | None = None,
+    alongside: dict[str, list[dict]] | None = None,
+) -> int:
+    """The dispatcher's part of a tick: submit the results of the runs that ended, decide and
+    log, and in `run` mode start the run. Then the merge script (`merges`, called with the
+    pause this read showed): only here is the pause known, and never after a failed pass.
+    `alongside` is the pass's `pull_requests.alongside`, for a deploy check's start.
+    Returns the exit status: 1 when the board could not be read, a start failed, a run could
+    not be finished or a merge failed."""
+
+    def unreconciled() -> int:
+        # Nothing is decided on a queue the reconciler could not refresh in this tick.
+        _line(event="dispatch", mode=cfg.dispatcher_mode, does="none", gate="reconciler-failed")
+        return 0
+
+    # After a failed pass the board is opened only for a run that may have ended.
+    if board is None or (not reconciled and (starter is None or not starter.runner.has_runs())):
+        return unreconciled()
+    run_mode = cfg.dispatcher_mode == config_module.RUN_MODE
+    try:
+        # Its own connection, opened here: a refused dispatcher token must not stop the reconciler.
+        async with board:
+            # Before the decision, so a seat a finished run held is free in this tick, and
+            # whatever the reconciler did: a run's result does not wait for GitHub's reads.
+            finished = 0 if starter is None else await starter.runner.finish(board)
+            if starter is not None and not gates.usage_backoff:
+                # A run collected just now may have ended on the usage limit: the gate was read
+                # before it was, at the tick's start, and would start the next run on the same
+                # limit. A flag that is there and can't be read closes the gate, as at the start.
+                try:
+                    if dispatcher.backing_off(starter.starts_path.parent / dispatcher.USAGE_LIMIT_FLAG, now, cfg.usage_backoff):
+                        gates = dataclasses.replace(gates, usage_backoff=True)
+                except dispatcher.Unreadable:
+                    gates = dataclasses.replace(gates, unreadable=(*gates.unreadable, "usage-backoff"))
+            if not reconciled:
+                return unreconciled() | finished
+            listing = await board.list_claimable()
+            # No `running` is a board from before seats: which seats are taken is unknown,
+            # so nothing is decided. No `paused` is a board from before the flag: not paused.
+            if "running" not in listing:
+                raise RuntimeError("list_claimable sent no running claims (a board from before seats)")
+            paused = bool(listing.get("paused"))
+            running = listing["running"]
+            if starter is not None:
+                # A claim whose run never started (a tick killed between the claim and the
+                # start, #3424) is given back here, so its seat is free for this decision.
+                running = await starter.runner.release_lost(board, running, now)
+
+            def decided(gates: dispatcher.Gates) -> dispatcher.Decision:
+                return dispatcher.decide(listing["items"], listing["last_claims"], running, hashes, gates, cfg, paused=paused)
+
+            decision = decided(gates)
+            if run_mode and decision.does == "start" and starter is not None and starter.usage_path is not None:
+                # A real start: the tick's own reading of the windows, and the decision again.
+                gates = await _with_reading(gates, starter, now)
+                decision = decided(gates)
+            said = dispatcher.fields(decision, dry_run=not run_mode)
+            if decision.gate == "usage-share":
+                said |= usage.points(gates.usage) or {"usage": "unknown"}
+            elif decision.urgent_share:
+                # An urgent start past five_hour_share (#3453): the points it passed at.
+                said |= usage.points(gates.usage)
+            _line(event="dispatch", mode=cfg.dispatcher_mode, **said)
+            status = finished
+            if run_mode and decision.does == "start":
+                status |= await _start(cfg, board, decision, starter, now, gates.usage, alongside)
+            if merges is not None:
+                status |= await merges(paused)
+            return status
+    except Exception as exc:  # noqa: BLE001 - the board's refusal is the message
+        _line(event="error", error=json.dumps(f"dispatcher: {str(exc)[:200]}"))
+        return 1
+
+
+async def _merge(
+    cfg: config_module.Config,
+    github: GitHub,
+    board: Board,
+    items: list[dict],
+    owners: dict[str, str],
+    actions: list[Action],
+    seen_path: Path,
+    *,
+    paused: bool,
+) -> int:
+    """The merge script's part of a tick, after the dispatcher's read showed `paused`.
+    Returns the exit status: 1 when a read, a merge or the item for a refusal failed."""
+    closing = {action.item_id for action in actions if action.kind in ("supersede", "done")}
+    if paused:
+        waiting = len(merge_module.candidates(items, closing))
+        if waiting and cfg.merge_mode != "off":
+            _line(event="merge", mode=cfg.merge_mode, does="none", gate="paused", items=waiting)
+        return 0
+    try:
+        outcomes, errors = await merge_module.step(cfg, github, board, items, owners, closing)
+    except Exception as exc:  # noqa: BLE001 - one line in the journal, and the tick goes on
+        outcomes, errors = [], [f"merge: {type(exc).__name__}: {str(exc)[:200]}"]
+    new = {outcome.key for outcome in _new_actions(outcomes, seen_path)}
+    for outcome in outcomes:
+        if outcome.does in ("skip", "would-merge") and outcome.key not in new:
+            continue
+        said = {"why": json.dumps(outcome.why)} if outcome.does in ("refused", "error") else {"why": outcome.why} if outcome.why else {}
+        _line(event="merge", mode=cfg.merge_mode, does=outcome.does, pr=f"{outcome.repo}#{outcome.number}", head=outcome.head[:12], **said)
+    for error in errors:
+        _line(event="error", error=json.dumps(error))
+    return 1 if errors else 0
+
+
+def _awaiting_approval(items: list[dict]) -> dict[str, tuple[int, ...]]:
+    """The PRs with an open pr-approve item, by repo, in number order."""
+    found: dict[str, set[int]] = {}
+    for item in items:
+        fields = item.get("fields") or {}
+        if item.get("kind") == "pr-approve" and item.get("open") and isinstance(fields.get("number"), int):
+            found.setdefault(fields.get("repo"), set()).add(fields["number"])
+    return {repo: tuple(sorted(numbers)) for repo, numbers in found.items()}
+
+
+async def tick(
+    cfg: config_module.Config,
+    github: GitHub,
+    board: Board,
+    now: datetime,
+    seen_path: Path,
+    *,
+    dispatcher_board: DispatcherBoard | None = None,
+    gates: dispatcher.Gates | None = None,
+    starter: Starter | None = None,
+) -> int:
+    """One pass. Returns the exit status: 1 when a read or a write failed."""
+    started = time.monotonic()
+    actions, sources, issues, prs, owners = [], [], [], [], {}
+    # The board first: a PR with an open pr-approve item has its reviews probed between full
+    # reads, so the operator's approval is seen within a tick (#3425).
+    items = await board.list_pipeline_items((now - cfg.item_lookback).isoformat())
+    awaiting = _awaiting_approval(items)
+    # Every repo is read before anything is decided: a failed read fails the pass whole.
+    # The repos are read side by side, one thread each: a read is a row of `gh` calls, and
+    # eight repos read in turn took 55 s of the 60-second tick on a cold cache.
+    reads = await asyncio.gather(
+        *(
+            asyncio.to_thread(
+                github.read,
+                repo,
+                now=now,
+                lookback=cfg.closed_lookback,
+                full_read=cfg.full_read,
+                issue_repo=cfg.issue_repo,
+                awaiting_approval=awaiting.get(repo.name, ()),
+                reviewed_heads=verdicts.review_heads(items, repo.name),
+            )
+            for repo in cfg.repos
+        )
+    )
+    cut = set()
+    for repo, read in zip(cfg.repos, reads, strict=True):
+        for note in read.notes:
+            _line(event="note", repo=repo.name, note=json.dumps(note))
+        if CLOSED_CUT in read.notes:
+            cut.add(repo.name)
+        sources.append(read.source)
+        issues += read.issues
+        prs += read.prs
+        owners[repo.name] = read.codeowners
+    assessments = []
+    for repo in cfg.repos:
+        if repo.issues:
+            assessments += await board.list_assessments(repo.name)
+    # The operator's open items, every pass: the issue side skips the issues the operator
+    # holds (#3499); the PR side looks there for the decision a deploy check waits on (#3413),
+    # and an urgent one on an issue makes the items of a PR that references it urgent (#3460);
+    # the orphaned sweep reads them too.
+    operator_items = await board.list_operator_items()
+    actions += decide(issues, items, assessments, cfg, now, cut=cut, prs=prs, operator_items=operator_items)
+    held = frozenset(dependencies.holds(issues, cfg.trusted_authors))
+    actions += pull_requests.decide(prs, items, owners, cfg, now=now, held=held, operator_items=operator_items)
+    actions += pull_requests.hold_nudges(issues, items, cfg, now)
+    if cfg.orphan_sweep:
+        actions += decide_orphans(issues, prs, items, assessments, operator_items, actions, cfg)
+    actions += verdicts.decide_tripwire(prs, items, cfg)
+    # After the PR side: a review item it supersedes on a head that stays is a review cancelled.
+    actions += verdicts.decide(prs, items, cfg, actions)
+    writes = [action for action in actions if action.kind != "decision"]
+    written, errors = await apply(writes, board, write=cfg.mode == "write")
+    # The caps on `work` tickets, from the runner's state on pilot. Items this pass closed
+    # already are not closed again.
+    closed = {action.item_id for action in writes if action.item_id}
+    ticket_dir = seen_path.parent / tickets.DIR
+    caps = ticket_caps.decide(tickets.every(ticket_dir), [item for item in items if item.get("id") not in closed], cfg.ticket_points)
+    capped, cap_errors = await ticket_caps.apply(caps, board, ticket_dir, _line, write=cfg.mode == "write")
+    written += capped
+    errors += cap_errors
+    # The verdicts and the review requests go to GitHub, not to the board: `gh` calls, so off
+    # the event loop.
+    statuses, status_errors = await asyncio.to_thread(verdicts.apply, writes, github, write=cfg.mode == "write")
+    requested, request_errors = await asyncio.to_thread(
+        pull_requests.request_reviews, writes, github, cfg.operator, write=cfg.mode == "write"
+    )
+    written += statuses + requested
+    errors += status_errors + request_errors
+    for action in _new_actions(actions, seen_path):
+        does = "write" if cfg.mode == "write" and action.kind != "decision" else "would-write"
+        about = {action.subject: f"{action.repo}#{action.number}"}
+        if action.head:
+            about["head"] = action.head[:12]
+        _line(event="action", does=does, kind=action.kind, **about, why=",".join(action.why))
+    for error in errors:
+        _line(event="error", error=json.dumps(error))
+    # The heartbeat says "a pass finished without an error": the board exports its time, and
+    # the ReconcilerStale alert reads it. Only a pass that may write records one.
+    beat = "no"
+    if cfg.mode == "write" and not errors:
+        try:
+            await board.heartbeat()
+            beat = "yes"
+        except Exception as exc:  # noqa: BLE001 - the board's refusal is the message
+            errors.append(f"heartbeat: {str(exc)[:200]}")
+            _line(event="error", error=json.dumps(errors[-1]))
+    _line(
+        event="tick",
+        sha=os.environ.get("FACTORY_SHA", "unknown"),
+        mode=cfg.mode,
+        issues=len(issues),
+        prs=len(prs),
+        read=",".join(sources),
+        rest_calls=github.rest_calls,
+        rest_unchanged=github.rest_unchanged,
+        graphql_calls=github.graphql_calls,
+        graphql_cost=github.graphql_cost,
+        actions=len(actions),
+        written=written,
+        errors=len(errors),
+        heartbeat=beat,
+        secs=f"{time.monotonic() - started:.1f}",
+    )
+    status = 1 if errors else 0
+    if cfg.dispatcher_mode != "off":
+        hashes = {(issue.repo, issue.number): issue_hash(issue, cfg.parked_label) for issue in issues}
+
+        async def merges(paused: bool) -> int:
+            return await _merge(cfg, github, board, items, owners, actions, seen_path.with_name("logged-merges.json"), paused=paused)
+
+        status |= await dispatch(
+            cfg,
+            dispatcher_board,
+            hashes,
+            gates or dispatcher.Gates(),
+            reconciled=not errors,
+            now=now,
+            starter=starter,
+            merges=merges,
+            alongside=pull_requests.alongside(prs, items, cfg),
+        )
+    return status
+
+
+def _kit_issues(cfg: config_module.Config, item: dict) -> dict[str, bytes] | None:
+    """A review run reads the issues its PR references, and so does a work run on a
+    continuation item. A work run on an issue's item reads that issue, with its comments.
+    The run's token is for the repository it changes, which is often not the issues'."""
+    fields = item["fields"]
+    if item.get("kind") == "work" and fields.get("issue"):
+        issue = fields["issue"]
+        return issue_file(issue["repo"], issue["number"], cfg.trusted_authors, comments=True)
+    if item.get("kind") not in ("review", "work"):
+        return None
+    return issue_files(fields["repo"], fields["number"], cfg.issue_repo, cfg.trusted_authors)
+
+
+async def _main(args: argparse.Namespace) -> int:
+    cfg = config_module.load(args.config)
+    if args.mode:
+        cfg = dataclasses.replace(cfg, mode=args.mode)
+    if args.dispatcher:
+        cfg = dataclasses.replace(cfg, dispatcher_mode=args.dispatcher)
+    github = GitHub(_state_dir() / "github-cache.json")
+    if cfg.mode == "github-only":
+        board = NoBoard()
+    else:
+        board = McpBoard(cfg.board_url, TokenCache(cfg.reconciler_token, _runtime_dir() / "reconciler-token"))
+    now = datetime.now(UTC)
+    seen_path = _state_dir() / "logged-actions.json"
+    if cfg.dispatcher_mode == "off":
+        async with board:
+            return await tick(cfg, github, board, now, seen_path)
+    # The dispatcher has its own token: the board refuses it the reconciler's tools.
+    queue = McpDispatcherBoard(cfg.board_url, TokenCache(cfg.dispatcher_token, _runtime_dir() / "dispatcher-token"))
+    gates = dispatcher.read_gates(cfg, _state_dir(), _runtime_dir().parent, now)
+    # A Starter in every mode but `off`: a dry run starts nothing, and still submits a run
+    # started before the mode was changed.
+    # One probe a tick at most, shared by the runs it collects and the start it makes.
+    probe = usage.once(usage.probe, _line)
+    runner = SystemdRunner(
+        cfg,
+        state_dir=_state_dir(),
+        runtime_dir=_runtime_dir(),
+        definition_dir=args.config.resolve().parent,
+        open_board=lambda token: McpRunBoard(cfg.board_url, token),
+        sha=os.environ.get("FACTORY_SHA", "unknown"),
+        issue_files=lambda item: _kit_issues(cfg, item),
+        issue_closed=issue_closed,
+        pr_branch=pr_branch,
+        pr_author=pr_author,
+        pr_lines=pr_lines,
+        usage_probe=probe,
+    )
+    starter = Starter(
+        runner, _state_dir() / dispatcher.STARTS_FILE, usage_path=_state_dir() / usage.READING_FILE, usage_probe=probe
+    )
+    async with board:
+        return await tick(cfg, github, board, now, seen_path, dispatcher_board=queue, gates=gates, starter=starter)
+
+
+async def _wanted(args: argparse.Namespace, board: Board | None = None, now: datetime | None = None) -> int:
+    """The `wanted` report: the run lines since `--days` ago, from the journal or from
+    `--journal` (`-` for stdin), and the `why` of each from the board's items, read with the
+    reconciler's token. A board that does not answer leaves the counts without a `why`."""
+    now = now or datetime.now(UTC)
+    since = now - timedelta(days=args.days)
+    if args.journal is None:
+        lines = await asyncio.to_thread(wanted_report.journal, since)
+    elif str(args.journal) == "-":
+        lines = sys.stdin.read().splitlines()
+    else:
+        lines = args.journal.read_text().splitlines()
+    items = None
+    if not args.no_board:
+        if board is None:
+            cfg = config_module.load(args.config)
+            board = McpBoard(cfg.board_url, TokenCache(cfg.reconciler_token, _runtime_dir() / "reconciler-token"))
+        try:
+            async with board:
+                items = await board.list_pipeline_items(since.isoformat())
+        except Exception as exc:  # noqa: BLE001 - the counts are still worth printing
+            print(f"board: {type(exc).__name__}: {str(exc)[:200]}", file=sys.stderr, flush=True)
+    for line in wanted_report.report(wanted_report.runs(lines), items, since):
+        print(line, flush=True)
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="python -m factory.orchestrator")
+    sub = parser.add_subparsers(dest="command", required=True)
+    run = sub.add_parser("tick", help="one pass of the reconciler")
+    run.add_argument("--config", type=Path, default=config_module.DEFAULT_PATH)
+    # No "write" here: only the code-owned config turns writing on.
+    run.add_argument("--mode", choices=("github-only", "log-only"), help="run in a mode that writes nothing")
+    run.add_argument("--dispatcher", choices=config_module.DISPATCHER_MODES, help="the dispatcher's mode for this pass")
+    wanted = sub.add_parser("wanted", help="what a week's runs said they lacked, by stage and capability")
+    wanted.add_argument("--config", type=Path, default=config_module.DEFAULT_PATH)
+    wanted.add_argument("--days", type=float, default=7, help="the window, in days back from now")
+    wanted.add_argument("--journal", type=Path, help="read the run lines from this file (- for stdin), not the journal")
+    wanted.add_argument("--no-board", action="store_true", help="counts only: no `why` from the board")
+    try:
+        args = parser.parse_args()
+        if args.command == "wanted":
+            return asyncio.run(_wanted(args))
+        return asyncio.run(_main(args))
+    except Exception as exc:  # noqa: BLE001 - one line in the journal, and a failed unit
+        _line(event="failed", error=json.dumps(f"{type(exc).__name__}: {str(exc)[:300]}"))
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

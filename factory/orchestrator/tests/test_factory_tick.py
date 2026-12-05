@@ -1,0 +1,1033 @@
+"""One tick end to end, with a fake GitHub reader and a fake board; and the token cache."""
+
+import asyncio
+import json
+import os
+import stat
+import threading
+from datetime import timedelta
+
+import pytest
+from helpers_factory import (
+    HEAD,
+    HOMELAB,
+    MUSIC,
+    NOW,
+    FakeBoard,
+    assess_item,
+    config,
+    issue,
+    merged,
+    pr,
+    pr_assess_item,
+    pr_item,
+    reviewed_item,
+)
+
+from factory.orchestrator import usage
+from factory.orchestrator.__main__ import Starter, dispatch, tick
+from factory.orchestrator.board import Claimed, NoBoard, NotClaimed, TokenCache
+from factory.orchestrator.config import Seat
+from factory.orchestrator.dispatcher import Gates
+from factory.orchestrator.github import GitHubError, Read
+from factory.orchestrator.reconciler import issue_hash
+from factory.orchestrator.secret import Secret
+
+
+class FakeGitHub:
+    rest_calls = rest_unchanged = graphql_calls = graphql_cost = 0
+
+    def __init__(self, issues, prs=(), fail=False, refuse_status=False):
+        self._issues, self._prs, self._fail, self.repos = issues, list(prs), fail, []
+        self.refuse_status, self.statuses, self.forgotten = refuse_status, [], []
+        self.requested = []
+        # The PRs each read was asked to watch the reviews of, by repo.
+        self.awaiting = {}
+
+    def verdict(self, repo, sha):
+        return None
+
+    def request_review(self, repo, number, login):
+        self.requested.append((repo, number, login))
+
+    def write_verdict(self, repo, sha, state, description, url=None):
+        if self.refuse_status:
+            raise GitHubError("gh: HTTP 403")
+        self.statuses.append((repo, sha, state, description, url))
+
+    def forget(self, repo):
+        self.forgotten.append(repo)
+
+    def read(self, repo, **kw):
+        if self._fail:
+            raise GitHubError("gh: HTTP 502")
+        self.repos.append(repo.name)
+        self.awaiting[repo.name] = kw.get("awaiting_approval")
+        return Read(
+            self._issues if repo.issues else [],
+            "full",
+            prs=[pr for pr in self._prs if pr.repo == repo.name],
+            codeowners=OWNERS if repo.issues else "",
+        )
+
+
+ISSUES = [issue(101), issue(102, labels=["parked"]), issue(103, author="app/renovate")]
+
+
+OWNERS = "/kubernetes/apps/ @sometimeskind\n"
+
+
+def run(mode, board, tmp_path, issues=ISSUES, prs=(), refuse_status=False, **changes):
+    github = FakeGitHub(issues, prs, refuse_status=refuse_status)
+    status = asyncio.run(tick(config(mode, **changes), github, board, NOW, tmp_path / "seen.json"))
+    return status, github
+
+
+def test_write_mode_writes_stage_items_and_only_logs_the_decision(tmp_path, capsys):
+    board = FakeBoard(pipeline=[assess_item(102, item_id="park0001", reasons=["new"])])
+    status, github = run("write", board, tmp_path)
+    # Every repo is read: the satellites for their PRs.
+    assert status == 0 and sorted(github.repos) == ["sometimeskind/homelab", "sometimeskind/music-pipeline"]
+    assert [write[0]["issue"]["number"] for write in board.writes] == [101]
+    assert board.closes == [("park0001", "parked", True)]
+    out = capsys.readouterr().out
+    assert "does=write kind=assess issue=sometimeskind/homelab#101 why=new" in out
+    assert "does=would-write kind=decision issue=sometimeskind/homelab#103 why=untrusted-author" in out
+    assert "event=tick" in out and "mode=write" in out and "actions=3 written=2 errors=0" in out
+
+
+def test_log_only_reads_the_board_and_writes_nothing(tmp_path, capsys):
+    board = FakeBoard(pipeline=[assess_item(102, item_id="park0001", reasons=["new"])])
+    status, _ = run("log-only", board, tmp_path)
+    assert status == 0 and board.writes == [] and board.closes == []
+    out = capsys.readouterr().out
+    assert "does=would-write kind=assess" in out and "does=would-write kind=supersede" in out
+    assert "actions=3 written=0" in out
+
+
+def test_github_only_never_needs_a_board(tmp_path, capsys):
+    status, _ = run("github-only", NoBoard(), tmp_path)
+    assert status == 0 and "actions=2 written=0" in capsys.readouterr().out
+
+
+def test_an_action_is_logged_once_while_it_stays_decided(tmp_path, capsys):
+    run("log-only", FakeBoard(), tmp_path)
+    assert capsys.readouterr().out.count("event=action") == 2
+    run("log-only", FakeBoard(), tmp_path)
+    again = capsys.readouterr().out
+    assert again.count("event=action") == 0 and "actions=2" in again
+    run("log-only", FakeBoard(), tmp_path, issues=[*ISSUES, issue(104)])
+    assert capsys.readouterr().out.count("event=action") == 1
+
+
+def test_no_title_or_body_reaches_the_log(tmp_path, capsys):
+    run("log-only", FakeBoard(), tmp_path, issues=[issue(101, body="a private body"), issue(103, author="x")])
+    out = capsys.readouterr().out
+    assert "issue 101" not in out and "issue 103" not in out and "private" not in out
+
+
+def test_a_refused_write_fails_the_tick(tmp_path, capsys):
+    status, _ = run("write", FakeBoard(refuse={101}), tmp_path)
+    assert status == 1 and "event=error" in capsys.readouterr().out
+
+
+def test_the_repos_are_read_side_by_side_and_used_in_the_configs_order(tmp_path, capsys):
+    class Meeting(FakeGitHub):
+        """Each read waits for the other: read in turn, the first would wait for ever."""
+
+        barrier = threading.Barrier(2, timeout=5)
+
+        def read(self, repo, **kw):
+            self.barrier.wait()
+            read = super().read(repo, **kw)
+            return Read(read.issues, "full" if repo.issues else "cache", prs=read.prs, codeowners=read.codeowners)
+
+    status = asyncio.run(tick(config("github-only"), Meeting(ISSUES), NoBoard(), NOW, tmp_path / "seen.json"))
+    assert status == 0 and "read=full,cache" in capsys.readouterr().out
+
+
+def test_a_failed_read_writes_nothing(tmp_path):
+    board = FakeBoard()
+    with pytest.raises(GitHubError):
+        asyncio.run(tick(config("write"), FakeGitHub([], fail=True), board, NOW, tmp_path / "seen.json"))
+    assert board.writes == []
+
+
+# --- the PR side ---
+
+
+def test_a_pr_action_is_logged_with_its_pr_and_twelve_characters_of_its_head(tmp_path, capsys):
+    board = FakeBoard()
+    status, _ = run("write", board, tmp_path, issues=[], prs=[pr()])
+    assert status == 0 and [write[0]["kind"] for write in board.writes] == ["review"]
+    out = capsys.readouterr().out
+    assert f"event=action does=write kind=review pr={HOMELAB}#12 head={'a' * 12} why=ready-and-green\n" in out
+    assert HEAD not in out and "issue=" not in out
+    assert "issues=0 prs=1" in out and "actions=1 written=1 errors=0" in out
+
+
+def test_a_closed_reviews_verdict_is_written_to_github_and_counted(tmp_path, capsys):
+    board = FakeBoard(pipeline=[reviewed_item("pass")])
+    status, github = run("write", board, tmp_path, issues=[], prs=[pr()])
+    assert status == 0 and board.writes == [] and board.heartbeats == 1
+    assert [(s[0], s[1], s[2]) for s in github.statuses] == [(HOMELAB, HEAD, "success")]
+    assert github.forgotten == [HOMELAB]
+    out = capsys.readouterr().out
+    assert f"event=action does=write kind=verdict pr={HOMELAB}#12 head={'a' * 12} why=success\n" in out
+    assert "actions=1 written=1 errors=0" in out
+    # The summary is the status's, not the journal's.
+    assert "does what its issue asks" not in out
+
+
+def test_a_queued_review_is_written_as_pending(tmp_path, capsys):
+    board = FakeBoard(pipeline=[pr_item("review")])
+    status, github = run("write", board, tmp_path, issues=[], prs=[pr()])
+    assert status == 0 and board.writes == [] and board.closes == []
+    assert github.statuses == [(HOMELAB, HEAD, "pending", "review queued", None)]
+    assert f"kind=verdict pr={HOMELAB}#12 head={'a' * 12} why=pending,queued\n" in capsys.readouterr().out
+
+
+def test_a_review_the_pass_supersedes_on_a_head_that_stays_is_an_error(tmp_path):
+    board = FakeBoard(pipeline=[pr_item("review")])
+    status, github = run("write", board, tmp_path, issues=[], prs=[pr(is_draft=True, verdict="pending", verdict_description="review queued")])
+    assert status == 0 and board.closes == [("item0001", "not-ready", True)]
+    assert github.statuses == [(HOMELAB, HEAD, "error", "review cancelled: not-ready", None)]
+
+
+def test_log_only_writes_no_verdict(tmp_path, capsys):
+    board = FakeBoard(pipeline=[reviewed_item("block")])
+    status, github = run("log-only", board, tmp_path, issues=[], prs=[pr()])
+    assert status == 0 and github.statuses == []
+    assert "does=would-write kind=verdict" in capsys.readouterr().out
+
+
+def test_a_refused_verdict_fails_the_tick_and_records_no_heartbeat(tmp_path, capsys):
+    board = FakeBoard(pipeline=[reviewed_item("pass")])
+    status, github = run("write", board, tmp_path, issues=[], prs=[pr()], refuse_status=True)
+    assert status == 1 and board.heartbeats == 0 and github.forgotten == []
+    out = capsys.readouterr().out
+    assert "errors=1 heartbeat=no" in out and "HTTP 403" in out
+
+
+def test_an_unmatched_success_pauses_the_factory_then_writes_an_urgent_decision(tmp_path, capsys):
+    board = FakeBoard()
+    status, github = run("write", board, tmp_path, issues=[], prs=[pr(verdict="success", checks="failed")])
+    assert status == 0 and board.calls == ["pause", "write_operator_item"]
+    ((item, key, urgent),) = board.operator_writes
+    assert (item["kind"], key, urgent) == ("decision", f"tripwire:homelab:12:{'a' * 12}", True)
+    assert board.pauses[0].startswith("tripwire: ") and len(board.pauses[0]) <= 500
+    assert github.statuses == []
+    out = capsys.readouterr().out
+    assert f"event=action does=write kind=tripwire pr={HOMELAB}#12 head={'a' * 12} why=unmatched-verdict\n" in out
+
+
+def test_a_refused_tripwire_item_leaves_the_pause_and_fails_the_tick(tmp_path, capsys):
+    board = FakeBoard(refuse={"decision"})
+    status, _ = run("write", board, tmp_path, issues=[], prs=[pr(verdict="success", checks="failed")])
+    assert status == 1 and len(board.pauses) == 1 and board.operator_writes == [] and board.heartbeats == 0
+
+
+def test_log_only_trips_nothing(tmp_path, capsys):
+    board = FakeBoard()
+    status, _ = run("log-only", board, tmp_path, issues=[], prs=[pr(verdict="success", checks="failed")])
+    assert status == 0 and board.pauses == [] and board.operator_writes == []
+    assert "does=would-write kind=tripwire" in capsys.readouterr().out
+
+
+def test_a_verdict_the_factory_wrote_trips_nothing(tmp_path):
+    board = FakeBoard(pipeline=[reviewed_item("pass")])
+    status, github = run("write", board, tmp_path, issues=[], prs=[pr(verdict="success")])
+    assert status == 0 and board.pauses == [] and github.statuses == []
+
+
+def test_a_satellites_pr_is_decided_too(tmp_path, capsys):
+    board = FakeBoard()
+    run("write", board, tmp_path, issues=[], prs=[merged(repo=MUSIC)])
+    assert [(write[0]["kind"], write[0]["repo"], write[3]) for write in board.writes] == [("deploy-check", MUSIC, "deploys-through-homelab")]
+    assert f"kind=deploy-check pr={MUSIC}#12" in capsys.readouterr().out
+
+
+def test_a_pr_for_an_issue_with_an_open_urgent_item_gets_its_review_written_urgent(tmp_path):
+    # #3460: the issue's assess item is urgent and a run holds it; the other PR is ordinary.
+    urgent = assess_item(101, item_id="ass00001", held_by="run:assess-1") | {"urgent": True}
+    board = FakeBoard(pipeline=[urgent])
+    status, _ = run("write", board, tmp_path, issues=[], prs=[pr(12, issues=(101,)), pr(13)])
+    assert status == 0
+    assert [(write[0]["kind"], write[0]["number"]) for write in board.writes] == [("review", 12), ("review", 13)]
+    assert [item["number"] for item in board.urgent_writes] == [12]
+
+
+def test_an_urgent_item_of_the_operators_on_the_issue_makes_the_review_urgent(tmp_path):
+    # Read every pass, with the orphaned sweep off too: a decision the board wrote urgent.
+    board = FakeBoard()
+    board.operator = [{"id": "oper0001", "kind": "decision", "open": True, "urgent": True, "fields": {"ticket": {"repo": HOMELAB, "number": 101}}}]
+    status, _ = run("write", board, tmp_path, issues=[], prs=[pr(12, issues=(101,)), pr(13, issues=(102,))])
+    assert status == 0 and board.operator_reads == 1
+    assert [item["number"] for item in board.urgent_writes] == [12]
+
+
+def test_a_pass_writes_its_open_deploy_checks_before_the_ones_written_closed(tmp_path, capsys):
+    # The board wakes assess when a closed one arrives and no open one names the issue yet.
+    deploys = ("kubernetes/made-up/app.yaml",)
+    prs = [merged(12, issues=(101,)), merged(13, files=deploys, issues=(101,)), merged(14, files=deploys, issues=(101,))]
+    for mode in ("write", "log-only"):
+        board = FakeBoard()
+        status, _ = run(mode, board, tmp_path / mode, issues=[], prs=prs)
+        assert status == 0
+        if mode == "write":
+            assert [(write[0]["number"], write[3]) for write in board.writes] == [(13, None), (14, None), (12, "nothing-to-deploy")]
+        # The log names them in the order they are (or would be) written.
+        logged = [line.split(" pr=")[1].split(" ")[0] for line in capsys.readouterr().out.splitlines() if "kind=deploy-check" in line]
+        assert logged == [f"{HOMELAB}#13", f"{HOMELAB}#14", f"{HOMELAB}#12"]
+
+
+def test_each_repos_codeowners_decides_its_pr_approve_items(tmp_path):
+    board = FakeBoard()
+    files = ("kubernetes/apps/made-up.yaml",)
+    run("write", board, tmp_path, issues=[], prs=[pr(files=files), pr(repo=MUSIC, files=files)])
+    assert [(item["kind"], item["repo"]) for item in board.operator_writes] == [("pr-approve", HOMELAB)]
+
+
+def test_the_operator_is_asked_on_github_for_a_review_with_each_pr_approve_item(tmp_path):
+    files = ("kubernetes/apps/made-up.yaml",)
+    _, github = run("write", FakeBoard(), tmp_path, issues=[], prs=[pr(files=files), pr(repo=MUSIC, files=files)])
+    assert github.requested == [(HOMELAB, 12, "sometimeskind")]
+    _, github = run("log-only", FakeBoard(), tmp_path / "dry", issues=[], prs=[pr(files=files)])
+    assert github.requested == []
+
+
+def test_a_refused_review_request_is_an_error_and_the_item_is_still_written(tmp_path, capsys):
+    class Refusing(FakeGitHub):
+        def request_review(self, repo, number, login):
+            raise GitHubError("gh: HTTP 422")
+
+    board = FakeBoard()
+    status = asyncio.run(tick(config("write"), Refusing([], [pr(files=("kubernetes/apps/made-up.yaml",))]), board, NOW, tmp_path / "seen.json"))
+    assert status == 1 and [item["kind"] for item in board.operator_writes] == ["pr-approve"]
+    assert "review request" in capsys.readouterr().out
+
+
+def test_a_decision_on_a_pr_is_only_logged(tmp_path, capsys):
+    board = FakeBoard()
+    status, _ = run("write", board, tmp_path, issues=[], prs=[pr(from_fork=True)])
+    assert status == 0 and board.writes == [] and board.operator_writes == []
+    assert f"does=would-write kind=decision pr={HOMELAB}#12 head={'a' * 12} why=untrusted-author" in capsys.readouterr().out
+
+
+def test_each_repo_watches_the_reviews_of_its_prs_with_an_open_pr_approve_item(tmp_path):
+    # #3425: the operator's approval is seen between full reads only through the PR's reviews.
+    board = FakeBoard(pipeline=[
+        pr_item("pr-approve", 14, item_id="apr00014", held_by="process:reconciler"),
+        pr_item("pr-approve", 12, item_id="apr00012", held_by="process:reconciler"),
+        pr_item("pr-approve", 13, item_id="apr00013", held_by="process:reconciler", is_open=False),
+        pr_item("pr-approve", 15, item_id="apr00015", repo=MUSIC, held_by="process:reconciler"),
+        pr_item("pr-merge", 16, item_id="mrg00016", held_by="process:reconciler"),
+        pr_item("review", 17, item_id="rev00017"),
+    ])
+    status, github = run("log-only", board, tmp_path, issues=[])
+    assert status == 0 and github.awaiting == {HOMELAB: (12, 14), MUSIC: (15,)}
+
+
+def test_no_reviews_are_watched_without_an_open_pr_approve_item(tmp_path):
+    board = FakeBoard(pipeline=[reviewed_item("pass"), pr_item("pr-approve", 12, held_by="process:reconciler", is_open=False)])
+    status, github = run("log-only", board, tmp_path, issues=[], prs=[pr()])
+    assert status == 0 and github.awaiting == {HOMELAB: (), MUSIC: ()}
+
+
+def test_the_boards_items_are_read_once_with_the_item_lookback(tmp_path):
+    board = FakeBoard()
+    run("log-only", board, tmp_path)
+    assert board.closed_since == ["2026-10-25T12:00:00+00:00"]
+
+
+def test_no_pr_text_reaches_the_log(tmp_path, capsys):
+    private = pr(head_ref="feat/a-private-branch", files=("kubernetes/apps/a-private-path.yaml",), issues=(101,))
+    board = FakeBoard()
+    run("write", board, tmp_path, issues=[], prs=[private])
+    out = capsys.readouterr().out
+    assert "kind=pr-approve" in out and board.operator_writes[0]["summary"]
+    # Not the branch, not a path, not the item's summary with its CODEOWNERS patterns.
+    assert "private" not in out and "kubernetes" not in out and "code-owned paths" not in out
+
+
+# --- the heartbeat ---
+
+
+def test_a_pass_without_errors_in_write_mode_records_a_heartbeat(tmp_path, capsys):
+    board = FakeBoard()
+    status, _ = run("write", board, tmp_path)
+    assert status == 0 and board.heartbeats == 1 and "heartbeat=yes" in capsys.readouterr().out
+
+
+def test_a_pass_with_nothing_to_do_records_a_heartbeat(tmp_path):
+    board = FakeBoard()
+    run("write", board, tmp_path, issues=[])
+    assert board.heartbeats == 1 and board.writes == []
+
+
+def test_log_only_records_no_heartbeat(tmp_path, capsys):
+    board = FakeBoard()
+    status, _ = run("log-only", board, tmp_path)
+    assert status == 0 and board.heartbeats == 0 and "heartbeat=no" in capsys.readouterr().out
+
+
+def test_github_only_records_no_heartbeat(tmp_path, capsys):
+    # NoBoard's heartbeat raises: a call would fail the pass.
+    status, _ = run("github-only", NoBoard(), tmp_path)
+    out = capsys.readouterr().out
+    assert status == 0 and "heartbeat=no" in out and "event=error" not in out
+
+
+def test_a_pass_with_an_error_records_no_heartbeat(tmp_path, capsys):
+    board = FakeBoard(refuse={101})
+    status, _ = run("write", board, tmp_path)
+    assert status == 1 and board.heartbeats == 0 and "heartbeat=no" in capsys.readouterr().out
+
+
+def test_a_failed_read_records_no_heartbeat(tmp_path):
+    board = FakeBoard()
+    with pytest.raises(GitHubError):
+        asyncio.run(tick(config("write"), FakeGitHub([], fail=True), board, NOW, tmp_path / "seen.json"))
+    assert board.heartbeats == 0
+
+
+def test_a_refused_heartbeat_fails_the_tick(tmp_path, capsys):
+    board = FakeBoard(refuse_heartbeat=True)
+    status, _ = run("write", board, tmp_path)
+    out = capsys.readouterr().out
+    assert status == 1 and "heartbeat: the board refused the heartbeat" in out and "errors=1 heartbeat=no" in out
+
+
+# --- the orphaned sweep ---
+
+
+def orphan_board():
+    """Issue 101 was assessed under its current hash and nothing is open for it."""
+    done = assess_item(101, is_open=False, input_hash=issue_hash(issue(101), "parked"))
+    return FakeBoard(assessments=[done])
+
+
+def test_without_the_sweep_no_orphan_is_woken(tmp_path, capsys):
+    # The operator's items are still read, once, for the PR side's urgency (#3460).
+    board = orphan_board()
+    status, _ = run("write", board, tmp_path, issues=[issue(101)])
+    assert status == 0 and board.operator_reads == 1 and board.writes == []
+    assert "orphaned" not in capsys.readouterr().out
+
+
+def test_the_sweep_reads_the_operators_items_and_wakes_the_orphan(tmp_path, capsys):
+    board = orphan_board()
+    status, _ = run("write", board, tmp_path, issues=[issue(101)], orphan_sweep=True)
+    assert status == 0 and board.operator_reads == 1
+    assert board.writes == [({"kind": "assess", "issue": {"repo": HOMELAB, "number": 101}}, None, ["orphaned"], None)]
+    assert f"does=write kind=assess issue={HOMELAB}#101 why=orphaned" in capsys.readouterr().out
+
+
+def test_the_sweep_leaves_an_issue_the_operator_holds_an_item_on(tmp_path):
+    board = orphan_board()
+    board.operator = [{"id": "oper0001", "kind": "decision", "open": True, "fields": {"ticket": {"repo": HOMELAB, "number": 101}}}]
+    run("write", board, tmp_path, issues=[issue(101)], orphan_sweep=True)
+    assert board.operator_reads == 1 and board.writes == []
+
+
+def test_the_operators_decision_on_a_waiting_deploy_check_lets_the_next_bump_start(tmp_path):
+    # #3413: the board's decision on #11's deploy check, 7 hours old, is on the operator's
+    # list only; the PR side reads it from there and #12 gets its review.
+    done = merged(11, author="app/renovate")
+    check = pr_item("deploy-check", 11, item_id="dc000011", merge_sha=done.merge_sha, issues=[])
+    decision = {
+        "id": "oper0011", "kind": "decision", "subject": f"pr {HOMELAB}#11", "open": True,
+        "created_at": (NOW - timedelta(hours=7)).isoformat(), "fields": {"kind": "decision"},
+    }
+    bump = pr(12, author="app/renovate", head_ref="renovate/made-up-12", labels=("update:patch",), files=("kubernetes/made-up/x.yaml",))
+    held = FakeBoard(pipeline=[check])
+    run("write", held, tmp_path, issues=[], prs=[done, bump], orphan_sweep=True)
+    assert [write[0]["kind"] for write in held.writes] == []
+    board = FakeBoard(pipeline=[check], operator=[decision])
+    run("write", board, tmp_path, issues=[], prs=[done, bump], orphan_sweep=True)
+    assert [(write[0]["kind"], write[0]["number"]) for write in board.writes] == [("review", 12)]
+
+
+def test_the_sweep_leaves_an_issue_whose_pr_got_an_action_in_this_pass(tmp_path):
+    board = orphan_board()
+    run("write", board, tmp_path, issues=[issue(101)], prs=[merged(issues=(101,))], orphan_sweep=True)
+    assert [write[0]["kind"] for write in board.writes] == ["deploy-check"]
+
+
+# --- the token cache ---
+
+
+def test_the_token_is_read_once_and_kept_private(tmp_path):
+    reads = []
+    cache = TokenCache("op://v/i/f", tmp_path / "factory" / "token", read=lambda ref: reads.append(ref) or "s3cret")
+    assert cache.get() == "s3cret" and cache.get() == "s3cret"
+    assert reads == ["op://v/i/f"]
+    assert stat.S_IMODE(os.stat(tmp_path / "factory" / "token").st_mode) == 0o600
+
+
+def test_a_refused_young_token_is_kept_and_an_old_one_dropped(tmp_path):
+    path = tmp_path / "token"
+    cache = TokenCache("op://v/i/f", path, read=lambda ref: "s3cret")
+    cache.get()
+    born = path.stat().st_mtime
+    cache.refused(now=born + 60)
+    assert path.exists()
+    cache.refused(now=born + 3600)
+    assert not path.exists()
+    cache.refused(now=born + 7200)
+
+
+RUN_TOKEN = "run-token-s3cret-0123456789"
+GH_TOKEN = "ghs_s3cretGitHubToken0123456789"
+
+
+class FakeQueue:
+    """The dispatcher's board: what list_claimable returns, and the claims and releases."""
+
+    def __init__(self, items=(), last_claims=(), running=(), fail=False, refuse=None, release_fails=False):
+        self.listing = {"expired": [], "items": list(items), "last_claims": list(last_claims), "running": list(running), "paused": None}
+        self.fail, self.entered, self.refuse, self.release_fails = fail, 0, refuse, release_fails
+        self.claims, self.releases = [], []
+
+    async def __aenter__(self):
+        if self.fail:
+            raise RuntimeError("401 Unauthorized")
+        self.entered += 1
+        return self
+
+    async def __aexit__(self, *exc):
+        return None
+
+    async def list_claimable(self):
+        return self.listing
+
+    async def claim(self, item_id, run_id, cap_minutes, seat, seat_type, input_hash):
+        self.claims.append({"item": item_id, "run": run_id, "cap": cap_minutes, "seat": seat, "seat_type": seat_type, "hash": input_hash})
+        return self.refuse or Claimed(run_id, Secret(RUN_TOKEN))
+
+    async def release(self, item_id, reason):
+        if self.release_fails:
+            raise RuntimeError("the board is down")
+        self.releases.append((item_id, reason))
+        return {"status": "released"}
+
+
+class FakeRunner:
+    def __init__(self, fail=None, finish_status=0, lost=()):
+        self.runs, self.fail, self.finished, self.finish_status = [], fail, [], finish_status
+        self.pending = True
+        # The items whose claim release_lost gives back, and the claims it was shown.
+        self.lost, self.looked = set(lost), []
+
+    async def release_lost(self, board, running, now):
+        self.looked.append((list(running), now))
+        return [claim for claim in running if claim["item"] not in self.lost]
+
+    async def start(self, run):
+        if self.fail:
+            raise RuntimeError(self.fail)
+        self.runs.append(run)
+
+    def has_runs(self):
+        return self.pending
+
+    async def finish(self, board):
+        # The board's claims as finish saw them: before or after this tick's claim.
+        self.finished.append(len(board.claims))
+        return self.finish_status
+
+
+def fake_mint(requests, fail=False):
+    """GitHub's answer to the token call, narrowed as asked."""
+
+    def mint(request):
+        requests.append(request)
+        if fail:
+            raise RuntimeError("gh-app-token narrow failed: token request failed")
+        return {
+            "token": GH_TOKEN,
+            "expires_at": "2026-11-24T13:00:00Z",
+            "permissions": {**request["permissions"], "metadata": "read"},
+            "repositories": [{"full_name": f"sometimeskind/{name}"} for name in request["repositories"]],
+        }
+
+    return mint
+
+
+def queued_assess(number=101):
+    return {
+        "id": "ass00001",
+        "kind": "assess",
+        "urgent": False,
+        "open": True,
+        "held_by": None,
+        "subject": f"issue {HOMELAB}#{number}",
+        "fields": {"kind": "assess", "issue": {"repo": HOMELAB, "number": number}},
+    }
+
+
+def dispatched(board, queue, tmp_path, *, gates=None, starter=None, mode="dry-run", **changes):
+    cfg = config("write", dispatcher_mode=mode, **changes)
+    return asyncio.run(
+        tick(cfg, FakeGitHub(ISSUES), board, NOW, tmp_path / "seen.json", dispatcher_board=queue, gates=gates, starter=starter)
+    )
+
+
+def dispatch_lines(out, event="dispatch"):
+    return [line for line in out.splitlines() if line.startswith(f"event={event} ")]
+
+
+def test_the_dispatcher_is_off_unless_the_config_says_so(tmp_path, capsys):
+    queue = FakeQueue([queued_assess()])
+    status = asyncio.run(
+        tick(config("write"), FakeGitHub(ISSUES), FakeBoard(), NOW, tmp_path / "seen.json", dispatcher_board=queue)
+    )
+    assert status == 0 and queue.entered == 0 and "event=dispatch" not in capsys.readouterr().out
+
+
+def test_a_dry_run_logs_one_line_with_the_item_and_the_hash_the_reconciler_computed(tmp_path, capsys):
+    status = dispatched(FakeBoard(), FakeQueue([queued_assess()]), tmp_path)
+    lines = [line for line in capsys.readouterr().out.splitlines() if line.startswith("event=dispatch")]
+    assert status == 0 and len(lines) == 1
+    current = issue_hash(ISSUES[0], "parked")[:12]
+    assert "mode=dry-run" in lines[0] and "does=would-start item=ass00001 stage=assess" in lines[0]
+    assert f"hash={current}" in lines[0] and "cap_minutes=40" in lines[0]
+    assert "seat=lisbon seat_type=normal" in lines[0]
+
+
+def test_a_dry_run_logs_the_boards_pause(tmp_path, capsys):
+    queue = FakeQueue([queued_assess()])
+    queue.listing["paused"] = {"since": "2026-01-01T00:00:00+00:00", "by": "human:operator", "reason": "moving the press"}
+    status = dispatched(FakeBoard(), queue, tmp_path)
+    lines = [line for line in capsys.readouterr().out.splitlines() if line.startswith("event=dispatch")]
+    assert status == 0 and len(lines) == 1
+    assert "does=none gate=paused item=ass00001" in lines[0] and "paused=yes" in lines[0]
+    # The reason is the operator's text and stays on the board.
+    assert "press" not in lines[0]
+
+
+def test_a_board_that_lifted_its_pause_is_not_paused(tmp_path, capsys):
+    queue = FakeQueue([queued_assess()])
+    queue.listing["paused"] = None
+    dispatched(FakeBoard(), queue, tmp_path)
+    assert "does=would-start item=ass00001" in capsys.readouterr().out
+
+
+def test_a_dry_run_logs_the_gate_that_stops_the_start(tmp_path, capsys):
+    from factory.orchestrator.dispatcher import Gates
+
+    dispatched(FakeBoard(), FakeQueue([queued_assess()]), tmp_path, gates=Gates(usage_backoff=True))
+    assert "does=none gate=usage-backoff item=ass00001" in capsys.readouterr().out
+
+
+def test_nothing_is_decided_after_a_reconciler_pass_with_errors(tmp_path, capsys):
+    queue = FakeQueue([queued_assess()])
+    status = dispatched(FakeBoard(refuse={101}), queue, tmp_path)
+    assert status == 1 and queue.entered == 0
+    assert "event=dispatch mode=dry-run does=none gate=reconciler-failed" in capsys.readouterr().out
+
+
+def test_a_board_that_refuses_the_dispatcher_fails_the_tick_after_the_reconcilers_writes(tmp_path, capsys):
+    board = FakeBoard()
+    status = dispatched(board, FakeQueue(fail=True), tmp_path)
+    out = capsys.readouterr().out
+    assert status == 1 and board.heartbeats == 1 and [w[0]["issue"]["number"] for w in board.writes] == [101]
+    assert "event=error" in out and "dispatcher: 401" in out and "event=dispatch" not in out
+
+
+def test_a_dry_run_claims_nothing(tmp_path):
+    queue, runner = FakeQueue([queued_assess()]), FakeRunner()
+    starter = Starter(runner, tmp_path / "starts.json", fake_mint([]))
+    assert dispatched(FakeBoard(), queue, tmp_path, starter=starter) == 0
+    assert queue.claims == [] and runner.runs == [] and not (tmp_path / "starts.json").exists()
+
+
+def test_a_dry_run_with_no_stage_switched_on_names_the_item_and_seat_and_claims_nothing(tmp_path, capsys):
+    queue = FakeQueue([queued_assess()])
+    starter = Starter(FakeRunner(), tmp_path / "starts.json", fake_mint([]))
+    assert dispatched(FakeBoard(), queue, tmp_path, switched_on=frozenset()) == 0
+    (line,) = dispatch_lines(capsys.readouterr().out)
+    assert "does=none gate=stage-off item=ass00001" in line and "seat=lisbon" in line and "off=1" in line
+    # Nor does the run mode claim anything while the stage is off.
+    assert dispatched(FakeBoard(), queue, tmp_path, starter=starter, mode="run", switched_on=frozenset()) == 0
+    assert queue.claims == []
+
+
+def test_the_seat_a_running_claim_sits_in_stops_the_dry_run(tmp_path, capsys):
+    claim = {"run": "r1", "item": "held0001", "stage": "work", "seat": "oslo", "seat_type": "normal", "urgent": False}
+    dispatched(FakeBoard(), FakeQueue([queued_assess()], running=[claim]), tmp_path)
+    (line,) = dispatch_lines(capsys.readouterr().out)
+    assert "running=1 does=none gate=seat item=ass00001" in line
+
+
+def test_a_claim_whose_run_never_started_is_given_back_before_the_decision(tmp_path, capsys):
+    # #3424: a tick killed between the claim and the start held pilot's one normal seat.
+    claim = {"run": "work-20261124T115500Z-abc123", "item": "held0001", "stage": "work", "seat": "oslo", "seat_type": "normal", "urgent": False}
+    runner = FakeRunner(lost={"held0001"})
+    queue = FakeQueue([queued_assess()], running=[claim])
+    assert dispatched(FakeBoard(), queue, tmp_path, starter=Starter(runner, tmp_path / "starts.json", fake_mint([]))) == 0
+    assert runner.looked == [([claim], NOW)] and queue.listing["running"] == [claim]
+    (line,) = dispatch_lines(capsys.readouterr().out)
+    assert "running=0 does=would-start item=ass00001" in line
+
+
+def test_a_board_without_running_claims_fails_the_dispatcher(tmp_path, capsys):
+    queue = FakeQueue([queued_assess()])
+    del queue.listing["running"]
+    assert dispatched(FakeBoard(), queue, tmp_path) == 1
+    out = capsys.readouterr().out
+    assert "dispatcher: list_claimable sent no running claims" in out and "event=dispatch" not in out
+
+
+# --- the run mode: claim, mint, hand over (a fake runner; runner.py has its own tests) ---
+
+
+def run_mode(tmp_path, queue, *, runner=None, requests=None, mint_fails=False, **changes):
+    runner = runner or FakeRunner()
+    starter = Starter(runner, tmp_path / "state" / "starts.json", fake_mint([] if requests is None else requests, mint_fails))
+    status = dispatched(FakeBoard(), queue, tmp_path, starter=starter, mode="run", **changes)
+    return status, runner
+
+
+def test_a_start_claims_from_the_seat_mints_the_token_and_hands_both_to_the_runner(tmp_path, capsys):
+    queue, requests = FakeQueue([queued_assess()]), []
+    status, runner = run_mode(tmp_path, queue, requests=requests)
+    assert status == 0
+    (claim,) = queue.claims
+    assert (claim["item"], claim["cap"], claim["seat"], claim["seat_type"]) == ("ass00001", 40, "lisbon", "normal")
+    assert claim["hash"] == issue_hash(ISSUES[0], "parked") and claim["run"].startswith("assess-20261124T120000Z-")
+    # assess reaches every configured repo, issues write and the rest read.
+    assert requests == [{
+        "repositories": ["homelab", "music-pipeline"],
+        "permissions": {"issues": "write", "contents": "read", "pull_requests": "read", "actions": "read"},
+    }]
+    (run,) = runner.runs
+    assert (run.item["id"], run.run_id, run.seat, run.cap_minutes) == ("ass00001", claim["run"], Seat("lisbon", "normal"), 40)
+    assert run.run_token.reveal() == RUN_TOKEN and run.github_token.token.reveal() == GH_TOKEN
+    assert run.github_token.repositories == ("sometimeskind/homelab", "sometimeskind/music-pipeline")
+    assert queue.releases == []
+    out = capsys.readouterr().out
+    (line,) = dispatch_lines(out)
+    assert "mode=run queue=1 running=0 does=start item=ass00001" in line and "seat=lisbon" in line
+    assert f"event=start run={claim['run']} item=ass00001 outcome=started seat=lisbon" in out
+
+
+def test_a_bumps_deploy_check_starts_with_the_earlier_bumps_whose_check_is_open(tmp_path):
+    # #3413: the tick's own read decides which bumps the run names beside its own.
+    def landed(number, hours_ago):
+        at = NOW - timedelta(hours=hours_ago)
+        return pr(number, state="merged", author="app/renovate", merged_at=at, closed_at=at, merge_sha=f"{number:040d}")
+
+    def check(number):
+        return pr_item("deploy-check", number, item_id=f"dc{number:06d}", merge_sha=f"{number:040d}", issues=[])
+
+    queued = {**check(12), "urgent": False}
+    queue, runner = FakeQueue([queued]), FakeRunner()
+    starter = Starter(runner, tmp_path / "state" / "starts.json", fake_mint([]))
+    github = FakeGitHub(ISSUES, [landed(11, 9), landed(12, 1)])
+    cfg = config("write", dispatcher_mode="run")
+    board = FakeBoard(pipeline=[check(11), check(12)])
+    assert asyncio.run(tick(cfg, github, board, NOW, tmp_path / "seen.json", dispatcher_board=queue, starter=starter)) == 0
+    (run,) = runner.runs
+    assert run.item["id"] == "dc000012"
+    assert run.alongside == ({"repo": HOMELAB, "number": 11, "merge_sha": f"{11:040d}"},)
+
+
+# --- the usage windows: a reading before every real start (#3240) ---
+
+
+def windows(five_hour, seven_day=0.1, at=None):
+    return usage.Reading(five_hour, seven_day, None, at or NOW)
+
+
+def probing(tmp_path, queue, answer, *, gates=None, stored=None, **changes):
+    """A run-mode tick whose probe answers `answer`. Returns the status, the runner and how
+    often the probe was asked."""
+    path, asked = tmp_path / "state" / "usage.json", []
+    if stored is not None:
+        usage.store(path, stored)
+
+    def probe(now):
+        asked.append(now)
+        return answer
+
+    runner = FakeRunner()
+    starter = Starter(runner, tmp_path / "state" / "starts.json", fake_mint([]), usage_path=path, usage_probe=probe)
+    status = dispatched(FakeBoard(), queue, tmp_path, starter=starter, mode="run", gates=gates, **changes)
+    return status, runner, asked
+
+
+def test_a_start_is_probed_first_and_the_run_carries_the_reading(tmp_path, capsys):
+    status, runner, asked = probing(tmp_path, FakeQueue([queued_assess()]), windows(0.31, 0.2))
+    (run,) = runner.runs
+    assert status == 0 and asked == [NOW] and run.usage == windows(0.31, 0.2)
+    assert usage.load(tmp_path / "state" / "usage.json") == windows(0.31, 0.2)
+    assert "does=start" in dispatch_lines(capsys.readouterr().out)[0]
+
+
+def test_a_window_half_used_claims_nothing_and_the_line_says_what_it_read(tmp_path, capsys):
+    queue = FakeQueue([queued_assess()])
+    status, runner, asked = probing(tmp_path, queue, windows(0.5, 0.2))
+    (line,) = dispatch_lines(capsys.readouterr().out)
+    assert status == 0 and runner.runs == [] and queue.claims == [] and len(asked) == 1
+    assert "does=none gate=usage-share item=ass00001" in line and "w5=50 w7=20" in line
+
+
+def test_an_urgent_item_past_the_share_starts_and_the_line_says_what_it_passed(tmp_path, capsys):
+    # #3453: under urgent_five_hour_share an urgent item starts, and its line names the gate
+    # it passed and the points it passed at.
+    queue = FakeQueue([{**queued_assess(), "urgent": True}])
+    status, runner, asked = probing(tmp_path, queue, windows(0.6, 0.2))
+    (line,) = dispatch_lines(capsys.readouterr().out)
+    (run,) = runner.runs
+    assert status == 0 and run.seat == Seat("vienna", "urgent") and len(asked) == 1
+    assert "does=start" in line and "passed=usage-share" in line and "w5=60 w7=20" in line
+
+
+def test_a_probe_with_no_answer_claims_nothing(tmp_path, capsys):
+    queue = FakeQueue([queued_assess()])
+    status, runner, _ = probing(tmp_path, queue, None)
+    (line,) = dispatch_lines(capsys.readouterr().out)
+    assert status == 0 and runner.runs == [] and queue.claims == []
+    assert "gate=usage-share" in line and "usage=unknown" in line
+
+
+def test_a_closed_gate_is_not_probed_again_while_its_reading_is_fresh(tmp_path, capsys):
+    stored = windows(0.8)
+    _, runner, asked = probing(tmp_path, FakeQueue([queued_assess()]), windows(0.1), gates=Gates(usage=stored), stored=stored)
+    assert asked == [] and runner.runs == []
+    assert "gate=usage-share" in dispatch_lines(capsys.readouterr().out)[0]
+
+
+def test_a_stored_reading_under_the_share_is_never_the_start_s(tmp_path):
+    # However young: the tick's own probe (asked once a tick, usage.once) is what a start rests on.
+    stored = windows(0.2, at=NOW - timedelta(seconds=20))
+    _, runner, asked = probing(tmp_path, FakeQueue([queued_assess()]), windows(0.9), stored=stored)
+    assert asked == [NOW] and runner.runs == []
+
+
+def test_a_closed_gate_leaves_a_run_that_is_going_alone(tmp_path, capsys):
+    # The gate holds starts only: the tick still collects what ended, and stops nothing.
+    claim = {"run": "r1", "item": "held0001", "stage": "review", "seat": "oslo", "seat_type": "normal", "urgent": False}
+    stored, queue = windows(0.8), FakeQueue([queued_assess()], running=[claim])
+    status, runner, _ = probing(tmp_path, queue, windows(0.8), gates=Gates(usage=stored), stored=stored)
+    assert status == 0 and runner.finished == [0] and runner.runs == [] and queue.claims == [] and queue.releases == []
+    assert "running=1 does=none gate=usage-share" in dispatch_lines(capsys.readouterr().out)[0]
+
+
+def test_an_older_stored_reading_under_the_share_is_probed_again_before_a_start(tmp_path):
+    # The operator's sessions move the window too: ten minutes old is not this tick's.
+    stored = windows(0.2, at=NOW - timedelta(minutes=5))
+    _, runner, asked = probing(tmp_path, FakeQueue([queued_assess()]), windows(0.6), gates=Gates(usage=stored), stored=stored)
+    assert len(asked) == 1 and runner.runs == []
+
+
+def test_an_unreadable_stored_reading_claims_nothing(tmp_path, capsys):
+    (tmp_path / "state").mkdir()
+    (tmp_path / "state" / "usage.json").write_text("{")
+    queue = FakeQueue([queued_assess()])
+    _, runner, asked = probing(tmp_path, queue, windows(0.1))
+    assert asked == [] and runner.runs == [] and queue.claims == []
+    assert "gate=usage-share" in dispatch_lines(capsys.readouterr().out)[0]
+
+
+def test_a_reading_that_can_t_be_stored_still_starts_logs_the_dispatch_and_merges(tmp_path, capsys, monkeypatch):
+    def refuse(path, reading):
+        raise PermissionError("usage.json: read-only")
+
+    monkeypatch.setattr(usage, "store", refuse)
+    path, merged = tmp_path / "state" / "usage.json", []
+    runner = FakeRunner()
+    starter = Starter(runner, tmp_path / "state" / "starts.json", fake_mint([]), usage_path=path, usage_probe=lambda now: windows(0.31))
+
+    async def merges(paused):
+        merged.append(paused)
+        return 0
+
+    cfg = config("write", dispatcher_mode="run")
+    hashes = {(issue.repo, issue.number): issue_hash(issue, cfg.parked_label) for issue in ISSUES}
+    status = asyncio.run(
+        dispatch(cfg, FakeQueue([queued_assess()]), hashes, Gates(), reconciled=True, now=NOW, starter=starter, merges=merges)
+    )
+    out = capsys.readouterr().out
+    (run,) = runner.runs
+    assert status == 0 and run.usage == windows(0.31) and merged == [False]
+    assert "does=start" in dispatch_lines(out)[0]
+    assert "usage.json not written" in out
+
+
+def test_a_dry_run_and_a_closed_gate_ask_for_no_probe(tmp_path):
+    path, asked = tmp_path / "state" / "usage.json", []
+    starter = Starter(FakeRunner(), tmp_path / "state" / "starts.json", fake_mint([]), usage_path=path, usage_probe=asked.append)
+    dispatched(FakeBoard(), FakeQueue([queued_assess()]), tmp_path, starter=starter)
+    dispatched(FakeBoard(), FakeQueue([queued_assess()]), tmp_path, starter=starter, mode="run", gates=Gates(usage_backoff=True))
+    assert asked == []
+
+
+def test_a_start_is_counted_for_the_start_limit(tmp_path):
+    run_mode(tmp_path, FakeQueue([queued_assess()]))
+    assert json.loads((tmp_path / "state" / "starts.json").read_text()) == [NOW.isoformat()]
+
+
+def test_a_deploy_check_starts_past_the_shared_limit_and_is_counted_in_its_own_file(tmp_path):
+    # #3414: deploy checks have their own hourly limit, counted apart from starts.json.
+    queued = {**pr_item("deploy-check", 12, item_id="dc000012", merge_sha="c" * 40, issues=[]), "urgent": False}
+    status, runner = run_mode(tmp_path, FakeQueue([queued]), gates=Gates(starts_last_hour=12))
+    assert status == 0 and [run.item["id"] for run in runner.runs] == ["dc000012"]
+    assert json.loads((tmp_path / "state" / "deploy-check-starts.json").read_text()) == [NOW.isoformat()]
+    assert not (tmp_path / "state" / "starts.json").exists()
+
+
+def test_no_token_reaches_the_log_or_a_repr(tmp_path, capsys):
+    status, runner = run_mode(tmp_path, FakeQueue([queued_assess()]))
+    out = capsys.readouterr().out
+    assert status == 0 and RUN_TOKEN not in out and GH_TOKEN not in out
+    shown = repr(runner.runs[0])
+    assert RUN_TOKEN not in shown and GH_TOKEN not in shown and "Secret(***)" in shown
+
+
+def test_an_assess_item_on_a_pr_is_claimed_without_a_hash(tmp_path):
+    queue = FakeQueue([pr_assess_item(202, item_id="ass00002")])
+    status, runner = run_mode(tmp_path, queue)
+    assert status == 0 and queue.claims[0]["hash"] is None
+    assert (queue.claims[0]["seat"], queue.claims[0]["seat_type"]) == ("vienna", "urgent")
+    assert runner.runs[0].item["id"] == "ass00002"
+
+
+@pytest.mark.parametrize("why", ["seat-taken", "paused", "not-claimable", "closed", "stale"])
+def test_a_refused_claim_starts_nothing_and_counts_no_start(tmp_path, capsys, why):
+    queue = FakeQueue([queued_assess()], refuse=NotClaimed(why, "the board's message"))
+    status, runner = run_mode(tmp_path, queue)
+    assert status == 0 and runner.runs == [] and queue.releases == []
+    assert not (tmp_path / "state" / "starts.json").exists()
+    assert f"item=ass00001 outcome={why}" in capsys.readouterr().out
+
+
+def test_a_failed_mint_releases_the_claim(tmp_path, capsys):
+    queue = FakeQueue([queued_assess()])
+    status, runner = run_mode(tmp_path, queue, mint_fails=True)
+    assert status == 1 and runner.runs == [] and queue.releases == [("ass00001", "start-failed")]
+    out = capsys.readouterr().out
+    assert "outcome=mint-failed released=yes" in out and "gh-app-token narrow failed" in out
+
+
+def test_a_runner_that_fails_releases_the_claim_and_its_error_shows_no_token(tmp_path, capsys):
+    queue = FakeQueue([queued_assess()])
+    runner = FakeRunner(fail=f"systemd-run refused: Environment=GH_TOKEN={GH_TOKEN} BOARD={RUN_TOKEN}")
+    status, _ = run_mode(tmp_path, queue, runner=runner)
+    assert status == 1 and queue.releases == [("ass00001", "start-failed")]
+    out = capsys.readouterr().out
+    assert "outcome=start-failed released=yes" in out and "systemd-run refused" in out
+    assert GH_TOKEN not in out and RUN_TOKEN not in out
+
+
+def test_a_release_that_fails_is_logged_and_the_claim_left_to_run_out(tmp_path, capsys):
+    queue = FakeQueue([queued_assess()], release_fails=True)
+    status, _ = run_mode(tmp_path, queue, mint_fails=True)
+    out = capsys.readouterr().out
+    assert status == 1 and "outcome=mint-failed released=no" in out and "the board is down" in out
+
+
+def test_a_start_that_cannot_be_counted_is_released(tmp_path, capsys):
+    (tmp_path / "state").mkdir()
+    (tmp_path / "state" / "starts.json").write_text("not json")
+    queue = FakeQueue([queued_assess()])
+    # The gate reads the file as unreadable and stops the start before any claim.
+    from factory.orchestrator.dispatcher import read_gates
+
+    gates = read_gates(config(), tmp_path / "state", tmp_path, NOW, tmp_path / "missing")
+    starter = Starter(FakeRunner(), tmp_path / "state" / "starts.json", fake_mint([]))
+    dispatched(FakeBoard(), queue, tmp_path, starter=starter, mode="run", gates=gates)
+    assert queue.claims == [] and "gate=start-limit" in capsys.readouterr().out
+    # Past the gate (the file broke after it was read), the claim is released.
+    status = dispatched(FakeBoard(), queue, tmp_path, starter=starter, mode="run")
+    assert status == 1 and queue.releases == [("ass00001", "start-failed")]
+    assert "outcome=record-failed" in capsys.readouterr().out
+
+
+def test_a_work_run_gets_a_token_for_its_one_repo(tmp_path):
+    work = {
+        "id": "wrk00001", "kind": "work", "urgent": False, "open": True, "held_by": None, "subject": f"pr {MUSIC}#12",
+        "fields": {"kind": "work", "repo": MUSIC, "number": 12, "head_sha": HEAD, "cause": "conflict"},
+    }
+    requests = []
+    status, runner = run_mode(tmp_path, FakeQueue([work]), requests=requests)
+    assert status == 0 and requests[0]["repositories"] == ["music-pipeline"]
+    assert requests[0]["permissions"] == {"contents": "write", "pull_requests": "write", "actions": "read"}
+    assert runner.runs[0].cap_minutes == 180 and runner.runs[0].seat == Seat("oslo", "normal")
+
+
+def test_the_run_mode_without_a_runner_claims_nothing(tmp_path, capsys):
+    queue = FakeQueue([queued_assess()])
+    assert dispatched(FakeBoard(), queue, tmp_path, mode="run") == 1
+    assert queue.claims == [] and "run mode with no runner" in capsys.readouterr().out
+
+
+def test_the_run_mode_with_no_stage_switched_on_starts_nothing(tmp_path, capsys):
+    # Trunk's factory.toml: switched_on = [].
+    queue = FakeQueue([queued_assess()])
+    status, runner = run_mode(tmp_path, queue, switched_on=frozenset())
+    assert status == 0 and queue.claims == [] and runner.runs == [] and queue.releases == []
+    assert "gate=stage-off" in capsys.readouterr().out and not (tmp_path / "state" / "starts.json").exists()
+
+
+def test_finished_runs_are_submitted_before_the_decision(tmp_path):
+    queue = FakeQueue([queued_assess()])
+    status, runner = run_mode(tmp_path, queue)
+    assert status == 0 and runner.finished == [0] and len(queue.claims) == 1
+
+
+def test_finished_runs_are_submitted_in_a_dry_run_and_after_a_failed_reconciler_pass(tmp_path, capsys):
+    runner = FakeRunner()
+    starter = Starter(runner, tmp_path / "starts.json", fake_mint([]))
+    assert dispatched(FakeBoard(), FakeQueue([queued_assess()]), tmp_path, starter=starter) == 0
+    queue = FakeQueue([queued_assess()])
+    assert dispatched(FakeBoard(refuse={101}), queue, tmp_path, starter=starter) == 1
+    assert runner.finished == [0, 0] and queue.claims == []
+    assert "gate=reconciler-failed" in capsys.readouterr().out
+    # With no run in flight a failed pass opens no dispatcher connection, as before.
+    runner.pending, quiet = False, FakeQueue([queued_assess()])
+    assert dispatched(FakeBoard(refuse={101}), quiet, tmp_path, starter=starter) == 1
+    assert quiet.entered == 0 and runner.finished == [0, 0]
+
+
+def test_a_run_that_could_not_be_finished_fails_the_tick_but_not_the_start(tmp_path):
+    queue = FakeQueue([queued_assess()])
+    status, runner = run_mode(tmp_path, queue, runner=FakeRunner(finish_status=1))
+    assert status == 1 and len(runner.runs) == 1
+
+
+class LimitedRunner(FakeRunner):
+    """A runner whose finish collects a run that ended on the usage limit: it writes the flag."""
+
+    def __init__(self, flag):
+        super().__init__()
+        self.flag = flag
+
+    async def finish(self, board):
+        self.flag.parent.mkdir(parents=True, exist_ok=True)
+        self.flag.write_text('{"item_id": "ass00009"}')
+        return await super().finish(board)
+
+
+def test_a_usage_limit_collected_in_the_tick_holds_that_tick_s_start(tmp_path, capsys):
+    from factory.orchestrator import dispatcher as dispatcher_module
+
+    runner = LimitedRunner(tmp_path / "state" / dispatcher_module.USAGE_LIMIT_FLAG)
+    queue = FakeQueue([queued_assess()])
+    status, _ = run_mode(tmp_path, queue, runner=runner)
+    assert status == 0 and queue.claims == [] and runner.runs == []
+    assert "gate=usage-backoff" in capsys.readouterr().out
+
+
+def test_a_back_off_flag_that_can_t_be_read_after_the_collect_holds_the_start(tmp_path, capsys, monkeypatch):
+    from factory.orchestrator import dispatcher as dispatcher_module
+
+    def unreadable(path, now, backoff):
+        raise dispatcher_module.Unreadable
+
+    monkeypatch.setattr(dispatcher_module, "backing_off", unreadable)
+    queue = FakeQueue([queued_assess()])
+    status, runner = run_mode(tmp_path, queue)
+    assert status == 0 and queue.claims == [] and runner.runs == []
+    assert "unreadable=usage-backoff" in capsys.readouterr().out

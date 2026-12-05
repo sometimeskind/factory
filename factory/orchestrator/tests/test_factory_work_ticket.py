@@ -1,0 +1,238 @@
+"""A ticket's `work` runs (runner.py, tickets.py): the first is parked at its end, the next
+starts in its directory with the session resumed, the ticket counts what its runs used, and
+the directory goes when the issue is closed."""
+
+import asyncio
+import json
+import shutil
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+from helpers_factory import HOMELAB, STAGES, config
+from test_factory_runner import (
+    EXITED,
+    GH_TOKEN,
+    GONE,
+    RUN_TOKEN,
+    FakeDispatcher,
+    FakeRunBoard,
+    FakeSudo,
+    harness_tail,
+    run_line,
+    untar,
+)
+
+from factory.orchestrator import claude_code, tickets
+from factory.orchestrator.config import Seat
+from factory.orchestrator.runner import Run, RunnerError, SystemdRunner
+from factory.orchestrator.secret import Secret
+from factory.orchestrator.tokens import GitHubToken
+
+RESULTS = Path(__file__).resolve().parents[2] / "results"
+WIDGETS = "sometimeskind/widgets"
+FIRST, SECOND, THIRD = (f"work-20261129T12000{n}Z-abc12{n}" for n in (1, 2, 3))
+ON_ISSUE = {"id": "wrk00001", "kind": "work", "fields": {"kind": "work", "issue": {"repo": HOMELAB, "number": 41}, "repo": WIDGETS, "files": ["a.txt"], "pull_requests": 2}}
+ON_PR = {"id": "wrk00002", "kind": "work", "fields": {"kind": "work", "repo": WIDGETS, "number": 7, "head_sha": "a" * 40, "cause": "review-blocked"}}
+READY = {"close": {"outcome": "ready", "summary": "The widget is fixed.", "pr": {"repo": WIDGETS, "number": 7}, "head_sha": "b" * 40, "more": True}}
+
+
+@pytest.fixture
+def definition(tmp_path):
+    root = tmp_path / "factory"
+    role = root / "roles" / "work"
+    role.mkdir(parents=True)
+    (role / "AGENTS.md").write_text("You do the work.\n")
+    (role / "settings.json").write_text(json.dumps({"model": "opus"}))
+    (root / "results").mkdir()
+    shutil.copy(RESULTS / "work.json", root / "results" / "work.json")
+    return root
+
+
+class World:
+    """One runner over several runs: the wrapper's calls and the board's are kept."""
+
+    def __init__(self, tmp_path, definition, closed=None, fail=()):
+        self.sudo, self.log, self.item, self.state = FakeSudo({"result.json": READY, "harness.tail": harness_tail()}, fail=fail), [], ON_ISSUE, EXITED
+        self.closed = {} if closed is None else closed
+        self.branches = {(WIDGETS, 7): "fix/loop-41"}
+        self.state_dir = tmp_path / "state"
+        self.runner = SystemdRunner(
+            config(stages=STAGES),
+            state_dir=self.state_dir,
+            runtime_dir=tmp_path / "runtime",
+            definition_dir=definition,
+            open_board=lambda token: FakeRunBoard(self.log, self.item),
+            sudo=self.sudo,
+            show=lambda run_id: self.state,
+            sha="abc1234",
+            issue_closed=lambda repo, number: self.closed.get((repo, number)),
+            pr_branch=lambda repo, number: self.branches.get((repo, number)),
+        )
+
+    def start(self, run_id, item=ON_ISSUE):
+        self.item = item
+        token = GitHubToken(Secret(GH_TOKEN), "2026-11-29T13:00:00Z", (WIDGETS,), {"contents": "write"})
+        asyncio.run(self.runner.start(Run(item, run_id, Secret(RUN_TOKEN), Seat("oslo", "normal"), token, 180)))
+        return [args for args, _ in self.sudo.calls if args[0] == "start"][-1], untar(self.sudo.calls[-1][1])
+
+    def finish(self):
+        return asyncio.run(self.runner.finish(FakeDispatcher()))
+
+    def ticket(self):
+        (ticket,) = tickets.every(self.state_dir / tickets.DIR)
+        return ticket
+
+
+def test_a_ticket_s_first_run_is_new_and_parked_at_its_end(tmp_path, definition, capsys):
+    world = World(tmp_path, definition)
+    args, kit = world.start(FIRST)
+    agent = json.loads(kit["agent.json"])["argv"]
+    assert args == ["start", FIRST, "180", "yes"] and "--session-id" in agent and "--resume" not in agent
+    assert "ran before" not in agent[-1]
+    assert world.finish() == 0
+    assert world.sudo.commands() == ["start", "collect", "park"]
+    ticket = world.ticket()
+    session = agent[agent.index("--session-id") + 1]
+    assert (ticket["home"], ticket["session_id"], ticket["runs"]) == (FIRST, session, 1)
+    assert ticket["pull_requests"] == [{"repo": WIDGETS, "number": 7}] and ticket["cost_usd"] == 0.31
+    fields = run_line(capsys.readouterr().out)
+    assert (fields["ticket"], fields["ticket_runs"], fields["ticket_cost_usd"]) == (f"{HOMELAB}#41", "1", "0.31")
+    assert fields["minutes"] == "0"
+
+
+@pytest.mark.parametrize("item", [ON_ISSUE, ON_PR], ids=["the-issue-s-next-item", "a-continuation-item"])
+def test_the_ticket_s_next_run_starts_in_the_parked_directory_with_the_session_resumed(tmp_path, definition, item):
+    world = World(tmp_path, definition)
+    world.start(FIRST)
+    world.finish()
+    session = world.ticket()["session_id"]
+    args, kit = world.start(SECOND, item)
+    agent = json.loads(kit["agent.json"])["argv"]
+    assert args == ["start", SECOND, "180", "yes", FIRST]
+    assert agent[agent.index("--resume") + 1] == session and "--session-id" not in agent
+    # Every path the harness is given is the parked directory's, where the unit runs.
+    assert f"/runs/{FIRST}/kit/role" in " ".join(agent) and SECOND not in " ".join(agent[:-1])
+    assert f"ran before, as {FIRST}" in agent[-1] and "read kit/item.json again" in agent[-1]
+    assert world.finish() == 0 and world.sudo.commands()[-2:] == ["collect", "park"]
+    ticket = world.ticket()
+    assert (ticket["home"], ticket["session_id"], ticket["runs"], ticket["cost_usd"]) == (FIRST, session, 2, 0.62)
+    assert ticket["pull_requests"] == [{"repo": WIDGETS, "number": 7}]
+
+
+def test_a_continuation_item_no_ticket_knows_is_an_ordinary_run(tmp_path, definition):
+    world = World(tmp_path, definition)
+    args, _ = world.start(FIRST, ON_PR)
+    assert args == ["start", FIRST, "180", "yes"]
+    assert world.finish() == 0 and world.sudo.commands() == ["start", "collect", "remove"]
+    assert tickets.every(world.state_dir / tickets.DIR) == []
+
+
+def test_a_parked_directory_that_can_t_be_taken_means_a_fresh_start(tmp_path, definition, capsys):
+    world = World(tmp_path, definition)
+    world.start(FIRST)
+    world.finish()
+
+    def sudo(args, stdin):
+        world.sudo.calls.append((args, stdin))
+        if args[0] == "start" and len(args) == 5:
+            raise RunnerError("factory-run start failed (2): no parked run")
+        return b""
+
+    world.runner._sudo = sudo
+    args, kit = world.start(SECOND)
+    agent = json.loads(kit["agent.json"])["argv"]
+    assert args == ["start", SECOND, "180", "yes"] and "--session-id" in agent and "ran before" not in agent[-1]
+    assert "not resumed, started fresh" in capsys.readouterr().out
+    # The ticket keeps what it counted and its pull requests, and gets its new home at the end.
+    assert "home" not in world.ticket() and world.ticket()["runs"] == 1
+
+
+def test_a_start_that_fails_twice_is_the_dispatcher_s_to_release(tmp_path, definition):
+    world = World(tmp_path, definition, fail={"start"})
+    with pytest.raises(RunnerError):
+        world.start(FIRST)
+    assert world.runner.records() == []
+
+
+def test_a_unit_that_is_gone_is_not_parked(tmp_path, definition):
+    world = World(tmp_path, definition)
+    world.start(FIRST)
+    world.state = GONE
+    assert world.finish() == 0 and world.sudo.commands() == ["start"] and world.runner.records() == []
+
+
+def test_the_ticket_counts_the_window_s_points_of_its_runs():
+    assert tickets.window_points({"w5_start": "13", "w5_end": "21"}) == 8
+    # The window began again during the run: what is used since is the end.
+    assert tickets.window_points({"w5_start": "80", "w5_end": "6"}) == 6
+    assert tickets.window_points({"w5_start": "13"}) == 0 and tickets.window_points({}) == 0
+    ticket = {"issue": {"repo": HOMELAB, "number": 41}, "pull_requests": [], "runs": 0, "points": 0, "cost_usd": 0.0}
+    once = tickets.ended(ticket, FIRST, "s-1", READY["close"], 8, 1.25)
+    twice = tickets.ended(once, SECOND, "s-1", {"outcome": "gave-up"}, 6, None)
+    assert (twice["home"], twice["runs"], twice["points"], twice["cost_usd"]) == (FIRST, 2, 14, 1.25)
+
+
+def test_the_parked_directory_goes_when_the_issue_is_closed_and_not_before(tmp_path, definition, capsys):
+    world = World(tmp_path, definition)
+    world.start(FIRST)
+    world.finish()
+    now = datetime(2026, 11, 29, 14, 0, tzinfo=UTC)
+    # GitHub did not say, then says open: the ticket stays, and is asked about once an hour.
+    for answer in (None, False):
+        world.closed[(HOMELAB, 41)] = answer
+        asyncio.run(world.runner.sweep(now))
+        assert world.ticket()["home"] == FIRST and "remove" not in world.sudo.commands()
+        now += timedelta(hours=2)
+    world.closed[(HOMELAB, 41)] = True
+    asyncio.run(world.runner.sweep(now - timedelta(hours=1, minutes=30)))
+    assert "remove" not in world.sudo.commands()
+    capsys.readouterr()
+    asyncio.run(world.runner.sweep(now))
+    assert world.sudo.calls[-1][0] == ["remove", FIRST] and tickets.every(world.state_dir / tickets.DIR) == []
+    assert f"event=ticket ticket={HOMELAB}#41 does=removed runs=1" in capsys.readouterr().out
+
+
+def test_a_ticket_with_a_run_going_is_not_swept(tmp_path, definition):
+    world = World(tmp_path, definition, closed={(HOMELAB, 41): True})
+    world.start(FIRST)
+    world.finish()
+    world.start(SECOND)
+    asyncio.run(world.runner.sweep(datetime(2026, 11, 30, tzinfo=UTC)))
+    assert "remove" not in world.sudo.commands() and world.ticket()["home"] == FIRST
+
+
+def test_a_ticket_file_that_is_not_one_is_skipped(tmp_path):
+    directory = tmp_path / "tickets"
+    directory.mkdir()
+    (directory / "x.json").write_text("{")
+    (directory / "sometimeskind__homelab__41.json").write_text(json.dumps({"issue": {"repo": HOMELAB, "number": 42}}))
+    assert tickets.every(directory) == [] and tickets.of(directory, {"kind": "review", "fields": {}}) is None
+    new = tickets.of(directory, ON_ISSUE)
+    assert new == {"issue": {"repo": HOMELAB, "number": 41}, "pull_requests": [], "runs": 0, "points": 0, "cost_usd": 0.0}
+
+
+def test_the_harness_resumes_only_when_asked():
+    job = claude_code.AgentJob("/runs/x", "/runs/x/kit/role", "/runs/x/kit/system-prompt.md", "Go.", "s-1")
+    assert "--resume" not in claude_code.argv(job)
+    resumed = claude_code.argv(claude_code.AgentJob("/runs/x", "/runs/x/kit/role", "/runs/x/kit/system-prompt.md", "Go.", "s-1", resume=True))
+    assert resumed[resumed.index("--resume") + 1] == "s-1" and "--session-id" not in resumed
+
+
+@pytest.mark.parametrize("branch", ["fix/loop-42", "feat/41-widgets", None], ids=["another-ticket-s", "a-session-s", "no-answer"])
+def test_a_pull_request_that_is_not_on_the_ticket_s_branch_is_not_the_ticket_s(tmp_path, definition, branch):
+    world = World(tmp_path, definition)
+    world.branches[(WIDGETS, 7)] = branch
+    world.start(FIRST)
+    assert world.finish() == 0
+    assert world.ticket()["pull_requests"] == [] and world.ticket()["runs"] == 1
+    # Its continuation item is then no ticket's: an ordinary run, in a directory of its own.
+    args, _ = world.start(SECOND, ON_PR)
+    assert args == ["start", SECOND, "180", "yes"]
+
+
+def test_two_tickets_that_name_one_pull_request_get_neither_its_continuation(tmp_path):
+    directory = tmp_path / "tickets"
+    for number in (41, 42):
+        tickets.keep(directory, {"issue": {"repo": HOMELAB, "number": number}, "pull_requests": [{"repo": WIDGETS, "number": 7}], "home": FIRST, "session_id": "s"})
+    assert tickets.of(directory, ON_PR) is None

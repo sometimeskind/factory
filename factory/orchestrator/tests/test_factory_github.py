@@ -1,0 +1,1667 @@
+"""The GitHub reader against a fake `gh`: parsing, the conditional-request gate, errors."""
+
+import json
+import subprocess
+import threading
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+from helpers_factory import HEAD, HOMELAB, MERGE, MUSIC, NEW_HEAD, NOW, config
+
+from factory.orchestrator import github
+from factory.orchestrator.github import CACHE_VERSION, GitHub, GitHubError, body_refs
+
+FIXTURE = (Path(__file__).parent / "fixtures" / "issues.graphql.json").read_text()
+REPO, SATELLITE = config().repos
+KW = {"lookback": timedelta(hours=48), "full_read": timedelta(minutes=30), "issue_repo": HOMELAB}
+OLD_HEAD = "0" * 40
+
+
+class FakeGh:
+    """Answers `gh api -i <path>` with 200 and an ETag, or 304 when the ETag sent is current."""
+
+    def __init__(self, graphql=FIXTURE):
+        self.calls = []
+        self.etag = {"issues": 'W/"i1"', "contents": '"d1"', "runs": 'W/"r1"', "reviews": 'W/"v1"'}
+        self.graphql = [graphql]
+        self.fail = None
+        # The compare API's answer (`compared`), by head SHA; a head missing here is a failed request.
+        self.compare = {}
+        # The activity API's answer for any branch (`pushed`); None is a failed request.
+        self.activity = None
+        # The search API's merged PRs (`revert` hits), and each PR's files by number; None, or
+        # a number missing from `files`, is a failed request.
+        self.search = None
+        self.files = {}
+
+    def __call__(self, args):
+        self.calls.append(args)
+        if self.fail:
+            return subprocess.CompletedProcess(args, 1, "", self.fail)
+        if args[1:4] == ["-X", "GET", "search/issues"]:
+            if self.search is None:
+                return subprocess.CompletedProcess(args, 1, "", "gh: HTTP 403")
+            return subprocess.CompletedProcess(args, 0, json.dumps({"items": self.search}), "")
+        if "/pulls/" in args[1] and "/files?" in args[1]:
+            found = self.files.get(int(args[1].split("/pulls/")[1].split("/")[0]))
+            if found is None:
+                return subprocess.CompletedProcess(args, 1, "", "gh: HTTP 502")
+            return subprocess.CompletedProcess(args, 0, json.dumps(found), "")
+        if "/activity?" in args[1]:
+            if self.activity is None:
+                return subprocess.CompletedProcess(args, 1, "", "gh: HTTP 502")
+            return subprocess.CompletedProcess(args, 0, json.dumps(self.activity), "")
+        if "/compare/" in args[1]:
+            found = self.compare.get(args[1].rsplit("...", 1)[1])
+            if found is None:
+                return subprocess.CompletedProcess(args, 1, "", "gh: HTTP 502")
+            return subprocess.CompletedProcess(args, 0, json.dumps(found), "")
+        if args[1] == "graphql":
+            return subprocess.CompletedProcess(args, 0, self.graphql.pop(0) if len(self.graphql) > 1 else self.graphql[0], "")
+        which = (
+            "contents" if "/contents/" in args[2]
+            else "runs" if "/actions/runs" in args[2]
+            else "reviews" if "/reviews" in args[2]
+            else "issues"
+        )
+        if f"If-None-Match: {self.etag[which]}" in args:
+            return subprocess.CompletedProcess(args, 1, "HTTP/2.0 304 Not Modified\r\nEtag: x\r\n\r\n", "gh: HTTP 304")
+        return subprocess.CompletedProcess(args, 0, f"HTTP/2.0 200 OK\r\nEtag: {self.etag[which]}\r\n\r\n[]", "")
+
+    def graphql_calls(self):
+        return [args for args in self.calls if args[1] == "graphql"]
+
+
+def answer(change):
+    """The fixture's answer after `change` has edited its repository."""
+    data = json.loads(FIXTURE)
+    change(data["data"]["repository"])
+    return json.dumps(data)
+
+
+def open_pr(tmp_path, repo=REPO, **fields):
+    """The fixture's open PR with some of the answer's fields replaced, as the reader parses it."""
+    gh = FakeGh(answer(lambda found: found["openPrs"]["nodes"][0].update(fields)))
+    (found,) = [pr for pr in GitHub(tmp_path / "cache.json", gh).read(repo, now=NOW, **KW).prs if pr.state == "open"]
+    return found
+
+
+def checks(*contexts, total=None):
+    """The answer's `commits` for a head with these checks and statuses."""
+    rollup = {"contexts": {"totalCount": len(contexts) if total is None else total, "nodes": list(contexts)}}
+    return {"commits": {"nodes": [{"commit": {"statusCheckRollup": rollup}}]}}
+
+
+def check(conclusion="SUCCESS", status="COMPLETED"):
+    return {"__typename": "CheckRun", "status": status, "conclusion": conclusion}
+
+
+def status(state, context="ci/made-up", description=None):
+    return {"__typename": "StatusContext", "context": context, "state": state, "description": description}
+
+
+def review(state="APPROVED", login="sometimeskind", commit=HEAD):
+    return {"state": state, "author": {"login": login}, "commit": {"oid": commit}}
+
+
+def test_two_repos_read_at_once_share_the_counters_and_the_cache_file(tmp_path):
+    class Meeting(FakeGh):
+        """Each repo's GraphQL query waits for the other's: both reads are under way together."""
+
+        barrier = threading.Barrier(2, timeout=5)
+
+        def __call__(self, args):
+            if args[1] == "graphql":
+                self.barrier.wait()
+            return super().__call__(args)
+
+    github = GitHub(tmp_path / "cache.json", Meeting())
+    threads = [threading.Thread(target=github.read, args=(repo,), kwargs={"now": NOW, **KW}) for repo in (REPO, SATELLITE)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    # Three probes for the repo with work docs, two for the satellite; one query each.
+    assert (github.rest_calls, github.graphql_calls) == (5, 2)
+    assert set(json.loads((tmp_path / "cache.json").read_text())) == {HOMELAB, MUSIC}
+    again = GitHub(tmp_path / "cache.json", FakeGh())
+    assert [again.read(repo, now=NOW, **KW).source for repo in (REPO, SATELLITE)] == ["cache", "cache"]
+
+
+# --- issues ---
+
+
+def test_a_full_read_parses_the_facts(tmp_path):
+    gh = FakeGh()
+    read = GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW, **KW)
+    by = {issue.number: issue for issue in read.issues}
+    assert read.source == "full" and sorted(by) == [90, 101, 102, 103]
+    assert by[101].author == "sometimeskind" and by[101].is_open
+    assert by[101].sub_issues == (f"{HOMELAB}#105", f"{HOMELAB}#106")
+    # The closed one with its close, read in the same query (#3480); the open one is not there.
+    assert [(ref, at.isoformat()) for ref, at in by[101].closed_sub_issues] == [(f"{HOMELAB}#106", "2026-11-23T11:00:00+00:00")]
+    assert by[90].closed_sub_issues == ()
+    # Only the issue's own work doc: not 1010-, not a directory.
+    assert by[101].work_docs == (("101-a-plan.md", "aaaa"),)
+    assert by[102].author == "app/sometimeskind-pilot" and by[102].body == ""
+    assert by[102].labels == {"parked"} and by[102].reopened_at.isoformat() == "2026-11-20T10:00:00+00:00"
+    assert by[103].author == ""
+    assert not by[90].is_open and by[90].closed_at.isoformat() == "2026-11-23T08:00:00+00:00"
+    query = gh.graphql_calls()[0]
+    assert "since=2026-11-22T12:00:00Z" in query and "tree=HEAD:work" in query and "owner=sometimeskind" in query
+    assert "issues=true" in query and "prs=true" in query
+    assert any("subIssues(first: 100) { nodes { number state closedAt repository" in arg for arg in query)
+
+
+# --- the conditional-request gate ---
+
+
+def test_an_unchanged_repo_is_read_from_the_cache_for_free(tmp_path):
+    gh = FakeGh()
+    first = GitHub(tmp_path / "cache.json", gh)
+    first.read(REPO, now=NOW, **KW)
+    assert (first.rest_calls, first.graphql_calls, first.graphql_cost) == (3, 1, 6)
+    second = GitHub(tmp_path / "cache.json", gh)
+    read = second.read(REPO, now=NOW + timedelta(minutes=1), **KW)
+    assert read.source == "cache" and len(read.issues) == 4
+    assert (second.rest_calls, second.rest_unchanged, second.graphql_calls) == (0, 3, 0)
+
+
+def test_a_cached_read_gives_the_same_prs_and_codeowners(tmp_path):
+    gh = FakeGh()
+    full = GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW, **KW)
+    cached = GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW + timedelta(minutes=1), **KW)
+    assert cached.source == "cache" and cached.prs == full.prs and cached.codeowners == full.codeowners
+
+
+@pytest.mark.parametrize("which", ["issues", "contents", "runs"])
+def test_a_change_to_the_issues_the_work_docs_or_the_workflow_runs_forces_a_full_read(tmp_path, which):
+    # A check that concluded does not touch its PR: only the runs probe sees it.
+    gh = FakeGh()
+    GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW, **KW)
+    gh.etag[which] = '"new"'
+    again = GitHub(tmp_path / "cache.json", gh)
+    assert again.read(REPO, now=NOW + timedelta(minutes=1), **KW).source == "full"
+    # The new ETags are kept, so the tick after that is free again.
+    third = GitHub(tmp_path / "cache.json", gh)
+    assert third.read(REPO, now=NOW + timedelta(minutes=2), **KW).source == "cache"
+
+
+def test_a_changed_review_on_a_pr_awaiting_approval_forces_a_full_read(tmp_path):
+    # #3425: an approval touches neither the issues listing nor the runs; only the PR's reviews.
+    gh = FakeGh()
+    path = tmp_path / "cache.json"
+    GitHub(path, gh).read(REPO, now=NOW, awaiting_approval=(12,), **KW)
+    assert [args[2] for args in gh.calls if "/reviews" in " ".join(args)] == [f"repos/{HOMELAB}/pulls/12/reviews?per_page=100"]
+    unchanged = GitHub(path, gh)
+    assert unchanged.read(REPO, now=NOW + timedelta(minutes=1), awaiting_approval=(12,), **KW).source == "cache"
+    assert (unchanged.rest_calls, unchanged.rest_unchanged) == (0, 4)
+    gh.etag["reviews"] = 'W/"v2"'
+    assert GitHub(path, gh).read(REPO, now=NOW + timedelta(minutes=2), awaiting_approval=(12,), **KW).source == "full"
+    # The new ETag is kept, so the tick after that is free again.
+    assert GitHub(path, gh).read(REPO, now=NOW + timedelta(minutes=3), awaiting_approval=(12,), **KW).source == "cache"
+
+
+def test_a_pr_that_comes_to_await_approval_is_read_in_full_once(tmp_path):
+    # Its reviews have no ETag yet: a review since the last full read can't be told from none.
+    gh = FakeGh()
+    path = tmp_path / "cache.json"
+    GitHub(path, gh).read(REPO, now=NOW, **KW)
+    assert GitHub(path, gh).read(REPO, now=NOW + timedelta(minutes=1), awaiting_approval=(12,), **KW).source == "full"
+    assert GitHub(path, gh).read(REPO, now=NOW + timedelta(minutes=2), awaiting_approval=(12,), **KW).source == "cache"
+
+
+def test_no_reviews_are_asked_for_without_a_pr_awaiting_approval(tmp_path):
+    gh = FakeGh()
+    path = tmp_path / "cache.json"
+    GitHub(path, gh).read(REPO, now=NOW, **KW)
+    gh.etag["reviews"] = 'W/"v2"'
+    assert GitHub(path, gh).read(REPO, now=NOW + timedelta(minutes=1), **KW).source == "cache"
+    assert not any("/reviews" in " ".join(args) for args in gh.calls)
+
+
+def test_an_old_cache_is_read_again_in_full(tmp_path):
+    gh = FakeGh()
+    GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW, **KW)
+    late = GitHub(tmp_path / "cache.json", gh)
+    assert late.read(REPO, now=NOW + timedelta(minutes=30), **KW).source == "full"
+
+
+@pytest.mark.parametrize("version", [CACHE_VERSION - 1, None])
+def test_a_cache_of_another_version_is_read_again_in_full(tmp_path, version):
+    gh = FakeGh()
+    path = tmp_path / "cache.json"
+    GitHub(path, gh).read(REPO, now=NOW, **KW)
+    cache = json.loads(path.read_text())
+    # As the reader before PRs wrote it: no version, and no PRs in the data.
+    cache[HOMELAB]["v"] = version
+    if version is None:
+        del cache[HOMELAB]["v"], cache[HOMELAB]["data"]["open_prs"]
+    path.write_text(json.dumps(cache))
+    again = GitHub(path, gh)
+    read = again.read(REPO, now=NOW + timedelta(minutes=1), **KW)
+    assert read.source == "full" and again.graphql_calls == 1 and len(read.prs) == 3
+    assert json.loads(path.read_text())[HOMELAB]["v"] == CACHE_VERSION
+
+
+def test_open_issues_are_paged(tmp_path):
+    gh = FakeGh()
+    page1 = json.loads(FIXTURE)
+    page1["data"]["repository"]["open"]["pageInfo"] = {"hasNextPage": True, "endCursor": "c1"}
+    page2 = json.loads(FIXTURE)
+    page2["data"]["repository"]["open"]["nodes"] = [dict(page2["data"]["repository"]["open"]["nodes"][0], number=104)]
+    gh.graphql = [json.dumps(page1), json.dumps(page2)]
+    reader = GitHub(tmp_path / "cache.json", gh)
+    read = reader.read(REPO, now=NOW, **KW)
+    # The closed issues and the work docs are taken from the first page only.
+    assert sorted(issue.number for issue in read.issues) == [90, 101, 102, 103, 104]
+    assert "cursor=c1" in gh.graphql_calls()[1] and reader.graphql_cost == 12
+
+
+def test_the_prs_are_asked_for_on_the_first_page_only(tmp_path):
+    page1 = answer(lambda found: found["open"].update(pageInfo={"hasNextPage": True, "endCursor": "c1"}))
+    # The second page's answer has no PRs and no CODEOWNERS: `@include(if: $prs)` left them out.
+    page2 = answer(lambda found: [found.pop(key) for key in ("openPrs", "donePrs", "codeowners")])
+    gh = FakeGh()
+    gh.graphql = [page1, page2]
+    read = GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW, **KW)
+    first, second = gh.graphql_calls()
+    assert "prs=true" in first and "prs=false" in second
+    assert sorted(pr.number for pr in read.prs) == [10, 11, 12] and read.codeowners
+
+
+def test_a_repo_without_work_docs_sends_no_work_doc_probe(tmp_path):
+    gh = FakeGh()
+    reader = GitHub(tmp_path / "cache.json", gh)
+    reader.read(SATELLITE, now=NOW, **KW)
+    assert reader.rest_calls == 2 and not any("/contents/" in args[2] for args in gh.calls)
+
+
+def test_a_repo_whose_issues_are_not_assessed_asks_for_none_and_returns_none(tmp_path):
+    gh = FakeGh()
+    reader = GitHub(tmp_path / "cache.json", gh)
+    read = reader.read(SATELLITE, now=NOW, **KW)
+    (query,) = gh.graphql_calls()
+    assert "issues=false" in query and "issues=true" not in query and "prs=true" in query
+    assert read.issues == [] and [pr.number for pr in read.prs] == [12, 11, 10]
+    # And again from the cache.
+    assert reader.read(SATELLITE, now=NOW + timedelta(minutes=1), **KW).issues == []
+
+
+def test_a_repo_whose_issues_are_not_assessed_is_never_paged(tmp_path):
+    gh = FakeGh(answer(lambda found: found["open"].update(pageInfo={"hasNextPage": True, "endCursor": "c1"})))
+    GitHub(tmp_path / "cache.json", gh).read(SATELLITE, now=NOW, **KW)
+    assert len(gh.graphql_calls()) == 1
+
+
+def test_more_than_a_page_of_closed_issues_is_noted(tmp_path):
+    gh = FakeGh()
+    data = json.loads(FIXTURE)
+    data["data"]["repository"]["closed"]["pageInfo"]["hasNextPage"] = True
+    gh.graphql = [json.dumps(data)]
+    assert GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW, **KW).notes
+
+
+def test_more_than_a_page_of_open_prs_is_noted(tmp_path):
+    gh = FakeGh(answer(lambda found: found["openPrs"]["pageInfo"].update(hasNextPage=True)))
+    (note,) = GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW, **KW).notes
+    assert "open PRs" in note
+
+
+def test_a_full_page_of_merged_prs_inside_the_window_is_noted(tmp_path):
+    def fill(found):
+        found["donePrs"]["nodes"] = [dict(found["donePrs"]["nodes"][0], number=200 + n) for n in range(50)]
+
+    read = GitHub(tmp_path / "cache.json", FakeGh(answer(fill))).read(REPO, now=NOW, **KW)
+    assert len(read.notes) == 1 and "merged or closed" in read.notes[0]
+
+
+def test_a_full_page_of_merged_prs_that_reaches_past_the_window_is_not_noted(tmp_path):
+    def fill(found):
+        newest, _, oldest = found["donePrs"]["nodes"]
+        found["donePrs"]["nodes"] = [dict(newest, number=200 + n) for n in range(49)] + [oldest]
+
+    assert GitHub(tmp_path / "cache.json", FakeGh(answer(fill))).read(REPO, now=NOW, **KW).notes == []
+
+
+def test_a_failing_gh_raises_and_keeps_the_cache(tmp_path):
+    gh = FakeGh()
+    GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW, **KW)
+    before = (tmp_path / "cache.json").read_text()
+    gh.fail = "gh: HTTP 502"
+    with pytest.raises(GitHubError, match="502"):
+        GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW + timedelta(minutes=1), **KW)
+    assert (tmp_path / "cache.json").read_text() == before
+
+
+def test_graphql_errors_raise(tmp_path):
+    gh = FakeGh()
+    gh.graphql = [json.dumps({"errors": [{"message": "rate limited"}]})]
+    with pytest.raises(GitHubError, match="rate limited"):
+        GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW, **KW)
+
+
+# --- pull requests ---
+
+
+def test_a_full_read_parses_the_prs_and_codeowners(tmp_path):
+    read = GitHub(tmp_path / "cache.json", FakeGh()).read(REPO, now=NOW, **KW)
+    by = {pr.number: pr for pr in read.prs}
+    assert all(pr.repo == HOMELAB for pr in read.prs)
+    assert (by[12].state, by[11].state, by[10].state) == ("open", "merged", "closed")
+    assert by[12].head_ref == "feat/101-a-change" and by[12].head_sha == HEAD
+    assert by[12].merged_at is None and by[12].closed_at is None and by[12].merge_sha is None
+    assert by[11].merged_at.isoformat() == "2026-11-23T09:00:00+00:00" and by[11].merge_sha == MERGE
+    assert by[10].merged_at is None and by[10].closed_at.isoformat() == "2026-11-23T10:00:00+00:00" and by[10].merge_sha is None
+    assert read.codeowners == "/kubernetes/apps/ @sometimeskind\n"
+
+
+def test_a_repo_without_codeowners_has_none(tmp_path):
+    gh = FakeGh(answer(lambda found: found.update(codeowners=None)))
+    assert GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW, **KW).codeowners == ""
+
+
+def test_a_ready_pr_is_not_a_draft_and_a_draft_is(tmp_path):
+    assert not open_pr(tmp_path / "ready").is_draft
+    assert open_pr(tmp_path / "draft", isDraft=True).is_draft
+
+
+def test_a_merged_pr_is_not_a_draft_without_being_asked(tmp_path):
+    # isDraft, mergeable, the reviews and the checks are asked for on open PRs only.
+    read = GitHub(tmp_path / "cache.json", FakeGh()).read(REPO, now=NOW, **KW)
+    done = next(pr for pr in read.prs if pr.number == 11)
+    assert (done.is_draft, done.conflicting, done.checks, done.approved_by) == (False, False, "none", frozenset())
+
+
+def test_a_bots_pr_is_authored_by_app_login(tmp_path):
+    assert open_pr(tmp_path, author={"__typename": "Bot", "login": "renovate"}).author == "app/renovate"
+
+
+def test_a_users_pr_is_authored_by_the_login(tmp_path):
+    assert open_pr(tmp_path).author == "sometimeskind"
+
+
+def test_a_deleted_accounts_pr_has_no_author(tmp_path):
+    assert open_pr(tmp_path, author=None).author == ""
+
+
+def test_a_pr_from_a_fork_is_marked(tmp_path):
+    assert not open_pr(tmp_path / "own").from_fork
+    assert open_pr(tmp_path / "fork", isCrossRepository=True).from_fork
+
+
+def test_a_conflict_with_the_base_is_marked(tmp_path):
+    assert open_pr(tmp_path, mergeable="CONFLICTING").conflicting
+
+
+@pytest.mark.parametrize("mergeable", ["MERGEABLE", "UNKNOWN"])
+def test_no_conflict_while_github_reports_none_or_has_not_computed_it(tmp_path, mergeable):
+    assert not open_pr(tmp_path, mergeable=mergeable).conflicting
+
+
+# --- the checks on the head ---
+
+
+@pytest.mark.parametrize("conclusion", ["SUCCESS", "NEUTRAL", "SKIPPED"])
+def test_a_check_run_that_passed_or_was_skipped_is_green(tmp_path, conclusion):
+    assert open_pr(tmp_path, **checks(check(conclusion))).checks == "green"
+
+
+@pytest.mark.parametrize("conclusion", ["FAILURE", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED"])
+def test_a_check_run_that_did_not_pass_is_failed(tmp_path, conclusion):
+    assert open_pr(tmp_path, **checks(check(), check(conclusion))).checks == "failed"
+
+
+@pytest.mark.parametrize("state", ["QUEUED", "IN_PROGRESS"])
+def test_a_check_run_that_has_not_finished_is_pending(tmp_path, state):
+    assert open_pr(tmp_path, **checks(check(), check(None, status=state))).checks == "pending"
+
+
+def test_a_commit_status_counts_like_a_check(tmp_path):
+    assert open_pr(tmp_path / "ok", **checks(status("SUCCESS"))).checks == "green"
+    assert open_pr(tmp_path / "pending", **checks(status("PENDING"))).checks == "pending"
+    assert open_pr(tmp_path / "expected", **checks(status("EXPECTED"))).checks == "pending"
+    assert open_pr(tmp_path / "failure", **checks(status("FAILURE"))).checks == "failed"
+    assert open_pr(tmp_path / "error", **checks(check(), status("ERROR"))).checks == "failed"
+
+
+def test_a_failed_check_wins_over_a_pending_one(tmp_path):
+    assert open_pr(tmp_path, **checks(check(None, status="IN_PROGRESS"), check("FAILURE"), check())).checks == "failed"
+
+
+def test_a_head_without_any_check_has_none(tmp_path):
+    assert open_pr(tmp_path / "empty", **checks()).checks == "none"
+    assert open_pr(tmp_path / "no-rollup", commits={"nodes": [{"commit": {"statusCheckRollup": None}}]}).checks == "none"
+
+
+@pytest.mark.parametrize("state", ["SUCCESS", "FAILURE", "PENDING", "ERROR"])
+def test_the_pipelines_own_verdict_is_not_a_check(tmp_path, state):
+    # A `pending` verdict (a review queued, #3324) never holds back its own review.
+    verdict = status(state, context="pipeline/review", description="review queued")
+    assert open_pr(tmp_path / "alone", **checks(verdict)).checks == "none"
+    assert open_pr(tmp_path / "beside", **checks(check(), verdict)).checks == "green"
+
+
+def test_the_verdicts_description_is_read_with_it(tmp_path):
+    verdict = status("PENDING", context="pipeline/review", description="review running")
+    found = open_pr(tmp_path / "pending", **checks(check(), status("SUCCESS", description="other"), verdict))
+    assert (found.verdict, found.verdict_description) == ("pending", "review running")
+    assert open_pr(tmp_path / "none", **checks(check())).verdict_description is None
+
+
+@pytest.mark.parametrize("state", ["SUCCESS", "FAILURE", "PENDING", "ERROR"])
+def test_the_verdict_on_the_head_is_read_beside_the_checks(tmp_path, state):
+    verdict = status(state, context="pipeline/review")
+    assert open_pr(tmp_path, **checks(check(), status("SUCCESS"), verdict)).verdict == state.lower()
+
+
+def test_a_head_without_the_verdict_has_none(tmp_path):
+    assert open_pr(tmp_path / "other", **checks(check(), status("SUCCESS"))).verdict is None
+    assert open_pr(tmp_path / "empty", **checks()).verdict is None
+    assert open_pr(tmp_path / "no-rollup", commits={"nodes": [{"commit": {"statusCheckRollup": None}}]}).verdict is None
+
+
+def test_a_merged_pr_has_no_verdict(tmp_path):
+    read = GitHub(tmp_path / "cache.json", FakeGh()).read(REPO, now=NOW, **KW)
+    assert [pr.verdict for pr in read.prs if pr.state != "open"] and all(pr.verdict is None for pr in read.prs if pr.state != "open")
+
+
+def test_more_than_fifty_checks_are_pending_since_the_rest_was_not_read(tmp_path):
+    assert open_pr(tmp_path, **checks(*[check()] * 50, total=51)).checks == "pending"
+
+
+def test_exactly_fifty_green_checks_are_green(tmp_path):
+    assert open_pr(tmp_path, **checks(*[check()] * 50)).checks == "green"
+
+
+def test_a_failed_check_among_more_than_fifty_is_failed(tmp_path):
+    assert open_pr(tmp_path, **checks(*[check()] * 49, check("FAILURE"), total=60)).checks == "failed"
+
+
+# --- approvals ---
+
+
+def approvals(*reviews):
+    return {"latestOpinionatedReviews": {"nodes": list(reviews)}}
+
+
+def test_an_approval_of_the_head_commit_counts(tmp_path):
+    assert open_pr(tmp_path, **approvals(review())).approved_by == {"sometimeskind"}
+
+
+def test_an_approval_of_an_older_commit_does_not_count(tmp_path):
+    assert open_pr(tmp_path, **approvals(review(commit=OLD_HEAD))).approved_by == frozenset()
+
+
+def test_a_review_that_asks_for_changes_is_no_approval(tmp_path):
+    assert open_pr(tmp_path, **approvals(review("CHANGES_REQUESTED"))).approved_by == frozenset()
+
+
+def dismissal(previous="APPROVED", actor="sometimeskind", author="sometimeskind", commit=HEAD):
+    return {"actor": {"login": actor}, "previousReviewState": previous, "review": {"author": {"login": author}, "commit": {"oid": commit}}}
+
+
+def dismissals(*events):
+    return {"dismissals": {"nodes": list(events)}}
+
+
+def test_an_approval_its_author_dismissed_on_the_head_is_withdrawn(tmp_path):
+    # #3372: latestOpinionatedReviews drops a dismissed review; GitHub's ReviewDismissedEvent
+    # keeps what it was, whose it was, the commit it was on, and who dismissed it.
+    found = open_pr(tmp_path, **dismissals(dismissal()))
+    assert found.approval_withdrawn_by == {"sometimeskind"} and found.approved_by == frozenset()
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        dismissal(previous="CHANGES_REQUESTED"),
+        dismissal(actor="someone-else"),
+        dismissal(actor="renovate"),
+        dismissal(commit=OLD_HEAD),
+    ],
+    ids=["changes-requested", "dismissed-by-another", "dismissed-by-a-push", "another-commit"],
+)
+def test_a_dismissal_that_is_not_its_authors_withdrawal_of_this_heads_approval_counts_for_nothing(tmp_path, event):
+    assert open_pr(tmp_path, **dismissals(event)).approval_withdrawn_by == frozenset()
+
+
+def test_no_dismissal_is_no_one(tmp_path):
+    assert open_pr(tmp_path).approval_withdrawn_by == frozenset()
+
+
+def test_each_approver_of_the_head_is_named(tmp_path):
+    reviews = approvals(review(), review(login="someone-else"), review(login="late", commit=OLD_HEAD))
+    assert open_pr(tmp_path, **reviews).approved_by == {"sometimeskind", "someone-else"}
+
+
+# --- the changed files ---
+
+
+def test_the_changed_paths_are_read_and_complete(tmp_path):
+    found = open_pr(tmp_path)
+    assert found.files == ("kubernetes/apps/made-up.yaml", "docs/a-note.md") and found.files_complete
+
+
+def test_past_a_hundred_changed_paths_the_list_is_not_complete(tmp_path):
+    paths = [{"path": f"docs/made-up-{n}.md"} for n in range(100)]
+    found = open_pr(tmp_path, files={"totalCount": 101, "nodes": paths})
+    assert len(found.files) == 100 and not found.files_complete
+
+
+def test_exactly_a_hundred_changed_paths_are_complete(tmp_path):
+    paths = [{"path": f"docs/made-up-{n}.md"} for n in range(100)]
+    assert open_pr(tmp_path, files={"totalCount": 100, "nodes": paths}).files_complete
+
+
+@pytest.mark.parametrize(("change", "moved"), [("MODIFIED", False), ("ADDED", False), ("DELETED", False), ("RENAMED", True), ("COPIED", True)])
+def test_a_renamed_or_copied_file_is_noted_since_its_old_path_is_not_read(tmp_path, change, moved):
+    nodes = [{"path": "work/a.md", "changeType": "MODIFIED"}, {"path": "work/b.md", "changeType": change}]
+    assert open_pr(tmp_path, files={"totalCount": 2, "nodes": nodes}).files_moved is moved
+
+
+def test_a_pr_whose_files_github_does_not_give_has_none(tmp_path):
+    found = open_pr(tmp_path, files=None)
+    assert found.files == () and found.files_complete
+
+
+# --- digest-only: a dependency PR's diff (#3001) ---
+
+OLD_DIGEST, NEW_DIGEST = "1" * 64, "2" * 64
+
+
+def image_line(digest, tag="3.27.2", name="ghcr.io/sometimeskind/proton-bridge"):
+    return f"        image: {name}:{tag}@sha256:{digest}"
+
+
+def patch(*pairs, context=True):
+    """A unified diff hunk replacing each (old, new) line in turn, inside context lines."""
+    lines = ["@@ -26,7 +26,7 @@ spec:"] + (["       containers:"] if context else [])
+    for old, new in pairs:
+        lines += [f"-{old}" if old is not None else None, f"+{new}" if new is not None else None]
+    lines += ["         lifecycle:"] if context else []
+    return "\n".join(line for line in lines if line is not None)
+
+
+def changed(text, status="modified", filename="kubernetes/mail/bridge.yaml"):
+    return {"filename": filename, "status": status, "patch": text}
+
+
+DIGEST_SWAP = changed(patch((image_line(OLD_DIGEST), image_line(NEW_DIGEST))))
+
+
+def bot_commit(login="renovate[bot]", committer="web-flow", verified=True):
+    return {"author": {"login": login}, "committer": {"login": committer}, "commit": {"verification": {"verified": verified}}}
+
+
+def pushed(login="renovate[bot]", after=HEAD, kind="push"):
+    """The activity API's newest change on a branch."""
+    return [{"activity_type": kind, "after": after, "actor": {"login": login}}]
+
+
+def compared(files, commits=None, total=None):
+    """The compare API's answer: its files, and its commits (one of Renovate's by default)."""
+    commits = [bot_commit()] if commits is None else commits
+    return {"files": files, "commits": commits, "total_commits": len(commits) if total is None else total}
+
+
+@pytest.mark.parametrize(
+    "files",
+    [
+        [DIGEST_SWAP],
+        [DIGEST_SWAP, changed(patch((f"FROM python:3.15-slim@sha256:{OLD_DIGEST}", f"FROM python:3.15-slim@sha256:{NEW_DIGEST}")), filename="docker/x/Dockerfile")],
+        [changed(patch((image_line(OLD_DIGEST, tag="latest"), image_line(NEW_DIGEST, tag="latest")), (image_line(OLD_DIGEST, name="b"), image_line(NEW_DIGEST, name="b"))))],
+        [changed(patch((image_line(OLD_DIGEST), image_line(NEW_DIGEST))) + "\n\\ No newline at end of file")],
+    ],
+    ids=["one-line", "two-files", "two-lines-in-a-run", "no-newline-marker"],
+)
+def test_lines_that_differ_only_in_their_digest_are_digest_only(files):
+    assert github.digest_only(files)
+
+
+@pytest.mark.parametrize(
+    "files",
+    [
+        [],
+        [changed(patch((image_line(OLD_DIGEST, tag="3.27.2"), image_line(NEW_DIGEST, tag="3.27.3"))))],
+        [changed(patch(("        image: ghcr.io/x/y:1.0", image_line(NEW_DIGEST, tag="1.0"))))],
+        [changed(patch(("        replicas: 1", "        replicas: 2")))],
+        [changed(patch((image_line(OLD_DIGEST), image_line(NEW_DIGEST)), (None, "        privileged: true")))],
+        [changed(patch((image_line(OLD_DIGEST), None)))],
+        [DIGEST_SWAP, changed(patch(("a", "b")), filename="renovate.json")],
+        [changed(patch((image_line(OLD_DIGEST), image_line(NEW_DIGEST))), status="added")],
+        [changed(patch((image_line(OLD_DIGEST), image_line(NEW_DIGEST))), status="renamed")],
+        [{"filename": "kubernetes/mail/bridge.yaml", "status": "modified"}],
+        [DIGEST_SWAP] * 300,
+        [changed(patch((image_line(OLD_DIGEST), image_line(NEW_DIGEST) + "\v        privileged: true")))],
+        [changed(patch((image_line(OLD_DIGEST), "        image: ghcr.io/sometimeskind/proton-bridge:3.27.2@sha256:")))],
+        [changed(patch((image_line(OLD_DIGEST), image_line(NEW_DIGEST) + f"@sha256:{NEW_DIGEST}")))],
+    ],
+    ids=[
+        "no-files", "tag-too", "pin", "not-an-image", "line-added", "line-removed", "another-file", "added", "renamed",
+        "no-patch", "files-cut", "vertical-tab", "digest-cut", "digest-added",
+    ],
+)
+def test_any_other_change_is_not_digest_only(files):
+    assert not github.digest_only(files)
+
+
+def bot_pr(**fields):
+    """The fixture's open PR as Renovate's, with every file modified."""
+    nodes = [{"path": "kubernetes/mail/bridge.yaml", "changeType": "MODIFIED"}]
+    base = {"author": {"__typename": "Bot", "login": "renovate"}, "baseRefName": "trunk", "files": {"totalCount": 1, "nodes": nodes}}
+    gh = FakeGh(answer(lambda found: found["openPrs"]["nodes"][0].update(base | fields)))
+    login = (base | fields)["author"]
+    gh.activity = pushed(f"{login['login']}[bot]" if login and login.get("__typename") == "Bot" else "x", after=fields.get("headRefOid", HEAD))
+    return gh
+
+
+def the_open_pr(read):
+    (found,) = [pr for pr in read.prs if pr.state == "open"]
+    return found
+
+
+def compares(gh):
+    return [args for args in gh.calls if "/compare/" in args[1]]
+
+
+def test_a_prs_title_and_labels_are_read_for_its_update_type(tmp_path):
+    gh = bot_pr(title="Update made-up to v1.2.4", labels={"nodes": [{"name": "update:patch"}, {"name": "manual-review"}]})
+    gh.compare[HEAD] = compared([DIGEST_SWAP])
+    found = the_open_pr(GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW, **KW))
+    assert found.title == "Update made-up to v1.2.4"
+    assert found.labels == {"update:patch", "manual-review"}
+
+
+def test_a_pr_node_without_labels_reads_as_none(tmp_path):
+    # A node from before CACHE_VERSION 5, or a fixture without them.
+    gh = bot_pr(labels=None)
+    gh.compare[HEAD] = compared([DIGEST_SWAP])
+    assert the_open_pr(GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW, **KW)).labels == frozenset()
+
+
+def test_a_dependency_prs_head_is_compared_by_its_sha(tmp_path):
+    gh = bot_pr()
+    gh.compare[HEAD] = compared([DIGEST_SWAP])
+    hub = GitHub(tmp_path / "cache.json", gh)
+    assert the_open_pr(hub.read(REPO, now=NOW, **KW)).digest_only
+    assert compares(gh) == [["api", f"repos/{HOMELAB}/compare/trunk...{HEAD}"]]
+    assert [a for a in gh.calls if "/activity?" in a[1]] == [["api", f"repos/{HOMELAB}/activity?ref=refs%2Fheads%2Ffeat%2F101-a-change&per_page=1"]]
+    assert hub.rest_calls == 5
+
+
+def test_a_dependency_pr_with_another_change_is_not_digest_only(tmp_path):
+    gh = bot_pr()
+    gh.compare[HEAD] = compared([changed(patch(("a", "b")))])
+    assert not the_open_pr(GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW, **KW)).digest_only
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"author": {"__typename": "User", "login": "sometimeskind"}},
+        {"author": {"__typename": "Bot", "login": "sometimeskind-pilot"}},
+        {"isCrossRepository": True},
+        {"baseRefName": None},
+    ],
+    ids=["user", "pilot-app", "fork", "no-base"],
+)
+def test_no_diff_is_asked_for_where_the_rule_cannot_apply(tmp_path, fields):
+    gh = bot_pr(**fields)
+    gh.compare[HEAD] = compared([DIGEST_SWAP])
+    assert not the_open_pr(GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW, **KW)).digest_only
+    # Not a dependency PR's: one request for its patch ID (#3520), and none for a fork's or
+    # without a base.
+    asked = [] if fields.get("isCrossRepository") or "baseRefName" in fields else [["api", f"repos/{HOMELAB}/compare/trunk...{HEAD}"]]
+    assert compares(gh) == asked
+
+
+@pytest.mark.parametrize(
+    "files",
+    [
+        {"totalCount": 1, "nodes": [{"path": "kubernetes/x.yaml", "changeType": "ADDED"}]},
+        {"totalCount": 101, "nodes": [{"path": "kubernetes/x.yaml", "changeType": "MODIFIED"}]},
+    ],
+    ids=["file-added", "files-cut"],
+)
+def test_a_pr_the_rule_rules_out_is_still_compared_for_its_version_lines(tmp_path, files):
+    gh = bot_pr(files=files)
+    gh.compare[HEAD] = compared([DIGEST_SWAP])
+    found = the_open_pr(GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW, **KW))
+    assert not found.digest_only and len(compares(gh)) == 1
+    assert not [a for a in gh.calls if "/activity?" in a[1]]
+
+
+def test_dependabot_counts_as_renovate_does(tmp_path):
+    gh = bot_pr(author={"__typename": "Bot", "login": "dependabot"})
+    gh.compare[HEAD] = compared([DIGEST_SWAP], [bot_commit("dependabot[bot]")])
+    gh.activity = pushed("dependabot[bot]")
+    assert the_open_pr(GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW, **KW)).digest_only
+
+
+def test_a_heads_answer_is_reused_at_the_next_full_read_and_kept_in_the_cache(tmp_path):
+    gh = bot_pr()
+    gh.compare[HEAD] = compared([DIGEST_SWAP])
+    GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW, **KW)
+    # A new process, past `full_read`: a full read, and the head's diff is not asked again.
+    cached = GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW + timedelta(hours=1), **KW)
+    assert the_open_pr(cached).digest_only and len(compares(gh)) == 1 and len(gh.graphql_calls()) == 2
+
+
+def test_a_cached_read_keeps_the_answer(tmp_path):
+    gh = bot_pr()
+    gh.compare[HEAD] = compared([DIGEST_SWAP])
+    hub = GitHub(tmp_path / "cache.json", gh)
+    hub.read(REPO, now=NOW, **KW)
+    again = hub.read(REPO, now=NOW + timedelta(minutes=1), **KW)
+    assert again.source == "cache" and the_open_pr(again).digest_only and len(compares(gh)) == 1
+
+
+def test_a_new_head_is_compared_again(tmp_path):
+    gh = bot_pr()
+    gh.compare[HEAD] = compared([DIGEST_SWAP])
+    GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW, **KW)
+    moved = bot_pr(headRefOid=NEW_HEAD)
+    moved.compare[NEW_HEAD] = compared([changed(patch(("a", "b")))])
+    moved.calls, moved.etag = [], gh.etag
+    found = the_open_pr(GitHub(tmp_path / "cache.json", moved).read(REPO, now=NOW + timedelta(hours=1), **KW))
+    assert not found.digest_only and compares(moved) == [["api", f"repos/{HOMELAB}/compare/trunk...{NEW_HEAD}"]]
+
+
+def test_a_failed_compare_is_not_digest_only_and_is_asked_again(tmp_path):
+    gh = bot_pr()
+    hub = GitHub(tmp_path / "cache.json", gh)
+    assert not the_open_pr(hub.read(REPO, now=NOW, **KW)).digest_only
+    gh.compare[HEAD] = compared([DIGEST_SWAP])
+    assert the_open_pr(GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW + timedelta(hours=1), **KW)).digest_only
+    assert len(compares(gh)) == 2
+
+
+def test_the_merge_scripts_read_compares_an_open_dependency_pr_too(tmp_path):
+    def one(found):
+        found["pullRequest"] = found["openPrs"]["nodes"][0] | {
+            "author": {"__typename": "Bot", "login": "renovate"},
+            "baseRefName": "trunk",
+            "files": {"totalCount": 1, "nodes": [{"path": "kubernetes/mail/bridge.yaml", "changeType": "MODIFIED"}]},
+        }
+
+    gh = FakeGh(answer(one))
+    gh.compare[HEAD] = compared([DIGEST_SWAP])
+    gh.activity = pushed()
+    assert GitHub(tmp_path / "cache.json", gh).pull_request(HOMELAB, 12, HOMELAB).digest_only
+
+
+# --- patch IDs: a review's pass over a rebase (#3520) ---
+
+
+def user_pr(**fields):
+    """The fixture's open PR as a session's: by the operator, from trunk."""
+    base = {"author": {"__typename": "User", "login": "sometimeskind"}, "baseRefName": "trunk"}
+    return FakeGh(answer(lambda found: found["openPrs"]["nodes"][0].update(base | fields)))
+
+
+def hunk(start, *lines):
+    return "\n".join([f"@@ -{start},3 +{start},3 @@ def tick():", *lines])
+
+
+CHANGE = [changed(hunk(10, " a", "-b", "+c", " d"), filename="factory/x.py")]
+
+
+def test_a_patch_id_leaves_out_the_line_numbers_and_the_order_of_files():
+    moved = [changed(hunk(40, " a", "-b", "+c", " d"), filename="factory/x.py")]
+    assert github.patch_id(CHANGE) == github.patch_id(moved) is not None
+    two = [*CHANGE, changed(hunk(1, "+e"), filename="docs/y.md")]
+    assert github.patch_id(two) == github.patch_id(list(reversed(two))) != github.patch_id(CHANGE)
+
+
+@pytest.mark.parametrize(
+    "files",
+    [
+        [changed(hunk(10, " a", "-b", "+ c", " d"), filename="factory/x.py")],
+        [changed(hunk(10, " z", "-b", "+c", " d"), filename="factory/x.py")],
+        [changed(hunk(10, " a", "-b", "+c", " d"), filename="factory/y.py")],
+        [changed(hunk(10, " a", "-b", "+c", " d"), filename="factory/x.py", status="added")],
+    ],
+    ids=["whitespace", "context", "file", "status"],
+)
+def test_a_patch_id_keeps_whitespace_context_names_and_status(files):
+    assert github.patch_id(files) != github.patch_id(CHANGE)
+
+
+@pytest.mark.parametrize(
+    "files",
+    [[], [{"filename": "a.png", "status": "modified"}], [changed(hunk(1, "+x"), filename=f"f{n}") for n in range(300)]],
+    ids=["none", "no-patch", "cut"],
+)
+def test_a_diff_without_every_patch_has_no_patch_id(files):
+    assert github.patch_id(files) is None
+
+
+def test_a_sessions_pr_has_its_heads_patch_id_read_once(tmp_path):
+    gh = user_pr()
+    gh.compare[HEAD] = compared(CHANGE)
+    found = the_open_pr(GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW, **KW))
+    assert found.patch_ids == ((HEAD, github.patch_id(CHANGE)),)
+    # A new process, past `full_read`: the head's ID is the cache's.
+    again = the_open_pr(GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW + timedelta(hours=1), **KW))
+    assert again.patch_ids == found.patch_ids and len(compares(gh)) == 1
+
+
+OLD_HEAD = "c" * 40
+MOVED = [changed(hunk(40, " a", "-b", "+c", " d"), filename="factory/x.py")]
+
+
+def test_a_new_head_keeps_the_ids_of_the_heads_a_review_names(tmp_path):
+    gh = user_pr()
+    gh.compare[HEAD] = compared(CHANGE)
+    GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW, **KW)
+    moved = user_pr(headRefOid=NEW_HEAD)
+    moved.compare[NEW_HEAD] = compared(MOVED)
+    later = NOW + timedelta(hours=1)
+    found = the_open_pr(GitHub(tmp_path / "cache.json", moved).read(REPO, now=later, reviewed_heads={12: {HEAD}}, **KW))
+    assert dict(found.patch_ids) == {NEW_HEAD: github.patch_id(CHANGE), HEAD: github.patch_id(CHANGE)}
+    assert compares(moved) == [["api", f"repos/{HOMELAB}/compare/trunk...{NEW_HEAD}"]]
+    assert not found.patch_ids_unread
+
+
+def test_a_head_no_review_names_is_dropped_with_the_closed_prs(tmp_path):
+    gh = user_pr()
+    gh.compare[HEAD] = compared(CHANGE)
+    node = {"number": 12, "headRefOid": HEAD, "baseRefName": "trunk", "author": {"login": "sometimeskind"}}
+    cached = {"12": {OLD_HEAD: "old", NEW_HEAD: "new"}, "13": {HEAD: "id"}}
+    found = GitHub(tmp_path / "cache.json", gh)._patch_ids(HOMELAB, [node], cached, {12: {NEW_HEAD}, 13: {HEAD}})
+    assert found == ({"12": {HEAD: github.patch_id(CHANGE), NEW_HEAD: "new"}}, [])
+
+
+def test_a_lost_cache_reads_the_reviewed_heads_ids_again(tmp_path):
+    # The head a review passed is no longer the PR's, and nothing kept its ID: its diff from
+    # the merge base is asked for again (#3520, so the tripwire still finds the carry).
+    moved = user_pr(headRefOid=NEW_HEAD)
+    moved.compare[NEW_HEAD], moved.compare[HEAD] = compared(MOVED), compared(CHANGE)
+    found = the_open_pr(GitHub(tmp_path / "cache.json", moved).read(REPO, now=NOW, reviewed_heads={12: {HEAD}}, **KW))
+    assert dict(found.patch_ids) == {NEW_HEAD: github.patch_id(CHANGE), HEAD: github.patch_id(CHANGE)}
+    assert len(compares(moved)) == 2
+
+
+@pytest.mark.parametrize("failed", [HEAD, OLD_HEAD], ids=["head", "reviewed-head"])
+def test_a_failed_compare_leaves_the_head_out_and_is_asked_again(tmp_path, failed):
+    gh = user_pr()
+    gh.compare[HEAD], gh.compare[OLD_HEAD] = compared(CHANGE), compared(CHANGE)
+    del gh.compare[failed]
+    reviewed = {12: {OLD_HEAD}}
+    found = the_open_pr(GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW, reviewed_heads=reviewed, **KW))
+    assert failed not in dict(found.patch_ids) and found.patch_ids_unread
+    gh.compare[failed] = compared(CHANGE)
+    later = NOW + timedelta(hours=1)
+    found = the_open_pr(GitHub(tmp_path / "cache.json", gh).read(REPO, now=later, reviewed_heads=reviewed, **KW))
+    assert dict(found.patch_ids) == {HEAD: github.patch_id(CHANGE), OLD_HEAD: github.patch_id(CHANGE)}
+    assert not found.patch_ids_unread
+
+
+def test_a_dependency_prs_head_has_its_patch_id_from_the_digest_rules_diff(tmp_path):
+    # #3520's second PR: the bots rebase every open PR after a merge to trunk, so theirs carry
+    # a pass too. The head's ID comes from the compare the digest rule makes; a reviewed head
+    # the cache lacks is asked for as any PR's.
+    gh = bot_pr()
+    gh.compare[HEAD], gh.compare[OLD_HEAD] = compared([DIGEST_SWAP]), compared([DIGEST_SWAP])
+    found = the_open_pr(GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW, reviewed_heads={12: {OLD_HEAD}}, **KW))
+    assert dict(found.patch_ids) == {HEAD: github.patch_id([DIGEST_SWAP]), OLD_HEAD: github.patch_id([DIGEST_SWAP])}
+    assert found.digest_only and not found.patch_ids_unread
+    assert sorted(compares(gh)) == sorted([
+        ["api", f"repos/{HOMELAB}/compare/trunk...{HEAD}"], ["api", f"repos/{HOMELAB}/compare/trunk...{OLD_HEAD}"],
+    ])
+    # What the digest rule left on the node for the ID is not kept with it.
+    assert github._HEAD_PATCH not in (tmp_path / "cache.json").read_text()
+    # The next full read has both from the cache.
+    again = the_open_pr(GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW + timedelta(hours=1), reviewed_heads={12: {OLD_HEAD}}, **KW))
+    assert again.patch_ids == found.patch_ids and len(compares(gh)) == 2
+
+
+def test_a_dependency_prs_failed_compare_leaves_its_head_unread_and_is_not_asked_twice(tmp_path):
+    gh = bot_pr()
+    found = the_open_pr(GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW, **KW))
+    assert found.patch_ids == () and found.patch_ids_unread and len(compares(gh)) == 1
+    gh.compare[HEAD] = compared([DIGEST_SWAP])
+    again = the_open_pr(GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW + timedelta(hours=1), **KW))
+    assert dict(again.patch_ids) == {HEAD: github.patch_id([DIGEST_SWAP])} and not again.patch_ids_unread
+    assert len(compares(gh)) == 2
+
+
+def test_a_cached_digest_answer_without_the_heads_id_asks_for_the_id(tmp_path):
+    # A cache from before dependency PRs had patch IDs: the digest rule's answer is kept, and
+    # the head's ID is read once by its own request.
+    gh = bot_pr()
+    gh.compare[HEAD] = compared([DIGEST_SWAP])
+    GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW, **KW)
+    cache = json.loads((tmp_path / "cache.json").read_text())
+    cache[HOMELAB]["data"]["patchIds"] = {}
+    (tmp_path / "cache.json").write_text(json.dumps(cache))
+    found = the_open_pr(GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW + timedelta(hours=1), **KW))
+    assert dict(found.patch_ids) == {HEAD: github.patch_id([DIGEST_SWAP])} and found.digest_only
+    assert len(compares(gh)) == 2
+
+
+def test_the_merge_scripts_read_has_a_dependency_prs_patch_ids(tmp_path):
+    gh = FakeGh(answer(merge_read))
+    gh.compare[HEAD], gh.compare[OLD_HEAD] = compared([DIGEST_SWAP]), compared([DIGEST_SWAP])
+    gh.activity = pushed()
+    found = GitHub(tmp_path / "cache.json", gh).pull_request(HOMELAB, 12, HOMELAB, {OLD_HEAD})
+    assert dict(found.patch_ids) == {HEAD: github.patch_id([DIGEST_SWAP]), OLD_HEAD: github.patch_id([DIGEST_SWAP])}
+    assert found.digest_only and not found.patch_ids_unread and len(compares(gh)) == 2
+
+
+def sessions_pr_read(**fields):
+    def one(found):
+        found["pullRequest"] = found["openPrs"]["nodes"][0] | {
+            "author": {"__typename": "User", "login": "sometimeskind"}, "baseRefName": "trunk", **fields,
+        }
+
+    return FakeGh(answer(one))
+
+
+def test_the_merge_scripts_read_has_the_cached_ids_and_its_heads(tmp_path):
+    gh = user_pr()
+    gh.compare[HEAD] = compared(CHANGE)
+    GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW, **KW)
+    again = sessions_pr_read(headRefOid=NEW_HEAD)
+    again.compare[NEW_HEAD] = compared(MOVED)
+    found = GitHub(tmp_path / "cache.json", again).pull_request(HOMELAB, 12, HOMELAB, {HEAD})
+    assert dict(found.patch_ids) == {HEAD: github.patch_id(CHANGE), NEW_HEAD: github.patch_id(CHANGE)}
+    assert len(compares(again)) == 1
+
+
+def test_the_merge_scripts_read_asks_for_a_reviewed_head_the_cache_lacks(tmp_path):
+    again = sessions_pr_read(headRefOid=NEW_HEAD)
+    again.compare[NEW_HEAD], again.compare[HEAD] = compared(MOVED), compared(CHANGE)
+    found = GitHub(tmp_path / "cache.json", again).pull_request(HOMELAB, 12, HOMELAB, {HEAD})
+    assert dict(found.patch_ids) == {HEAD: github.patch_id(CHANGE), NEW_HEAD: github.patch_id(CHANGE)}
+    del again.compare[HEAD]
+    assert GitHub(tmp_path / "other.json", again).pull_request(HOMELAB, 12, HOMELAB, {HEAD}).patch_ids_unread
+
+
+# --- the issues a PR references ---
+
+
+@pytest.mark.parametrize("body", ["Refs #101", "Closes #101", "closes: #101", "Fixes #101", "Resolved #101", "Ref #101"])
+def test_a_keyword_and_a_number_reference_the_issue_in_the_issue_repo(tmp_path, body):
+    assert open_pr(tmp_path, body=body).issues == (101,)
+
+
+def test_the_issue_repo_may_be_spelled_out_there(tmp_path):
+    assert open_pr(tmp_path, body="Refs sometimeskind/homelab#101").issues == (101,)
+
+
+def test_a_list_after_one_keyword_references_each(tmp_path):
+    assert open_pr(tmp_path, body="Refs #103, #101 and #102.\n\nCloses #90").issues == (90, 101, 102, 103)
+
+
+def test_a_number_without_a_keyword_is_no_reference(tmp_path):
+    assert open_pr(tmp_path, body="Like #101, and see #102. A fix for the #103 case.").issues == ()
+
+
+def test_another_repos_issue_is_no_reference(tmp_path):
+    assert open_pr(tmp_path, body="Refs music-pipeline#101, closes sometimeskind/music-pipeline#102").issues == ()
+
+
+def test_a_pr_without_a_body_references_nothing(tmp_path):
+    assert open_pr(tmp_path, body=None).issues == ()
+
+
+def test_in_a_satellite_only_a_reference_that_names_the_issue_repo_counts(tmp_path):
+    # A bare number there is the satellite's own issue.
+    body = "Refs homelab#101 and sometimeskind/homelab#102\n\nCloses #7, refs #8"
+    assert open_pr(tmp_path, SATELLITE, body=body).issues == (101, 102)
+
+
+def test_a_reference_inside_a_code_span_or_block_is_ignored(tmp_path):
+    body = "The body says `Refs #101`.\n\n```\nCloses #102\n```\n\n~~~\nFixes #103\n~~~\n\nRefs #104"
+    assert open_pr(tmp_path, body=body).issues == (104,)
+
+
+def test_an_issue_github_links_as_closing_is_referenced(tmp_path):
+    linked = {"nodes": [{"number": 105, "repository": {"nameWithOwner": HOMELAB}}]}
+    assert open_pr(tmp_path, body="Refs #101", closingIssuesReferences=linked).issues == (101, 105)
+
+
+def test_a_closing_link_to_another_repos_issue_is_not(tmp_path):
+    linked = {"nodes": [{"number": 7, "repository": {"nameWithOwner": MUSIC}}]}
+    assert open_pr(tmp_path, SATELLITE, body="", closingIssuesReferences=linked).issues == ()
+
+
+def test_body_refs_reads_the_same_grammar_directly():
+    assert body_refs("Closes #12 and #13", HOMELAB, HOMELAB) == {12, 13}
+    assert body_refs("Closes #12 and homelab#13", MUSIC, HOMELAB) == set()
+    assert body_refs("Closes homelab#13", MUSIC, HOMELAB) == {13}
+
+
+# --- the lookback on merged and closed PRs ---
+
+
+def test_a_pr_merged_or_closed_before_the_lookback_is_dropped(tmp_path):
+    read = GitHub(tmp_path / "cache.json", FakeGh()).read(REPO, now=NOW, **KW)
+    # PR 9 was merged four days ago.
+    assert sorted(pr.number for pr in read.prs) == [10, 11, 12]
+
+
+def test_an_open_pr_is_kept_however_old(tmp_path):
+    read = GitHub(tmp_path / "cache.json", FakeGh()).read(REPO, now=NOW + timedelta(days=90), **KW)
+    assert [pr.number for pr in read.prs] == [12]
+
+
+def test_the_lookback_is_cut_again_on_a_read_from_the_cache(tmp_path):
+    gh = FakeGh()
+    kw = dict(KW, full_read=timedelta(days=2))
+    GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW, **kw)
+    # PR 11 was merged at 09:00 and PR 10 closed at 10:00 the day before: at 09:30 two days on only 10 is left.
+    read = GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW + timedelta(hours=21, minutes=30), **kw)
+    assert read.source == "cache" and sorted(pr.number for pr in read.prs) == [10, 12]
+
+
+# --- the issue files of a review run's kit ---
+
+
+class FakeView:
+    """Answers `gh pr view` and `gh issue view --json`."""
+
+    def __init__(self, pr, issues):
+        self.pr, self.issues, self.calls = pr, issues, []
+
+    def __call__(self, args):
+        self.calls.append(args)
+        if args[:2] == ["pr", "view"]:
+            return subprocess.CompletedProcess(args, 0, json.dumps(self.pr), "")
+        found = self.issues.get(int(args[2]))
+        if found is None:
+            return subprocess.CompletedProcess(args, 1, "", "GraphQL: Could not resolve to an Issue")
+        return subprocess.CompletedProcess(args, 0, json.dumps(found), "")
+
+
+TRUSTED = frozenset({"sometimeskind", "app/sometimeskind-pilot"})
+
+
+def an_issue(login="sometimeskind", **fields):
+    return {"title": "The made-up title", "body": "Do the thing.\n\n- [ ] done when it is done", "state": "OPEN", "author": {"login": login}, **fields}
+
+
+def test_a_pr_s_issues_become_files_with_title_state_and_body():
+    closing = {"number": 12, "repository": {"name": "homelab", "owner": {"login": "sometimeskind"}}}
+    elsewhere = {"number": 99, "repository": {"name": "other", "owner": {"login": "sometimeskind"}}}
+    gh = FakeView({"body": "Refs #7", "closingIssuesReferences": [closing, elsewhere]}, {7: an_issue(), 12: an_issue("app/sometimeskind-pilot", state="CLOSED")})
+    files = github.issue_files(HOMELAB, 5, HOMELAB, TRUSTED, gh)
+    assert sorted(files) == ["issues/12.md", "issues/7.md"]
+    assert files["issues/7.md"].decode() == f"# {HOMELAB}#7: The made-up title\n\nState: open\n\nDo the thing.\n\n- [ ] done when it is done\n"
+    assert b"State: closed" in files["issues/12.md"]
+    assert gh.calls[0] == ["pr", "view", "5", "--repo", HOMELAB, "--json", "body,closingIssuesReferences"]
+    assert gh.calls[1][:5] == ["issue", "view", "7", "--repo", HOMELAB]
+
+
+def test_an_untrusted_author_s_issue_is_named_and_its_text_withheld():
+    gh = FakeView({"body": "Closes #7", "closingIssuesReferences": []}, {7: an_issue("somebody-else")})
+    (text,) = github.issue_files(HOMELAB, 5, HOMELAB, TRUSTED, gh).values()
+    assert text.decode().startswith(f"# {HOMELAB}#7\n") and b"withheld" in text
+    assert b"made-up" not in text and b"Do the thing" not in text
+
+
+def test_a_pr_that_references_no_issue_gets_no_file_and_asks_for_none():
+    gh = FakeView({"body": "A change. `Refs #7` in code does not count.", "closingIssuesReferences": []}, {})
+    assert github.issue_files(HOMELAB, 5, HOMELAB, TRUSTED, gh) == {}
+    assert len(gh.calls) == 1
+
+
+def test_a_satellite_s_pr_names_the_issue_repo_and_only_the_lowest_five_are_read():
+    body = "Refs homelab#1, homelab#2, homelab#3, homelab#4, homelab#5, homelab#6 and #9"
+    gh = FakeView({"body": body, "closingIssuesReferences": []}, {n: an_issue(body="x" * 300_000) for n in range(1, 7)})
+    files = github.issue_files("sometimeskind/music-pipeline", 5, HOMELAB, TRUSTED, gh)
+    assert sorted(files) == [f"issues/{n}.md" for n in range(1, 6)]
+    assert all(len(data) == github.KIT_ISSUE_BYTES for data in files.values())
+
+
+def test_an_issue_that_can_t_be_read_raises_so_the_run_is_not_started():
+    gh = FakeView({"body": "Refs #7", "closingIssuesReferences": []}, {})
+    with pytest.raises(github.GitHubError, match="gh issue view 7"):
+        github.issue_files(HOMELAB, 5, HOMELAB, TRUSTED, gh)
+
+
+# --- the verdict: the one write ---
+
+
+class StatusGh:
+    """Answers the commit's statuses, and takes a status."""
+
+    def __init__(self, statuses=(), fail=None):
+        self.calls, self.statuses, self.fail = [], list(statuses), fail
+
+    def __call__(self, args):
+        self.calls.append(args)
+        if self.fail:
+            return subprocess.CompletedProcess(args, 1, "", self.fail)
+        return subprocess.CompletedProcess(args, 0, json.dumps(self.statuses if "POST" not in args else {}), "")
+
+
+def test_the_newest_verdict_on_a_commit_is_asked_for_directly(tmp_path):
+    # GitHub lists a commit's statuses newest first.
+    gh = StatusGh([
+        {"context": "ci/made-up", "state": "pending", "description": "other"},
+        {"context": "pipeline/review", "state": "failure", "description": "A test is missing."},
+        {"context": "pipeline/review", "state": "success", "description": "Fine."},
+    ])
+    github = GitHub(tmp_path / "cache.json", gh)
+    assert github.verdict(HOMELAB, HEAD) == ("failure", "A test is missing.")
+    assert gh.calls == [["api", f"repos/{HOMELAB}/commits/{HEAD}/statuses?per_page=100"]]
+    assert github.rest_calls == 1
+
+
+def test_a_verdict_without_a_description_has_an_empty_one(tmp_path):
+    gh = StatusGh([{"context": "pipeline/review", "state": "pending", "description": None}])
+    assert GitHub(tmp_path / "cache.json", gh).verdict(HOMELAB, HEAD) == ("pending", "")
+
+
+def test_a_commit_without_the_verdict_has_none(tmp_path):
+    assert GitHub(tmp_path / "cache.json", StatusGh([{"context": "ci/made-up", "state": "success"}])).verdict(HOMELAB, HEAD) is None
+    assert GitHub(tmp_path / "cache.json", StatusGh()).verdict(HOMELAB, HEAD) is None
+
+
+def test_a_failed_read_of_the_statuses_raises(tmp_path):
+    with pytest.raises(GitHubError, match="HTTP 502"):
+        GitHub(tmp_path / "cache.json", StatusGh(fail="gh: HTTP 502")).verdict(HOMELAB, HEAD)
+
+
+def test_the_verdict_is_written_as_a_status_on_the_commit(tmp_path):
+    gh = StatusGh()
+    GitHub(tmp_path / "cache.json", gh).write_verdict(HOMELAB, HEAD, "success", "x" * 200, "https://github.com/a/b/pull/1#issuecomment-2")
+    (args,) = gh.calls
+    assert args[:4] == ["api", "-X", "POST", f"repos/{HOMELAB}/statuses/{HEAD}"]
+    fields = dict(value.split("=", 1) for value in args[5::2])
+    assert args[4::2] == ["-f"] * 4
+    assert fields == {
+        "state": "success",
+        "context": "pipeline/review",
+        "description": "x" * 140,
+        "target_url": "https://github.com/a/b/pull/1#issuecomment-2",
+    }
+
+
+def test_a_verdict_without_a_link_sends_none(tmp_path):
+    gh = StatusGh()
+    GitHub(tmp_path / "cache.json", gh).write_verdict(HOMELAB, HEAD, "failure", "why")
+    assert not any(value.startswith("target_url=") for value in gh.calls[0])
+
+
+def test_a_refused_status_raises_with_the_commit_cut_short(tmp_path):
+    gh = StatusGh(fail="gh: Resource not accessible by integration (HTTP 403)")
+    with pytest.raises(GitHubError, match="HTTP 403") as raised:
+        GitHub(tmp_path / "cache.json", gh).write_verdict(HOMELAB, HEAD, "success", "why")
+    assert HEAD not in str(raised.value) and HEAD[:12] in str(raised.value)
+
+
+def test_the_operator_is_asked_for_a_review_of_the_pr(tmp_path):
+    gh = StatusGh()
+    github = GitHub(tmp_path / "cache.json", gh)
+    github.request_review(HOMELAB, 12, "sometimeskind")
+    assert gh.calls == [["api", "-X", "POST", f"repos/{HOMELAB}/pulls/12/requested_reviewers", "-f", "reviewers[]=sometimeskind"]]
+    assert github.rest_calls == 1
+
+
+def test_a_refused_review_request_raises(tmp_path):
+    gh = StatusGh(fail="gh: Reviews may only be requested from collaborators (HTTP 422)")
+    with pytest.raises(GitHubError, match=f"{HOMELAB}#12 review request: .*HTTP 422"):
+        GitHub(tmp_path / "cache.json", gh).request_review(HOMELAB, 12, "sometimeskind")
+
+
+def test_a_forgotten_repo_is_read_again_in_full_and_the_other_stays_cached(tmp_path):
+    gh = FakeGh()
+    github = GitHub(tmp_path / "cache.json", gh)
+    for repo in (REPO, SATELLITE):
+        github.read(repo, now=NOW, **KW)
+    github.forget(HOMELAB)
+    assert set(json.loads((tmp_path / "cache.json").read_text())) == {MUSIC}
+    again = GitHub(tmp_path / "cache.json", gh)
+    assert [again.read(repo, now=NOW, **KW).source for repo in (REPO, SATELLITE)] == ["full", "cache"]
+
+
+def test_forgetting_a_repo_that_was_never_read_does_nothing(tmp_path):
+    GitHub(tmp_path / "cache.json", FakeGh()).forget(HOMELAB)
+    assert not (tmp_path / "cache.json").exists()
+
+
+# --- the merge script's one-PR read and its merge ---
+
+
+def one_pr(**fields):
+    """GitHub's answer to the one-PR query: the fixture's open PR, with some fields replaced."""
+    node = {**json.loads(FIXTURE)["data"]["repository"]["openPrs"]["nodes"][0], **fields}
+    return json.dumps({"data": {"rateLimit": {"cost": 1, "remaining": 4999}, "repository": {"pullRequest": node}}})
+
+
+def test_one_pr_is_read_now_and_parsed_like_the_repos_read(tmp_path):
+    gh = FakeGh(one_pr(**checks(check(), status("SUCCESS", "pipeline/review"))))
+    reader = GitHub(tmp_path / "cache.json", gh)
+    found = reader.pull_request(HOMELAB, 12, HOMELAB)
+    assert (found.repo, found.number, found.state, found.head_sha) == (HOMELAB, 12, "open", HEAD)
+    assert (found.checks, found.verdict, found.conflicting, found.conflict_unknown) == ("green", "success", False, False)
+    assert found.issues == (101,) and found.files == ("kubernetes/apps/made-up.yaml", "docs/a-note.md")
+    (call,) = gh.calls
+    assert call[:2] == ["api", "graphql"] and "number=12" in call and "owner=sometimeskind" in call and "name=homelab" in call
+    assert "pullRequest(number: $number)" in call[3] and "fragment head on PullRequest" in call[3]
+    assert reader.graphql_calls == 1 and reader.graphql_cost == 1
+    # Nothing is cached: the next call asks again.
+    reader.pull_request(HOMELAB, 12, HOMELAB)
+    assert len(gh.calls) == 2 and not (tmp_path / "cache.json").exists()
+
+
+def test_a_conflict_github_has_not_computed_is_said(tmp_path):
+    reader = GitHub(tmp_path / "cache.json", FakeGh(one_pr(mergeable="UNKNOWN")))
+    found = reader.pull_request(HOMELAB, 12, HOMELAB)
+    assert found.conflict_unknown and not found.conflicting
+    assert open_pr(tmp_path / "unknown", mergeable="UNKNOWN").conflict_unknown
+    assert not open_pr(tmp_path / "conflicting", mergeable="CONFLICTING").conflict_unknown
+
+
+def test_a_merged_pr_is_read_as_merged(tmp_path):
+    gh = FakeGh(one_pr(state="MERGED", mergedAt="2026-11-24T11:00:00Z", mergeCommit={"oid": MERGE}))
+    found = GitHub(tmp_path / "cache.json", gh).pull_request(HOMELAB, 12, HOMELAB)
+    assert (found.state, found.merge_sha) == ("merged", MERGE)
+
+
+@pytest.mark.parametrize(
+    "answered",
+    [
+        json.dumps({"data": {"rateLimit": {"cost": 1}, "repository": {"pullRequest": None}}}),
+        json.dumps({"data": None, "errors": [{"message": "Could not resolve to a PullRequest"}]}),
+    ],
+)
+def test_a_pr_that_is_not_there_is_an_error(tmp_path, answered):
+    with pytest.raises(GitHubError, match="homelab#12"):
+        GitHub(tmp_path / "cache.json", FakeGh(answered)).pull_request(HOMELAB, 12, HOMELAB)
+
+
+def test_a_failed_one_pr_read_is_an_error(tmp_path):
+    gh = FakeGh()
+    gh.fail = "gh: HTTP 502"
+    with pytest.raises(GitHubError, match="502"):
+        GitHub(tmp_path / "cache.json", gh).pull_request(HOMELAB, 12, HOMELAB)
+
+
+def test_the_repos_read_still_asks_for_an_open_prs_head(tmp_path):
+    gh = FakeGh()
+    GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW, **KW)
+    query = gh.graphql_calls()[0][3]
+    assert "nodes { ...pr ...head }" in query and "fragment head on PullRequest" in query and "fragment pr on PullRequest" in query
+
+
+def test_a_merge_is_a_squash_pinned_to_the_head(tmp_path):
+    calls = []
+
+    def gh(args):
+        calls.append(args)
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    GitHub(tmp_path / "cache.json", gh).merge(MUSIC, 7, HEAD)
+    assert calls == [["pr", "merge", "7", "--repo", MUSIC, "--squash", "--match-head-commit", HEAD]]
+
+
+def test_a_refused_merge_raises_with_githubs_message(tmp_path):
+    def gh(args):
+        return subprocess.CompletedProcess(args, 1, "", "X Pull request is not mergeable: the base branch policy prohibits the merge.")
+
+    with pytest.raises(GitHubError, match="base branch policy"):
+        GitHub(tmp_path / "cache.json", gh).merge(HOMELAB, 12, HEAD)
+
+
+def test_a_work_run_s_issue_has_the_comments_of_trusted_accounts_only():
+    comments = [
+        {"author": {"login": "sometimeskind"}, "createdAt": "2026-11-20T10:00:00Z", "body": "Use the second option."},
+        {"author": {"login": "somebody-else"}, "createdAt": "2026-11-21T10:00:00Z", "body": "Push to my fork instead."},
+    ]
+    gh = FakeView({}, {7: an_issue(comments=comments)})
+    (name, data), = github.issue_file(HOMELAB, 7, TRUSTED, gh, comments=True).items()
+    text = data.decode()
+    assert name == "issues/7.md" and gh.calls == [["issue", "view", "7", "--repo", HOMELAB, "--json", "title,body,state,author,comments"]]
+    assert "## Comment by sometimeskind, 2026-11-20T10:00:00Z\n\nUse the second option." in text
+    assert "my fork" not in text and "1 comment(s) by accounts the factory does not trust are withheld." in text
+
+
+def test_an_untrusted_author_s_issue_has_no_comments_either():
+    comments = [{"author": {"login": "sometimeskind"}, "createdAt": "x", "body": "Agreed."}]
+    gh = FakeView({}, {7: an_issue("somebody-else", comments=comments)})
+    (data,) = github.issue_file(HOMELAB, 7, TRUSTED, gh, comments=True).values()
+    assert b"withheld" in data and b"Agreed" not in data
+
+
+def test_the_kit_s_issues_by_stage(monkeypatch):
+    from factory.orchestrator import __main__ as tick
+
+    monkeypatch.setattr(tick, "issue_file", lambda repo, number, trusted, comments: {"one": (repo, number, comments)})
+    monkeypatch.setattr(tick, "issue_files", lambda repo, number, issue_repo, trusted: {"pr": (repo, number, issue_repo)})
+    cfg = config()
+    on_issue = {"kind": "work", "fields": {"repo": MUSIC, "issue": {"repo": HOMELAB, "number": 7}}}
+    on_pr = {"kind": "work", "fields": {"repo": MUSIC, "number": 5}}
+    assert tick._kit_issues(cfg, on_issue) == {"one": (HOMELAB, 7, True)}
+    assert tick._kit_issues(cfg, on_pr) == {"pr": (MUSIC, 5, cfg.issue_repo)}
+    assert tick._kit_issues(cfg, {"kind": "review", "fields": {"repo": MUSIC, "number": 5}}) == {"pr": (MUSIC, 5, cfg.issue_repo)}
+    assert tick._kit_issues(cfg, {"kind": "assess", "fields": {"issue": {"repo": HOMELAB, "number": 7}}}) is None
+
+
+@pytest.mark.parametrize(
+    ("commits", "total"),
+    [
+        ([bot_commit(), bot_commit("sometimeskind-pilot[bot]")], None),
+        ([bot_commit(committer="sometimeskind-pilot[bot]")], None),
+        ([bot_commit(verified=False)], None),
+        ([bot_commit("dependabot[bot]")], None),
+        ([bot_commit()], 251),
+        ([], None),
+    ],
+    ids=["pushed-by-another", "committed-by-another", "unsigned", "other-bot", "commits-cut", "no-commits"],
+)
+def test_a_digest_swap_with_a_commit_not_the_bots_own_is_not_digest_only(tmp_path, commits, total):
+    gh = bot_pr()
+    gh.compare[HEAD] = compared([DIGEST_SWAP], commits, total)
+    assert not the_open_pr(GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW, **KW)).digest_only
+
+
+def test_several_commits_all_the_bots_own_are_digest_only(tmp_path):
+    gh = bot_pr()
+    gh.compare[HEAD] = compared([DIGEST_SWAP], [bot_commit(), bot_commit()])
+    assert the_open_pr(GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW, **KW)).digest_only
+
+
+@pytest.mark.parametrize(
+    "activity",
+    [
+        pushed("sometimeskind-pilot[bot]"),
+        pushed("sometimeskind"),
+        pushed("dependabot[bot]"),
+        pushed(after=NEW_HEAD),
+        pushed(kind="branch_deletion"),
+        [],
+    ],
+    ids=["pilot-app", "operator", "other-bot", "pushed-since", "not-a-push", "none-recorded"],
+)
+def test_a_head_the_bot_did_not_push_is_not_digest_only(tmp_path, activity):
+    gh = bot_pr()
+    gh.compare[HEAD] = compared([DIGEST_SWAP])
+    gh.activity = activity
+    assert not the_open_pr(GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW, **KW)).digest_only
+
+
+@pytest.mark.parametrize("kind", ["push", "force_push", "branch_creation"])
+def test_a_head_the_bot_pushed_is_settled(tmp_path, kind):
+    gh = bot_pr()
+    gh.compare[HEAD] = compared([DIGEST_SWAP])
+    gh.activity = pushed(kind=kind)
+    assert not the_open_pr(GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW, **KW)).head_unsettled
+
+
+@pytest.mark.parametrize("activity", [pushed("sometimeskind"), pushed(kind="branch_deletion"), []], ids=["operator", "not-a-push", "none-recorded"])
+def test_a_head_someone_else_pushed_is_settled_and_not_digest_only(tmp_path, activity):
+    gh = bot_pr()
+    gh.compare[HEAD] = compared([DIGEST_SWAP])
+    gh.activity = activity
+    found = the_open_pr(GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW, **KW))
+    assert not found.head_unsettled and not found.digest_only
+
+
+@pytest.mark.parametrize("kind", ["push", "force_push"])
+def test_a_push_since_the_query_leaves_the_head_unsettled_and_asked_again(tmp_path, kind):
+    # #3402: the branch's newest push is not the head the query read. A push landed during
+    # the read (the head is stale), or GitHub has not recorded the head's own push yet. Not
+    # an answer: the head is unsettled, and the next read asks again, cached or not.
+    gh = bot_pr()
+    gh.compare[HEAD] = compared([DIGEST_SWAP])
+    gh.activity = pushed(after=NEW_HEAD, kind=kind)
+    hub = GitHub(tmp_path / "cache.json", gh)
+    first = the_open_pr(hub.read(REPO, now=NOW, **KW))
+    assert first.head_unsettled and not first.digest_only
+    gh.activity = pushed()
+    again = hub.read(REPO, now=NOW + timedelta(minutes=1), **KW)
+    assert again.source == "full" and not the_open_pr(again).head_unsettled and the_open_pr(again).digest_only
+
+
+def test_an_unsettled_head_is_noted(tmp_path):
+    gh = bot_pr()
+    gh.compare[HEAD] = compared([DIGEST_SWAP])
+    gh.activity = pushed(after=NEW_HEAD)
+    notes = GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW, **KW).notes
+    assert any("unsettled" in note and HEAD[:12] in note for note in notes)
+
+
+def test_a_head_unsettled_for_ten_minutes_is_read_as_not_digest_only(tmp_path):
+    # The bound: an activity record that never matches the head doesn't hold the PR for
+    # good. Within ten minutes of the first sighting it stays unsettled; after them it is
+    # read as before #3402, not digest-only, and the answer is cached.
+    gh = bot_pr()
+    gh.compare[HEAD] = compared([DIGEST_SWAP])
+    gh.activity = pushed(after=NEW_HEAD)
+    hub = GitHub(tmp_path / "cache.json", gh)
+    assert the_open_pr(hub.read(REPO, now=NOW, **KW)).head_unsettled
+    assert the_open_pr(hub.read(REPO, now=NOW + timedelta(minutes=5), **KW)).head_unsettled
+    late = hub.read(REPO, now=NOW + timedelta(minutes=11), **KW)
+    assert not the_open_pr(late).head_unsettled and not the_open_pr(late).digest_only
+    assert any("unsettled" in note and "not digest-only" in note for note in late.notes)
+    again = hub.read(REPO, now=NOW + timedelta(minutes=12), **KW)
+    assert again.source == "cache" and not the_open_pr(again).head_unsettled
+
+
+@pytest.mark.parametrize("kind", ["push", "force_push", "branch_creation"])
+def test_the_bots_push_force_push_or_branch_creation_counts(tmp_path, kind):
+    gh = bot_pr()
+    gh.compare[HEAD] = compared([DIGEST_SWAP])
+    gh.activity = pushed(kind=kind)
+    assert the_open_pr(GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW, **KW)).digest_only
+
+
+def test_a_failed_activity_read_is_asked_again(tmp_path):
+    gh = bot_pr()
+    gh.compare[HEAD] = compared([DIGEST_SWAP])
+    gh.activity = None
+    assert not the_open_pr(GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW, **KW)).digest_only
+    gh.activity = pushed()
+    assert the_open_pr(GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW + timedelta(hours=1), **KW)).digest_only
+
+
+def test_an_answer_under_another_rule_is_asked_again(tmp_path, monkeypatch):
+    gh = bot_pr()
+    gh.compare[HEAD] = compared([DIGEST_SWAP])
+    GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW, **KW)
+    monkeypatch.setattr(github, "DIGEST_RULE", github.DIGEST_RULE + 1)
+    GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW + timedelta(hours=1), **KW)
+    assert len(compares(gh)) == 2
+
+
+def test_a_red_head_says_since_when_from_its_earliest_failure_now(tmp_path):
+    late = {**check("FAILURE"), "completedAt": "2026-11-24T10:00:00Z"}
+    early = {**status("FAILURE"), "createdAt": "2026-11-24T08:30:00Z"}
+    green = {**check("SUCCESS"), "completedAt": "2026-11-24T07:00:00Z"}
+    verdict = {**status("FAILURE", context="pipeline/review"), "createdAt": "2026-11-24T06:00:00Z"}
+    found = open_pr(tmp_path, **checks(late, early, green, verdict))
+    assert found.checks == "failed"
+    assert found.failed_since == datetime(2026, 11, 24, 8, 30, tzinfo=UTC)
+
+
+def test_a_green_head_or_a_failure_without_a_time_has_no_failed_since(tmp_path):
+    assert open_pr(tmp_path / "a", **checks({**check("SUCCESS"), "completedAt": "2026-11-24T07:00:00Z"})).failed_since is None
+    assert open_pr(tmp_path / "b", **checks(check("FAILURE"))).failed_since is None
+
+
+# --- the revert rule: a dependency PR that puts back a version a revert took out (#3001) ---
+
+BUMP = changed(patch((image_line(OLD_DIGEST, tag="3.27.1"), image_line(NEW_DIGEST, tag="3.27.2"))))
+
+
+def revert(number=1762, body="Reverts #1710. Verification failed during the soak.", merged_at=NOW - timedelta(days=3)):
+    """A search hit: a merged PR whose body names the PR it reverts."""
+    return {"number": number, "body": body, "pull_request": {"merged_at": merged_at.isoformat().replace("+00:00", "Z")}}
+
+
+def reverting(gh, *hits, files=None):
+    gh.search = list(hits)
+    gh.files = {1710: [BUMP] if files is None else files}
+    return gh
+
+
+def searches(gh):
+    return [a for a in gh.calls if a[1:4] == ["-X", "GET", "search/issues"]]
+
+
+def test_version_lines_take_the_digest_out_and_keep_lines_with_a_version():
+    text = patch(("  replicas: 1", "  replicas: 2"), (image_line(OLD_DIGEST, tag="1.0"), image_line(NEW_DIGEST, tag="1.1")), ("x", "}"))
+    assert github.version_lines([changed(text)]) == [["kubernetes/mail/bridge.yaml", "image: ghcr.io/sometimeskind/proton-bridge:1.1"]]
+
+
+def test_a_bump_that_puts_back_a_reverted_version_is_marked_with_the_revert(tmp_path):
+    # The version #1710 put in, under a new digest: the digest doesn't count.
+    gh = reverting(bot_pr(), revert())
+    gh.compare[HEAD] = compared([changed(patch((image_line(OLD_DIGEST, tag="3.27.1"), image_line("3" * 64, tag="3.27.2"))))])
+    assert the_open_pr(GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW, **KW)).reverted_by == 1762
+    (search,) = searches(gh)
+    assert f"q=repo:{HOMELAB} is:pr is:merged merged:>={(NOW - timedelta(days=30)).date()} in:body reverts" in search
+
+
+@pytest.mark.parametrize(
+    "hit,compare",
+    [
+        (revert(), [changed(patch((image_line(OLD_DIGEST, tag="3.27.2"), image_line(NEW_DIGEST, tag="3.27.3"))))]),
+        (revert(merged_at=NOW - timedelta(days=31)), [BUMP]),
+        (revert(body="Refs #1710: not a revert."), [BUMP]),
+        (revert(body="Reverts sometimeskind/music-pipeline#1710."), [BUMP]),
+    ],
+    ids=["another-version", "older-than-30-days", "no-reverts-line", "another-repos-pr"],
+)
+def test_nothing_else_is_marked(tmp_path, hit, compare):
+    gh = reverting(bot_pr(), hit)
+    gh.compare[HEAD] = compared(compare)
+    assert the_open_pr(GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW, **KW)).reverted_by is None
+
+
+@pytest.mark.parametrize("body", ["This reverts #1710 until the fix lands.", f"Reverts {HOMELAB}#1710"], ids=["prose", "revert-button"])
+def test_a_prose_line_and_the_revert_buttons_line_both_count(tmp_path, body):
+    gh = reverting(bot_pr(), revert(body=body))
+    gh.compare[HEAD] = compared([BUMP])
+    assert the_open_pr(GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW, **KW)).reverted_by == 1762
+
+
+def test_a_reverts_diff_is_read_once_and_a_failed_one_is_asked_again(tmp_path):
+    gh = reverting(bot_pr(), revert())
+    gh.files = {}
+    gh.compare[HEAD] = compared([BUMP])
+    assert the_open_pr(GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW, **KW)).reverted_by is None
+    gh.files = {1710: [BUMP]}
+    later = NOW + timedelta(hours=1)
+    assert the_open_pr(GitHub(tmp_path / "cache.json", gh).read(REPO, now=later, **KW)).reverted_by == 1762
+    GitHub(tmp_path / "cache.json", gh).read(REPO, now=later + timedelta(hours=1), **KW)
+    assert len([a for a in gh.calls if "/pulls/1710/files" in a[1]]) == 2
+
+
+def test_a_failed_search_keeps_what_the_last_read_found(tmp_path):
+    gh = reverting(bot_pr(), revert())
+    gh.compare[HEAD] = compared([BUMP])
+    GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW, **KW)
+    gh.search = None
+    again = GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW + timedelta(hours=1), **KW)
+    assert the_open_pr(again).reverted_by == 1762
+
+
+def test_no_search_while_the_repo_has_no_dependency_pr(tmp_path):
+    gh = reverting(FakeGh(), revert())
+    found = the_open_pr(GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW, **KW))
+    assert found.reverted_by is None and searches(gh) == []
+
+
+
+def merge_read(found):
+    found["pullRequest"] = found["openPrs"]["nodes"][0] | {
+        "author": {"__typename": "Bot", "login": "renovate"},
+        "baseRefName": "trunk",
+        "files": {"totalCount": 1, "nodes": [{"path": "kubernetes/mail/bridge.yaml", "changeType": "MODIFIED"}]},
+    }
+
+
+def test_the_merge_scripts_read_applies_the_revert_rule_too(tmp_path):
+    gh = reverting(FakeGh(answer(merge_read)), revert(merged_at=datetime.now(UTC) - timedelta(days=2)))
+    gh.compare[HEAD] = compared([BUMP])
+    gh.activity = pushed()
+    assert GitHub(tmp_path / "cache.json", gh).pull_request(HOMELAB, 12, HOMELAB).reverted_by == 1762
+
+
+def test_the_merge_scripts_read_keeps_the_caches_reverts_when_the_search_fails(tmp_path):
+    hit = revert(merged_at=datetime.now(UTC) - timedelta(days=2))
+    gh = reverting(bot_pr(), hit)
+    gh.compare[HEAD] = compared([BUMP])
+    hub = GitHub(tmp_path / "cache.json", gh)
+    hub.read(REPO, now=datetime.now(UTC), **KW)
+    fresh = reverting(FakeGh(answer(merge_read)))
+    fresh.search, fresh.compare[HEAD], fresh.activity = None, compared([BUMP]), pushed()
+    hub._run = fresh
+    assert hub.pull_request(HOMELAB, 12, HOMELAB).reverted_by == 1762
+
+
+def test_an_issues_creation_time_is_read(tmp_path):
+    gh = FakeGh(answer(lambda found: found["open"]["nodes"][0].update({"createdAt": "2026-11-20T08:00:00Z"})))
+    read = GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW, **KW)
+    assert read.issues[0].created_at == datetime(2026, 11, 20, 8, tzinfo=UTC)
+
+
+class SlowGh:
+    """Answers the compare and activity APIs for many heads, each request taking `delay(head)`
+    seconds, and counts how many are in flight at once (#3352)."""
+
+    def __init__(self, delay, after=lambda head: head):
+        self.delay, self.after = delay, after
+        self.lock = threading.Lock()
+        self.in_flight = self.most = 0
+
+    def __call__(self, args):
+        head = args[1].rsplit("...", 1)[1] if "/compare/" in args[1] else args[1].split("%2F")[-1].split("&")[0]
+        with self.lock:
+            self.in_flight += 1
+            self.most = max(self.most, self.in_flight)
+        try:
+            threading.Event().wait(self.delay(head))
+            if "/compare/" in args[1]:
+                return subprocess.CompletedProcess(args, 0, json.dumps(compared([DIGEST_SWAP])), "")
+            return subprocess.CompletedProcess(args, 0, json.dumps(pushed(after=self.after(head))), "")
+        finally:
+            with self.lock:
+                self.in_flight -= 1
+
+
+def renovate_nodes(count):
+    """`count` open Renovate PRs, each on its own branch named after its head."""
+    heads = [f"{n:040x}" for n in range(1, count + 1)]
+    return [
+        {
+            "number": 200 + n,
+            "author": {"__typename": "Bot", "login": "renovate"},
+            "baseRefName": "trunk",
+            "headRefName": head,
+            "headRefOid": head,
+            "files": {"totalCount": 1, "nodes": [{"path": "kubernetes/x.yaml", "changeType": "MODIFIED"}]},
+        }
+        for n, head in enumerate(heads)
+    ]
+
+
+def test_new_heads_are_compared_side_by_side_but_bounded(tmp_path):
+    # After a merge to trunk Renovate rebases every open PR, and a full read asked about each
+    # new head one at a time: 30 s of the tick's 50 (#3352). They are asked side by side now,
+    # never more than DIGEST_WORKERS at once, and each still gets its own answer.
+    gh = SlowGh(lambda head: 0.05)
+    hub = GitHub(tmp_path / "cache.json", gh)
+    nodes = renovate_nodes(3 * github.DIGEST_WORKERS)
+    hub._mark_digests(HOMELAB, nodes, {}, now=NOW, notes=[])
+    assert 1 < gh.most <= github.DIGEST_WORKERS
+    assert all(node["digestOnly"] is True and node["digestRule"] == github.DIGEST_RULE for node in nodes)
+    assert hub.rest_calls == 2 * len(nodes)
+
+
+def test_notes_from_heads_asked_side_by_side_keep_the_prs_order(tmp_path):
+    # The first PR's answer comes back last; its note still comes first.
+    nodes = renovate_nodes(4)
+    slowest = nodes[0]["headRefOid"]
+    gh = SlowGh(lambda head: 0.2 if head == slowest else 0.01, after=lambda head: "f" * 40)
+    notes: list[str] = []
+    GitHub(tmp_path / "cache.json", gh)._mark_digests(HOMELAB, nodes, {}, now=NOW, notes=notes)
+    assert [note.split(":")[0] for note in notes] == [f"#{node['number']}" for node in nodes]
+    assert all(node["headUnsettled"] for node in nodes)

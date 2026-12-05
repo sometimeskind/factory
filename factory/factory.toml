@@ -1,0 +1,186 @@
+# The factory definition's config (#3001): what steers the orchestrator on pilot.
+# Code-owned (/factory/ in .github/CODEOWNERS): a change here needs the operator's approval.
+# Read by factory/orchestrator/config.py, which refuses a key it does not know.
+
+[board]
+url = "https://board-ext.prins.id/mcp"
+# The static process:reconciler token, read once per boot and cached on tmpfs.
+reconciler_token = "op://pilot-infra/Factory Board tokens/reconciler-token"
+# The static process:dispatcher token, cached the same way.
+dispatcher_token = "op://pilot-infra/Factory Board tokens/dispatcher-token"
+
+[github]
+# Only issues these accounts opened get an assess item. Bots are spelled app/<login>, as gh does.
+# app/sometimeskind-handoff opens only handoff PRs (#3469): it has no issues permission.
+trusted_authors = ["sometimeskind", "app/sometimeskind-pilot", "app/sometimeskind-handoff"]
+# Authors whose PRs get nothing. Empty since #3001's cut-over: the dependency bots' PRs go
+# through the factory ("Dependency and bot PRs"), and the weekly dependency loop is retired.
+ignored_authors = []
+# The login whose approval on a PR's head closes its pr-approve item.
+operator = "sometimeskind"
+parked_label = "parked"
+
+# Issues are assessed in homelab only (satellite findings are filed there); the other
+# repos are listed for the reconciler's PR side.
+# merge = true: the factory may merge the repo's PRs ([merge] below). factory-board too since
+# 2026-12-03 (homelab#3254's design), with approve_every_pr = true: each of its PRs merges only
+# after the operator approves its head, whatever its own CODEOWNERS says.
+[[github.repos]]
+name = "sometimeskind/homelab"
+issues = true
+work_docs = "work"
+# A merged PR that touches none of these prefixes deploys nothing: its deploy-check is
+# written closed. The Terraform root modules are listed, since their apply is a deploy.
+deploy_paths = [
+  "kubernetes/", "helm/", "talos/", "backblaze/", "desec/", "cloudflare/", "tailscale/",
+  "hetzner/", "uptimerobot/",
+]
+# The modules only the operator applies, whose result nothing at home shows: a merged PR
+# under one gets a terraform-apply item per module, and its deploy-check waits on them, so
+# the operator's Done is the deploy fact (#3312). A Markdown file (*.md) under one doesn't
+# count: Terraform reads none, so a PR that changes only Markdown there gets no item (#3389).
+# talos/ and helm/ are not here: the cluster shows what they change.
+hand_applied = { "backblaze/" = "backblaze", "desec/" = "desec", "cloudflare/" = "cloudflare", "tailscale/" = "tailscale", "hetzner/" = "hetzner", "uptimerobot/" = "uptimerobot" }
+# A dependency bump under one of these rolls out through an apply (an infra window, or the
+# workstation for the edge and the providers): the dependency-upgrades skill's types B to E.
+# The factory never merges a bot's PR that touches one; the operator's interactive session
+# does (#3001, "Dependency and bot PRs"). helm/ holds Talos's inline manifests' values.
+session_paths = [
+  "talos/", "helm/", "backblaze/", "desec/", "cloudflare/", "tailscale/", "hetzner/", "uptimerobot/",
+]
+merge = true
+
+[[github.repos]]
+name = "sometimeskind/document-pipeline"
+deploys_through = "sometimeskind/homelab"
+merge = true
+
+[[github.repos]]
+name = "sometimeskind/music-pipeline"
+deploys_through = "sometimeskind/homelab"
+merge = true
+
+[[github.repos]]
+name = "sometimeskind/omada-exporter"
+deploys_through = "sometimeskind/homelab"
+merge = true
+
+[[github.repos]]
+name = "sometimeskind/bridge-monitor"
+deploys_through = "sometimeskind/homelab"
+merge = true
+
+[[github.repos]]
+name = "sometimeskind/transaction-pipeline"
+deploys_through = "sometimeskind/homelab"
+merge = true
+
+[[github.repos]]
+name = "sometimeskind/meals-mcp"
+deploys_through = "sometimeskind/homelab"
+merge = true
+
+[[github.repos]]
+name = "sometimeskind/factory-board"
+deploys_through = "sometimeskind/homelab"
+merge = true
+approve_every_pr = true
+
+[reconciler]
+# github-only: reads GitHub, never connects to the board, logs what it would write against
+#              an empty board. For measuring the poll before the board has the tools.
+# log-only:    reads GitHub and the board, writes nothing.
+# write:       writes and closes stage items and pr-approve items, and records each pass
+#              without errors on the board (the heartbeat). Every other item for the
+#              operator is still only logged, but the tripwire's: a pipeline/review success
+#              no closed review item accounts for sets the board's pause and writes an
+#              urgent decision item (orchestrator/verdicts.py).
+mode = "write"
+# An assess item can't be claimed until this long after the reconciler first saw the change.
+quiet_period_minutes = 10
+# A closed issue is looked at only while it was closed within this window.
+closed_lookback_hours = 48
+# Between full reads a repo is re-read only when a conditional request says it changed.
+full_read_minutes = 30
+# The board's items closed within this window are read with the open ones: a review or a
+# continuation item is written once per head commit, and a rejected one is not written again.
+item_lookback_days = 30
+# A deploy-check can't be claimed until this long after the merge.
+deploy_check_delay_minutes = 10
+# After this many continuation items on one PR the next one is a decision item.
+continuation_limit = 3
+# Of those, at most this many for a `fixable` review block: the review's rounds on one PR.
+fixable_rounds = 2
+# A `work` ticket may use this many points of the 5-hour window (its runs' w5_end - w5_start,
+# summed) before the operator is asked to let it go on (ticket_caps.py). A start value, 2026-11-29.
+ticket_points = 30
+# The orphaned sweep: an open issue assessed under its current hash, with no open item and
+# no open PR, is assessed again with the reason "orphaned". It reads the operator's open
+# items (list_items, which the board allows the reconciler since factory-board#14): without
+# them an issue that waits on the operator would look orphaned.
+orphan_sweep = true
+# After this many assessments in a row woken only by the sweep, the next is a decision item.
+orphan_limit = 2
+
+[dispatcher]
+# off:     the tick ends after the reconciler.
+# dry-run: after the reconciler, reads the board's queue and logs which item the next run
+#          would be started on, in which seat, or the gate that stops it. Claims and starts
+#          nothing.
+# run:     claims the item, mints the run's GitHub token and starts the run as a unit of the
+#          user factory (factory/orchestrator/runner.py); every tick submits the results of
+#          the runs that ended. Starts nothing for a stage switched_on does not list.
+mode = "run"
+# The stages a run may be started for, switched on one at a time, least dangerous first.
+# Each is defined in stages/<stage>/stage.toml (its seats, time cap and GitHub token).
+# Several may be on at once: a run's Claude Code state is its own directory, so one stage's
+# runs can't read another's transcripts (#3001).
+switched_on = ["deploy-check", "review", "assess", "work"]
+# Nothing starts while pilot has less memory available than this.
+memory_floor_mb = 1536
+# At most this many starts in any hour, of every stage but deploy-check. Since #3240 the usage
+# windows hold spend; this guards against runaway starts (a loop of failing or released runs).
+starts_per_hour = 12
+# At most this many deploy-check starts in any hour, counted apart from starts_per_hour
+# (#3414): a deploy check is a minute or two on Sonnet, and a burst of them closed the shared
+# limit on assess, review and work for most of an hour. It caps a deploy check that is
+# released and retried in a loop.
+deploy_check_starts_per_hour = 12
+# After a session ends on a usage-limit error nothing starts for this long.
+usage_backoff_minutes = 60
+# No run starts while this share of the subscription's 5-hour window is used, or that share
+# of the weekly one (#3240). The operator's own sessions count: the window is one. A run that
+# is going finishes. 0.50 is the operator's first value (2026-11-29), to be iterated on.
+five_hour_share = 0.50
+seven_day_share = 0.85
+# An urgent item starts while the 5-hour window is under this share (#3453): a fix for
+# something broken doesn't wait hours for the window to start again. Not 1.0: the reconciler
+# and the board write urgent items with nobody's say (an alert's, an unhealthy deploy
+# check's), and the rest of the window stays the operator's. The urgent seat keeps it to one
+# urgent run at a time; the weekly share holds an urgent item as any other.
+urgent_five_hour_share = 0.85
+# While the gate is closed the window is read again after this long, with a one-word probe.
+usage_reading_minutes = 10
+
+# Pilot's limit on occupied seats, across every stage: one run at a time, and one more for an
+# urgent item. A stage's seats say how many runs it may hold; this says how many pilot holds.
+[dispatcher.pilot_seats]
+normal = 1
+urgent = 1
+
+# The merge script (factory/orchestrator/merge.py), which runs in the tick after the
+# dispatcher's read of the pause and merges nothing while the factory is paused.
+[merge]
+# off:     nothing is read and nothing merged. The reconciler still writes and closes
+#          `merge` items.
+# dry-run: every open `merge` item's PR is read again and what would be merged is logged.
+# run:     a PR that still meets every condition on that fresh read is squash-merged, pinned
+#          to the item's head commit, at most one a repo in a tick. A merge GitHub refuses
+#          becomes a pr-merge item for the operator, and that head is not tried again.
+mode = "run"
+# true: every PR merges only with the operator's approval of its head, code-owned or not
+# (a `pr-approve` item for each). Set 2026-11-29 when work was switched on, since no stage
+# read alert state or Loki, so a deploy check couldn't see an alert. Lifted 2026-11-30 by the
+# operator (#3275): every stage reads them through the Grafana gate, and deploy-check judges
+# by the alerts. A PR on a code-owned path still needs the approval (CODEOWNERS).
+approve_every_pr = false

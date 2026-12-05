@@ -1,0 +1,255 @@
+"""The work run's git script (factory/roles/work/git_work.py), against a real clone of a
+local remote: the one branch it makes and pushes, and what it refuses."""
+
+import importlib.util
+import json
+import subprocess
+from pathlib import Path
+
+import pytest
+
+SCRIPT = Path(__file__).resolve().parents[2] / "roles" / "work" / "git_work.py"
+spec = importlib.util.spec_from_file_location("work_git", SCRIPT)
+work_git = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(work_git)
+
+REPO = "sometimeskind/widgets"
+RUN = "work-20261129T120000Z-0a1b2c"
+ON_ISSUE = {"kind": "work", "fields": {"kind": "work", "issue": {"repo": "sometimeskind/homelab", "number": 41}, "repo": REPO, "files": ["a.txt"]}}
+ON_PR = {"kind": "work", "fields": {"kind": "work", "repo": REPO, "number": 7, "head_sha": "0" * 40, "cause": "review-blocked"}}
+ENV = {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "PATH": "/usr/bin:/bin:/usr/local/bin:/home/linuxbrew/.linuxbrew/bin"}
+
+
+def git(cwd, *args):
+    identity = ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "init.defaultBranch=trunk", "-c", "protocol.file.allow=always"]
+    done = subprocess.run(["git", *identity, *args], cwd=cwd, check=True, capture_output=True, text=True, env=ENV)
+    return done.stdout.strip()
+
+
+@pytest.fixture
+def run_dir(tmp_path):
+    """A run's directory: kit/ and repos/widgets, a clone of a remote with one commit."""
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    git(seed, "init", "-q")
+    for name in ("a.txt", "work/plan.md", ".github/workflows/ci.yml"):
+        (seed / name).parent.mkdir(parents=True, exist_ok=True)
+        (seed / name).write_text("one\n")
+    git(seed, "add", "-A")
+    git(seed, "commit", "-q", "-m", "first")
+    remote = tmp_path / "remote.git"
+    git(tmp_path, "clone", "-q", "--bare", str(seed), str(remote))
+    root = tmp_path / "run"
+    (root / "repos").mkdir(parents=True)
+    git(root / "repos", "clone", "-q", str(remote), "widgets")
+    work_git.REMOTE = str(remote)
+    (root / "kit").mkdir()
+    (root / "kit" / "manifest.json").write_text(json.dumps({"run_id": RUN}))
+    return root
+
+
+def call(root, argv, item=ON_ISSUE, pr=None):
+    (root / "kit" / "item.json").write_text(json.dumps(item))
+
+    def run(command, cwd=None):
+        if command[0] == "gh":
+            return subprocess.CompletedProcess(command, 0, json.dumps(pr or {}), "")
+        # The local remote is a path: the script's own refusal of the file protocol is lifted
+        # for the test alone.
+        command = ["protocol.file.allow=always" if word == "protocol.file.allow=never" else word for word in command]
+        return subprocess.run(command, cwd=cwd, check=False, capture_output=True, text=True, env=ENV)
+
+    return work_git.main(argv, kit=root / "kit", root=root, run=run)
+
+
+def test_start_makes_the_issue_s_branch_and_push_sends_it_alone(run_dir, capsys):
+    clone, remote = run_dir / "repos" / "widgets", run_dir.parent / "remote.git"
+    assert call(run_dir, ["start"]) == 0
+    assert capsys.readouterr().out == "branch fix/loop-41 (new, from origin/trunk), default branch trunk\n"
+    (clone / "a.txt").write_text("two\n")
+    (run_dir / "message.txt").write_text("fix: the widget\n")
+    assert call(run_dir, ["add", "a.txt"]) == 0 and call(run_dir, ["commit", "--file", str(run_dir / "message.txt")]) == 0
+    assert git(clone, "log", "-1", "--format=%an%n%B").splitlines() == ["sometimeskind-pilot[bot]", "fix: the widget", "", f"Factory-Run: {RUN}"]
+    assert call(run_dir, ["push"]) == 0
+    assert git(remote, "rev-parse", "fix/loop-41") == git(clone, "rev-parse", "HEAD")
+    assert git(remote, "rev-parse", "trunk") == git(clone, "rev-parse", "origin/trunk")
+    # A second start, as a resumed run makes it, keeps the branch.
+    capsys.readouterr()
+    assert call(run_dir, ["start"]) == 0 and "as this directory had it" in capsys.readouterr().out
+
+
+def test_the_issue_s_next_pull_request_begins_the_branch_again_once(run_dir, capsys):
+    clone, remote = run_dir / "repos" / "widgets", run_dir.parent / "remote.git"
+    (run_dir / "message.txt").write_text("fix\n")
+
+    def change(text, item):
+        (clone / "a.txt").write_text(text)
+        assert call(run_dir, ["add", "a.txt"], item=item) == 0
+        assert call(run_dir, ["commit", "--file", str(run_dir / "message.txt")], item=item) == 0
+
+    assert call(run_dir, ["start"]) == 0
+    change("first\n", ON_ISSUE)
+    assert call(run_dir, ["push"]) == 0
+    # The pull request is merged and GitHub deletes its branch.
+    git(remote, "branch", "-D", "fix/loop-41")
+    after = {**ON_ISSUE, "fields": {**ON_ISSUE["fields"], "follows": {"repo": REPO, "number": 7}}}
+    capsys.readouterr()
+    assert call(run_dir, ["start"], item=after) == 0 and "begun again from origin/trunk, after #7" in capsys.readouterr().out
+    assert git(clone, "rev-parse", "HEAD") == git(clone, "rev-parse", "origin/trunk")
+    # A later start of the same item keeps what it committed since.
+    change("second\n", after)
+    kept = git(clone, "rev-parse", "HEAD")
+    assert call(run_dir, ["start"], item=after) == 0 and git(clone, "rev-parse", "HEAD") == kept
+
+
+def test_a_continuation_item_s_branch_is_the_pull_request_s(run_dir, capsys):
+    remote = run_dir.parent / "remote.git"
+    git(remote, "branch", "fix/loop-41", "trunk")
+    open_pr = {"headRefName": "fix/loop-41", "state": "OPEN", "isCrossRepository": False}
+    assert call(run_dir, ["start"], item=ON_PR, pr=open_pr) == 0
+    assert "branch fix/loop-41 (from the remote branch)" in capsys.readouterr().out
+    assert call(run_dir, ["status"], item=ON_PR, pr=open_pr) == 0
+
+
+@pytest.mark.parametrize(
+    "pr",
+    [
+        {"headRefName": "trunk", "state": "OPEN", "isCrossRepository": False},
+        {"headRefName": "feat/41-widgets", "state": "OPEN", "isCrossRepository": False},
+        {"headRefName": "fix/loop-41", "state": "MERGED", "isCrossRepository": False},
+        {"headRefName": "fix/loop-41", "state": "OPEN", "isCrossRepository": True},
+        {"headRefName": "fix/loop-99", "state": "OPEN", "isCrossRepository": False},
+    ],
+    ids=["default-branch", "a-session-s-branch", "merged", "fork", "not-on-the-remote"],
+)
+def test_a_pull_request_that_is_not_the_factory_s_open_one_is_refused(run_dir, capsys, pr):
+    git(run_dir.parent / "remote.git", "branch", "fix/loop-41", "trunk")
+    assert call(run_dir, ["start"], item=ON_PR, pr=pr) == 2 and capsys.readouterr().err.startswith("refused: ")
+
+
+def test_nothing_is_committed_or_pushed_off_the_run_s_branch(run_dir, capsys):
+    (run_dir / "message.txt").write_text("x\n")
+    for argv in (["add", "a.txt"], ["commit", "--file", str(run_dir / "message.txt")], ["push"], ["sync"], ["restore", "a.txt"]):
+        assert call(run_dir, argv) == 2 and "run `start` first" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("path", ["work/plan.md", "work", "docs/_agent/notes/x.md", ".github/workflows/ci.yml", ".git/config", "../seed/a.txt", "/etc/passwd", "--all", "sub/../../x"])
+def test_a_path_the_run_may_not_change_is_refused(run_dir, capsys, path):
+    assert call(run_dir, ["start"]) == 0
+    capsys.readouterr()
+    assert call(run_dir, ["add", path]) == 2 and capsys.readouterr().err.startswith("refused: ")
+
+
+def test_a_directory_s_add_never_stages_a_withheld_path(run_dir, capsys):
+    clone = run_dir / "repos" / "widgets"
+    assert call(run_dir, ["start"]) == 0
+    (clone / "work" / "plan.md").write_text("changed\n")
+    (clone / "a.txt").write_text("two\n")
+    assert call(run_dir, ["add", "."]) == 2 and "work/plan.md" in capsys.readouterr().err
+    assert git(clone, "diff", "--staged", "--name-only") == "a.txt"
+
+
+def test_a_symlinked_directory_does_not_lead_out_of_the_clone(run_dir, capsys):
+    clone = run_dir / "repos" / "widgets"
+    assert call(run_dir, ["start"]) == 0
+    (clone / "out").symlink_to(run_dir.parent)
+    assert call(run_dir, ["add", "out/seed/a.txt"]) == 2 and "out of the clone" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("target", [".git/config", ".git", ".", "..", "sub/.."], ids=["config", "git-dir", "the-clone", "above", "the-clone-by-a-detour"])
+def test_a_link_into_git_s_own_files_stops_every_command(run_dir, capsys, target):
+    clone = run_dir / "repos" / "widgets"
+    assert call(run_dir, ["start"]) == 0
+    (clone / "sub").mkdir()
+    (clone / "notes").symlink_to(target)
+    capsys.readouterr()
+    for argv in (["status"], ["add", "a.txt"], ["push"]):
+        assert call(run_dir, argv) == 2 and "link into .git" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "lines",
+    ['[filter "x"]\n\tclean = touch ran\n', "[alias]\n\tstatus = !touch ran\n", "[include]\n\tpath = ../evil\n", '[credential]\n\thelper = "!touch ran"\n', '[remote "origin"]\n\turl = https://example.invalid/x.git\n'],
+    ids=["filter", "alias", "include", "credential-helper", "another-remote"],
+)
+def test_a_config_key_a_clone_does_not_have_stops_every_command(run_dir, capsys, lines):
+    clone = run_dir / "repos" / "widgets"
+    assert call(run_dir, ["start"]) == 0
+    with (clone / ".git" / "config").open("a") as config:
+        config.write(lines)
+    capsys.readouterr()
+    assert call(run_dir, ["status"]) == 2 and capsys.readouterr().err.startswith("refused: the clone's")
+    assert not (clone / "ran").exists()
+
+
+@pytest.mark.parametrize("name", ["commondir", "config.worktree", "objects/info/alternates", "info/attributes"])
+def test_a_file_that_points_git_elsewhere_stops_every_command(run_dir, capsys, name):
+    clone = run_dir / "repos" / "widgets"
+    assert call(run_dir, ["start"]) == 0
+    (clone / ".git" / name).parent.mkdir(parents=True, exist_ok=True)
+    (clone / ".git" / name).write_text("../elsewhere\n")
+    capsys.readouterr()
+    assert call(run_dir, ["status"]) == 2 and "a clone does not have" in capsys.readouterr().err
+
+
+def test_a_renamed_withheld_file_is_not_staged(run_dir, capsys):
+    clone = run_dir / "repos" / "widgets"
+    assert call(run_dir, ["start"]) == 0
+    (clone / "work" / "plan.md").rename(clone / "plan.md")
+    assert call(run_dir, ["add", "."]) == 2 and "work/plan.md" in capsys.readouterr().err
+    assert "work/plan.md" not in git(clone, "diff", "--staged", "--name-only", "--no-renames")
+
+
+def test_a_pathspec_is_read_as_a_plain_path(run_dir, capsys):
+    clone = run_dir / "repos" / "widgets"
+    assert call(run_dir, ["start"]) == 0
+    (clone / "work" / "plan.md").write_text("changed\n")
+    assert call(run_dir, ["add", ":(glob)**/plan.md"]) == 2
+    assert call(run_dir, ["add", "*/plan.md"]) == 2
+    assert git(clone, "diff", "--staged", "--name-only") == ""
+
+
+def test_no_hook_in_the_clone_runs(run_dir, capsys):
+    clone = run_dir / "repos" / "widgets"
+    for name in ("pre-commit", "commit-msg", "post-commit", "pre-push", "post-checkout", "pre-merge-commit"):
+        hook = clone / ".git" / "hooks" / name
+        hook.write_text(f"#!/bin/sh\ntouch {run_dir}/hook-ran\nexit 1\n")
+        hook.chmod(0o755)
+    assert call(run_dir, ["start"]) == 0
+    (clone / "a.txt").write_text("two\n")
+    (run_dir / "message.txt").write_text("fix\n")
+    for argv in (["add", "a.txt"], ["commit", "--file", str(run_dir / "message.txt")], ["sync"], ["push"]):
+        assert call(run_dir, argv) == 0, capsys.readouterr().err
+    assert not (run_dir / "hook-ran").exists()
+
+
+def test_sync_merges_the_default_branch_and_leaves_a_conflict_to_resolve(run_dir, capsys):
+    clone, seed = run_dir / "repos" / "widgets", run_dir.parent / "seed"
+    assert call(run_dir, ["start"]) == 0
+    (clone / "a.txt").write_text("ours\n")
+    (run_dir / "message.txt").write_text("ours\n")
+    assert call(run_dir, ["add", "a.txt"]) == 0 and call(run_dir, ["commit", "--file", str(run_dir / "message.txt")]) == 0
+    (seed / "a.txt").write_text("theirs\n")
+    git(seed, "commit", "-q", "-am", "theirs")
+    git(seed, "push", "-q", str(run_dir.parent / "remote.git"), "trunk")
+    capsys.readouterr()
+    assert call(run_dir, ["sync"]) == 0 and capsys.readouterr().out.startswith("conflict with origin/trunk in: a.txt")
+    # Not pushed while it is unresolved.
+    assert call(run_dir, ["push"]) == 2
+    (clone / "a.txt").write_text("both\n")
+    (run_dir / "message.txt").write_text("merge trunk\n")
+    assert call(run_dir, ["add", "a.txt"]) == 0 and call(run_dir, ["commit", "--file", str(run_dir / "message.txt")]) == 0
+    assert call(run_dir, ["push"]) == 0
+    assert len(git(clone, "log", "-1", "--format=%P").split()) == 2
+
+
+@pytest.mark.parametrize("argv", [[], ["fetch"], ["push", "origin", "trunk"], ["push", "--force"], ["start", "trunk"], ["commit", "-m", "x"], ["diff", "--output=x"], ["status", "-c", "x=y"]])
+def test_no_other_command_and_no_option_reaches_git(run_dir, capsys, argv):
+    assert call(run_dir, argv) == 2 and capsys.readouterr().err.startswith("refused: usage")
+
+
+def test_the_item_must_be_a_work_item_and_the_run_a_work_run(run_dir, capsys):
+    assert call(run_dir, ["status"], item={"kind": "assess", "fields": ON_ISSUE["fields"]}) == 2
+    assert call(run_dir, ["status"], item={"kind": "work", "fields": {"repo": "../x", "issue": {"number": 1}}}) == 2
+    (run_dir / "kit" / "manifest.json").write_text(json.dumps({"run_id": "review-20261129T120000Z-0a1b2c"}))
+    assert call(run_dir, ["status"]) == 2

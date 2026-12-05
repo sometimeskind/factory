@@ -1,0 +1,1232 @@
+"""The reconciler's PR rules, one test per rule, against fixture PRs and board items."""
+
+import dataclasses
+from datetime import timedelta
+
+import pytest
+from helpers_factory import (
+    APP,
+    HANDOFF,
+    HEAD,
+    HOMELAB,
+    MERGE,
+    MUSIC,
+    NEW_HEAD,
+    NOW,
+    assess_item,
+    config,
+    merged,
+    merging,
+    pr,
+    pr_assess_item,
+    pr_item,
+    reviewed_item,
+    work_item,
+)
+
+from factory.orchestrator.config import Repo
+from factory.orchestrator.pull_requests import decide, merge_block, request_reviews
+from factory.orchestrator.reconciler import RECONCILER
+
+CFG = config()
+OWNERS = {HOMELAB: "/kubernetes/apps/ @sometimeskind\n/talos/ @sometimeskind\n", MUSIC: ""}
+OWNED = ("kubernetes/apps/made-up.yaml", "docs/a-note.md")
+SESSION = "human:tom"
+RUN = "run:review-1"
+
+
+def what(prs, items=(), cfg=CFG):
+    """(kind, PR number, why) of each action, in order."""
+    return [(action.kind, action.number, action.why) for action in decide(list(prs), list(items), OWNERS, cfg)]
+
+
+def kinds(prs, items=(), cfg=CFG):
+    return [kind for kind, _, _ in what(prs, items, cfg)]
+
+
+def one(prs, items=(), cfg=CFG):
+    (action,) = decide(list(prs), list(items), OWNERS, cfg)
+    return action
+
+
+def loop_pr(**kw):
+    """The factory's own PR: on fix/loop-<N>, by the App."""
+    return pr(author=APP, head_ref="fix/loop-101", **kw)
+
+
+def reviewed(**kw):
+    """A closed review item for the head, so a test about another rule sees no review write."""
+    return pr_item("review", item_id="rev00000", is_open=False, **kw)
+
+
+# --- authors ---
+
+
+def test_a_dependency_bots_pr_gets_nothing():
+    assert what([pr(author="app/dependabot", files=OWNED)]) == []
+
+
+def test_a_dependency_bots_merged_or_closed_pr_gets_nothing():
+    bot = "app/dependabot"
+    assert what([merged(author=bot), pr(13, author=bot, state="closed", closed_at=NOW)]) == []
+
+
+def test_a_dependency_bots_pr_keeps_its_items():
+    # Nothing in build step 3, so not a close either.
+    assert what([pr(author="app/dependabot", head_sha=NEW_HEAD)], [pr_item("review")]) == []
+
+
+def test_a_ready_pr_from_a_fork_gets_only_a_decision():
+    assert what([pr(from_fork=True, files=OWNED)]) == [("decision", 12, ("untrusted-author",))]
+
+
+def test_a_ready_pr_by_an_untrusted_author_gets_only_a_decision():
+    for author in ("someone-else", "app/made-up-bot", ""):
+        assert what([pr(author=author, files=OWNED)]) == [("decision", 12, ("untrusted-author",))]
+
+
+def test_an_untrusted_authors_failing_pr_on_the_factorys_branch_gets_no_continuation():
+    untrusted = pr(author="app/made-up-bot", head_ref="fix/loop-101", checks="failed", conflicting=True)
+    assert what([untrusted]) == [("decision", 12, ("untrusted-author",))]
+
+
+def test_an_untrusted_authors_draft_gets_nothing():
+    assert what([pr(author="someone-else", is_draft=True)]) == []
+    assert what([pr(from_fork=True, is_draft=True)]) == []
+
+
+def test_the_apps_pr_is_trusted():
+    assert kinds([pr(author=APP)]) == ["review"]
+
+
+# --- review ---
+
+
+def test_a_ready_pr_with_green_checks_gets_a_review_item():
+    action = one([pr()])
+    assert (action.kind, action.repo, action.number, action.why) == ("review", HOMELAB, 12, ("ready-and-green",))
+    assert (action.subject, action.head, action.not_before, action.closed_as) == ("pr", HEAD, None, None)
+    assert action.item == {"kind": "review", "repo": HOMELAB, "number": 12, "head_sha": HEAD}
+
+
+def test_a_satellites_pr_gets_a_review_item_too():
+    action = one([pr(repo=MUSIC)])
+    assert action.item == {"kind": "review", "repo": MUSIC, "number": 12, "head_sha": HEAD}
+
+
+def test_a_handoff_pr_gets_no_review_item():
+    # Its mechanical verdict stands in for a review (#3469). Its App is a trusted author, so
+    # it gets no untrusted-author decision either.
+    docs = pr(author=HANDOFF, head_ref="docs/agent-20261130T141204Z", files=("work/3001-backlog-loop.md",))
+    assert kinds([docs]) == []
+
+
+def test_a_handoff_pr_that_touches_more_gets_a_review_item():
+    docs = pr(author=HANDOFF, head_ref="docs/agent-20261130T141204Z", files=("work/3001-backlog-loop.md", "docs/_agent/README.md"))
+    assert kinds([docs]) == ["review"]
+
+
+def test_a_handoff_shaped_pr_from_the_pilot_app_gets_a_review_item():
+    # Every factory run pushes as the pilot App: only the handoff App's author is trusted.
+    docs = pr(author=APP, head_ref="docs/agent-20261130T141204Z", files=("work/3001-backlog-loop.md",))
+    assert kinds([docs]) == ["review"]
+
+
+def test_a_draft_gets_nothing():
+    assert what([pr(is_draft=True, files=OWNED)]) == []
+
+
+def test_pending_checks_get_nothing():
+    assert what([pr(checks="pending", files=OWNED)]) == []
+
+
+def test_failed_checks_get_no_review():
+    assert what([pr(checks="failed", files=OWNED)]) == []
+
+
+def test_a_head_without_checks_is_not_green():
+    assert what([pr(checks="none", files=OWNED)]) == []
+
+
+def test_a_conflicting_pr_that_is_not_the_factorys_gets_no_continuation():
+    assert what([pr(conflicting=True, checks="failed")]) == []
+
+
+def test_a_conflicting_head_gets_no_review():
+    assert what([pr(conflicting=True)]) == []
+
+
+def test_a_conflict_leaves_the_open_review_alone():
+    assert what([pr(conflicting=True)], [pr_item("review", 12)]) == []
+
+
+def test_a_pr_the_operator_approved_gets_no_review():
+    assert what([pr(approved_by=["sometimeskind"], files=OWNED)]) == []
+
+
+def test_someone_elses_approval_is_not_the_operators():
+    assert kinds([pr(approved_by=["someone-else"])]) == ["review"]
+
+
+def test_a_review_is_written_once_while_its_item_is_open():
+    assert what([pr()], [pr_item("review")]) == []
+
+
+def test_a_review_is_written_once_while_a_run_holds_its_item():
+    assert what([pr()], [pr_item("review", held_by=RUN)]) == []
+
+
+def test_a_review_is_written_once_per_head_after_its_item_closed():
+    for resolution in ("done", "rejected"):
+        assert what([pr()], [pr_item("review", is_open=False, resolution=resolution)]) == []
+
+
+def test_a_new_head_gets_a_new_review():
+    old = pr_item("review", is_open=False)
+    assert what([pr(head_sha=NEW_HEAD)], [old]) == [("review", 12, ("ready-and-green",))]
+
+
+def test_a_superseded_review_does_not_block_a_rewrite():
+    # Superseded when the checks failed; a re-run made the same head green again.
+    gone = pr_item("review", is_open=False, resolution="superseded")
+    assert what([pr()], [gone]) == [("review", 12, ("ready-and-green",))]
+
+
+def test_another_prs_review_item_is_not_this_prs():
+    assert what([pr(12)], [pr_item("review", 13), pr_item("review", 12, repo=MUSIC)]) == [("review", 12, ("ready-and-green",))]
+
+
+def test_a_moved_head_supersedes_the_review_and_writes_the_new_one_after_it():
+    actions = decide([pr(head_sha=NEW_HEAD)], [pr_item("review", item_id="rev00001")], OWNERS, CFG)
+    assert [(a.kind, a.why, a.item_id) for a in actions] == [("supersede", ("head-moved",), "rev00001"), ("review", ("ready-and-green",), None)]
+    assert actions[1].item["head_sha"] == NEW_HEAD and all(a.head == NEW_HEAD and a.subject == "pr" for a in actions)
+
+
+def test_a_moved_head_with_pending_checks_only_supersedes_the_review():
+    assert what([pr(head_sha=NEW_HEAD, checks="pending")], [pr_item("review")]) == [("supersede", 12, ("head-moved",))]
+
+
+def test_failed_checks_supersede_the_review():
+    assert what([pr(checks="failed")], [pr_item("review")]) == [("supersede", 12, ("checks-failed",))]
+
+
+def test_pending_checks_leave_the_open_review_alone():
+    assert what([pr(checks="pending")], [pr_item("review")]) == []
+
+
+def test_going_back_to_draft_supersedes_the_review():
+    assert what([pr(is_draft=True)], [pr_item("review")]) == [("supersede", 12, ("not-ready",))]
+
+
+def test_the_operators_approval_supersedes_the_review():
+    assert what([pr(approved_by=["sometimeskind"])], [pr_item("review")]) == [("supersede", 12, ("approved",))]
+
+
+def test_a_merge_supersedes_the_review():
+    actions = what([merged()], [pr_item("review"), pr_item("deploy-check", item_id="dep00001")])
+    assert actions == [("supersede", 12, ("merged",))]
+
+
+def test_a_close_supersedes_the_review():
+    gone = pr(state="closed", closed_at=NOW, author="someone-else")
+    assert what([gone], [pr_item("review")]) == [("supersede", 12, ("closed",))]
+
+
+def test_a_review_a_run_holds_is_never_closed():
+    held = pr_item("review", held_by=RUN)
+    for now in (pr(head_sha=NEW_HEAD), pr(checks="failed"), pr(is_draft=True), pr(approved_by=["sometimeskind"])):
+        assert what([now], [held]) == []
+    assert what([pr(state="closed", closed_at=NOW, author="someone-else")], [held]) == []
+    assert kinds([merged()], [held]) == ["deploy-check"]
+
+
+# --- work: the continuation item ---
+
+
+def test_the_factorys_conflicting_pr_gets_a_continuation():
+    action = one([loop_pr(conflicting=True, checks="pending")])
+    assert (action.kind, action.why, action.subject, action.head) == ("work", ("conflict",), "pr", HEAD)
+    assert action.item == {"kind": "work", "repo": HOMELAB, "number": 12, "head_sha": HEAD, "cause": "conflict"}
+
+
+def test_the_factorys_pr_with_a_failed_check_gets_a_continuation():
+    action = one([loop_pr(checks="failed")])
+    assert (action.kind, action.why) == ("work", ("failed-check",))
+    assert action.item == {"kind": "work", "repo": HOMELAB, "number": 12, "head_sha": HEAD, "cause": "failed-check"}
+
+
+def test_the_factorys_healthy_pr_gets_no_continuation():
+    assert kinds([loop_pr()]) == ["review"]
+    assert what([loop_pr(checks="pending")]) == []
+
+
+def test_a_continuation_only_on_the_factorys_branch():
+    for branch in ("feat/101-a-change", "fix/loop-101-again", "fix/loop-", "my/fix/loop-101", "fix/101-a-bug"):
+        assert what([pr(author=APP, head_ref=branch, checks="failed", conflicting=True)]) == []
+
+
+def test_a_continuation_only_for_the_app():
+    assert what([pr(author="sometimeskind", head_ref="fix/loop-101", checks="failed", conflicting=True)]) == []
+
+
+def test_a_draft_gets_no_continuation():
+    assert what([loop_pr(is_draft=True, checks="failed", conflicting=True)]) == []
+
+
+def test_a_continuation_is_written_once_while_its_item_is_open():
+    assert what([loop_pr(checks="failed")], [pr_item("work", cause="failed-check")]) == []
+
+
+def test_a_continuation_is_written_once_while_a_run_holds_its_item():
+    assert what([loop_pr(checks="failed")], [pr_item("work", cause="failed-check", held_by="run:work-1")]) == []
+
+
+def test_a_continuation_is_written_once_per_head_and_cause_after_its_item_closed():
+    done = pr_item("work", cause="failed-check", is_open=False)
+    assert what([loop_pr(checks="failed")], [done]) == []
+
+
+def test_another_cause_on_the_same_head_gets_its_own_continuation():
+    done = pr_item("work", cause="failed-check", is_open=False)
+    assert what([loop_pr(conflicting=True, checks="pending")], [done]) == [("work", 12, ("conflict",))]
+
+
+def test_the_same_cause_on_a_new_head_gets_its_own_continuation():
+    done = pr_item("work", cause="failed-check", is_open=False)
+    assert what([loop_pr(checks="failed", head_sha=NEW_HEAD)], [done]) == [("work", 12, ("failed-check",))]
+
+
+def test_a_moved_head_supersedes_the_continuation():
+    waiting = pr_item("work", cause="failed-check", item_id="work0001")
+    actions = decide([loop_pr(head_sha=NEW_HEAD, checks="pending")], [waiting], OWNERS, CFG)
+    assert [(a.kind, a.why, a.item_id) for a in actions] == [("supersede", ("head-moved",), "work0001")]
+
+
+def test_a_moved_head_that_fails_again_closes_the_old_continuation_before_writing_the_new():
+    waiting = pr_item("work", cause="failed-check", item_id="work0001")
+    actions = what([loop_pr(head_sha=NEW_HEAD, checks="failed")], [waiting])
+    assert actions == [("supersede", 12, ("head-moved",)), ("work", 12, ("failed-check",))]
+
+
+def test_a_cause_that_went_away_supersedes_the_continuation():
+    assert what([loop_pr(checks="pending")], [pr_item("work", cause="failed-check")]) == [("supersede", 12, ("cause-gone",))]
+    assert what([loop_pr(checks="pending")], [pr_item("work", cause="conflict")]) == [("supersede", 12, ("cause-gone",))]
+
+
+def test_a_conflict_github_has_not_computed_keeps_the_rebase_continuation():
+    # #3497: UNKNOWN is "don't know", not "no conflict". The item goes on a MERGEABLE read
+    # of the same head, or when the head moves.
+    waiting = pr_item("work", cause="conflict")
+    assert what([loop_pr(conflict_unknown=True, checks="pending")], [waiting]) == []
+    assert what([loop_pr(checks="pending")], [waiting]) == [("supersede", 12, ("cause-gone",))]
+    moved = loop_pr(conflict_unknown=True, checks="pending", head_sha=NEW_HEAD)
+    assert what([moved], [waiting]) == [("supersede", 12, ("head-moved",))]
+
+
+def test_a_conflict_github_has_not_computed_neither_supersedes_the_rebase_nor_writes_a_merge_item():
+    # #3497, as on homelab#3440: a passed, green PR waiting for its rebase reads UNKNOWN.
+    waiting = pr_item("work", item_id="work0001", cause="conflict")
+    passing = reviewed_item("pass", item_id="rev00000")
+    assert what([loop_pr(conflict_unknown=True, verdict="success")], [passing, waiting], merging()) == []
+
+
+def test_going_back_to_draft_supersedes_the_continuation():
+    waiting = pr_item("work", cause="failed-check")
+    assert what([loop_pr(is_draft=True, checks="failed")], [waiting]) == [("supersede", 12, ("cause-gone",))]
+
+
+def test_a_merge_or_a_close_supersedes_the_continuation():
+    waiting = pr_item("work", cause="conflict")
+    assert what([merged(author=APP)], [waiting, pr_item("deploy-check", item_id="dep00001")]) == [("supersede", 12, ("merged",))]
+    assert what([pr(state="closed", closed_at=NOW, author="someone-else")], [waiting]) == [("supersede", 12, ("closed",))]
+
+
+def test_a_continuation_a_run_holds_is_never_closed():
+    held = pr_item("work", cause="failed-check", held_by="run:work-1")
+    assert what([loop_pr(head_sha=NEW_HEAD, checks="pending")], [held]) == []
+    assert what([loop_pr(checks="pending")], [held]) == []
+    assert what([pr(state="closed", closed_at=NOW, author="someone-else")], [held]) == []
+
+
+def test_after_the_continuation_limit_the_next_is_a_decision():
+    earlier = [
+        pr_item("work", item_id=f"work000{n}", cause="failed-check", head_sha=str(n) * 40, is_open=False, resolution=resolution)
+        for n, resolution in enumerate(("done", "superseded", "done"))
+    ]
+    assert what([loop_pr(checks="failed")], earlier) == [("decision", 12, ("continuation-limit",))]
+
+
+def test_below_the_continuation_limit_the_next_is_still_a_continuation():
+    earlier = [pr_item("work", item_id=f"work000{n}", cause="failed-check", head_sha=str(n) * 40, is_open=False) for n in range(2)]
+    assert what([loop_pr(checks="failed")], earlier) == [("work", 12, ("failed-check",))]
+
+
+def test_the_continuation_limit_counts_one_prs_items_only():
+    elsewhere = [pr_item("work", 13, item_id=f"work000{n}", cause="failed-check", head_sha=str(n) * 40, is_open=False) for n in range(3)]
+    assert what([loop_pr(checks="failed")], elsewhere) == [("work", 12, ("failed-check",))]
+
+
+def test_the_continuation_limit_comes_from_the_config():
+    earlier = [pr_item("work", cause="conflict", head_sha="1" * 40, is_open=False)]
+    assert what([loop_pr(checks="failed")], earlier, config(continuation_limit=1)) == [("decision", 12, ("continuation-limit",))]
+
+
+def fixable(head_sha=None, block="fixable"):
+    """The review the board closed on the head: a block, of this class."""
+    item = pr_item("review", item_id="rev00009", is_open=False, **({} if head_sha is None else {"head_sha": head_sha}))
+    item["result"] = {"verdict": "block", "block": block, "summary": "A test is missing."}
+    return item
+
+
+def test_a_fixable_review_block_sends_the_factory_s_pr_back_to_work():
+    (action,) = decide([loop_pr(checks="green")], [fixable()], OWNERS, CFG)
+    assert (action.kind, action.why) == ("work", ("review-block",))
+    assert action.item == {"kind": "work", "repo": HOMELAB, "number": 12, "head_sha": HEAD, "cause": "review-block"}
+
+
+def test_an_escalated_block_or_a_pass_is_no_continuation():
+    assert "work" not in kinds([loop_pr(checks="green")], [fixable(block="escalate")])
+    passed = reviewed()
+    passed["result"] = {"verdict": "pass", "summary": "Fine."}
+    assert "work" not in kinds([loop_pr(checks="green")], [passed])
+
+
+def test_a_fixable_block_on_someone_else_s_pr_is_no_continuation():
+    assert "work" not in kinds([pr(checks="green")], [fixable()])
+
+
+def test_a_fixable_block_on_an_old_head_is_no_continuation():
+    assert "work" not in kinds([loop_pr(checks="green")], [fixable(head_sha=NEW_HEAD)])
+
+
+def test_a_review_block_continuation_stays_while_its_head_does():
+    waiting = pr_item("work", cause="review-block", item_id="work0001")
+    assert what([loop_pr(checks="green")], [fixable(), waiting]) == []
+    assert what([loop_pr(checks="green", head_sha=NEW_HEAD)], [fixable(), waiting])[0] == ("supersede", 12, ("head-moved",))
+
+
+def test_after_two_fixable_rounds_the_next_is_a_decision():
+    earlier = [
+        pr_item("work", item_id=f"work000{n}", cause="review-block", head_sha=str(n) * 40, is_open=False) for n in range(2)
+    ]
+    assert ("decision", 12, ("fixable-limit",)) in what([loop_pr(checks="green")], [fixable(), *earlier])
+    # The other causes still go back to work: the limit is the review's rounds only.
+    assert ("work", 12, ("failed-check",)) in what([loop_pr(checks="failed")], earlier)
+
+
+def test_the_fixable_rounds_come_from_the_config():
+    earlier = [pr_item("work", item_id="work0001", cause="review-block", head_sha="1" * 40, is_open=False)]
+    assert ("decision", 12, ("fixable-limit",)) in what([loop_pr(checks="green")], [fixable(), *earlier], config(fixable_rounds=1))
+
+
+# --- pr-approve ---
+
+
+def approve_item(held_by=RECONCILER, **kw):
+    kw.setdefault("item_id", "appr0001")
+    return pr_item("pr-approve", held_by=held_by, machine="browser", summary="made up", **kw)
+
+
+def test_a_green_pr_that_touches_a_code_owned_path_gets_a_pr_approve_item():
+    review, approve = decide([pr(files=OWNED, issues=(101, 102))], [], OWNERS, CFG)
+    assert review.kind == "review"
+    assert (approve.kind, approve.why, approve.subject, approve.head) == ("pr-approve", ("code-owned",), "pr", HEAD)
+    summary = approve.item.pop("summary")
+    assert approve.item == {
+        "kind": "pr-approve", "repo": HOMELAB, "number": 12, "head_sha": HEAD, "machine": "browser",
+        "ticket": {"repo": HOMELAB, "number": 101},
+    }
+    assert "/kubernetes/apps/" in summary and "/talos/" not in summary
+
+
+def test_a_pr_approve_item_without_a_referenced_issue_has_no_ticket():
+    approve = decide([pr(files=OWNED)], [reviewed()], OWNERS, CFG)[0]
+    assert approve.kind == "pr-approve" and "ticket" not in approve.item
+
+
+def test_a_satellites_pr_approve_item_names_the_issue_in_the_issue_repo():
+    owners = {MUSIC: "* @sometimeskind\n"}
+    approve = decide([pr(repo=MUSIC, issues=(101,))], [reviewed(repo=MUSIC)], owners, CFG)[0]
+    assert approve.item["repo"] == MUSIC and approve.item["ticket"] == {"repo": HOMELAB, "number": 101}
+
+
+def test_the_summary_names_at_most_five_patterns():
+    text = "".join(f"/dir{n}/ @sometimeskind\n" for n in range(7))
+    files = tuple(f"dir{n}/made-up.yaml" for n in range(7))
+    approve = decide([pr(files=files)], [reviewed()], {HOMELAB: text}, CFG)[0]
+    assert "/dir4/" in approve.item["summary"] and "/dir5/" not in approve.item["summary"] and "and 2 more" in approve.item["summary"]
+
+
+def test_a_pr_that_touches_no_code_owned_path_gets_no_pr_approve_item():
+    assert kinds([pr(files=("docs/a-note.md", "kubernetes/made-up/app.yaml"))]) == ["review"]
+
+
+def test_a_repo_without_codeowners_gets_no_pr_approve_item():
+    assert kinds([pr(repo=MUSIC, files=OWNED)]) == ["review"]
+    assert [a.kind for a in decide([pr(files=OWNED)], [], {}, CFG)] == ["review"]
+
+
+def test_a_pr_with_more_changed_paths_than_were_read_counts_as_code_owned():
+    approve = decide([pr(files_complete=False)], [reviewed()], OWNERS, CFG)[0]
+    assert approve.kind == "pr-approve" and "over 100 changed files" in approve.item["summary"]
+
+
+def test_a_code_owned_pr_that_is_not_green_gets_no_pr_approve_item():
+    for checks in ("pending", "failed", "none"):
+        assert what([pr(files=OWNED, checks=checks)]) == []
+
+
+def test_a_code_owned_draft_gets_no_pr_approve_item():
+    assert what([pr(files=OWNED, is_draft=True)]) == []
+
+
+def test_a_code_owned_pr_the_operator_approved_gets_no_pr_approve_item():
+    assert what([pr(files=OWNED, approved_by=["sometimeskind"])]) == []
+
+
+def test_an_untrusted_authors_code_owned_pr_gets_no_pr_approve_item():
+    assert kinds([pr(files=OWNED, author="someone-else")]) == ["decision"]
+
+
+def test_a_pr_approve_item_is_written_once_while_it_is_open():
+    assert what([pr(files=OWNED)], [reviewed(), approve_item()]) == []
+
+
+def test_the_approval_of_the_head_closes_the_reconcilers_item_as_done():
+    action = one([pr(files=OWNED, approved_by=["sometimeskind"])], [approve_item()])
+    assert (action.kind, action.why, action.item_id) == ("done", ("approved",), "appr0001")
+
+
+def test_a_moved_head_supersedes_the_reconcilers_item_and_writes_the_new_one_after_it():
+    actions = decide([pr(files=OWNED, head_sha=NEW_HEAD)], [reviewed(head_sha=NEW_HEAD), approve_item()], OWNERS, CFG)
+    assert [(a.kind, a.why, a.item_id) for a in actions] == [("supersede", ("head-moved",), "appr0001"), ("pr-approve", ("code-owned",), None)]
+    assert actions[1].item["head_sha"] == NEW_HEAD
+
+
+def test_going_back_to_draft_supersedes_the_reconcilers_item():
+    assert what([pr(files=OWNED, is_draft=True)], [approve_item()]) == [("supersede", 12, ("not-ready",))]
+
+
+def test_the_merge_closes_the_reconcilers_item_as_done():
+    items = [approve_item(), pr_item("deploy-check", item_id="dep00001")]
+    action = one([merged(files=OWNED)], items)
+    assert (action.kind, action.why, action.item_id) == ("done", ("merged",), "appr0001")
+
+
+def test_a_close_without_a_merge_supersedes_the_reconcilers_item():
+    gone = pr(state="closed", closed_at=NOW, files=OWNED, author="someone-else")
+    action = one([gone], [approve_item()])
+    assert (action.kind, action.why, action.item_id) == ("supersede", ("closed",), "appr0001")
+
+
+def test_checks_that_stop_being_green_leave_the_reconcilers_item_open():
+    assert what([pr(files=OWNED, checks="pending")], [approve_item()]) == []
+
+
+def test_a_sessions_pr_approve_item_is_left_alone():
+    theirs = approve_item(held_by=SESSION)
+    for now in (pr(files=OWNED, approved_by=["sometimeskind"]), pr(files=OWNED, is_draft=True)):
+        assert what([now], [theirs]) == []
+    assert what([pr(files=OWNED, head_sha=NEW_HEAD)], [theirs, reviewed(head_sha=NEW_HEAD)]) == []
+    assert what([pr(state="closed", closed_at=NOW, author="someone-else")], [theirs]) == []
+    assert kinds([merged(files=OWNED)], [theirs]) == ["deploy-check"]
+
+
+def test_a_sessions_pr_approve_item_stands_in_the_new_ones_place():
+    assert what([pr(files=OWNED)], [reviewed(), approve_item(held_by=SESSION)]) == []
+
+
+def test_a_rejected_pr_approve_item_is_not_written_again_for_the_same_head():
+    rejected = approve_item(is_open=False, resolution="rejected")
+    assert what([pr(files=OWNED)], [reviewed(), rejected]) == []
+
+
+def test_a_rejected_sessions_pr_approve_item_is_not_written_again_either():
+    rejected = approve_item(held_by=SESSION, is_open=False, resolution="rejected")
+    assert what([pr(files=OWNED)], [reviewed(), rejected]) == []
+
+
+def test_a_rejected_pr_approve_item_is_written_again_for_a_new_head():
+    rejected = approve_item(is_open=False, resolution="rejected")
+    actions = what([pr(files=OWNED, head_sha=NEW_HEAD)], [reviewed(head_sha=NEW_HEAD), rejected])
+    assert actions == [("pr-approve", 12, ("code-owned",))]
+
+
+def test_a_superseded_pr_approve_item_is_written_again_for_the_same_head():
+    # Superseded when the PR went back to draft; it is ready again on the same head.
+    gone = approve_item(is_open=False, resolution="superseded")
+    assert what([pr(files=OWNED)], [reviewed(), gone]) == [("pr-approve", 12, ("code-owned",))]
+
+
+# --- deploy-check ---
+
+
+def test_a_merge_that_touches_a_deploy_path_gets_a_claimable_deploy_check():
+    at = NOW - timedelta(minutes=3)
+    action = one([merged(files=("kubernetes/made-up/app.yaml", "docs/a-note.md"), merged_at=at)])
+    assert (action.kind, action.why, action.subject, action.closed_as) == ("deploy-check", ("merged",), "pr", None)
+    assert action.not_before == at + timedelta(minutes=10)
+    assert action.item == {"kind": "deploy-check", "repo": HOMELAB, "number": 12, "merge_sha": MERGE, "issues": []}
+
+
+def test_a_merge_that_touches_no_deploy_path_gets_a_closed_deploy_check():
+    action = one([merged(files=("docs/a-note.md", "scripts/kubernetes/made-up.sh"))])
+    assert (action.kind, action.why, action.closed_as, action.not_before) == ("deploy-check", ("nothing-to-deploy",), "nothing-to-deploy", None)
+    assert action.item == {"kind": "deploy-check", "repo": HOMELAB, "number": 12, "merge_sha": MERGE, "issues": []}
+
+
+def test_a_satellites_merge_gets_a_deploy_check_closed_as_deploying_through_homelab():
+    action = one([merged(repo=MUSIC, files=("kubernetes/made-up.yaml", "src/made_up.py"))])
+    assert (action.kind, action.closed_as, action.not_before) == ("deploy-check", "deploys-through-homelab", None)
+    assert action.why == ("deploys-through-homelab",) and action.item["repo"] == MUSIC
+
+
+def test_a_merge_with_more_changed_paths_than_were_read_may_deploy():
+    action = one([merged(files=("docs/a-note.md",), files_complete=False)])
+    assert (action.why, action.closed_as) == (("merged",), None) and action.not_before is not None
+
+
+def test_a_deploy_check_carries_the_issues_the_pr_references():
+    action = one([merged(issues=(101, 102))])
+    assert action.item["issues"] == [{"repo": HOMELAB, "number": 101}, {"repo": HOMELAB, "number": 102}]
+
+
+def test_a_satellites_deploy_check_names_the_issues_in_the_issue_repo():
+    assert one([merged(repo=MUSIC, issues=(101,))]).item["issues"] == [{"repo": HOMELAB, "number": 101}]
+
+
+# A change only the operator applies, which nothing at home shows (#3312).
+HAND = config(repos=(
+    Repo(HOMELAB, issues=True, work_docs="work", deploy_paths=("kubernetes/", "hetzner/", "desec/"),
+         hand_applied=(("desec/", "desec"), ("hetzner/", "hetzner"))),
+    Repo(MUSIC, deploys_through=HOMELAB),
+))
+
+
+def test_a_hand_applied_merge_gets_an_apply_item_per_module_and_a_deploy_check_after_them():
+    files = ("hetzner/manifests/scripts/lego.sh", "desec/records.tf", "kubernetes/made-up/app.yaml", "docs/a-note.md")
+    action = one([merged(files=files, issues=(101, 102))], cfg=HAND)
+    assert (action.kind, action.why, action.closed_as) == ("deploy-check", ("merged",), None)
+    assert action.not_before is not None
+    assert action.item["hand_applied"] == ["desec", "hetzner"]
+    assert [key for key, _ in action.after_items] == ["apply:homelab:12:desec", "apply:homelab:12:hetzner"]
+    _, apply = action.after_items[1]
+    assert apply["kind"] == "terraform-apply" and apply["module"] == "hetzner"
+    assert apply["pr"] == {"repo": HOMELAB, "number": 12}
+    assert apply["ticket"] == {"repo": HOMELAB, "number": 101}
+    assert "hetzner/" in apply["expected_plan"] and "#12" in apply["summary"]
+
+
+def test_a_hand_applied_merge_that_references_no_issue_has_apply_items_on_their_key():
+    ((_, apply),) = one([merged(files=("hetzner/main.tf",))], cfg=HAND).after_items
+    assert apply["ticket"] is None
+
+
+def test_a_merge_that_changes_only_markdown_under_a_hand_applied_prefix_gets_no_apply_item():
+    # Terraform reads no .md file: a plan of the module shows nothing to apply (#3389).
+    action = one([merged(files=("hetzner/README.md",))], cfg=HAND)
+    assert (action.kind, action.why, action.closed_as) == ("deploy-check", ("merged",), None)
+    assert action.after_items == () and "hand_applied" not in action.item
+
+
+def test_markdown_beside_another_file_under_a_hand_applied_prefix_still_gets_the_apply_item():
+    action = one([merged(files=("hetzner/README.md", "hetzner/main.tf"))], cfg=HAND)
+    assert [key for key, _ in action.after_items] == ["apply:homelab:12:hetzner"]
+    assert action.item["hand_applied"] == ["hetzner"]
+
+
+def test_a_merge_under_no_hand_applied_prefix_waits_on_nothing():
+    action = one([merged(files=("kubernetes/made-up/app.yaml",))], cfg=HAND)
+    assert action.after_items == () and "hand_applied" not in action.item
+
+
+def test_a_deploy_check_is_written_once_per_merged_pr():
+    for item in (
+        pr_item("deploy-check", merge_sha=MERGE, issues=[]),
+        pr_item("deploy-check", merge_sha=MERGE, issues=[], held_by="run:deploy-1"),
+        pr_item("deploy-check", merge_sha=MERGE, issues=[], is_open=False),
+        pr_item("deploy-check", merge_sha=MERGE, issues=[], is_open=False, resolution="superseded"),
+    ):
+        assert what([merged(files=("kubernetes/made-up/app.yaml",))], [item]) == []
+
+
+def test_another_prs_deploy_check_is_not_this_prs():
+    assert kinds([merged(12)], [pr_item("deploy-check", 13, merge_sha=MERGE, issues=[])]) == ["deploy-check"]
+
+
+def test_an_open_pr_gets_no_deploy_check():
+    assert "deploy-check" not in kinds([pr(files=("kubernetes/made-up/app.yaml",))])
+
+
+def test_an_untrusted_authors_merged_pr_gets_a_deploy_check_too():
+    assert kinds([merged(author="someone-else", from_fork=True)]) == ["deploy-check"]
+
+
+# --- closed without a merge ---
+
+
+def test_a_trusted_authors_pr_closed_unmerged_is_a_decision():
+    for author in ("sometimeskind", APP):
+        gone = pr(state="closed", closed_at=NOW - timedelta(hours=1), author=author)
+        assert what([gone]) == [("decision", 12, ("closed-unmerged",))]
+
+
+def test_an_untrusted_authors_pr_closed_unmerged_gets_nothing():
+    assert what([pr(state="closed", closed_at=NOW, author="someone-else")]) == []
+    assert what([pr(state="closed", closed_at=NOW, from_fork=True)]) == []
+
+
+def test_a_pr_closed_unmerged_gets_no_deploy_check():
+    gone = pr(state="closed", closed_at=NOW, files=("kubernetes/made-up/app.yaml",))
+    assert kinds([gone]) == ["decision"]
+
+
+def test_a_close_supersedes_the_open_items_before_the_decision():
+    items = [pr_item("review", item_id="rev00001"), approve_item()]
+    actions = decide([pr(state="closed", closed_at=NOW, files=OWNED)], items, OWNERS, CFG)
+    assert [(a.kind, a.why, a.item_id) for a in actions] == [
+        ("supersede", ("closed",), "rev00001"),
+        ("supersede", ("closed",), "appr0001"),
+        ("decision", ("closed-unmerged",), None),
+    ]
+
+
+# --- the whole pass ---
+
+
+def test_a_merge_closes_the_open_items_before_it_writes_the_deploy_check():
+    items = [pr_item("review", item_id="rev00001"), pr_item("work", item_id="work0001", cause="conflict"), approve_item()]
+    actions = decide([merged(files=OWNED)], items, OWNERS, CFG)
+    assert [(a.kind, a.item_id) for a in actions] == [("supersede", "rev00001"), ("supersede", "work0001"), ("done", "appr0001"), ("deploy-check", None)]
+
+
+def test_an_open_prs_closes_come_before_its_writes():
+    items = [pr_item("review", item_id="rev00001"), pr_item("work", item_id="work0001", cause="conflict"), approve_item()]
+    now = pr(author=APP, head_ref="fix/loop-101", head_sha=NEW_HEAD, files=OWNED)
+    assert kinds([now], items) == ["supersede", "supersede", "supersede", "review", "pr-approve"]
+
+
+def test_the_deploy_checks_written_closed_come_after_the_open_ones():
+    # PR 12 deploys nothing and sorts first; 13 and 15 deploy; 14 is a satellite's. All name issue 101.
+    deploys = ("kubernetes/made-up/app.yaml",)
+    prs = [merged(12, issues=(101,)), merged(13, files=deploys, issues=(101,)), merged(15, files=deploys, issues=(101,)),
+           merged(14, repo=MUSIC, issues=(101,)), pr(16)]
+    actions = decide(prs, [pr_item("review", 13, item_id="rev00001")], OWNERS, CFG)
+    assert [(a.kind, a.repo, a.number, a.closed_as) for a in actions] == [
+        ("supersede", HOMELAB, 13, None),
+        ("deploy-check", HOMELAB, 13, None),
+        ("deploy-check", HOMELAB, 15, None),
+        ("review", HOMELAB, 16, None),
+        ("deploy-check", HOMELAB, 12, "nothing-to-deploy"),
+        ("deploy-check", MUSIC, 14, "deploys-through-homelab"),
+    ]
+
+
+def test_closed_items_are_never_closed_again():
+    items = [
+        pr_item("review", item_id="rev00001", is_open=False, resolution="superseded"),
+        pr_item("work", item_id="work0001", cause="conflict", is_open=False, resolution="superseded"),
+        approve_item(is_open=False, resolution="superseded"),
+    ]
+    assert what([pr(state="closed", closed_at=NOW, author="someone-else")], items) == []
+    assert what([pr(is_draft=True, head_sha=NEW_HEAD)], items) == []
+
+
+def test_items_that_are_about_issues_are_no_prs_items():
+    # An assess item of issue 12 is not PR 12's.
+    assess = {"id": "item0001", "kind": "assess", "subject": f"issue {HOMELAB}#12", "held_by": None, "open": True,
+              "fields": {"kind": "assess", "issue": {"repo": HOMELAB, "number": 12}}}
+    assert kinds([pr()], [assess]) == ["review"]
+
+
+def test_decisions_are_deterministic_and_ordered_by_repo_and_number():
+    prs = [pr(14), pr(12, repo=MUSIC), pr(13, is_draft=True), pr(12)]
+    actions = decide(prs, [], OWNERS, CFG)
+    assert [(a.repo, a.number) for a in actions] == [(HOMELAB, 12), (HOMELAB, 14), (MUSIC, 12)]
+    assert actions == decide(list(reversed(prs)), [], OWNERS, CFG)
+
+
+def test_a_new_head_is_a_new_action():
+    before, after = one([pr()]), one([pr(head_sha=NEW_HEAD)])
+    assert before != after and before.key != after.key
+    assert before.key == f"review pr {HOMELAB}#12 ready-and-green {HEAD[:12]}"
+
+
+# --- an assess item on a PR (factory-board#18) ---
+
+
+def test_an_assess_item_on_a_merged_pr_is_neither_superseded_nor_its_deploy_check():
+    # Its subject is the PR, but it is the board's, written after the deploy-check closed:
+    # the PR side leaves it alone, and it does not stand in for the deploy-check.
+    deploys = merged(12, files=("kubernetes/apps/made-up.yaml",))
+    assert what([deploys], [pr_assess_item(12)]) == [("deploy-check", 12, ("merged",))]
+    assert what([deploys], [pr_assess_item(12), pr_item("deploy-check", merge_sha=MERGE, is_open=False)]) == []
+
+
+def test_an_assess_item_on_an_open_pr_changes_nothing_on_it():
+    assert what([pr(12)], [pr_assess_item(12)]) == what([pr(12)])
+
+
+# --- merge ---
+
+MERGING = merging()
+
+
+def passed(**kw):
+    """A ready, green PR whose head carries the verdict `success`."""
+    return pr(**{"verdict": "success", **kw})
+
+
+def passes(**kw):
+    """The review the board closed as `pass` on the head."""
+    return reviewed_item("pass", item_id="rev00000", **kw)
+
+
+def merge_item(**kw):
+    return pr_item("merge", item_id="mrg00001", **kw)
+
+
+def test_a_passed_green_pr_gets_a_merge_item():
+    action = one([passed()], [passes()], MERGING)
+    assert (action.kind, action.why, action.head) == ("merge", ("passed-and-green",), HEAD)
+    assert action.item == {"kind": "merge", "repo": HOMELAB, "number": 12, "head_sha": HEAD}
+
+
+def test_a_merge_item_is_written_once_while_it_is_open():
+    assert what([passed()], [passes(), merge_item()], MERGING) == []
+
+
+def test_a_repo_the_factory_may_not_merge_in_gets_no_merge_item():
+    assert what([passed()], [passes()]) == []
+    assert merge_block(passed(), [passes()], "", CFG) == "repo-not-merged"
+
+
+def test_a_satellites_pr_gets_one_too():
+    assert kinds([passed(repo=MUSIC)], [passes(repo=MUSIC)], MERGING) == ["merge"]
+
+
+@pytest.mark.parametrize(
+    ("change", "why"),
+    [
+        ({"is_draft": True}, "not-ready"),
+        ({"checks": "failed"}, "checks-failed"),
+        ({"checks": "pending"}, "checks-pending"),
+        ({"checks": "none"}, "checks-none"),
+        ({"conflicting": True}, "conflict"),
+        ({"verdict": None}, "no-verdict"),
+        ({"verdict": "failure"}, "no-verdict"),
+        ({"verdict": "pending"}, "no-verdict"),
+        ({"author": "a-stranger"}, "untrusted-author"),
+        ({"from_fork": True}, "untrusted-author"),
+        ({"author": "app/some-other-bot"}, "untrusted-author"),
+        ({"state": "merged"}, "merged"),
+        ({"state": "closed"}, "closed"),
+    ],
+)
+def test_a_condition_that_does_not_hold_blocks_the_merge(change, why):
+    assert merge_block(passed(**change), [passes()], "", MERGING) == why
+    assert "merge" not in kinds([passed(**change)], [passes()], MERGING)
+
+
+@pytest.mark.parametrize("change", [{"is_draft": True}, {"checks": "failed"}, {"checks": "pending"}, {"conflicting": True}, {"verdict": "failure"}])
+def test_an_open_merge_item_is_superseded_when_a_condition_stops_holding(change):
+    found = what([passed(**change)], [passes(), merge_item()], MERGING)
+    assert ("supersede", 12, (merge_block(passed(**change), [passes()], "", MERGING),)) in found
+    assert "merge" not in [kind for kind, _, _ in found]
+
+
+def test_a_conflict_github_has_not_computed_blocks_the_merge_item():
+    # #3497: with every other condition holding, UNKNOWN writes no merge item.
+    assert merge_block(passed(conflict_unknown=True), [passes()], "", MERGING) == "conflict-unknown"
+    assert what([passed(conflict_unknown=True)], [passes()], MERGING) == []
+
+
+def test_a_conflict_github_has_not_computed_leaves_the_open_merge_item_alone():
+    # #3497: an UNKNOWN read alone does not supersede it; a decided read does.
+    assert what([passed(conflict_unknown=True)], [passes(), merge_item()], MERGING) == []
+    assert what([passed(conflicting=True)], [passes(), merge_item()], MERGING) == [("supersede", 12, ("conflict",))]
+
+
+def test_a_condition_that_stops_holding_still_supersedes_the_merge_item_while_the_conflict_is_not_computed():
+    found = what([passed(conflict_unknown=True, checks="failed")], [passes(), merge_item()], MERGING)
+    assert found == [("supersede", 12, ("checks-failed",))]
+
+
+def test_a_merge_item_on_an_old_head_is_superseded_and_the_new_head_waits_for_its_review():
+    found = what([passed(head_sha=NEW_HEAD, verdict=None)], [passes(), merge_item()], MERGING)
+    assert found == [("supersede", 12, ("head-moved",)), ("review", 12, ("ready-and-green",))]
+
+
+def test_a_superseded_merge_item_is_written_again_when_the_conditions_hold_again():
+    items = [passes(), merge_item(is_open=False, resolution="superseded")]
+    assert kinds([passed()], items, MERGING) == ["merge"]
+
+
+def test_a_success_the_board_has_no_passed_review_for_gets_no_merge_item():
+    # The status alone is not enough: the tripwire's case.
+    assert merge_block(passed(), [], "", MERGING) == "no-review-record"
+    assert merge_block(passed(), [reviewed_item("block", item_id="rev00000")], "", MERGING) == "no-review-record"
+    assert merge_block(passed(), [passes(head_sha=NEW_HEAD)], "", MERGING) == "no-review-record"
+    assert "merge" not in kinds([passed()], [reviewed_item("block", item_id="rev00000")], MERGING)
+
+
+DIGESTS = ("kubernetes/made-up/deployment.yaml",)
+
+
+@pytest.mark.parametrize("author", ["app/renovate", "app/dependabot"])
+def test_a_digest_only_dependency_pr_merges_on_its_rule_without_a_review(author):
+    assert merge_block(passed(author=author, digest_only=True, files=DIGESTS), [], "", MERGING) is None
+
+
+@pytest.mark.parametrize(
+    ("change", "why"),
+    [
+        ({"from_fork": True}, "untrusted-author"),
+        # Past 100 files it can't be told whether the bump rolls out through an apply.
+        ({"files_complete": False}, "dependency-session"),
+        ({"verdict": None}, "no-verdict"),
+        ({"checks": "pending"}, "checks-pending"),
+        ({"conflicting": True}, "conflict"),
+    ],
+)
+def test_a_dependency_pr_that_is_not_ready_does_not_merge(change, why):
+    bump = passed(**{"author": "app/renovate", "digest_only": True, "files": DIGESTS, **change})
+    assert merge_block(bump, [], "", MERGING) == why
+    assert merge_block(bump, [passes()], "", MERGING) == why
+
+
+@pytest.mark.parametrize("change", [{"digest_only": False}, {"files_moved": True}])
+def test_a_dependency_pr_that_is_not_digest_only_needs_a_passed_review(change):
+    bump = passed(**{"author": "app/renovate", "digest_only": True, "files": DIGESTS, "labels": ("update:patch",), **change})
+    assert merge_block(bump, [], "", MERGING) == "no-review-record"
+    assert merge_block(bump, [reviewed_item("block", item_id="rev00000")], "", MERGING) == "no-review-record"
+    assert merge_block(bump, [passes()], "", MERGING) is None
+
+
+@pytest.mark.parametrize(
+    "bump",
+    [
+        {"author": "app/renovate", "labels": ("update:patch",)},
+        {"author": "app/renovate", "labels": ("update:minor",)},
+        {"author": "app/dependabot", "title": "Bump made-up from 1.2.3 to 1.3.0"},
+    ],
+)
+def test_a_patch_or_minor_bump_merges_on_a_passed_review(bump):
+    assert merge_block(passed(files=DIGESTS, **bump), [passes()], "", MERGING) is None
+
+
+@pytest.mark.parametrize(
+    "bump",
+    [
+        {"author": "app/renovate", "labels": ("update:major",)},
+        {"author": "app/renovate", "labels": ()},
+        {"author": "app/renovate", "labels": ("update:patch", "manual-review")},
+        {"author": "app/dependabot", "title": "Bump made-up from 1.2.3 to 2.0.0"},
+        {"author": "app/dependabot", "title": "Bump the pip group across 1 directory with 3 updates"},
+        {"author": "app/dependabot", "title": "Bump python from 3.14-slim to 3.15-slim in /", "files": ("Dockerfile",)},
+    ],
+)
+def test_a_major_or_held_bump_merges_only_on_the_operators_approval(bump):
+    found = passed(**{"files": DIGESTS, **bump})
+    assert merge_block(found, [passes()], "", MERGING) == "not-approved"
+    approved = dataclasses.replace(found, approved_by=frozenset({"sometimeskind"}))
+    assert merge_block(approved, [passes()], "", MERGING) is None
+    # The approval is not a review: a major still needs its review's pass.
+    assert merge_block(approved, [], "", MERGING) == "no-review-record"
+
+
+@pytest.mark.parametrize("path", ["talos/variables.tf", "hetzner/variables.tf", "helm/cilium-values.yaml"])
+def test_a_bump_under_the_session_paths_is_never_the_factorys_to_merge(path):
+    cfg = dataclasses.replace(
+        MERGING, repos=tuple(dataclasses.replace(repo, session_paths=("talos/", "helm/", "hetzner/")) for repo in MERGING.repos)
+    )
+    for bump in (
+        passed(author="app/renovate", labels=("update:patch",), files=(path,), approved_by=["sometimeskind"]),
+        passed(author="app/renovate", digest_only=True, files=(path,), approved_by=["sometimeskind"]),
+    ):
+        assert merge_block(bump, [passes()], "", cfg) == "dependency-session"
+    # A trusted author's change there is not a bump: the usual rules hold.
+    assert merge_block(passed(files=(path,)), [passes()], "", cfg) is None
+
+
+def test_a_trusted_authors_digest_swap_still_needs_its_review():
+    # Only the bot's authorship makes a digest trustworthy (verdicts.mechanical).
+    assert merge_block(passed(digest_only=True, files=DIGESTS), [], "", MERGING) == "no-review-record"
+
+
+def test_a_review_that_blocked_a_digest_only_head_counts_over_the_rule():
+    bump = passed(author="app/renovate", digest_only=True, files=DIGESTS)
+    assert merge_block(bump, [reviewed_item("block", item_id="rev00000")], "", MERGING) == "no-review-record"
+    assert merge_block(bump, [passes()], "", MERGING) is None
+
+
+def test_a_code_owned_digest_only_pr_still_needs_the_operators_approval():
+    bump = passed(author="app/renovate", digest_only=True, files=("kubernetes/apps/made-up.yaml",))
+    assert merge_block(bump, [], OWNERS[HOMELAB], MERGING) == "not-approved"
+    assert merge_block(dataclasses.replace(bump, approved_by=frozenset({"sometimeskind"})), [], OWNERS[HOMELAB], MERGING) is None
+
+
+def test_a_digest_only_dependency_pr_gets_no_item_while_its_author_is_ignored():
+    # The test config ignores Dependabot only; factory.toml ignores both bots.
+    assert what([passed(author="app/dependabot", digest_only=True, files=DIGESTS)], [], MERGING) == []
+
+
+def test_the_review_closed_last_on_the_head_counts():
+    earlier = passes(closed_at=NOW - timedelta(hours=3))
+    later = reviewed_item("block", item_id="rev00002", closed_at=NOW - timedelta(hours=1))
+    assert merge_block(passed(), [earlier, later], "", MERGING) == "no-review-record"
+
+
+def test_a_code_owned_pr_waits_for_the_operators_approval_of_the_head():
+    owned = passed(files=OWNED)
+    assert merge_block(owned, [passes()], OWNERS[HOMELAB], MERGING) == "not-approved"
+    assert kinds([owned], [passes()], MERGING) == ["pr-approve"]
+    assert merge_block(passed(files=OWNED, approved_by=["sometimeskind"]), [passes()], OWNERS[HOMELAB], MERGING) is None
+    assert merge_block(passed(files=OWNED, approved_by=["someone-else"]), [passes()], OWNERS[HOMELAB], MERGING) == "not-approved"
+
+
+def test_over_100_changed_files_count_as_code_owned():
+    assert merge_block(passed(files_complete=False), [passes()], "", MERGING) == "not-approved"
+    assert merge_block(passed(files_complete=False, approved_by=["sometimeskind"]), [passes()], "", MERGING) is None
+
+
+def test_the_approval_closes_the_pr_approve_item_and_writes_the_merge_item_in_one_pass():
+    approve = pr_item("pr-approve", item_id="apr00001", held_by=RECONCILER)
+    found = what([passed(files=OWNED, approved_by=["sometimeskind"])], [passes(), approve], MERGING)
+    assert found == [("done", 12, ("approved",)), ("merge", 12, ("passed-and-green",))]
+
+
+def test_an_open_item_of_the_operators_on_the_pr_holds_the_merge():
+    asked = pr_item("pr-approve", item_id="apr00001", held_by=SESSION)
+    assert merge_block(passed(), [passes(), asked], "", MERGING) == "operator-item"
+    assert what([passed()], [passes(), asked], MERGING) == []
+    assert what([passed()], [passes(), asked, merge_item()], MERGING) == [("supersede", 12, ("operator-item",))]
+
+
+def test_a_refused_merges_item_settles_the_head():
+    refused = pr_item("pr-merge", item_id="prm00001", held_by=RECONCILER)
+    assert merge_block(passed(), [passes(), refused], "", MERGING) == "refused"
+    # The pass after the refusal: the merge item goes, and none is written for this head.
+    assert what([passed()], [passes(), refused, merge_item()], MERGING) == [("supersede", 12, ("refused",))]
+    assert what([passed()], [passes(), refused], MERGING) == []
+
+
+@pytest.mark.parametrize("resolution", ["rejected", "superseded", "done"])
+def test_a_closed_pr_merge_item_on_the_head_still_settles_it(resolution):
+    closed = pr_item("pr-merge", item_id="prm00001", held_by=RECONCILER, is_open=False, resolution=resolution)
+    assert what([passed()], [passes(), closed], MERGING) == []
+
+
+def test_a_pr_merge_item_someone_else_wrote_on_the_head_leaves_the_merge_to_the_operator():
+    asked = pr_item("pr-merge", item_id="prm00001", held_by=SESSION)
+    assert merge_block(passed(), [passes(), asked], "", MERGING) == "operator-merges"
+
+
+def test_a_pr_merge_item_on_an_older_head_settles_nothing():
+    old = pr_item("pr-merge", item_id="prm00001", held_by=RECONCILER, is_open=False, resolution="superseded", head_sha=NEW_HEAD)
+    assert kinds([passed()], [passes(), old], MERGING) == ["merge"]
+
+
+def test_the_reconcilers_pr_merge_item_is_superseded_when_the_head_moves_or_the_pr_is_a_draft():
+    refused = pr_item("pr-merge", item_id="prm00001", held_by=RECONCILER)
+    assert ("supersede", 12, ("head-moved",)) in what([pr(head_sha=NEW_HEAD, checks="pending")], [refused], MERGING)
+    assert what([passed(is_draft=True)], [passes(), refused], MERGING) == [("supersede", 12, ("not-ready",))]
+    # The operator's approval closes a pr-approve item, never a pr-merge item.
+    assert what([passed(approved_by=["sometimeskind"])], [passes(), refused], MERGING) == []
+
+
+def test_a_session_written_pr_merge_item_is_left_alone():
+    asked = pr_item("pr-merge", item_id="prm00001", held_by=SESSION)
+    assert what([pr(head_sha=NEW_HEAD, checks="pending")], [asked], MERGING) == []
+    assert kinds([merged()], [asked, pr_item("deploy-check", item_id="dep00001")], MERGING) == []
+
+
+def test_the_merge_closes_the_merge_item_and_the_refused_item_as_done():
+    items = [merge_item(), pr_item("pr-merge", item_id="prm00001", held_by=RECONCILER), pr_item("deploy-check", item_id="dep00001")]
+    actions = decide([merged()], items, OWNERS, MERGING)
+    assert [(action.kind, action.item_id, action.why) for action in actions] == [
+        ("done", "mrg00001", ("merged",)),
+        ("done", "prm00001", ("merged",)),
+    ]
+
+
+def test_a_pr_closed_unmerged_supersedes_its_merge_item():
+    found = decide([pr(state="closed")], [merge_item()], OWNERS, MERGING)
+    assert [(action.kind, action.item_id, action.why) for action in found] == [("supersede", "mrg00001", ("closed",)), ("decision", None, ("closed-unmerged",))]
+
+
+# --- every PR approved (2026-11-29, until the stages read alert state and Loki) ---
+
+EVERY_PR = dataclasses.replace(MERGING, approve_every_pr=True)
+
+
+def test_with_every_pr_approved_a_pr_on_no_code_owned_path_gets_a_pr_approve_item():
+    review, approve = decide([pr(files=("kubernetes/made-up/app.yaml",), issues=(101,))], [], OWNERS, EVERY_PR)
+    assert review.kind == "review"
+    assert (approve.kind, approve.why) == ("pr-approve", ("every-pr",))
+    assert "alert state and Loki" in approve.item["summary"] and approve.item["ticket"] == {"repo": HOMELAB, "number": 101}
+
+
+def test_with_every_pr_approved_a_code_owned_pr_still_names_its_paths():
+    approve = decide([pr(files=OWNED)], [reviewed()], OWNERS, EVERY_PR)[0]
+    assert approve.why == ("code-owned",) and "/kubernetes/apps/" in approve.item["summary"]
+
+
+def test_with_every_pr_approved_a_passed_pr_is_not_merged_until_the_operator_approves():
+    plain = passed(files=("kubernetes/made-up/app.yaml",))
+    assert merge_block(plain, [passes()], "", MERGING) is None
+    assert merge_block(plain, [passes()], "", EVERY_PR) == "not-approved"
+    approved = passed(files=("kubernetes/made-up/app.yaml",), approved_by=["sometimeskind"])
+    assert merge_block(approved, [passes()], "", EVERY_PR) is None
+
+
+class Asked:
+    def __init__(self, refuse=()):
+        self.asked, self.refuse = [], set(refuse)
+
+    def request_review(self, repo, number, login):
+        if number in self.refuse:
+            raise RuntimeError("gh: HTTP 422")
+        self.asked.append((repo, number, login))
+
+
+def test_every_pr_approve_item_written_asks_the_operator_for_a_review():
+    actions = decide([pr(number=12, files=OWNED), pr(number=13, files=("docs/a-note.md",))], [], OWNERS, EVERY_PR)
+    github = Asked()
+    assert request_reviews(actions, github, "sometimeskind", write=True) == (2, [])
+    assert github.asked == [(HOMELAB, 12, "sometimeskind"), (HOMELAB, 13, "sometimeskind")]
+
+
+def test_no_review_is_asked_for_without_a_pr_approve_item_or_in_a_dry_run():
+    github = Asked()
+    # A review item only: the PR is on no code-owned path and every PR is not approved.
+    assert request_reviews(decide([pr(files=("docs/a-note.md",))], [], OWNERS, CFG), github, "sometimeskind", write=True) == (0, [])
+    assert request_reviews(decide([pr(files=OWNED)], [], OWNERS, CFG), github, "sometimeskind", write=False) == (0, [])
+    assert github.asked == []
+
+
+def test_a_refused_review_request_is_an_error_and_the_rest_are_asked():
+    actions = decide([pr(number=12, files=OWNED), pr(number=13, files=OWNED)], [], OWNERS, CFG)
+    github = Asked(refuse={12})
+    asked, errors = request_reviews(actions, github, "sometimeskind", write=True)
+    assert asked == 1 and github.asked == [(HOMELAB, 13, "sometimeskind")]
+    assert len(errors) == 1 and "review request" in errors[0] and "HTTP 422" in errors[0]
+
+
+# --- urgent (#3460) ---
+
+
+def urgent_assess(number=101, **kw):
+    """An issue's assess item, urgent: the board wrote it for an alert, or the operator bumped it."""
+    return assess_item(number, item_id="ass00001", **kw) | {"urgent": True}
+
+
+DEPLOYS = ("kubernetes/made-up/app.yaml",)
+
+
+def test_a_pr_for_an_issue_with_an_open_urgent_item_gets_an_urgent_review():
+    action = one([pr(issues=(101,))], [urgent_assess(101)])
+    assert (action.kind, action.urgent) == ("review", True)
+    # Held by a run, it is still open.
+    assert one([pr(issues=(101,))], [urgent_assess(101, held_by="run:assess-1")]).urgent is True
+
+
+def test_a_pr_for_an_issue_without_an_open_urgent_item_gets_an_ordinary_review():
+    ordinary = assess_item(101, item_id="ass00001") | {"urgent": False}
+    assert one([pr(issues=(101,))], [ordinary]).urgent is False
+    assert one([pr(issues=(101,))], [urgent_assess(101, is_open=False)]).urgent is False
+    # Another issue's urgent item, or none referenced.
+    assert one([pr(issues=(102,))], [urgent_assess(101)]).urgent is False
+    assert one([pr()], [urgent_assess(101)]).urgent is False
+
+
+def operator_item(number=101, *, urgent=True, kind="decision"):
+    """One of the operator's open items on an issue, as `list_items` returns it."""
+    return {"id": "oper0001", "kind": kind, "open": True, "urgent": urgent, "fields": {"ticket": {"repo": HOMELAB, "number": number}}}
+
+
+def test_an_urgent_item_of_the_operators_on_the_issue_makes_the_review_urgent():
+    # A decision the board wrote urgent, or one the operator bumped: not in the pipeline read.
+    (action,) = decide([pr(issues=(101,))], [], OWNERS, CFG, operator_items=[operator_item(101)])
+    assert (action.kind, action.urgent) == ("review", True)
+
+
+def test_an_ordinary_item_of_the_operators_or_one_on_another_issue_leaves_the_review_ordinary():
+    for items in ([operator_item(101, urgent=False)], [operator_item(102)], []):
+        (action,) = decide([pr(issues=(101,))], [], OWNERS, CFG, operator_items=items)
+        assert action.urgent is False
+
+
+def test_an_urgent_assess_item_on_a_pr_names_no_issue():
+    assert one([pr(issues=(101,))], [pr_assess_item(202)]).urgent is False
+
+
+def test_a_pr_from_an_urgent_work_item_gets_an_urgent_review():
+    # Its run is still on it (it marks the PR ready, then closes) or closed naming the PR.
+    assert one([loop_pr()], [work_item(101, urgent=True, held_by="run:work-1")]).urgent is True
+    assert one([loop_pr()], [work_item(101, urgent=True, is_open=False, pr=12)]).urgent is True
+
+
+def test_a_pr_from_an_ordinary_work_item_gets_an_ordinary_review():
+    assert one([loop_pr()], [work_item(101, held_by="run:work-1")]).urgent is False
+    assert one([loop_pr()], [work_item(101, is_open=False, pr=12)]).urgent is False
+
+
+def test_an_urgent_work_item_of_another_pr_leaves_the_review_ordinary():
+    # The issue's earlier PR, an open item of another issue, and one of the issue in another repo.
+    earlier = work_item(101, urgent=True, is_open=False, pr=11)
+    other = work_item(102, item_id="wrk00002", urgent=True, held_by="run:work-1")
+    satellite = work_item(101, item_id="wrk00003", urgent=True, held_by="run:work-2", repo=MUSIC)
+    assert one([loop_pr()], [earlier, other, satellite]).urgent is False
+    # Someone else's PR on a branch of that name is not the run's.
+    assert one([pr(head_ref="fix/loop-101")], [work_item(101, urgent=True, held_by="run:work-1")]).urgent is False
+
+
+def test_an_urgent_continuation_item_makes_the_re_review_urgent():
+    continuation = pr_item("work", item_id="wrk00004", is_open=False, cause="review-block") | {"urgent": True}
+    assert one([loop_pr(head_sha=NEW_HEAD)], [continuation]).urgent is True
+
+
+def test_the_merge_and_deploy_check_items_of_an_urgent_pr_are_urgent_too():
+    action = one([passed(issues=(101,))], [passes(), urgent_assess(101)], MERGING)
+    assert (action.kind, action.urgent) == ("merge", True)
+    assert one([passed(issues=(101,))], [passes()], MERGING).urgent is False
+    check = one([merged(issues=(101,), files=DEPLOYS)], [urgent_assess(101)])
+    assert (check.kind, check.closed_as, check.urgent) == ("deploy-check", None, True)
+    assert one([merged(issues=(101,), files=DEPLOYS)]).urgent is False
+    # The work item closed naming the PR still says where it came from after the merge.
+    from_work = merged(author=APP, head_ref="fix/loop-101", files=DEPLOYS)
+    assert one([from_work], [work_item(101, urgent=True, is_open=False, pr=12)]).urgent is True
+
+
+def test_a_digest_only_bump_on_an_unsettled_head_does_not_merge_on_its_rule():
+    # #3402: the merge script asks merge_block on its own read, where _bot_writes' guard
+    # does not apply. The rule refuses the head, so it needs a review record like any other.
+    bump = passed(author="app/renovate", digest_only=True, files=DIGESTS)
+    assert merge_block(bump, [], "", MERGING) is None
+    assert merge_block(dataclasses.replace(bump, head_unsettled=True), [], "", MERGING) == "no-review-record"
+
+
+def repo_every_pr(name):
+    """MERGING with the repo's own approve_every_pr set (homelab#3254: factory-board)."""
+    repos = type(MERGING.repos)(dataclasses.replace(repo, approve_every_pr=repo.name == name) for repo in MERGING.repos)
+    return dataclasses.replace(MERGING, repos=repos)
+
+
+def test_a_repos_own_every_pr_holds_a_passed_pr_with_no_codeowners_until_approved():
+    # The gate must not rest on the repo's CODEOWNERS: an empty one still needs the approval.
+    plain = passed(files=("kubernetes/made-up/app.yaml",))
+    assert merge_block(plain, [passes()], "", repo_every_pr(HOMELAB)) == "not-approved"
+    approved = passed(files=("kubernetes/made-up/app.yaml",), approved_by=["sometimeskind"])
+    assert merge_block(approved, [passes()], "", repo_every_pr(HOMELAB)) is None
+
+
+def test_a_repos_own_every_pr_writes_a_pr_approve_item_that_names_the_repo():
+    _review, approve = decide([pr(files=("kubernetes/made-up/app.yaml",), issues=(101,))], [], {}, repo_every_pr(HOMELAB))
+    assert (approve.kind, approve.why) == ("pr-approve", ("every-pr",))
+    assert f"Every PR in {HOMELAB}" in approve.item["summary"] and "Loki" not in approve.item["summary"]
+
+
+def test_another_repos_every_pr_leaves_this_repo_to_its_codeowners():
+    plain = passed(files=("kubernetes/made-up/app.yaml",))
+    assert merge_block(plain, [passes()], "", repo_every_pr("sometimeskind/factory-board")) is None

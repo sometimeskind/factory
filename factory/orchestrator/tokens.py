@@ -1,0 +1,146 @@
+"""A run's GitHub token: an installation token of the App `sometimeskind-pilot`, narrowed to
+its stage's permissions and repos (#3001, "Stages: contracts and credentials").
+
+The App's private key stays where it is. `gh-app-token` (ucore/gh-app-token.sh) reads it from
+1Password as `core` and signs the JWT, as it does for the token every `core` session uses;
+`gh-app-token narrow` takes the token call's body on stdin and prints GitHub's answer,
+writing no file. That is the one injected call (`Mint`): everything else here is pure, and
+the tests use a fake.
+
+- The body is `repositories` (names, without the owner: one installation, one owner) and
+  `permissions`, both always set: GitHub reads a call without them as "everything the App
+  has". The stage's `repos` says which: `item` (the item's repo), `item-and-homelab` (and
+  the repo with issues = true), `all` (every repo in [[github.repos]]). An item's repo must
+  be one of those: it is board data, and must not widen a token to a repo the factory
+  doesn't know.
+- GitHub's answer is checked against the body: a permission or a repo the call did not ask
+  for (but `metadata: read`, which every token carries) refuses the token.
+- A stage without a `[token]` gets none.
+- The token is a `Secret`: no log line, exception message or repr shows it. Errors carry
+  `gh-app-token`'s stderr, never its stdout, which holds the token.
+
+Open, not built: an installation token lasts one hour and a `work` run may take 180 minutes.
+How a run's token is renewed is not designed; until it is, a run past its first hour holds a
+token GitHub refuses.
+"""
+
+import json
+import subprocess
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from types import MappingProxyType
+from typing import Any
+
+from .config import Config, Stage
+from .secret import Secret
+
+GH_APP_TOKEN = Path.home() / ".local/bin/gh-app-token"
+# Signing (op, openssl) and the call: a few seconds, well under the tick's 50.
+TIMEOUT_SECONDS = 30
+# Every installation token can read the repos' metadata, asked for or not.
+IMPLIED = {"metadata": "read"}
+
+Mint = Callable[[dict[str, Any]], dict[str, Any]]
+
+
+class TokenError(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True)
+class GitHubToken:
+    token: Secret
+    expires_at: str
+    # owner/name, as the token call answered.
+    repositories: tuple[str, ...]
+    permissions: Mapping[str, str]
+
+
+def item_repo(item: dict[str, Any]) -> str:
+    """The repo an item is about: a PR stage item's `repo`, an assess item's issue or PR."""
+    fields = item.get("fields") or {}
+    if fields.get("repo"):
+        return fields["repo"]
+    for key in ("issue", "pr"):
+        if fields.get(key):
+            return fields[key]["repo"]
+    raise TokenError(f"item {item.get('id')} names no repo")
+
+
+def repos_for(stage: Stage, item: dict[str, Any], cfg: Config) -> list[str]:
+    """The repos (owner/name) the stage's token reaches for this item."""
+    assert stage.token is not None
+    configured = [repo.name for repo in cfg.repos]
+    if stage.token.repos == "all":
+        return sorted(configured)
+    own = item_repo(item)
+    if own not in configured:
+        raise TokenError(f"item {item.get('id')} is about {own}, which is not in [[github.repos]]")
+    if stage.token.repos == "item":
+        return [own]
+    return sorted({own, cfg.issue_repo})
+
+
+def body(stage: Stage, item: dict[str, Any], cfg: Config) -> dict[str, Any]:
+    """The token call's body for a run of `stage` on `item`."""
+    assert stage.token is not None
+    repos = repos_for(stage, item, cfg)
+    owners = {repo.split("/", 1)[0] for repo in repos}
+    if len(owners) != 1:
+        raise TokenError(f"one installation has one owner, and the token would reach {sorted(owners)}")
+    return {
+        "repositories": [repo.split("/", 1)[1] for repo in repos],
+        "permissions": dict(stage.token.permissions),
+    }
+
+
+def gh_app_token(request: dict[str, Any]) -> dict[str, Any]:
+    """`gh-app-token narrow`: GitHub's answer to the token call. Runs as `core`, the only
+    user that can read the App's key."""
+    done = subprocess.run(
+        [str(GH_APP_TOKEN), "narrow"],
+        input=json.dumps(request),
+        capture_output=True,
+        text=True,
+        timeout=TIMEOUT_SECONDS,
+        check=False,
+    )
+    if done.returncode != 0:
+        # stderr only: stdout is where the token would be.
+        said = (done.stderr.strip().splitlines() or ["no message"])[-1][:200]
+        raise TokenError(f"gh-app-token narrow failed: {said}")
+    try:
+        return json.loads(done.stdout)
+    except ValueError:
+        raise TokenError("gh-app-token narrow printed no JSON") from None
+
+
+def mint(stage: Stage, item: dict[str, Any], cfg: Config, call: Mint = gh_app_token) -> GitHubToken | None:
+    """A token for a run of `stage` on `item`, or None for a stage that gets none."""
+    if stage.token is None:
+        return None
+    request = body(stage, item, cfg)
+    answer = call(request)
+    if not isinstance(answer, dict) or not isinstance(answer.get("token"), str) or not answer["token"]:
+        raise TokenError("the token call answered without a token")
+    granted = answer.get("permissions")
+    repositories = answer.get("repositories")
+    if not isinstance(granted, dict) or not isinstance(repositories, list):
+        raise TokenError("the token call answered without its permissions and repositories")
+    wider = sorted(
+        f"{name}:{level}"
+        for name, level in granted.items()
+        if request["permissions"].get(name) != level and IMPLIED.get(name) != level
+    )
+    if wider:
+        raise TokenError(f"GitHub granted more than was asked: {', '.join(wider)}")
+    names = sorted(repo.get("full_name", "") for repo in repositories if isinstance(repo, dict))
+    if not names or len(names) != len(repositories) or not set(names) <= set(repos_for(stage, item, cfg)):
+        raise TokenError("GitHub's answer names other repositories than were asked for")
+    return GitHubToken(
+        token=Secret(answer["token"]),
+        expires_at=str(answer.get("expires_at")),
+        repositories=tuple(names),
+        permissions=MappingProxyType(dict(granted)),
+    )

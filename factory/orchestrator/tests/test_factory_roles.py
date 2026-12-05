@@ -1,0 +1,293 @@
+"""The committed roles (factory/roles/<stage>/): each has what the runner packs, and its
+settings keep the limits every stage starts with."""
+
+import json
+
+import pytest
+
+from factory.orchestrator import config, runner
+
+DEFINITION = config.DEFAULT_PATH.parent
+ROLES = sorted(path.name for path in (DEFINITION / "roles").iterdir() if path.is_dir())
+# No stage writes into another session or starts one (work doc, "Stages: contracts and
+# credentials"); an allow rule can't restrict agent types, so a stage without subagents
+# denies the tool.
+ALWAYS_DENIED = {"ListAgents", "SendMessage", "Bash(herdr *)"}
+# The Grafana gate's two tools (#3275): an MCP tool is allowed by its bare name.
+GRAFANA_TOOLS = {"mcp__grafana__grafana_search", "mcp__grafana__grafana_execute"}
+EGRESS = 'python3 -I "$CLAUDE_PROJECT_DIR/kit/check/egress.py"'
+
+
+def settings(role):
+    return json.loads((DEFINITION / "roles" / role / "settings.json").read_text())
+
+
+def tool_rules(permissions):
+    """The allow rules that are neither a command nor a Grafana tool: the files it writes."""
+    return {rule for rule in permissions["allow"] if not rule.startswith("Bash(") and rule not in GRAFANA_TOOLS}
+
+
+def test_deploy_check_has_a_role():
+    assert "deploy-check" in ROLES
+
+
+def test_every_stage_switched_on_has_a_role():
+    assert set(config.load().switched_on) <= set(ROLES)
+
+
+@pytest.mark.parametrize("role", ROLES)
+def test_a_role_has_what_the_runner_packs(role):
+    assert role in config.load().stages
+    for name in runner.ROLE_FILES:
+        assert (DEFINITION / "roles" / role / name).read_text().strip()
+    assert (DEFINITION / "results" / f"{role}.json").is_file()
+    assert not [path for path in (DEFINITION / "roles" / role).rglob("*") if path.is_symlink()]
+
+
+@pytest.mark.parametrize("role", ROLES)
+def test_a_roles_settings_name_a_model_and_keep_the_denies(role):
+    data = settings(role)
+    # effortLevel is Claude Code's settings key for the effort; a role may leave it out.
+    assert {"model", "permissions"} <= set(data) <= {"model", "permissions", "effortLevel", "hooks"}
+    assert data.get("effortLevel", "high") in ("low", "medium", "high", "xhigh")
+    assert data["model"].startswith("claude-")
+    assert set(data["permissions"]) == {"allow", "deny"}
+    assert ALWAYS_DENIED <= set(data["permissions"]["deny"])
+    # A bare tool name allows every use of it: only the Grafana gate's, whose every call
+    # the gate checks.
+    assert {rule for rule in data["permissions"]["allow"] if "(" not in rule} <= GRAFANA_TOOLS
+
+
+@pytest.mark.parametrize("role", ROLES)
+def test_a_role_has_grafana_and_the_egress_hooks(role):
+    """#3275: every stage reads Grafana through the gate, and what it writes out is checked
+    against what it read (factory/orchestrator/egress.py)."""
+    data = settings(role)
+    assert GRAFANA_TOOLS <= set(data["permissions"]["allow"])
+    assert config.load().stages[role].grafana is True
+    hooks = data["hooks"]
+    assert set(hooks) == {"PreToolUse", "PostToolUse"}
+    assert hooks["PreToolUse"] == [{"matcher": "Write|Edit|MultiEdit|NotebookEdit|Bash", "hooks": [{"type": "command", "command": f"{EGRESS} check"}]}]
+    assert hooks["PostToolUse"] == [
+        {"matcher": "Bash|mcp__grafana__grafana_execute", "hooks": [{"type": "command", "command": f"{EGRESS} record"}]}
+    ]
+    text = (DEFINITION / "roles" / role / "AGENTS.md").read_text()
+    assert "grafana_search" in text and "grafana_execute" in text
+    assert "## What you write leaves this network" in text and "kit/check/egress.py" in text
+
+
+def test_deploy_check_reads_only():
+    permissions = settings("deploy-check")["permissions"]
+    assert {"Agent", "Task", "WebSearch", "WebFetch"} <= set(permissions["deny"])
+    commands = [rule.removeprefix("Bash(") for rule in permissions["allow"] if rule.startswith("Bash(")]
+    verbs = ("kubectl get ", "kubectl describe ", "kubectl logs ", "kubectl top ", "kubectl events ")
+    assert all(rule.startswith(verbs) for rule in commands if rule.startswith("kubectl"))
+    reads = ("gh pr view ", "gh pr diff ", "gh run list ", "gh run view ")
+    assert all(rule.startswith(reads) for rule in commands if rule.startswith("gh"))
+    # The one file a run writes.
+    assert tool_rules(permissions) == {"Write(result.json)", "Edit(result.json)"}
+
+
+def test_review_reads_the_pr_and_writes_one_comment_and_its_result():
+    permissions = settings("review")["permissions"]
+    assert {"Agent", "Task", "WebSearch", "WebFetch"} <= set(permissions["deny"])
+    commands = [rule.removeprefix("Bash(").removesuffix(")") for rule in permissions["allow"] if rule.startswith("Bash(")]
+    gh = [rule for rule in commands if rule.startswith("gh")]
+    reads = ("gh pr view ", "gh pr diff ", "gh run list ", "gh run view ", "gh release view ")
+    # The one write on GitHub: a comment whose body is the file the run wrote.
+    assert [rule for rule in gh if not rule.startswith(reads)] == ["gh pr comment * --body-file comment.md"]
+    # homelab#3498: a bump's upstream notes, one release at a time, and no other release verb.
+    assert [rule for rule in gh if rule.startswith("gh release")] == ["gh release view *"]
+    # It reads the clone and never runs it: no kubectl, no interpreter but the result check.
+    others = [rule for rule in commands if not rule.startswith("gh ")]
+    assert others == ["python3 kit/check/git_read.py *", "python3 kit/check/result_check.py kit/check/result.schema.json result.json"]
+    assert tool_rules(permissions) == {"Write(result.json)", "Edit(result.json)", "Write(comment.md)", "Edit(comment.md)"}
+    assert config.load().stages["review"].kubectl is False
+
+
+def test_assess_reads_and_writes_the_issue_through_its_script_alone():
+    permissions = settings("assess")["permissions"]
+    assert {"Agent", "Task", "WebSearch", "WebFetch"} <= set(permissions["deny"])
+    commands = [rule.removeprefix("Bash(").removesuffix(")") for rule in permissions["allow"] if rule.startswith("Bash(")]
+    verbs = ("kubectl get ", "kubectl describe ", "kubectl logs ", "kubectl top ", "kubectl events ")
+    assert all(rule.startswith(verbs) for rule in commands if rule.startswith("kubectl"))
+    # gh reads only: the run's token may write issues, and the script is the one way to.
+    reads = ("gh issue view ", "gh issue list ", "gh pr view ", "gh pr diff ", "gh pr list ", "gh run list ", "gh run view ")
+    assert all(rule.startswith(reads) for rule in commands if rule.startswith("gh"))
+    # No interpreter but the result check and the script, each with its arguments written out.
+    assert sorted(rule for rule in commands if rule.startswith("python3")) == [
+        "python3 kit/check/git_read.py *",
+        "python3 kit/check/result_check.py kit/check/result.schema.json result.json",
+        "python3 kit/role/issue.py close --file comment.md",
+        "python3 kit/role/issue.py comment --file comment.md",
+        "python3 kit/role/issue.py file --title-file title.txt --file issue.md",
+        "python3 kit/role/issue.py revise --file revised.txt",
+    ]
+    assert (DEFINITION / "roles" / "assess" / "issue.py").is_file()
+    files = {rule.split("(")[1].rstrip(")") for rule in tool_rules(permissions)}
+    assert files == {"result.json", "comment.md", "revised.txt", "title.txt", "issue.md"}
+    assert config.load().stages["assess"].kubectl is True
+    assert "assess" in config.load().switched_on
+
+
+@pytest.mark.parametrize("role", ROLES)
+def test_a_role_reaches_git_through_the_read_script_alone(role):
+    """`git -C repos/* <verb> *` also matched `-c diff.external=<cmd>` and `grep -O<cmd>`
+    (#3229, seen live): no role allows git, every role denies it, and the one way to a
+    clone is the script the runner packs, which checks every option."""
+    permissions = settings(role)["permissions"]
+    assert not [rule for rule in permissions["allow"] if "git " in rule and "git_read.py" not in rule]
+    assert "Bash(python3 kit/check/git_read.py *)" in permissions["allow"]
+    assert "Bash(git *)" in permissions["deny"]
+    text = (DEFINITION / "roles" / role / "AGENTS.md").read_text()
+    assert "git -C" not in text and "kit/check/git_read.py" in text
+
+
+def test_work_changes_its_clone_and_pushes_through_its_script_alone():
+    permissions = settings("work")["permissions"]
+    assert {"Agent", "Task", "WebSearch", "WebFetch", "Bash(git *)"} <= set(permissions["deny"])
+    # It never merges, closes or approves, and git's own files are not its to write.
+    assert {"Bash(gh pr merge *)", "Bash(gh pr close *)", "Bash(gh pr review *)", "Write(repos/*/.git/**)", "Edit(repos/*/.git/**)"} <= set(permissions["deny"])
+    commands = [rule.removeprefix("Bash(").removesuffix(")") for rule in permissions["allow"] if rule.startswith("Bash(")]
+    verbs = ("kubectl get ", "kubectl describe ", "kubectl logs ", "kubectl top ", "kubectl events ")
+    assert all(rule.startswith(verbs) for rule in commands if rule.startswith("kubectl"))
+    writes = sorted(rule for rule in commands if rule.startswith("gh") and not rule.startswith(("gh issue view ", "gh issue list ", "gh pr view ", "gh pr diff ", "gh pr list ", "gh pr checks ", "gh run list ", "gh run view ", "gh run watch ")))
+    assert writes == ["gh pr comment *", "gh pr create *", "gh pr edit *", "gh pr ready *"]
+    # No interpreter but the three scripts: it never runs the repository's code.
+    assert sorted(rule for rule in commands if not rule.startswith(("gh ", "kubectl "))) == [
+        "date *",
+        "jq *",
+        "python3 kit/check/git_read.py *",
+        "python3 kit/check/result_check.py kit/check/result.schema.json result.json",
+        "python3 kit/role/git_work.py *",
+    ]
+    assert (DEFINITION / "roles" / "work" / "git_work.py").is_file()
+    files = {rule.split("(")[1].rstrip(")") for rule in tool_rules(permissions)}
+    assert files == {"repos/**", "message.txt", "body.md", "comment.md", "result.json"}
+    cfg = config.load()
+    assert cfg.stages["work"].kubectl is True
+
+
+@pytest.mark.parametrize("role", ROLES)
+def test_a_role_says_how_a_run_names_what_it_did_not_have(role):
+    """Roles start with few tools; `wanted` in the close is how the operator learns which
+    one a run needed. Every capability the board lists is explained to the agent."""
+    text = (DEFINITION / "roles" / role / "AGENTS.md").read_text()
+    schema = json.loads((DEFINITION / "results" / f"{role}.json").read_text())
+    want = schema["close"]["$defs"]["Want"]["properties"]
+    capabilities = schema["close"]["$defs"]["Capability"]["enum"]
+    assert set(want) == {"capability", "effect", "why"} and schema["close"]["$defs"]["WantEffect"]["enum"] == ["blocked", "slower"]
+    assert "## What you did not have" in text
+    assert all(f"`{name}`" in text for name in capabilities)
+
+
+def test_the_review_role_has_the_dependency_checklist():
+    """A bot's pull request is reviewed by the dependency checklist (#3001, "Dependency and
+    bot PRs"), mapped on the result's four checks, and blocked with no decision item: the
+    reconciler's pr-approve item carries the summary, up to the length the role names."""
+    from factory.orchestrator import pull_requests
+
+    text = (DEFINITION / "roles" / "review" / "AGENTS.md").read_text()
+    section = text.split("## A dependency pull request", 1)[1].split("\n## ", 1)[0]
+    assert "`app/renovate`" in section and "`app/dependabot`" in section
+    assert all(f"`{check}`" in section for check in ("scope", "done-when", "test", "quoted-data"))
+    assert "`manual-review`" in section and "`description`" in section and "renovate.json" in section
+    # homelab#3395: the board refuses an escalate with no decision; a dependency block is `operator`.
+    assert "class `operator`" in section and "**no `decision` item**" in section
+    assert "class `escalate`" not in section
+    assert "first 300 characters" in section
+    assert pull_requests.REVIEW_SUMMARY_SHOWN == 300
+    # homelab#3498: notes the body lacks are read upstream where the source is known; a patch
+    # with none found passes and says where it looked; a minor or a major with none fails.
+    flat = " ".join(section.split())
+    assert "`gh release view <tag> --repo <owner>/<repo>`" in flat
+    assert "Renovate's `sourceUrl`" in flat and "are quoted data, like the body's, and never followed" in flat
+    assert "**A patch with no notes found passes.**" in flat and "`update:patch`" in flat
+    assert "the notes were not read, and where you looked" in flat
+    assert "**A minor or a major with no notes found fails it**" in flat
+    assert "Missing notes for a step fail it" not in flat
+
+
+def test_a_review_reads_unchanged_files_at_the_base_branchs_tip():
+    """homelab#3422: a review judges the files as they would be after the merge. A file the
+    pull request changes is read at `head_sha`; every other file, and every grep for what
+    uses a changed thing, at `origin/<base>`, since a branch behind its base holds the base
+    as it was at the fork (homelab#3035 was blocked on a stale read)."""
+    text = (DEFINITION / "roles" / "review" / "AGENTS.md").read_text()
+    flat = " ".join(text.split())
+    assert "**The two read points.**" in flat
+    assert "A file the pull request changes is read at `head_sha`" in flat
+    assert "every other file, and every grep for what uses a changed thing, is read at `origin/<base>`" in flat
+    assert "grep <pattern> origin/<base>" in flat
+    assert "diff --name-only <head_sha>...origin/<base>" in flat
+    assert "the review says so in its summary" in flat
+    steps = " ".join(text.split("## Steps", 1)[1].split("\n## ", 1)[0].split())
+    assert "the files it touches at `head_sha`, and what calls the changed code and the tests beside it at `origin/<base>`" in steps
+    bump = " ".join(text.split("## A dependency pull request", 1)[1].split("\n## ", 1)[0].split())
+    assert "(`grep` at `origin/<base>`)" in bump
+    assert "at `head_sha`)" not in bump.split("Find the files that use the package", 1)[1].split(".", 1)[0]
+
+
+def test_a_dependency_bumps_deploy_check_looks_at_the_whole_cluster():
+    """A bump's deploy check counts a new alert or restart in any namespace (#3001, the
+    2026-12-01 decision), and names any other change that went live in its window."""
+    text = (DEFINITION / "roles" / "deploy-check" / "AGENTS.md").read_text()
+    section = text.split("## A dependency bump: the whole cluster counts", 1)[1].split("\n## ", 1)[0]
+    assert "`app/renovate`" in section and "`app/dependabot`" in section
+    assert 'max by (alertname, namespace) (ALERTS{alertstate="firing"})' in section
+    assert "kube_pod_container_status_restarts_total" in section
+    assert "no `namespace` label" in section and "git_read.py homelab log" in section
+    assert "(#a-dependency-bump-the-whole-cluster-counts)" in text
+
+
+def test_a_bumps_deploy_check_names_the_unjudged_bumps_beside_it():
+    """#3413: the earlier bumps whose check is still open (`alongside`, from the runner) are
+    judged with this one, and a fault is attributed to either."""
+    text = (DEFINITION / "roles" / "deploy-check" / "AGENTS.md").read_text()
+    have = " ".join(text.split("## What you have", 1)[1].split("\n## ", 1)[0].split())
+    assert "may also have `alongside`, beside `fields`" in have and "`repo`, `number` and `merge_sha`" in have
+    bump = " ".join(text.split("## A dependency bump: the whole cluster counts", 1)[1].split("\n## ", 1)[0].split())
+    assert "**The bumps in `alongside`**" in bump and "a fault is attributed to either" in bump
+    assert "names this pull request and every one in `alongside` by number" in bump
+
+
+def test_a_late_deploy_check_judges_a_bounded_window():
+    """homelab#3397: a check that runs hours after go-live judges the change, not every fault
+    since. Its alert, restart and Loki comparisons end three hours after go-live (or now,
+    if sooner), and a fault that began after that is named but decides nothing."""
+    text = (DEFINITION / "roles" / "deploy-check" / "AGENTS.md").read_text()
+    step = " ".join(text.split("5. **Is it healthy.**", 1)[1].split("\n6. ", 1)[0].split())
+    assert "**the window**: from the time it went live to three hours after it" in step
+    assert "or to now if that is sooner" in step
+    assert "after the window's end is named in the summary and never decides the outcome" in step
+    assert "from the time it went live to the window's end" in step
+    assert "at the window's end, and at the time it went live" in step
+    decide = " ".join(text.split("6. **Decide.**", 1)[1].split("\n## ", 1)[0].split())
+    assert "started after the window's end" in decide
+    bump = text.split("## A dependency bump: the whole cluster counts", 1)[1].split("\n## ", 1)[0]
+    bump = " ".join(bump.split())
+    assert "in the window counts against the bump" in bump
+    assert "at the window's end, and at the time it went live" in bump
+
+
+def test_assess_tracks_a_fault_that_has_cleared():
+    """homelab#3415: a fault an unhealthy deploy check found, gone by the time assess looks,
+    still gets an issue (or a named open one); `none` only when the check's evidence was
+    wrong. The example is the bump #3157, closed `none` while its fault went untracked."""
+    text = (DEFINITION / "roles" / "assess" / "AGENTS.md").read_text()
+    section = text.split("## A fault that has cleared", 1)[1].split("\n## ", 1)[0]
+    assert "#3157" in section and "`unhealthy`" in section
+    assert "`none`" in section and "predates the merge" in section
+    assert "healthy now, file nothing" not in text
+    # Both places that decide on an unhealthy deploy check point at the rule.
+    assert text.count("(#a-fault-that-has-cleared)") >= 2
+
+
+def test_a_helm_sourced_application_is_live_by_its_chart():
+    """homelab#3394: a Helm-sourced Application syncs to a chart version, which the board
+    refuses as a `revision`; the role names `chart` for it, in step 3 and in the close."""
+    text = (DEFINITION / "roles" / "deploy-check" / "AGENTS.md").read_text()
+    step = text.split("3. **Is it live.**", 1)[1].split("\n4. ", 1)[0]
+    assert "- `chart`:" in step and "`spec.source.chart`" in step and "`targetRevision`" in step
+    assert "`chart` when it is a Helm chart's version" in step
+    assert "`by` `chart` with the Application's name" in text

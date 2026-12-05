@@ -1,0 +1,391 @@
+"""factory/factory.toml and the stages' stage.toml parse, and a typo in either is an error,
+not a default."""
+
+import copy
+import tomllib
+
+import pytest
+
+from factory.orchestrator import config
+
+
+def raw():
+    with config.DEFAULT_PATH.open("rb") as handle:
+        return tomllib.load(handle)
+
+
+def raw_stages():
+    return config.read_stages(config.DEFAULT_PATH.parent / "stages")
+
+
+def parse(data=None, stages=None):
+    return config.parse(raw() if data is None else data, raw_stages() if stages is None else stages)
+
+
+def test_the_committed_definition_loads():
+    cfg = config.load()
+    assert [repo.name for repo in cfg.repos if repo.issues] == ["sometimeskind/homelab"]
+    assert len(cfg.repos) == 8
+    assert cfg.trusted_authors == {"sometimeskind", "app/sometimeskind-pilot", "app/sometimeskind-handoff"}
+    assert cfg.quiet_period.total_seconds() == 600
+
+
+def test_the_committed_definition_has_the_pr_sides_keys():
+    cfg = config.load()
+    # The bots left ignored_authors at #3001's cut-over: their PRs go through the factory.
+    assert cfg.ignored_authors == frozenset() and cfg.operator == "sometimeskind"
+    assert cfg.issue_repo == "sometimeskind/homelab"
+    assert cfg.item_lookback.days == 30 and cfg.deploy_check_delay.total_seconds() == 600
+    assert (cfg.continuation_limit, cfg.orphan_limit) == (3, 2)
+
+
+def test_the_committed_definition_says_what_each_repos_merge_deploys():
+    homelab, *satellites = config.load().repos
+    assert "kubernetes/" in homelab.deploy_paths and "talos/" in homelab.deploy_paths and homelab.deploys_through is None
+    assert all(repo.deploys_through == homelab.name and repo.deploy_paths == () for repo in satellites)
+
+
+def test_the_committed_definition_names_homelab_s_hand_applied_modules():
+    # The modules only the operator applies and whose result nothing at home shows (#3312);
+    # talos/ and helm/ are not among them: the cluster shows what they change.
+    homelab, *satellites = config.load().repos
+    assert dict(homelab.hand_applied) == {
+        "backblaze/": "backblaze", "desec/": "desec", "cloudflare/": "cloudflare",
+        "tailscale/": "tailscale", "hetzner/": "hetzner", "uptimerobot/": "uptimerobot",
+    }
+    assert all(repo.hand_applied == () for repo in satellites)
+
+
+@pytest.mark.parametrize(
+    ("hand_applied", "says"),
+    [
+        ({"hetzner/": "hetzner-edge"}, "module"),
+        ({"terraform/": "hetzner"}, "deploy_paths"),
+        (["hetzner/"], "table"),
+    ],
+)
+def test_a_wrong_hand_applied_table_is_refused(hand_applied, says):
+    data = copy.deepcopy(raw())
+    data["github"]["repos"][0]["hand_applied"] = hand_applied
+    with pytest.raises(config.ConfigError, match=says):
+        parse(data)
+
+
+def test_the_committed_definition_names_homelab_s_session_paths():
+    # The dependency-upgrades skill's types B to E: talos/ and helm/ (an infra window) and
+    # every hand-applied module (the workstation, or a window).
+    homelab, *satellites = config.load().repos
+    assert {"talos/", "helm/"} <= set(homelab.session_paths)
+    assert {prefix for prefix, _ in homelab.hand_applied} <= set(homelab.session_paths)
+    assert "kubernetes/" not in homelab.session_paths
+    assert all(repo.session_paths == () for repo in satellites)
+
+
+@pytest.mark.parametrize(
+    ("session_paths", "says"),
+    [
+        (["terraform/"], "deploy_paths"),
+        ("talos/", "list"),
+        ([""], "list"),
+    ],
+)
+def test_wrong_session_paths_are_refused(session_paths, says):
+    data = copy.deepcopy(raw())
+    data["github"]["repos"][0]["session_paths"] = session_paths
+    with pytest.raises(config.ConfigError, match=says):
+        parse(data)
+
+
+def test_the_committed_definition_sweeps_for_orphans():
+    # On since the board lets the reconciler read the operator's items (factory-board#14).
+    assert config.load().orphan_sweep is True
+
+
+def test_deploying_through_a_repo_that_is_not_listed_is_refused():
+    data = copy.deepcopy(raw())
+    data["github"]["repos"][1]["deploys_through"] = "sometimeskind/made-up"
+    with pytest.raises(config.ConfigError, match="not listed"):
+        parse(data)
+
+
+def test_a_repo_with_deploy_paths_that_also_deploys_through_another_is_refused():
+    data = copy.deepcopy(raw())
+    data["github"]["repos"][1]["deploy_paths"] = ["kubernetes/"]
+    with pytest.raises(config.ConfigError, match="both"):
+        parse(data)
+
+
+def test_the_committed_definition_writes():
+    # Build step 3's dry run: stage items and pr-approve items are written for real.
+    assert config.load().mode == "write"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda d: d["reconciler"].update(mode="live"),
+        lambda d: d["reconciler"].update(quiet_minutes=5),
+        lambda d: d["reconciler"].pop("full_read_minutes"),
+        lambda d: d["reconciler"].update(quiet_period_minutes=True),
+        lambda d: d.update(dispatcher={}),
+        lambda d: d["github"]["repos"][0].update(issue=True),
+        lambda d: d["github"]["repos"].append({"name": "sometimeskind/homelab"}),
+        lambda d: [repo.pop("issues", None) for repo in d["github"]["repos"]],
+        lambda d: d["board"].pop("url"),
+        lambda d: d["github"].pop("operator"),
+        lambda d: d["github"].update(ignored_authors="app/renovate"),
+        lambda d: d["reconciler"].update(orphan_sweep=0),
+        lambda d: d["reconciler"].update(continuation_limit=True),
+        lambda d: d["reconciler"].pop("item_lookback_days"),
+        lambda d: d["github"]["repos"][0].update(deploy_path=["kubernetes/"]),
+    ],
+)
+def test_a_wrong_definition_is_refused(change):
+    data = copy.deepcopy(raw())
+    change(data)
+    with pytest.raises(config.ConfigError):
+        parse(data)
+
+
+def test_the_committed_definition_runs_three_stages_with_the_designs_values():
+    # Phase B switches the stages on one at a time, least dangerous first.
+    cfg = config.load()
+    assert cfg.dispatcher_mode == "run" and cfg.dispatcher_token.startswith("op://")
+    assert cfg.switched_on == frozenset({"deploy-check", "review", "assess", "work"})
+    assert dict(cfg.pilot_seats) == {"normal": 1, "urgent": 1}
+    assert (cfg.memory_floor_mb, cfg.starts_per_hour) == (1536, 12)
+    # Deploy checks have a start limit of their own (#3414).
+    assert cfg.deploy_check_starts_per_hour == 12
+    assert cfg.usage_backoff.total_seconds() == 3600
+    assert (cfg.five_hour_share, cfg.seven_day_share, cfg.usage_reading.total_seconds()) == (0.5, 0.85, 600)
+    assert cfg.urgent_five_hour_share == 0.85
+
+
+def test_the_committed_stages_have_the_designs_caps_and_a_normal_and_an_urgent_seat_each():
+    stages = config.load().stages
+    assert {name: stage.cap_minutes for name, stage in stages.items()} == {"assess": 40, "work": 180, "review": 40, "deploy-check": 30}
+    for stage in stages.values():
+        assert sorted(seat.type for seat in stage.seats) == ["normal", "urgent"]
+    names = [seat.name for stage in stages.values() for seat in stage.seats]
+    assert len(names) == len(set(names)) == 8
+
+
+def test_the_committed_stages_tokens_are_the_designs():
+    # "The stages at a glance": no stage writes statuses or workflows, and only assess
+    # reaches every repo.
+    stages = config.load().stages
+    assert {name: stage.token.repos for name, stage in stages.items()} == {
+        "assess": "all", "work": "item", "review": "item", "deploy-check": "item-and-homelab",
+    }
+    assert dict(stages["assess"].token.permissions) == {
+        "issues": "write", "contents": "read", "pull_requests": "read", "actions": "read", "statuses": "read",
+    }
+    # checks and statuses read: gh pr checks (statusCheckRollup) and gh run watch need them (#3307).
+    assert dict(stages["work"].token.permissions) == {
+        "contents": "write", "pull_requests": "write", "actions": "read", "checks": "read", "statuses": "read",
+    }
+    assert dict(stages["review"].token.permissions) == {"pull_requests": "write", "contents": "read", "actions": "read"}
+    assert set(stages["deploy-check"].token.permissions.values()) == {"read"}
+    for stage in stages.values():
+        assert "workflows" not in stage.token.permissions and stage.token.permissions.get("statuses") != "write"
+
+
+def test_the_run_mode_is_accepted_now_that_the_runner_exists():
+    data = copy.deepcopy(raw())
+    data["dispatcher"]["mode"] = "run"
+    assert parse(data).dispatcher_mode == "run"
+    # --dispatcher takes its choices from DISPATCHER_MODES.
+    assert config.RUN_MODE in config.DISPATCHER_MODES
+
+
+def test_the_stages_that_read_the_cluster_say_so():
+    cfg = config.load()
+    assert {name for name, stage in cfg.stages.items() if stage.kubectl} == {"assess", "work", "deploy-check"}
+    stages = raw_stages()
+    stages["review"]["kubectl"] = "yes"
+    with pytest.raises(config.ConfigError, match="kubectl must be a bool"):
+        parse(stages=stages)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda d: d["dispatcher"].update(mode="live"),
+        lambda d: d["dispatcher"].update(ordinary_slots=1),
+        lambda d: d["dispatcher"].update(cap_minutes={"assess": 40}),
+        lambda d: d["dispatcher"].pop("starts_per_hour"),
+        lambda d: d["dispatcher"].pop("deploy_check_starts_per_hour"),
+        lambda d: d["dispatcher"].update(deploy_check_starts_per_hour="12"),
+        lambda d: d["dispatcher"].pop("five_hour_share"),
+        lambda d: d["dispatcher"].update(five_hour_share=50),
+        lambda d: d["dispatcher"].update(five_hour_share=0.0),
+        lambda d: d["dispatcher"].update(seven_day_share=1.5),
+        lambda d: d["dispatcher"].update(urgent_five_hour_share=1.5),
+        lambda d: d["dispatcher"].update(urgent_five_hour_share=0.0),
+        lambda d: d["dispatcher"].update(urgent_five_hour_share="high"),
+        # Below the ordinary share it would hold an urgent item back longer than any other.
+        lambda d: d["dispatcher"].update(urgent_five_hour_share=0.4),
+        lambda d: d["dispatcher"].update(usage_reading_minutes=0),
+        lambda d: d["dispatcher"].pop("switched_on"),
+        lambda d: d["dispatcher"].update(switched_on="assess"),
+        lambda d: d["dispatcher"].update(switched_on=["retro"]),
+        lambda d: d["dispatcher"].update(switched_on=["assess", "assess"]),
+        lambda d: d["dispatcher"].update(memory_floor_mb="1.5G"),
+        lambda d: d["dispatcher"]["pilot_seats"].update(normal=-1),
+        lambda d: d["dispatcher"]["pilot_seats"].update(normal=True),
+        lambda d: d["dispatcher"]["pilot_seats"].pop("urgent"),
+        lambda d: d["dispatcher"]["pilot_seats"].update(spare=1),
+        lambda d: d["board"].pop("dispatcher_token"),
+        lambda d: d.pop("dispatcher"),
+    ],
+)
+def test_a_wrong_dispatcher_section_is_refused(change):
+    data = copy.deepcopy(raw())
+    change(data)
+    with pytest.raises(config.ConfigError):
+        parse(data)
+
+
+def test_an_urgent_ceiling_is_optional():
+    data = copy.deepcopy(raw())
+    data["dispatcher"].pop("urgent_five_hour_share", None)
+    assert parse(data).urgent_five_hour_share is None
+
+
+def test_switching_on_a_stage_that_is_defined_is_accepted():
+    data = copy.deepcopy(raw())
+    data["dispatcher"]["switched_on"] = ["deploy-check"]
+    assert parse(data).switched_on == {"deploy-check"}
+
+
+def test_run_mode_takes_several_switched_on_stages():
+    # Each run has a Claude Code state directory of its own, so the one-stage guard is gone.
+    data = copy.deepcopy(raw())
+    data["dispatcher"].update(mode="run", switched_on=["deploy-check", "assess"])
+    assert parse(data).switched_on == {"deploy-check", "assess"}
+
+
+@pytest.mark.parametrize(
+    ("change", "says"),
+    [
+        (lambda s: s["work"].update(cap_minutes=0), "cap_minutes"),
+        (lambda s: s["work"].update(cap_minutes=1441), "cap_minutes"),
+        (lambda s: s["work"].update(cap_minutes="180"), "cap_minutes"),
+        (lambda s: s["work"].pop("cap_minutes"), "cap_minutes"),
+        (lambda s: s["work"].update(model="opus"), "unknown"),
+        (lambda s: s["work"].update(seats=[]), "no seat"),
+        (lambda s: s["work"]["seats"][0].update(name="Oslo"), "seat's name"),
+        (lambda s: s["work"]["seats"][0].update(name="new--york"), "seat's name"),
+        (lambda s: s["work"]["seats"][0].update(name="review/1"), "seat's name"),
+        (lambda s: s["work"]["seats"][0].update(name="a" * 41), "seat's name"),
+        (lambda s: s["work"]["seats"][0].update(type="spare"), "normal or urgent"),
+        (lambda s: s["work"]["seats"][0].update(runs_on="pilot"), "unknown"),
+        (lambda s: s["work"]["seats"][0].update(name="lisbon"), "unique"),
+        (lambda s: s.update(deploy_check=s.pop("deploy-check")), "not a stage"),
+        (lambda s: s["work"]["token"].update(repos="homelab"), "repos"),
+        (lambda s: s["work"]["token"].update(permissions={}), "no permission"),
+        (lambda s: s["work"]["token"]["permissions"].update(pull_request="write"), "GitHub knows"),
+        (lambda s: s["work"]["token"]["permissions"].update(organization_administration="read"), "GitHub knows"),
+        (lambda s: s["work"]["token"]["permissions"].update(workflows="read"), "workflows"),
+        (lambda s: s["work"]["token"]["permissions"].update(contents="admin"), "contents"),
+        (lambda s: s["work"]["token"]["permissions"].update(contents="none"), "contents"),
+        (lambda s: s["work"]["token"].pop("permissions"), "permissions"),
+        (lambda s: s["work"]["token"].update(scope="item"), "unknown"),
+    ],
+)
+def test_a_wrong_stage_definition_is_refused(change, says):
+    stages = copy.deepcopy(raw_stages())
+    change(stages)
+    with pytest.raises(config.ConfigError, match=says):
+        parse(stages=stages)
+
+
+def test_a_stage_without_a_token_gets_none():
+    stages = copy.deepcopy(raw_stages())
+    del stages["deploy-check"]["token"]
+    assert parse(stages=stages).stages["deploy-check"].token is None
+
+
+def test_a_level_github_accepts_beyond_read_and_write_is_accepted():
+    stages = copy.deepcopy(raw_stages())
+    stages["work"]["token"]["permissions"]["repository_projects"] = "admin"
+    assert parse(stages=stages).stages["work"].token.permissions["repository_projects"] == "admin"
+
+
+def test_a_stage_directory_without_a_stage_toml_is_refused(tmp_path):
+    (tmp_path / "stages" / "assess").mkdir(parents=True)
+    with pytest.raises(config.ConfigError, match="no stage.toml"):
+        config.read_stages(tmp_path / "stages")
+
+
+# --- the merge script's switch ---
+
+
+def test_the_committed_definition_merges_in_every_repo_for_real():
+    # factory-board too since homelab#3254's design: its CODEOWNERS owns every path, so the
+    # operator's approval of the head comes first.
+    cfg = config.load()
+    assert cfg.merge_mode == "run"
+    assert [repo.name for repo in cfg.repos if not repo.merge] == []
+
+
+def test_the_committed_definition_asks_approval_for_code_owned_prs_only():
+    # Lifted 2026-11-30 (#3275), once deploy-check reads the alert state.
+    assert config.load().approve_every_pr is False
+
+
+def test_the_committed_definition_asks_approval_for_every_factory_board_pr():
+    # homelab#3254: the board's repo merges through the factory, never on its CODEOWNERS alone.
+    assert [repo.name for repo in config.load().repos if repo.approve_every_pr] == ["sometimeskind/factory-board"]
+
+
+def test_a_repos_approve_every_pr_must_be_a_bool():
+    data = copy.deepcopy(raw())
+    data["github"]["repos"][0]["approve_every_pr"] = "yes"
+    with pytest.raises(config.ConfigError, match="approve_every_pr must be a bool"):
+        parse(data)
+
+
+def test_without_the_key_only_code_owned_prs_need_the_approval():
+    data = raw()
+    data["merge"].pop("approve_every_pr")
+    assert parse(data).approve_every_pr is False
+
+
+def test_a_repo_without_the_key_is_not_merged_in():
+    data = copy.deepcopy(raw())
+    data["github"]["repos"][1].pop("merge")
+    assert not parse(data).repos[1].merge
+
+
+@pytest.mark.parametrize("mode", ["off", "dry-run", "run"])
+def test_each_merge_mode_is_accepted(mode):
+    data = copy.deepcopy(raw())
+    data["merge"]["mode"] = mode
+    assert parse(data).merge_mode == mode
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda d: d["merge"].update(mode="live"),
+        lambda d: d["merge"].update(repos=["sometimeskind/homelab"]),
+        lambda d: d.pop("merge"),
+        lambda d: d["github"]["repos"][0].update(merge="yes"),
+        lambda d: d["github"]["repos"][0].update(merges=True),
+        # Only the dispatcher's read shows the pause.
+        lambda d: d["dispatcher"].update(mode="off"),
+    ],
+)
+def test_a_wrong_merge_definition_is_refused(change):
+    data = copy.deepcopy(raw())
+    change(data)
+    with pytest.raises(config.ConfigError):
+        parse(data)
+
+
+def test_merge_off_takes_a_dispatcher_that_is_off():
+    data = copy.deepcopy(raw())
+    data["merge"]["mode"] = "off"
+    data["dispatcher"]["mode"] = "off"
+    assert parse(data).merge_mode == "off"

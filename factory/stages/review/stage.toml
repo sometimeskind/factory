@@ -1,0 +1,44 @@
+# The review stage (#3001, work/3001-backlog-loop.md "Stages: contracts and credentials").
+# Read by factory/orchestrator/config.py, which refuses a key it does not know. The stage is
+# started only while factory.toml's [dispatcher] switched_on lists it. The role that does the
+# work is factory/roles/review/.
+
+# Minutes a run may take. The board ends the claim ten minutes after it.
+cap_minutes = 40
+# The model a run starts on while the role's own (settings.json) is past its usage limit
+# (#3235): until the limit resets, this stage's runs go on with it and no other stage waits.
+fallback_model = "claude-opus-5-5"
+# The model a review of a Renovate or Dependabot PR starts on, in place of the role's own
+# (#3411): the dependency checklist is close to mechanical, and on Fable those reviews were
+# most of the stage's spend. Past its usage limit it moves to fallback_model, not to Fable.
+dependency_model = "claude-sonnet-5-5"
+# The model a review of any other PR of at most small_lines changed lines (additions +
+# deletions, as GitHub counts them) starts on, in place of the role's own (#3429): on Fable a
+# review of a small PR cost several times one on Opus. A PR whose size GitHub did not give
+# goes to the role's model. A small model past its usage limit moves to fallback_model; this
+# one is the fallback itself, so it has nowhere else to go. The two keys go together: one
+# without the other is refused.
+small_model = "claude-opus-5-5"
+small_lines = 100
+
+# The run reads Prometheus, alert state and Loki through the Grafana gate, its one MCP
+# server (#3275, docs/pilot/README.md "Grafana in a run").
+grafana = true
+
+# Where a run sits while it holds its claim (see stages/assess/stage.toml).
+[[seats]]
+name = "dublin"
+type = "normal"
+
+[[seats]]
+name = "hanoi"
+type = "urgent"
+
+# The PR's repo only. No statuses: the orchestrator writes the verdict from the closed item.
+[token]
+repos = "item"
+
+[token.permissions]
+pull_requests = "write"
+contents = "read"
+actions = "read"

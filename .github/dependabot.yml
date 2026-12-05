@@ -1,0 +1,16 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+  # CI's tools.
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: weekly
+  # The orchestrator's one package (the board's MCP client), installed into the tick's venv.
+  - package-ecosystem: pip
+    directory: /factory/orchestrator
+    schedule:
+      interval: weekly

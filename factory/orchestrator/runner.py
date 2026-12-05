@@ -1,0 +1,1100 @@
+"""The runner (#3001, build step 4, phase A): a run starts as a system transient unit of the
+user `factory`, and its result is submitted by `core` once the agent has finished.
+
+What the dispatcher hands a runner is a `Run`; `SystemdRunner` is the one runner. It knows no
+harness: what only Claude Code understands is in `claude_code.py`, the one adapter.
+
+**The start** (`start`, in the tick that claimed the item, as `core`):
+
+1. Read the item with the run's token (`my_item`). The agent never sees the board: the item
+   reaches it as a file.
+2. Keep the run's board token in `core`'s runtime directory
+   (`/run/user/<uid>/factory/runs/<run>/board-token`, tmpfs, mode 600). It never reaches the
+   unit. The GitHub token goes beside it as `github-token` for the unit's `LoadCredential=`:
+   PID 1 reads it as the unit starts and puts it in the unit's credentials directory,
+   readable by `factory` only, where git and gh read it on demand (it is never in the
+   agent's environment), and the file is deleted once the start returns. Not
+   `--setenv`/`Environment=` or `SetCredential=`: unit properties are world-readable
+   (`systemctl show`, D-Bus).
+3. Write the run's record, `~/.local/state/factory/runs/<run>.json`: the manifest (run, item,
+   stage, seat, start, cap, session).
+4. Pack the kit (the manifest, the item, the harness's command line, the role, the system
+   prompt, the result check and its schema, and for a review run the text of the issues its
+   PR references, read here with `core`'s `gh`) and hand it on stdin to
+   `sudo -n /usr/local/libexec/factory/factory-run start <run> <cap> <yes|no>`, the one
+   command `core` may run as root without a password (`ucore/factory/factory-run.sh`). The
+   wrapper checks every argument, unpacks the kit as `factory` into
+   `/var/home/factory/runs/<run>/kit/` and starts the unit `factory-run-<run>.service`,
+   whose `ExecStartPre` makes the clones and checks the kubeconfig before the agent exists.
+   A setup that fails fails the start (`start` raises, and the dispatcher releases the claim
+   as `start-failed`): no file the agent could write says so.
+
+**A lost start** (`release_lost`, in every tick, after `list_claimable` and before the
+dispatcher decides): a tick killed between the claim and step 3 leaves a claim that no record
+and no unit will ever end (#3424). A running claim of a stage with a stage.toml whose run has
+no record and no `factory-run-<run>` unit, older than two minutes by its run ID (past any tick
+that could still be starting it) and younger than its stage's cap, is released as
+`start-failed` and logged as `event=run … outcome=released released=start-lost`. A run that
+hit its cap is left to expire and count: its claim is past the cap in every tick after the one
+that collected it, and that one skips the runs its own `finish` removed.
+
+**The end** (`finish`, in every tick, as `core`): the unit is started with
+`RemainAfterExit=yes`, so a finished run stays `active (exited)` or `failed` with its result
+until the runner collects it, and nothing has to watch it in between: a tick is a oneshot,
+and a run lasts up to its stage's cap. Each tick, for each record whose unit no longer runs:
+`systemctl show` says how it ended (no sudo: unit state is world-readable, and the agent
+can't change it), `factory-run collect` hands back `result.json` and the tail of the
+harness's output, and then:
+
+| How the run ended | What the runner does |
+|---|---|
+| The unit is gone (stopped by the operator or a shutdown) | Releases as `stopped` |
+| The unit hit `RuntimeMaxSec` (the stage's cap) | Nothing: the claim expires, and counts |
+| The run left a collected name that is not a regular file within the wrapper's size cap, or the collect is not a tar | Releases as `result-refused` and logs why |
+| The harness hit the usage limit | Writes the `usage-limit` flag (the dispatcher's back-off); releases as `usage-limit` when there is no result. Believed once a day per item and four times a day in all (below); an end not believed is released as `usage-limit-repeat`, which counts |
+| A result file that checks | Creates its items, then closes or releases with the run's token |
+| A result file that does not check, or that the board refuses | Releases as `result-refused`, which the board counts like an expiry, and logs why |
+| No result file | Releases as `result-refused`: it counts the same, and the seat is free in this tick, not when the claim runs out |
+| The run's board token is gone (a reboot empties `/run/user`) | Releases as `stopped` |
+
+Everything the run left is the agent's to write, the harness's output included: it can
+print or write anything there. So the runner believes only the unit's state from
+`systemctl show`, checks the result like any input, and reads the harness's end only for
+the log and the usage limit. A faked usage-limit end closes the `usage-backoff` gate for
+every stage for `usage_backoff_minutes`. So an end is believed only if its item has had no
+believed end in the last day and fewer than four were believed in it in all; otherwise it
+writes nothing and is released as `usage-limit-repeat`, which the board counts toward the
+item's decision like an expiry and names in its own words (homelab#3272). Neither one item
+nor a few can hold the factory paused.
+
+Then `factory-run remove` deletes the run's directory and unit, and the runner its record and
+token files. The record says what was done before the cleanup, so a cleanup that fails is
+tried again without submitting twice. Every line names the run, the item and the session,
+never a token or the item's text.
+"""
+
+import asyncio
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import tarfile
+import tomllib
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any, Protocol
+
+from . import claude_code, egress, git_read, result_check, ticket_caps, tickets
+from . import usage as usage_module
+from .board import DispatcherBoard, RunBoard
+from .config import Config, Seat
+from .dispatcher import USAGE_LIMIT_FLAG
+from .github import DEPENDENCY_AUTHORS
+from .secret import Secret
+from .tokens import GitHubToken
+
+# The run ID as new_run_id makes it; the wrapper checks the same shape.
+RUN_ID = re.compile(r"(assess|work|review|deploy-check|retro|health|digest)-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6}")
+WRAPPER = Path("/usr/local/libexec/factory/factory-run")
+# Where a run's directory is, as the unit sees it (the wrapper's RUNS).
+FACTORY_RUNS = "/var/home/factory/runs"
+# The board's release reasons the runner gives (factory-board kinds.py, ReleaseReason).
+STOPPED, USAGE_LIMIT = "stopped", "usage-limit"
+# The dispatcher's, when a claimed run could not be started: a failed start, and a lost one.
+START_FAILED = "start-failed"
+# A claim with no record and no unit is a lost start once its run ID is this old (#3424): the
+# tick that claimed it (a oneshot of at most 50 s, `factory-tick.service`) writes the record
+# a few seconds after the claim, so no tick can still be starting it.
+START_LOST_AFTER = timedelta(minutes=2)
+# A result the run can't have submitted (there is none, the local check fails, the board
+# refuses it, or collect refuses what the run left). The board counts it like an expiry toward the item's
+# decision item. A board without the reason refuses the release, so factory-board's change
+# must be live before `mode = "run"`.
+REFUSED = "result-refused"
+# A usage-limit end that is not believed (below): counted like REFUSED, under its own words in
+# the board's decision (factory-board 0018, homelab#3272). Left to expire it held its seat
+# until the claim ran out, and the decision said the run "ran out of time".
+USAGE_LIMIT_REPEAT_REASON = "usage-limit-repeat"
+SUDO_TIMEOUT_SECONDS = 60
+# A start waits for the unit's setup, which its TimeoutStartSec (4 minutes) bounds.
+START_TIMEOUT_SECONDS = 300
+# The wrapper's exit when the run left a collected name it won't hand back (its REFUSED).
+COLLECT_REFUSED_EXIT = 3
+# The kit and what collect hands back are small; these bound what is read.
+KIT_MAX_BYTES = 8 * 1024 * 1024
+COLLECT_MAX_BYTES = 4 * 1024 * 1024
+# The run's record of what it read (egress.py), checked against its result here.
+EGRESS_COLLECTED = {f"{egress.RECORD_DIR}/{name}" for name in (egress.CRITICAL, egress.OTHER, egress.FULL)}
+COLLECTED = {"result.json", "harness.tail", "stopped.json"} | EGRESS_COLLECTED
+# The Grafana gate's counts of a run's calls (ucore/factory/grafana-gate.py), for the run line.
+GRAFANA_COUNTS = Path("/run/factory-grafana")
+# A stage with `grafana = true` gets this as its one MCP server (#3275): the gate's socket.
+GRAFANA_SOCKET = "/run/factory-grafana-mcp.sock"
+GRAFANA_MCP = {"mcpServers": {"grafana": {"type": "stdio", "command": "/usr/bin/socat",
+                                          "args": ["STDIO", f"UNIX-CONNECT:{GRAFANA_SOCKET}"]}}}
+# The critical namespaces, for the egress hooks in the kit: the gate's installed policy
+# (homelab's ucore/factory/, installed by its bootstrap), the one the gate itself reads, so the
+# two can't diverge and the program needs no homelab checkout beside it (#3254).
+GRAFANA_POLICY = Path("/usr/local/libexec/factory/grafana-gate-policy.toml")
+# A usage-limit end is the agent's text, so it is believed at most once in this long for one
+# item, and at most USAGE_LIMIT_DAILY_MAX times in it across all items: past that, many
+# injected items can't hold the factory paused, and a real limit past that shows as
+# `usage-limit-repeat` releases, which count. The believed ends are kept in USAGE_LIMIT_ENDS,
+# item ID to time.
+USAGE_LIMIT_REPEAT = timedelta(days=1)
+USAGE_LIMIT_DAILY_MAX = 4
+USAGE_LIMIT_ENDS = "usage-limit-ends.json"
+# A stage with a fallback model (#3235): a believed usage-limit end on the role's own model
+# starts that stage's runs on the fallback until the limit resets, and stops nothing else.
+# Kept in MODEL_BACKOFF_FILE, model to the time it may be tried again. The reset is the
+# stream's word (`resetsAt`), held to MODEL_BACKOFF_MAX; with none, MODEL_BACKOFF. Waiting
+# too long costs only runs on the fallback; trying too soon costs a failed run each time.
+MODEL_BACKOFF_FILE = "model-backoff.json"
+MODEL_BACKOFF = timedelta(hours=6)
+MODEL_BACKOFF_MAX = timedelta(days=8)
+ROLE_FILES = ("AGENTS.md", claude_code.ROLE_SETTINGS)
+# The stages whose kit has `issue-items.json` (the board's `my_issue_items`, an assess run's tool).
+READS_ISSUE_ITEMS = frozenset({"assess"})
+# How much of the board's refusal of a result the log keeps (_refusal).
+REFUSAL_CHARS = 1000
+
+
+class RunnerError(RuntimeError):
+    pass
+
+
+class CollectRefused(RunnerError):
+    """What the run left can't be taken: the run's outcome, not a failure to retry."""
+
+
+@dataclass(frozen=True)
+class Run:
+    """One run, claimed and ready to start."""
+
+    # The item as `list_claimable` listed it.
+    item: dict[str, Any]
+    # The board holds the item as run:<run_id>.
+    run_id: str
+    # The run's board token, answered once by `claim`.
+    run_token: Secret
+    seat: Seat
+    # None for a stage whose stage.toml has no [token].
+    github_token: GitHubToken | None
+    # The stage's cap. The board ends the claim ten minutes after it; the unit's
+    # RuntimeMaxSec is the cap itself.
+    cap_minutes: int
+    # The usage windows as the tick read them before this start (#3240), or None.
+    usage: usage_module.Reading | None = None
+    # For a dependency PR's deploy check: the repo's bumps merged before it whose own check
+    # is still open (`pull_requests.alongside`, #3413), as `item.json`'s `alongside`.
+    alongside: tuple[dict[str, Any], ...] = ()
+
+
+class Runner(Protocol):
+    async def start(self, run: Run) -> None:
+        """Start the run and return once its unit has started; raise if it could not be
+        started. When this raises, the dispatcher releases the claim as `start-failed`."""
+        ...
+
+    async def finish(self, board: DispatcherBoard) -> int:
+        """Submit or release every run that has ended, and clean up after it. Returns 1
+        when something failed; it is tried again in the next tick."""
+        ...
+
+    def has_runs(self) -> bool:
+        """Whether a run was started and not cleaned up yet."""
+        ...
+
+    async def release_lost(self, board: DispatcherBoard, running: list[dict[str, Any]], now: datetime) -> list[dict[str, Any]]:
+        """Release, as `start-failed`, every running claim whose run was never started (a
+        tick killed between the claim and the start). Returns the claims still held."""
+        ...
+
+
+@dataclass(frozen=True)
+class UnitState:
+    load: str
+    active: str
+    sub: str = ""
+    result: str = ""
+    exec_status: str = ""
+
+    @property
+    def busy(self) -> bool:
+        """Still running, or between two states: nothing is collected yet."""
+        if self.active in ("activating", "deactivating", "reloading", "refreshing"):
+            return True
+        return self.active == "active" and self.sub != "exited"
+
+    @property
+    def gone(self) -> bool:
+        """Stopped, so unloaded by systemd: by the operator, by a shutdown, or never started."""
+        return self.load == "not-found" or self.active == "inactive"
+
+
+# The wrapper's call: its arguments and stdin in, its stdout out.
+Sudo = Callable[[list[str], bytes | None], bytes]
+Show = Callable[[str], UnitState]
+OpenRunBoard = Callable[[Secret], RunBoard]
+# The issue files for an item's kit (a review item's PR), or None for a stage that gets none.
+IssueFiles = Callable[[dict[str, Any]], dict[str, bytes] | None]
+# Whether an issue is closed, read as `core`: True, False, or None when GitHub did not say.
+IssueClosed = Callable[[str, int], bool | None]
+# The head branch of a pull request, read as `core`, or None when GitHub did not say.
+PrBranch = Callable[[str, int], str | None]
+# A PR's author as `gh` names it (`app/renovate` for an App), or None when GitHub did not say.
+PrAuthor = Callable[[str, int], str | None]
+# A PR's changed lines (additions + deletions), or None when GitHub did not say.
+PrLines = Callable[[str, int], int | None]
+# A parked ticket's issue is looked at this often: its directory goes when the issue closes.
+TICKET_CHECK = timedelta(hours=1)
+
+
+def unit_name(run_id: str) -> str:
+    return f"factory-run-{run_id}.service"
+
+
+def sudo_wrapper(args: list[str], stdin: bytes | None) -> bytes:
+    """`sudo -n factory-run <args>`. No token is ever an argument, so none is in its stderr,
+    whose last line is the error."""
+    done = subprocess.run(
+        ["sudo", "-n", str(WRAPPER), *args],
+        input=stdin or b"",
+        capture_output=True,
+        timeout=START_TIMEOUT_SECONDS if args[0] == "start" else SUDO_TIMEOUT_SECONDS,
+        check=False,
+    )
+    if done.returncode != 0:
+        said = (done.stderr.decode("utf-8", "replace").strip().splitlines() or ["no message"])[-1][:200]
+        refused = args[0] == "collect" and done.returncode == COLLECT_REFUSED_EXIT
+        raise (CollectRefused if refused else RunnerError)(f"factory-run {args[0]} failed ({done.returncode}): {said}")
+    return done.stdout
+
+
+def show_unit(run_id: str) -> UnitState:
+    """The unit's state, which any local user may read."""
+    done = subprocess.run(
+        ["systemctl", "show", unit_name(run_id), "--property=LoadState,ActiveState,SubState,Result,ExecMainStatus"],
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=True,
+    )
+    values = dict(line.split("=", 1) for line in done.stdout.splitlines() if "=" in line)
+    return UnitState(
+        values.get("LoadState", ""),
+        values.get("ActiveState", ""),
+        values.get("SubState", ""),
+        values.get("Result", ""),
+        values.get("ExecMainStatus", ""),
+    )
+
+
+def _line(**fields: object) -> None:
+    print(" ".join(f"{key}={value}" for key, value in fields.items()), flush=True)
+
+
+def _refusal(said: str, branch: str | None) -> str:
+    """What the log keeps of the board's refusal of a result. The board checks a close
+    against the union of every stage's result, and pydantic lists the errors branch by
+    branch, `DeployCheckResult` first, whatever the run's stage (#3396). So the message's
+    first line is kept with the errors of the run's own branch (`branch`, the title of the
+    stage's close: `ReviewResult` for a review): each starts at an unindented line that
+    names its location, and its indented lines follow. A message with no such line is kept
+    from its start. Either is cut at REFUSAL_CHARS."""
+    lines = said.splitlines()
+    if branch and lines:
+        named = re.compile(rf"\b{re.escape(branch)}\b")
+        kept: list[str] = []
+        keep = False
+        for line in lines[1:]:
+            if not line[:1].isspace():
+                keep = bool(named.search(line))
+            if keep:
+                kept.append(line)
+        if kept:
+            return "\n".join([lines[0], *kept])[:REFUSAL_CHARS]
+    return said[:REFUSAL_CHARS]
+
+
+def _word(text: str, limit: int = 40) -> str:
+    """Text the agent could have written, made one word for a log line: no space or newline
+    can start a field or a line of its own."""
+    return re.sub(r"[^A-Za-z0-9_.:-]", "_", text)[:limit]
+
+
+def _write_private(path: Path, text: str) -> None:
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as handle:
+        handle.write(text)
+
+
+def _write_whole(path: Path, data: dict[str, Any]) -> None:
+    """Written and renamed, so a tick never reads half a record."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial = path.with_suffix(".tmp")
+    partial.write_text(json.dumps(data, indent=1, sort_keys=True))
+    os.replace(partial, path)
+
+
+def _wanted(data: dict[str, Any]) -> str:
+    """What a run's close says it did not have (`wanted`, on every stage's result), for its
+    `event=run` line: `<capability>:<effect>` each, so a day's lines can be counted. The
+    result passed its schema, so both are words off the board's lists; the `why` stays on
+    the board, in the item's result."""
+    close = data.get("close")
+    wants = close.get("wanted", []) if isinstance(close, dict) else []
+    return ",".join(f"{want['capability']}:{want['effect']}" for want in wants)
+
+
+def prompt(manifest: dict[str, Any]) -> str:
+    """The agent's prompt: the run's contract, the same for every harness. The role's own
+    instructions are its system prompt."""
+    return (
+        f"You are run {manifest['run_id']} of the factory's {manifest['stage']} stage, in the seat"
+        f" {manifest['seat']}. Your item is kit/item.json; the repositories are under repos/."
+        " When your work is done, write your result to result.json in this directory, in the"
+        " format kit/check/result.schema.json describes (its `format` line), and check it with"
+        " `python3 kit/check/result_check.py kit/check/result.schema.json result.json` until it"
+        " prints ok. Then stop: you have no board, and the runner submits result.json once you"
+        " have finished."
+        + (
+            f" This session ran before, as {manifest['resumes']}, in this same directory: this is a new"
+            " run with a new item. kit/ was replaced and result.json is gone, so read kit/item.json"
+            " again before anything else."
+            if manifest.get("resumes")
+            else ""
+        )
+    )
+
+
+def _add(archive: tarfile.TarFile, name: str, data: bytes) -> None:
+    info = tarfile.TarInfo(name)
+    info.size, info.mode = len(data), 0o600
+    archive.addfile(info, io.BytesIO(data))
+
+
+def _add_dir(archive: tarfile.TarFile, name: str) -> None:
+    info = tarfile.TarInfo(name)
+    info.type, info.mode = tarfile.DIRTYPE, 0o700
+    archive.addfile(info)
+
+
+# The issues a review run's PR references, as `issues/<number>.md` (github.issue_files).
+ISSUE_FILE = re.compile(r"issues/[0-9]{1,9}\.md")
+
+
+def kit(
+    manifest: dict[str, Any],
+    item: dict[str, Any],
+    agent: dict[str, Any],
+    role: Path,
+    schema: Path,
+    issues: dict[str, bytes] | None = None,
+    issue_items: dict[str, Any] | None = None,
+    mcp: dict[str, Any] | None = None,
+    critical_namespaces: list[str] | None = None,
+) -> bytes:
+    """The files a run starts from, as a tar for the wrapper's stdin. They are unpacked into
+    the run's `kit/`, which the unit mounts read-only, so the agent can't change its own
+    role, settings or check. `issues` is for a stage that reads the issue's text (review):
+    its `issues/` directory is there even when it is empty, so "no issue" is not a guess.
+    `issue_items` is for an assess run: the board's `my_issue_items` as `issue-items.json`.
+    `mcp` is the run's `--mcp-config`, as `mcp.json` (a stage with Grafana). Every kit has the
+    egress hooks' script and the critical namespaces they read (none: every read counts as
+    critical)."""
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w") as archive:
+        _add(archive, "manifest.json", json.dumps(manifest, indent=1).encode())
+        _add(archive, "item.json", json.dumps(item, indent=1).encode())
+        _add(archive, "agent.json", json.dumps(agent, indent=1).encode())
+        # The role's AGENTS.md; the stage's notes join it here once they exist (phase B).
+        _add(archive, "system-prompt.md", (role / "AGENTS.md").read_bytes())
+        _add_dir(archive, "role")
+        for path in sorted(role.rglob("*")):
+            name = f"role/{path.relative_to(role)}"
+            # Regular files and directories only: a symlink in a role would reach outside it.
+            if path.is_symlink():
+                raise RunnerError(f"{name} is a symlink")
+            if path.is_dir():
+                _add_dir(archive, name)
+            else:
+                _add(archive, name, path.read_bytes())
+        _add_dir(archive, "check")
+        _add(archive, "check/result_check.py", Path(result_check.__file__).read_bytes())
+        # A run's only way to git: the roles allow this script and deny `git` (#3229).
+        _add(archive, "check/git_read.py", Path(git_read.__file__).read_bytes())
+        _add(archive, "check/result.schema.json", schema.read_bytes())
+        # The role's hooks: what the run read, and what it may write out (#3275).
+        _add(archive, "check/egress.py", Path(egress.__file__).read_bytes())
+        _add(archive, f"check/{egress.CONFIG}", json.dumps({"critical_namespaces": critical_namespaces or []}).encode())
+        if mcp is not None:
+            _add(archive, "mcp.json", json.dumps(mcp, indent=1).encode())
+        if issue_items is not None:
+            _add(archive, "issue-items.json", json.dumps(issue_items, indent=1).encode())
+        if issues is not None:
+            _add_dir(archive, "issues")
+            for name in sorted(issues):
+                if not ISSUE_FILE.fullmatch(name):
+                    raise RunnerError(f"{name} is not an issue's file")
+                _add(archive, name, issues[name])
+    data = buffer.getvalue()
+    if len(data) > KIT_MAX_BYTES:
+        raise RunnerError(f"the kit is {len(data)} bytes, over {KIT_MAX_BYTES}")
+    return data
+
+
+def _role_model(role: Path) -> str:
+    """The model a role's settings name, or "" when they name none (Claude Code's default)."""
+    try:
+        model = json.loads((role / claude_code.ROLE_SETTINGS).read_text()).get("model")
+    except (OSError, ValueError, AttributeError):
+        return ""
+    return model if isinstance(model, str) else ""
+
+
+def _collected(data: bytes) -> dict[str, bytes]:
+    """The files `factory-run collect` sent: the expected names, regular files only."""
+    if len(data) > COLLECT_MAX_BYTES:
+        raise CollectRefused("collect sent more than it may")
+    files = {}
+    try:
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as archive:
+            for member in archive.getmembers():
+                name = member.name.removeprefix("./")
+                if member.isfile() and name in COLLECTED:
+                    handle = archive.extractfile(member)
+                    files[name] = handle.read() if handle else b""
+    except tarfile.TarError as exc:
+        raise CollectRefused(f"collect sent no tar: {exc}") from None
+    return files
+
+
+def _json(data: bytes | None) -> Any:
+    if data is None:
+        return None
+    try:
+        return json.loads(data)
+    except ValueError:
+        return None
+
+
+class SystemdRunner:
+    def __init__(
+        self,
+        cfg: Config,
+        *,
+        state_dir: Path,
+        runtime_dir: Path,
+        definition_dir: Path,
+        open_board: OpenRunBoard,
+        sudo: Sudo = sudo_wrapper,
+        show: Show = show_unit,
+        harness: Any = claude_code,
+        sha: str = "unknown",
+        issue_files: IssueFiles = lambda item: None,
+        issue_closed: IssueClosed = lambda repo, number: None,
+        pr_branch: PrBranch = lambda repo, number: None,
+        pr_author: PrAuthor = lambda repo, number: None,
+        pr_lines: PrLines = lambda repo, number: None,
+        usage_probe: usage_module.Probe | None = None,
+        grafana_counts: Path = GRAFANA_COUNTS,
+        grafana_policy: Path = GRAFANA_POLICY,
+    ) -> None:
+        self._grafana_counts = grafana_counts
+        self._grafana_policy = grafana_policy
+        # How the usage windows are read when a run is collected. None reads nothing.
+        self._usage_probe = usage_probe
+        self._issue_files = issue_files
+        self._issue_closed = issue_closed
+        self._pr_branch = pr_branch
+        self._pr_author = pr_author
+        self._pr_lines = pr_lines
+        self._cfg = cfg
+        self._state_dir = state_dir
+        self._records = state_dir / "runs"
+        self._tickets = state_dir / tickets.DIR
+        self._secrets = runtime_dir / "runs"
+        self._definition = definition_dir
+        self._open_board = open_board
+        self._sudo = sudo
+        self._show = show
+        self._harness = harness
+        self._sha = sha
+        # The runs `finish` removed in this tick (a tick is one process): `release_lost`
+        # leaves their claims alone, as a capped run's is listed until it expires.
+        self._removed: set[str] = set()
+
+    def _critical_namespaces(self) -> list[str]:
+        """The Grafana gate's critical namespaces, from its installed policy. None found is an
+        empty list, under which the hooks count every read as critical."""
+        try:
+            policy = tomllib.loads(self._grafana_policy.read_text())
+            return sorted(str(ns) for ns in policy["critical_namespaces"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return []
+
+    def _grafana_line(self, run_id: str) -> str:
+        """The gate's counts for the run: calls/gated/refused, or `-` when it made none."""
+        try:
+            counts = json.loads((self._grafana_counts / f"{run_id}.json").read_text())
+            return f"{int(counts['calls'])}/{int(counts['gated'])}/{int(counts['refused'])}"
+        except (OSError, ValueError, KeyError, TypeError):
+            return "-"
+
+    def _paths(self, stage: str) -> tuple[Path, Path]:
+        """The stage's role directory (factory/roles/<stage>: one role per stage until
+        stage.toml names one) and its result schema."""
+        role = self._definition / "roles" / stage
+        schema = self._definition / "results" / f"{stage}.json"
+        missing = [str(path) for path in [*(role / name for name in ROLE_FILES), schema] if not path.is_file()]
+        if missing:
+            raise RunnerError(f"the {stage} stage has no {', '.join(missing)}")
+        return role, schema
+
+    async def start(self, run: Run) -> None:
+        stage = run.item["kind"]
+        if not RUN_ID.fullmatch(run.run_id) or not run.run_id.startswith(f"{stage}-"):
+            raise RunnerError(f"{run.run_id} is not a run ID of the {stage} stage")
+        role, schema = self._paths(stage)
+        async with self._open_board(run.run_token) as board:
+            item = await board.my_item()
+            # An assess run reads what was done about its issue, and never sees the board.
+            issue_items = await board.my_issue_items() if stage in READS_ISSUE_ITEMS else None
+        if item.get("id") != run.item["id"]:
+            raise RunnerError(f"my_item answered {item.get('id')}, not {run.item['id']}")
+        ticket = tickets.of(self._tickets, run.item)
+        if ticket is not None and ticket_caps.capped(ticket, self._cfg.ticket_points):
+            # The reconciler supersedes the ticket's items and asks the operator; one listed
+            # before it did is released, as a failed start, and goes no further.
+            raise RunnerError(f"the ticket on {ticket['issue']['repo']}#{ticket['issue']['number']} is at its cap")
+        if ticket is not None and ticket.get("home") and ticket.get("session_id"):
+            try:
+                await self._start_in(run, item, issue_items, role, schema, ticket)
+                return
+            except RunnerError as exc:
+                # The parked directory is gone or held (a rebuilt pilot, a start that died):
+                # the ticket begins again, and its branch comes from the remote.
+                _line(event="error", error=json.dumps(f"run {run.run_id}: not resumed, started fresh: {self._scrub(str(exc), run.run_id)[:200]}"))
+                ticket = {key: value for key, value in ticket.items() if key not in ("home", "session_id")}
+                tickets.keep(self._tickets, ticket)
+        await self._start_in(run, item, issue_items, role, schema, None if ticket is None else ticket)
+
+    async def _start_in(self, run: Run, item: dict[str, Any], issue_items: Any, role: Path, schema: Path, ticket: dict[str, Any] | None) -> None:
+        """Start the run: in its ticket's parked directory with the ticket's session when
+        the ticket has one, else in a directory of its own with a new session."""
+        stage = run.item["kind"]
+        home = ticket.get("home") if ticket else None
+        run_dir = f"{FACTORY_RUNS}/{home or run.run_id}"
+        role_model = own = _role_model(role)
+        if self._dependency_pr(run.item):
+            # A dependency PR's review needs far less than the role's model (#3411): the
+            # dependency model stands in for it, the fallback included.
+            own = self._cfg.stages[stage].dependency_model
+        elif self._small_pr(run.item):
+            # A code review of a small PR (#3429): the small model stands in for the role's,
+            # the fallback included. Fable stays for the reviews where depth pays.
+            own = self._cfg.stages[stage].small_model
+        fallback = self._cfg.stages[stage].fallback_model
+        swapped = fallback is not None and fallback != own and own in self.models_backing_off(datetime.now(UTC))
+        model = fallback if swapped else own
+        manifest = {
+            "run_id": run.run_id,
+            "item_id": run.item["id"],
+            "stage": stage,
+            "seat": run.seat.name,
+            "seat_type": run.seat.type,
+            "started_at": datetime.now(UTC).isoformat(timespec="seconds"),
+            "cap_minutes": run.cap_minutes,
+            "session_id": ticket["session_id"] if home else str(uuid.uuid4()),
+            "harness": self._harness.NAME,
+            "definition": self._sha,
+            "clone": [] if run.github_token is None else list(run.github_token.repositories),
+            "kubectl": self._cfg.stages[stage].kubectl,
+            # The model the run starts on: the role's (or, for a dependency PR's review, the
+            # stage's dependency model; for another review of a PR of at most small_lines, its
+            # small model), or the stage's fallback while that one is past its limit. The run
+            # line and the usage-limit end read it.
+            "model": model,
+        }
+        if home:
+            manifest["resumes"] = home
+        grafana = self._cfg.stages[stage].grafana
+        manifest["grafana"] = grafana
+        job = claude_code.AgentJob(
+            run_dir=run_dir,
+            role_dir=f"{run_dir}/kit/role",
+            system_prompt_file=f"{run_dir}/kit/system-prompt.md",
+            prompt=prompt(manifest),
+            session_id=manifest["session_id"],
+            resume=bool(home),
+            model=None if model == role_model else model,
+            mcp_config=f"{run_dir}/kit/mcp.json" if grafana else None,
+        )
+        agent = {"harness": self._harness.NAME, "argv": self._harness.argv(job)}
+        # Read as `core`, with the App's token: the run's own token can't read issues. From the
+        # item as the dispatcher listed it, not the board's fresh answer: the same fields.
+        issues = await asyncio.to_thread(self._issue_files, run.item)
+        if stage == "deploy-check" and run.alongside:
+            # The bumps not judged yet whose change is live in this one's window: the run
+            # names them beside its own PR (#3413). The board's item is left as it answered.
+            item = {**item, "alongside": list(run.alongside)}
+        packed = kit(
+            manifest, item, agent, role, schema, issues, issue_items,
+            GRAFANA_MCP if grafana else None, self._critical_namespaces(),
+        )
+        secrets = self._secrets / run.run_id
+        github = secrets / "github-token"
+        try:
+            _write_private(secrets / "board-token", run.run_token.reveal())
+            if run.github_token is not None:
+                _write_private(github, run.github_token.token.reveal())
+            # The record only: the kit's manifest is what the launcher and the run read.
+            start = {} if run.usage is None else {"usage_start": usage_module.as_json(run.usage)}
+            # The ticket's issue, so the run's end knows whose it is.
+            whose = {} if ticket is None else {"ticket": ticket["issue"]}
+            _write_whole(self._records / f"{run.run_id}.json", manifest | start | whose)
+            has_token = "yes" if run.github_token is not None else "no"
+            parked = [home] if home else []
+            await asyncio.to_thread(self._sudo, ["start", run.run_id, str(run.cap_minutes), has_token, *parked], packed)
+        except Exception:
+            # Nothing was started (the wrapper removes what it made): the dispatcher releases.
+            self._forget(run.run_id)
+            raise
+        finally:
+            # PID 1 has read it by the time the start returns (Type=exec).
+            github.unlink(missing_ok=True)
+
+    def _dependency_pr(self, item: dict[str, Any]) -> bool:
+        """Whether the item is a review of a Renovate or Dependabot PR, in a stage that names a
+        model for those. A PR whose author GitHub did not give is not one: the role's model,
+        the stronger reviewer, takes it."""
+        if item["kind"] != "review" or self._cfg.stages[item["kind"]].dependency_model is None:
+            return False
+        fields = item.get("fields") or {}
+        return self._pr_author(fields["repo"], fields["number"]) in DEPENDENCY_AUTHORS
+
+    def _small_pr(self, item: dict[str, Any]) -> bool:
+        """Whether the item is a review of a PR of at most the stage's `small_lines` changed
+        lines (additions + deletions), in a stage that names a model for those. A PR whose size
+        GitHub did not give is not one: the role's model, the stronger reviewer, takes it."""
+        if item["kind"] != "review":
+            return False
+        stage = self._cfg.stages[item["kind"]]
+        if stage.small_model is None or stage.small_lines is None:
+            return False
+        fields = item.get("fields") or {}
+        lines = self._pr_lines(fields["repo"], fields["number"])
+        return lines is not None and lines <= stage.small_lines
+
+    def _forget(self, run_id: str) -> None:
+        (self._records / f"{run_id}.json").unlink(missing_ok=True)
+        shutil.rmtree(self._secrets / run_id, ignore_errors=True)
+
+    def has_runs(self) -> bool:
+        return self._records.is_dir() and any(self._records.glob("*.json"))
+
+    def _lost_start(self, run_id: str, now: datetime) -> str | None:
+        """The stage of a running claim's run when the claim may be a start that never
+        happened: a run of a stage this runner starts (`health` and `digest` have no
+        stage.toml and run from their own timers), older than START_LOST_AFTER and younger
+        than its stage's cap, with no record, and not removed by `finish` in this tick. Else
+        None. A capped run's claim is left to expire, and the board counts it when it runs
+        out: `finish` removed the run with its record, in this tick or an earlier one. The
+        unit's cap counts from the end of its setup, after the run ID's time, so the tick
+        that collects it may have started just under the cap by the run ID; any later tick
+        starts past it."""
+        if not RUN_ID.fullmatch(run_id) or run_id in self._removed:
+            return None
+        stage, stamp, _ = run_id.rsplit("-", 2)
+        if stage not in self._cfg.stages or (self._records / f"{run_id}.json").exists():
+            return None
+        try:
+            age = now - datetime.strptime(stamp, "%Y%m%dT%H%M%SZ").replace(tzinfo=UTC)
+        except ValueError:
+            return None
+        return stage if START_LOST_AFTER < age < timedelta(minutes=self._cfg.stages[stage].cap_minutes) else None
+
+    async def release_lost(self, board: DispatcherBoard, running: list[dict[str, Any]], now: datetime) -> list[dict[str, Any]]:
+        """Give back every running claim whose run was never started (#3424): a tick killed
+        after the claim and before the record. With no record and no unit, nothing would ever
+        end it but the board's expiry, the cap and ten minutes, while it holds its seat. It is
+        released as a failed start is (`start-failed`). Returns the claims still held, so a
+        seat freed here is free for this tick's decision."""
+        held = []
+        for claim in running:
+            run_id = str(claim.get("run") or "").removeprefix("run:")
+            stage = self._lost_start(run_id, now)
+            try:
+                lost = stage is not None and (await asyncio.to_thread(self._show, run_id)).gone
+            except Exception as exc:  # noqa: BLE001 - the claim is kept, and looked at again next tick
+                _line(event="error", error=json.dumps(f"runner {run_id}: unit state unknown: {type(exc).__name__}: {str(exc)[:200]}"))
+                lost = False
+            if not lost:
+                held.append(claim)
+                continue
+            released = await self._release(board, str(claim.get("item")), START_FAILED)
+            if released == "no":
+                held.append(claim)
+            _line(
+                event="run",
+                run=run_id,
+                item=claim.get("item"),
+                stage=stage,
+                seat=claim.get("seat") or "-",
+                outcome="start-lost" if released == "no" else "released",
+                released="no" if released == "no" else "start-lost",
+            )
+        return held
+
+    def records(self) -> list[dict[str, Any]]:
+        """The runs started and not cleaned up yet."""
+        found = []
+        for path in sorted(self._records.glob("*.json")) if self._records.is_dir() else []:
+            record = _json(path.read_bytes())
+            if isinstance(record, dict) and RUN_ID.fullmatch(str(record.get("run_id"))):
+                found.append(record)
+            else:
+                _line(event="error", error=json.dumps(f"runner: {path.name} is not a run's record"))
+        return found
+
+    async def _windows(self, record: dict[str, Any]) -> dict[str, str]:
+        """The usage windows before the run's start and now that it has ended, in whole
+        points (#3240): `w5_start`, `w5_end`, `w7_start`, `w7_end`. The tick's probe answers
+        once (`usage.once`): two runs collected in one tick have the same end, and a start
+        in this tick the same reading. The operator's sessions move the windows too: the
+        difference is the run's only when nothing else ran."""
+        said: dict[str, str] = {}
+        try:
+            start = usage_module.from_json(record["usage_start"])
+            said |= {f"{name}_start": value for name, value in usage_module.points(start).items()}
+        except (KeyError, ValueError, TypeError):
+            pass
+        if self._usage_probe is None:
+            return said
+        end = await asyncio.to_thread(self._usage_probe, datetime.now(UTC))
+        if end is not None:
+            said |= {f"{name}_end": value for name, value in usage_module.points(end).items()}
+            try:
+                usage_module.store(self._state_dir / usage_module.READING_FILE, end)
+            except OSError as exc:
+                # The result is submitted already: a reading that can't be kept never leaves
+                # the run unhandled, to be submitted again.
+                _line(event="error", error=json.dumps(f"runner: usage.json not written: {str(exc)[:120]}"))
+        return said
+
+    async def sweep(self, now: datetime) -> None:
+        """Remove the parked directory of every ticket whose issue is closed (the operator,
+        2026-11-29: "when the issue closes is simplest, let's see if it works"). Nothing
+        else removes one: no age, no size. A ticket with a run going is left alone."""
+        busy = {json.dumps(record.get("ticket"), sort_keys=True) for record in self.records()}
+        for ticket in tickets.every(self._tickets):
+            issue = ticket["issue"]
+            try:
+                checked = datetime.fromisoformat(ticket.get("checked", ""))
+            except ValueError:
+                checked = None
+            if json.dumps(issue, sort_keys=True) in busy or (checked is not None and now - checked < TICKET_CHECK):
+                continue
+            closed = await asyncio.to_thread(self._issue_closed, issue["repo"], issue["number"])
+            if not closed:
+                tickets.keep(self._tickets, ticket | {"checked": now.isoformat(timespec="seconds")})
+                continue
+            try:
+                if ticket.get("home"):
+                    await asyncio.to_thread(self._sudo, ["remove", ticket["home"]], None)
+            except RunnerError as exc:
+                # Gone already, or root refused: said once, and the ticket is dropped all the
+                # same, since its issue is closed and nothing will take the directory again.
+                _line(event="error", error=json.dumps(f"ticket {issue['repo']}#{issue['number']}: {str(exc)[:200]}"))
+            tickets.drop(self._tickets, ticket)
+            _line(
+                event="ticket",
+                ticket=f"{issue['repo']}#{issue['number']}",
+                does="removed",
+                runs=ticket.get("runs", 0),
+                points=ticket.get("points", 0),
+                cost_usd=f"{float(ticket.get('cost_usd', 0.0)):.2f}",
+                pull_requests=len(ticket.get("pull_requests", [])),
+            )
+
+    async def finish(self, board: DispatcherBoard) -> int:
+        status = 0
+        try:
+            await self.sweep(datetime.now(UTC))
+        except Exception as exc:  # noqa: BLE001 - a sweep that fails never keeps a result from being submitted
+            _line(event="error", error=json.dumps(f"runner: the ticket sweep failed: {type(exc).__name__}: {str(exc)[:200]}"))
+            status = 1
+        for record in self.records():
+            run_id = record["run_id"]
+            try:
+                state = await asyncio.to_thread(self._show, run_id)
+                if state.busy:
+                    continue
+                if "handled" not in record:
+                    fields = await self._handle(record, state, board)
+                    fields |= await self._windows(record)
+                    fields |= self._ticket_after(record, fields)
+                    try:
+                        # How long the run held its seat, for the time cap's signal (#3259).
+                        took = datetime.now(UTC) - datetime.fromisoformat(record["started_at"])
+                        fields["minutes"] = str(max(round(took.total_seconds() / 60), 0))
+                    except (KeyError, ValueError, TypeError):
+                        pass
+                    record["handled"] = fields["outcome"]
+                    _write_whole(self._records / f"{run_id}.json", record)
+                    _line(event="run", run=run_id, item=record["item_id"], stage=record["stage"], seat=record["seat"], **fields)
+                # A ticket's run is parked for the ticket's next run; any other is removed.
+                # A unit that is gone took nothing a later tick could park.
+                if record.get("ticket") is None:
+                    await asyncio.to_thread(self._sudo, ["remove", run_id], None)
+                elif not state.gone:
+                    await asyncio.to_thread(self._sudo, ["park", run_id], None)
+                self._forget(run_id)
+                self._removed.add(run_id)
+            except Exception as exc:  # noqa: BLE001 - logged, and tried again next tick
+                said = self._scrub(f"{type(exc).__name__}: {exc}", run_id)
+                _line(event="error", error=json.dumps(f"runner {run_id}: {said[:300]}"))
+                status = 1
+        return status
+
+    def _its_own(self, issue: dict[str, Any], close: Any) -> Any:
+        """The close, when the pull request it names is this ticket's. The pull request in a
+        close is the run's own word, and a ticket that took another's would be given that
+        one's continuation items, in the wrong directory and session. A ticket's pull
+        requests are on its one branch, `fix/loop-<issue>`, which `git_work.py` is the only
+        way to push; any other branch, and no answer from GitHub, is not recorded."""
+        named = close.get("pr") if isinstance(close, dict) else None
+        if not isinstance(named, dict) or not isinstance(named.get("repo"), str) or not isinstance(named.get("number"), int):
+            return None
+        return close if self._pr_branch(named["repo"], named["number"]) == f"fix/loop-{issue['number']}" else None
+
+    def _ticket_after(self, record: dict[str, Any], fields: dict[str, Any]) -> dict[str, str]:
+        """Count a ticket's run that ended on its ticket, and say on the run line whose it was
+        and what the ticket has used so far: the tuning register's signal for a cap."""
+        issue = record.get("ticket")
+        if issue is None:
+            return {}
+        ticket = tickets.of(self._tickets, {"kind": "work", "fields": {"issue": issue}})
+        assert ticket is not None
+        try:
+            cost = float(fields["cost_usd"])
+        except (KeyError, ValueError):
+            cost = None
+        after = tickets.ended(
+            ticket, record.get("resumes") or record["run_id"], record["session_id"], self._its_own(issue, record.pop("closed_with", None)), tickets.window_points(fields), cost
+        )
+        tickets.keep(self._tickets, after)
+        return {
+            "ticket": f"{issue['repo']}#{issue['number']}",
+            "ticket_runs": str(after["runs"]),
+            "ticket_points": str(after["points"]),
+            "ticket_cost_usd": f"{after['cost_usd']:.2f}",
+        }
+
+    def _token(self, run_id: str) -> Secret | None:
+        try:
+            return Secret((self._secrets / run_id / "board-token").read_text().strip())
+        except (OSError, ValueError):
+            return None
+
+    def _scrub(self, text: str, run_id: str) -> str:
+        token = self._token(run_id)
+        return text if token is None else text.replace(token.reveal(), "***")
+
+    async def _release(self, board: DispatcherBoard, item_id: str, reason: str) -> str:
+        """The dispatcher's release. One the board refuses (the claim ran out, the item was
+        closed) is logged, and the claim is left as it is."""
+        try:
+            await board.release(item_id, reason)
+            return reason
+        except Exception as exc:  # noqa: BLE001 - the board's message is the record
+            _line(event="error", error=json.dumps(f"release {item_id}: {str(exc)[:200]}"))
+            return "no"
+
+    def _usage_ends(self, now: datetime) -> dict[str, str]:
+        """The believed usage-limit ends of the last USAGE_LIMIT_REPEAT, item ID to time. A
+        missing or unreadable file reads as none."""
+        try:
+            ends = json.loads((self._state_dir / USAGE_LIMIT_ENDS).read_text())
+            return {
+                item: at
+                for item, at in ends.items()
+                if isinstance(at, str) and now - datetime.fromisoformat(at) < USAGE_LIMIT_REPEAT
+            }
+        except (OSError, ValueError, TypeError, AttributeError):
+            return {}
+
+    def models_backing_off(self, now: datetime) -> dict[str, datetime]:
+        """The models past their usage limit, each with the time it may be tried again. A
+        missing or unreadable file reads as none: every run starts on its role's model."""
+        try:
+            data = json.loads((self._state_dir / MODEL_BACKOFF_FILE).read_text())
+            until = {model: datetime.fromisoformat(at) for model, at in data.items() if isinstance(at, str)}
+        except (OSError, ValueError, TypeError, AttributeError):
+            return {}
+        return {model: at for model, at in until.items() if at > now}
+
+    def _model_backoff(self, model: str, now: datetime, resets_at: datetime | None) -> datetime:
+        until = resets_at if resets_at is not None and now < resets_at <= now + MODEL_BACKOFF_MAX else now + MODEL_BACKOFF
+        backing = self.models_backing_off(now)
+        backing[model] = until
+        _write_whole(self._state_dir / MODEL_BACKOFF_FILE, {name: at.isoformat(timespec="seconds") for name, at in backing.items()})
+        return until
+
+    def _usage_limit(self, item_id: str, model: str = "", fallback: str | None = None, resets_at: datetime | None = None) -> bool:
+        """Believe a usage-limit end and write the dispatcher's back-off flag, unless this item
+        had a believed end within USAGE_LIMIT_REPEAT, or USAGE_LIMIT_DAILY_MAX were believed
+        in it: the end is the agent's text, which it can fake. Answers whether it was
+        believed. The gate reads only the flag's time."""
+        now = datetime.now(UTC)
+        ends = self._usage_ends(now)
+        # Counted per model (#3235): a limit on the role's model and one on its fallback are
+        # two limits. A key is "<model> <item>"; a bare item ID is from before the fallback.
+        key = f"{model} {item_id}" if model else item_id
+        same_model = sum((name.rpartition(" ")[0]) == model for name in ends)
+        if key in ends or same_model >= USAGE_LIMIT_DAILY_MAX:
+            return False
+        ends[key] = now.isoformat(timespec="seconds")
+        _write_whole(self._state_dir / USAGE_LIMIT_ENDS, ends)
+        if fallback is not None and model != fallback:
+            # The stage goes on with its fallback; no other stage waits.
+            until = self._model_backoff(model, now, resets_at)
+            _line(event="model-backoff", model=model, fallback=fallback, until=until.isoformat(timespec="seconds"), item=item_id)
+        else:
+            _write_whole(self._state_dir / USAGE_LIMIT_FLAG, {"item_id": item_id})
+        return True
+
+    async def _handle(self, record: dict[str, Any], state: UnitState, board: DispatcherBoard) -> dict[str, Any]:
+        run_id, item_id = record["run_id"], record["item_id"]
+        fields: dict[str, Any] = {"session": record.get("session_id", "-"), "unit": state.result or state.active}
+        # The unit's state first: systemd's, which nothing the run left can change.
+        if state.gone:
+            fields["outcome"] = "stopped"
+            fields["released"] = await self._release(board, item_id, STOPPED)
+            return fields
+        if state.result == "timeout":
+            # The stage's cap: an expiry the board counts, as it counts a crash.
+            fields["outcome"], fields["released"] = "cap", "no"
+            return fields
+        try:
+            files = _collected(await asyncio.to_thread(self._sudo, ["collect", run_id], None))
+        except CollectRefused as exc:
+            # As a result that does not check: released, and the run is still removed.
+            _line(event="error", error=json.dumps(f"run {run_id}: {str(exc)[:300]}"))
+            fields["outcome"] = "collect-refused"
+            fields["released"] = await self._release(board, item_id, REFUSED)
+            return fields
+        end = self._harness.ending(files.get("harness.tail", b""))
+        fields["harness"] = _word(end.outcome + (f":{end.detail}" if end.detail else ""))
+        if end.cost_usd is not None:
+            fields["cost_usd"] = f"{end.cost_usd:.2f}"
+        fields["model"] = record.get("model") or "-"
+        if self._cfg.stages[record["stage"]].grafana:
+            # calls/gated/refused through the Grafana gate, or `-` when the run made none.
+            fields["grafana"] = self._grafana_line(run_id)
+        believed = end.outcome == "usage-limit" and self._usage_limit(
+            item_id, record.get("model") or "", self._cfg.stages[record["stage"]].fallback_model, end.resets_at
+        )
+        if "result.json" not in files:
+            if believed:
+                fields["outcome"] = "usage-limit"
+                fields["released"] = await self._release(board, item_id, USAGE_LIMIT)
+            elif end.outcome == "usage-limit":
+                # Not believed: released at once as a failed run, which counts toward the
+                # board's decision item, so the seat is free in this tick.
+                fields["outcome"] = "usage-limit-repeat"
+                fields["released"] = await self._release(board, item_id, USAGE_LIMIT_REPEAT_REASON)
+            else:
+                # Finished with nothing to submit (2026-11-27: three refused commands, and the
+                # run gave up). Left to expire it held its seat for the cap and ten minutes;
+                # released it counts the same toward the board's decision item.
+                fields["outcome"] = "no-result"
+                fields["released"] = await self._release(board, item_id, REFUSED)
+            return fields
+        data = _json(files["result.json"])
+        schema = result_check.load_schema(self._paths(record["stage"])[1])
+        problems = ["result.json: not JSON"] if data is None else result_check.check(data, schema)
+        if problems:
+            _line(event="error", error=json.dumps(f"run {run_id}: result refused here: {'; '.join(problems)[:300]}"))
+            fields["outcome"] = "invalid"
+            fields["released"] = await self._release(board, item_id, REFUSED)
+            return fields
+        record_files = {name.removeprefix(f"{egress.RECORD_DIR}/"): data for name, data in files.items() if name in EGRESS_COLLECTED}
+        fields["egress"] = "full" if egress.FULL in record_files else "ok"
+        why = egress.check_result(files["result.json"], record_files)
+        if why is not None:
+            # Never the text itself: the line says what kind of thing it held.
+            _line(event="error", error=json.dumps(f"run {run_id}: result refused here: {why}"))
+            fields["outcome"] = "egress"
+            fields["released"] = await self._release(board, item_id, REFUSED)
+            return fields
+        close = data.get("close") if isinstance(data, dict) else None
+        alerts = close.get("alerts") if isinstance(close, dict) else None
+        if record["stage"] == "deploy-check" and isinstance(close, dict) and close.get("outcome") != "stuck":
+            fields["alerts"] = alerts.get("state", "-") if isinstance(alerts, dict) else "-"
+        if self._token(run_id) is None:
+            # Not the result's fault: released as an interruption, which does not count.
+            _line(event="error", error=json.dumps(f"run {run_id}: the run's board token is gone (a reboot empties /run/user)"))
+            fields["outcome"] = "token-gone"
+            fields["released"] = await self._release(board, item_id, STOPPED)
+            return fields
+        created: list[str] = []
+        try:
+            fields["outcome"] = await self._submit(run_id, data, created, schema)
+            fields["released"] = "no"
+            wanted = _wanted(data)
+            if wanted:
+                fields["wanted"] = wanted
+            # What a ticket remembers of the close: the pull request it named.
+            record["closed_with"] = data.get("close")
+        except Exception as exc:  # noqa: BLE001 - the board's refusal is the record
+            said = _refusal(self._scrub(f"{type(exc).__name__}: {exc}", run_id), (schema.get("close") or {}).get("title"))
+            _line(event="error", error=json.dumps(f"run {run_id}: the board refused the result: {said}"))
+            fields["outcome"] = "refused"
+            fields["released"] = await self._release(board, item_id, REFUSED)
+        if created:
+            # Named, so an item created before a refused close is not lost.
+            fields["created"] = ",".join(created)
+        return fields
+
+    async def _submit(self, run_id: str, data: dict[str, Any], created: list[str], schema: dict[str, Any]) -> str:
+        """Write the result's work item, create its items, then close or release, with the
+        run's token. A close that names a created item (a stuck deploy-check's decision, an
+        assess close's `items`) gets its ID, and a close with a `work` item gets that one's."""
+        token = self._token(run_id)
+        if token is None:
+            raise RunnerError("the run's board token is gone (a reboot empties /run/user)")
+        close = dict(data["close"]) if "close" in data else None
+        lists = result_check.list_fields(schema)
+        async with self._open_board(token) as board:
+            if "work" in data and close is not None:
+                # First: when the board refuses it (a fourth fix forward), or another run's
+                # work item is open already, nothing was written for the operator yet.
+                answer = await board.write_work_item(data["work"])
+                made = str((answer.get("item") or {}).get("id"))
+                if answer.get("note"):
+                    raise RunnerError(f"work item {made} is open for the issue already, and is not this run's")
+                created.append(made)
+                close["work"] = made
+            for entry in data.get("create", []):
+                answer = await board.create_item(entry["item"], entry.get("key"))
+                made = str((answer.get("item") or {}).get("id"))
+                created.append(made)
+                if close is not None and "as" in entry:
+                    if entry["as"] in lists:
+                        close[entry["as"]] = [*close.get(entry["as"], []), made]
+                    else:
+                        close[entry["as"]] = made
+            if close is not None:
+                await board.close_my_item(close)
+                return "closed"
+            release = data["release"]
+            await board.release_my_item(release["reason"], release.get("not_before"))
+            return f"released:{release['reason']}"

@@ -1,0 +1,43 @@
+# The assess stage (#3001, work/3001-backlog-loop.md "Stages: contracts and credentials").
+# Read by factory/orchestrator/config.py, which refuses a key it does not know. The stage is
+# started only while factory.toml's [dispatcher] switched_on lists it. Phase B adds the role
+# that does the work here.
+
+# Minutes a run may take. The board ends the claim ten minutes after it.
+cap_minutes = 40
+# The model a run starts on while the role's own (settings.json) is past its usage limit
+# (#3235): until the limit resets, this stage's runs go on with it and no other stage waits.
+# The role runs on Opus (#3454: on Fable an assessment used about six times the points), so
+# Fable, the role's model until then, is the one left to go on with.
+fallback_model = "claude-fable-5-2"
+
+# The run reads the cluster with factory's read-only kubeconfig (ServiceAccount
+# kube-system/factory-agent): its unit checks the kubeconfig before the agent starts.
+kubectl = true
+
+# The run reads Prometheus, alert state and Loki through the Grafana gate, its one MCP
+# server (#3275, docs/pilot/README.md "Grafana in a run").
+grafana = true
+
+# Where a run sits while it holds its claim: a capital city's name, unique across the
+# factory, and a type. A normal seat takes any item, an urgent seat an urgent item only, and
+# an urgent item takes the urgent seat first.
+[[seats]]
+name = "lisbon"
+type = "normal"
+
+[[seats]]
+name = "vienna"
+type = "urgent"
+
+# The run's GitHub token, minted per run and narrowed to these. Issues only, never code: the
+# token is the boundary, the issue script the guard.
+[token]
+repos = "all"
+
+[token.permissions]
+issues = "write"
+contents = "read"
+pull_requests = "read"
+actions = "read"
+statuses = "read"

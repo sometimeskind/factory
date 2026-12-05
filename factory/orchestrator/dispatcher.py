@@ -1,0 +1,435 @@
+"""The dispatcher: which stage item the next run starts on, and in which seat.
+
+It runs after the reconciler in the same tick and makes the whole decision, one
+`event=dispatch` line a tick. In `dry-run` mode that is all it does. The `run`
+mode (claim, mint the run's GitHub token, hand the run to the runner) is in `__main__.py`,
+and the runner in `runner.py`.
+
+`decide` is pure: the board's queue, its last two claims, its running claims, the issues'
+current hashes and the gates in, a `Decision` out. `read_gates` reads the gates from pilot.
+The rules (work/3001-backlog-loop.md, "Triggers and concurrency" and "Build step 4 as
+planned"):
+
+- The queue is the board's (`list_claimable`), already in order: anything urgent, then
+  review, deploy-check, assess, work; the oldest first within a rank.
+- An item is skipped, and the next one considered, when it can't be claimed as it is:
+  - `stale`: a `work` item assessed under a hash that is no longer its issue's. A real
+    claim closes it as superseded.
+  - `no-hash`: an `assess` item on an issue, or a `work` item that carries a hash, whose
+    issue the reconciler did not read in this pass, so there is no current hash to claim
+    it with. An `assess` item on a PR (factory-board#18: `pr` set, `issue` null) carries no
+    hash and is claimed without one.
+  - `no-stage`: a stage with no `factory/stages/<stage>/stage.toml`, so no seat and no cap.
+- The pause: while the operator's pause stands on the board (`paused` in the answer of
+  `list_claimable`), only a `health` or a `digest` item is considered. With none of those
+  to claim the line says `gate=paused` and names the item at the head of the queue. An
+  urgent item waits too. The other gates still apply to a `health` or `digest` item. An
+  answer without `paused` (a board from before the flag) is not paused.
+- Switched on: only an item of a stage that `[dispatcher] switched_on` lists is
+  considered, and `off` counts the items passed over for it. Stages are switched on one at
+  a time, least dangerous first; trunk lists none yet. While no listed item's stage is
+  switched on, the decision is still made on the whole queue, by every rule below, and a
+  start becomes `gate=stage-off` with the item and the seat it would have taken: so the
+  dry run keeps showing what the order and the seats would do. A gate below that is closed
+  is reported instead.
+- Its own start limit: an item whose stage's start limit holds it (`start-limit` or
+  `deploy-check-start-limit` below: used up, or its file unreadable) is skipped with that
+  gate as its reason, and the first item behind it that its own limit does not hold is
+  decided on (#3414). So a deploy check at its limit at the head of the queue holds neither
+  assess nor work, and a review at the shared limit holds no deploy check. With every item
+  held, the first is decided on and the gate stops it.
+- Alternation: after two `assess` claims in a row, an ordinary `assess` item gives way to
+  the oldest ordinary `work` item, if one waits.
+- The gates, in the order they are reported. The first that stops the start is logged:
+  - `infra-window`: an infra window is open. Nothing starts.
+  - `memory`: pilot's available memory is under the floor.
+  - `start-limit`: the hour's starts are used up (`starts_per_hour`). A deploy check is not
+    counted here and not held by it (#3414): it is a short, cheap run, and a burst of them
+    closed this gate on assess, review and work for most of an hour.
+  - `deploy-check-start-limit`: for a `deploy-check` item in place of `start-limit`: the
+    hour's deploy-check starts are used up (`deploy_check_starts_per_hour`), so a deploy
+    check that is released and retried in a loop is still capped.
+  - `usage-backoff`: a session ended on a usage-limit error within the back-off.
+  - `usage-share`: the 5-hour window is at or above `five_hour_share`, or the weekly one at
+    or above `seven_day_share` (#3240, usage.py). It holds starts only: a run that is going
+    finishes, whatever the window reads. `read_gates` gives the stored reading while it is
+    younger than `usage_reading_minutes` and its window has not started again, so a closed
+    gate costs one probe per that many minutes. Before a real start the tick takes a
+    reading of its own (`__main__.py`), and decides again with it; a probe that gave none
+    closes the gate (`usage_unknown`), since the operator's sessions move the window too.
+    A `health` or a `digest` item is not held by it, as under a pause. An urgent item is
+    held at `urgent_five_hour_share` instead of `five_hour_share` (#3453), so a fix for
+    something broken does not wait for the window to start again; the weekly share and a
+    failed probe hold it as any other. A start past `five_hour_share` says
+    `passed=usage-share` on its line, with the window's points. Without `urgent_five_hour_share` it is held like any
+    other item.
+  - `seat`: no seat is free for the item. A seat is free when no running claim sits in it
+    (`running` in the answer of `list_claimable`) and pilot's limit on occupied seats of
+    its type (`[dispatcher.pilot_seats]`) is not reached. A normal seat takes any item, an
+    urgent seat an urgent item only (the board's rules), and an urgent item takes its
+    stage's urgent seat first, so the normal seat stays for the next ordinary item. A
+    running claim from before seats has no type and counts as normal.
+- A gate whose file is missing is open: that is the state before anything wrote it. A
+  gate whose file is there and can't be read or parsed is closed, and the line names it
+  under `unreadable`: a corrupt `starts.json` (or `deploy-check-starts.json`) must not lift
+  its start limit.
+- `reconciler-failed` and `empty` are not gates of the design: the first is this package's
+  choice (nothing is decided on a queue the reconciler could not refresh in this tick),
+  the second is a tick with nothing to claim.
+- Neither `health` nor `digest` has a stage.toml yet (the nightly and the digest still run
+  from their own timers), so today a pause stops every start.
+
+A start in `run` mode appends its time to `starts.json` once the claim succeeds
+(`record_start`), so a claim whose run then fails to start still counts against the hour. A
+deploy check's start goes to `deploy-check-starts.json` instead.
+The runner writes `usage-limit` (the item's ID) when a run's harness ended on the usage
+limit, at most once a day for one item (runner.py), and the gate is closed for
+`usage_backoff_minutes` from the file's time.
+"""
+
+import json
+import os
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+from . import usage as usage_module
+from .config import Config, Seat, Stage
+
+INFRA_WINDOW = "infra-session"
+USAGE_LIMIT_FLAG = "usage-limit"
+STARTS_FILE = "starts.json"
+# The stage with a start limit of its own, and the file its starts are counted in (#3414).
+DEPLOY_CHECK = "deploy-check"
+DEPLOY_CHECK_STARTS_FILE = "deploy-check-starts.json"
+MEMINFO = Path("/proc/meminfo")
+# The stages that still start while the factory is paused, and whatever the usage windows
+# read (`usage-share`).
+STARTS_WHEN_PAUSED = frozenset({"health", "digest"})
+
+
+@dataclass(frozen=True)
+class Gates:
+    infra_window: bool = False
+    # None when /proc/meminfo is missing: the gate then stays open.
+    memory_available_mb: int | None = None
+    starts_last_hour: int = 0
+    usage_backoff: bool = False
+    # The stored reading of the usage windows, while it is fresh. None is no reading: the
+    # gate is open until the tick has probed for a start.
+    usage: usage_module.Reading | None = None
+    # The tick probed for a start and got no reading.
+    usage_unknown: bool = False
+    # The gates (`memory`, `start-limit`, `deploy-check-start-limit`, `usage-backoff`,
+    # `usage-share`) whose file is there and could not be read or parsed. Each is closed.
+    unreadable: tuple[str, ...] = ()
+    # The deploy checks started in the last hour: counted apart from `starts_last_hour`.
+    deploy_check_starts_last_hour: int = 0
+
+
+@dataclass(frozen=True)
+class Decision:
+    # "start" (in a dry run: would start) or "none".
+    does: str
+    # The gate that stopped the start, "empty" for nothing to claim, or None on a start.
+    gate: str | None
+    # The item it would start, or the one the gate stopped.
+    item: dict[str, Any] | None
+    queue: int
+    # The board's running claims: the seats that are taken.
+    running: int
+    # The hash a claim would carry (assess on an issue, and work on an issue).
+    input_hash: str | None = None
+    cap_minutes: int | None = None
+    # The seat the run would take, on a start.
+    seat: Seat | None = None
+    # (item ID, reason) for each item passed over: stale, no-hash, no-stage.
+    skipped: tuple[tuple[str, str], ...] = ()
+    alternated: bool = False
+    # The gates that are closed because their file could not be read.
+    unreadable: tuple[str, ...] = ()
+    # The operator's pause stood on the board.
+    paused: bool = False
+    # Items passed over because their stage is not switched on.
+    off: int = 0
+    # An urgent item started past `five_hour_share`, under `urgent_five_hour_share` (#3453).
+    urgent_share: bool = False
+
+
+class Unreadable(Exception):
+    """A gate's file is there and could not be read or parsed."""
+
+
+def _available_mb(meminfo: Path) -> int | None:
+    try:
+        for line in meminfo.read_text().splitlines():
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) // 1024
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, IndexError) as exc:
+        raise Unreadable from exc
+    raise Unreadable
+
+
+def _start_times(path: Path) -> list[datetime]:
+    """The starts recorded in a start limit's file, starts.json or deploy-check-starts.json
+    (ISO times, one per start)."""
+    try:
+        times = json.loads(path.read_text())
+        return [datetime.fromisoformat(text) for text in times]
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError, TypeError) as exc:
+        raise Unreadable from exc
+
+
+def _starts_since(path: Path, since: datetime) -> int:
+    return sum(1 for when in _start_times(path) if when >= since)
+
+
+def record_start(path: Path, now: datetime) -> None:
+    """Append a start to a start limit's file (starts.json, or deploy-check-starts.json for a
+    deploy check), keeping only the last hour's. A file that can't be
+    read raises: rewriting it would lift the start limit. Written whole and renamed, so the
+    next tick never reads half a file."""
+    kept = [when for when in _start_times(path) if when >= now - timedelta(hours=1)]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial = path.with_suffix(".tmp")
+    partial.write_text(json.dumps([when.isoformat() for when in [*kept, now]]))
+    os.replace(partial, path)
+
+
+def backing_off(path: Path, now: datetime, backoff: timedelta) -> bool:
+    try:
+        ended = datetime.fromtimestamp(path.stat().st_mtime, tz=now.tzinfo)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise Unreadable from exc
+    return now - ended < backoff
+
+
+def _fresh_usage(path: Path, now: datetime, max_age: timedelta) -> usage_module.Reading | None:
+    try:
+        reading = usage_module.load(path)
+    except usage_module.Unreadable as exc:
+        raise Unreadable from exc
+    return reading if reading is not None and reading.fresh(now, max_age) else None
+
+
+def read_gates(cfg: Config, state_dir: Path, runtime_dir: Path, now: datetime, meminfo: Path = MEMINFO) -> Gates:
+    """The gates as pilot has them now. `runtime_dir` is /run/user/<uid>, `state_dir` the
+    factory's state directory. A missing file leaves its gate open; one that is there and
+    can't be read or parsed closes it (`unreadable`)."""
+    hour_ago = now - timedelta(hours=1)
+    readers = {
+        "memory": ("memory_available_mb", lambda: _available_mb(meminfo)),
+        "start-limit": ("starts_last_hour", lambda: _starts_since(state_dir / STARTS_FILE, hour_ago)),
+        "deploy-check-start-limit": (
+            "deploy_check_starts_last_hour",
+            lambda: _starts_since(state_dir / DEPLOY_CHECK_STARTS_FILE, hour_ago),
+        ),
+        "usage-backoff": ("usage_backoff", lambda: backing_off(state_dir / USAGE_LIMIT_FLAG, now, cfg.usage_backoff)),
+        "usage-share": ("usage", lambda: _fresh_usage(state_dir / usage_module.READING_FILE, now, cfg.usage_reading)),
+    }
+    values: dict[str, Any] = {}
+    unreadable = []
+    for gate, (field, read) in readers.items():
+        try:
+            values[field] = read()
+        except Unreadable:
+            unreadable.append(gate)
+    return Gates(infra_window=(runtime_dir / INFRA_WINDOW).is_dir(), unreadable=tuple(unreadable), **values)
+
+
+def _issue(item: dict[str, Any]) -> tuple[str, int] | None:
+    """The issue an item is on, or None: a PR's stage item, and an assess item on a PR
+    (factory-board#18: `issue` is null and `pr` is set), are on none."""
+    issue = (item.get("fields") or {}).get("issue")
+    return (issue["repo"], issue["number"]) if issue else None
+
+
+def _claimable(
+    queue: list[dict[str, Any]], hashes: dict[tuple[str, int], str], cfg: Config
+) -> tuple[list[tuple[dict[str, Any], str | None]], list[tuple[str, str]]]:
+    """The queue's items a claim could be made on, each with the hash the claim carries,
+    and the ones passed over with the reason."""
+    kept, skipped = [], []
+    for item in queue:
+        kind, issue = item["kind"], _issue(item)
+        current = hashes.get(issue) if issue else None
+        # The board stamps an assess item on an issue with the hash and checks a work item's;
+        # an assess item on a PR has no issue, so no hash, and is claimed without one.
+        carries = (kind == "assess" and issue is not None) or (kind == "work" and item.get("input_hash") is not None)
+        if kind not in cfg.stages:
+            skipped.append((item["id"], "no-stage"))
+        elif carries and current is None:
+            skipped.append((item["id"], "no-hash"))
+        elif kind == "work" and carries and item["input_hash"] != current:
+            skipped.append((item["id"], "stale"))
+        else:
+            kept.append((item, current if carries else None))
+    return kept, skipped
+
+
+def _occupied(running: list[dict[str, Any]]) -> dict[str, int]:
+    counts = {"normal": 0, "urgent": 0}
+    for claim in running:
+        # A claim from before seats has no type: counted as normal, the type any item takes.
+        counts["urgent" if claim.get("seat_type") == "urgent" else "normal"] += 1
+    return counts
+
+
+def _free_seat(stage: Stage, urgent: bool, running: list[dict[str, Any]], cfg: Config) -> Seat | None:
+    """The seat at `stage` the item would take, or None. An urgent item tries the urgent
+    seats first; an ordinary one may take a normal seat only."""
+    taken = {claim.get("seat") for claim in running}
+    occupied = _occupied(running)
+    for seat_type in ("urgent", "normal") if urgent else ("normal",):
+        if occupied[seat_type] >= cfg.pilot_seats[seat_type]:
+            continue
+        for seat in stage.seats:
+            if seat.type == seat_type and seat.name not in taken:
+                return seat
+    return None
+
+
+def _start_limit(kind: str, gates: Gates, cfg: Config) -> tuple[str, bool]:
+    """The start limit that holds an item of stage `kind`, and whether it holds it now: used
+    up, or its file unreadable. A deploy check has its own hourly limit, every other stage
+    shares one (#3414)."""
+    if kind == DEPLOY_CHECK:
+        gate, reached = "deploy-check-start-limit", gates.deploy_check_starts_last_hour >= cfg.deploy_check_starts_per_hour
+    else:
+        gate, reached = "start-limit", gates.starts_last_hour >= cfg.starts_per_hour
+    return gate, reached or gate in gates.unreadable
+
+
+def decide(
+    queue: list[dict[str, Any]],
+    last_claims: list[dict[str, Any]],
+    running: list[dict[str, Any]],
+    hashes: dict[tuple[str, int], str],
+    gates: Gates,
+    cfg: Config,
+    *,
+    paused: bool = False,
+) -> Decision:
+    counts: dict[str, Any] = {
+        "queue": len(queue),
+        "running": len(running),
+        "unreadable": gates.unreadable,
+        "paused": paused,
+    }
+    candidates, skipped = _claimable(queue, hashes, cfg)
+    if not candidates:
+        return Decision("none", "empty", None, **counts, skipped=tuple(skipped))
+    if paused:
+        head = candidates[0][0]
+        candidates = [(i, h) for i, h in candidates if i["kind"] in STARTS_WHEN_PAUSED]
+        if not candidates:
+            return Decision("none", "paused", head, **counts, skipped=tuple(skipped))
+    switched_on = [(i, h) for i, h in candidates if i["kind"] in cfg.switched_on]
+    off = len(candidates) - len(switched_on)
+    # With none switched on the whole queue is decided on, and a start is reported as
+    # `stage-off` at the end.
+    all_off = not switched_on
+    if not all_off:
+        candidates = switched_on
+
+    # An item its own stage's start limit holds gives way to the first one behind it that its
+    # own limit does not hold (#3414): a deploy check at its limit at the head of the queue
+    # must not hold assess and work, nor a review at the shared limit a deploy check. With
+    # every candidate held, the first is decided on and its gate reported as before.
+    free = next((n for n, (i, _) in enumerate(candidates) if not _start_limit(i["kind"], gates, cfg)[1]), None)
+    if free:
+        skipped += [(i["id"], _start_limit(i["kind"], gates, cfg)[0]) for i, _ in candidates[:free]]
+        candidates = candidates[free:]
+
+    alternated = False
+    item, input_hash = candidates[0]
+    two_assess = len(last_claims) >= 2 and all(claim.get("stage") == "assess" for claim in last_claims[:2])
+    if two_assess and item["kind"] == "assess" and not item.get("urgent"):
+        work = next(((i, h) for i, h in candidates if i["kind"] == "work" and not i.get("urgent")), None)
+        if work is not None:
+            (item, input_hash), alternated = work, True
+
+    def stopped(gate: str) -> Decision:
+        return Decision("none", gate, item, **counts, skipped=tuple(skipped), alternated=alternated, off=off)
+
+    stage = cfg.stages[item["kind"]]
+    urgent = bool(item.get("urgent"))
+    seat = _free_seat(stage, urgent, running, cfg)
+    low_memory = gates.memory_available_mb is not None and gates.memory_available_mb < cfg.memory_floor_mb
+    reading = gates.usage
+    over_share = reading is not None and reading.over(cfg.five_hour_share, cfg.seven_day_share)
+    urgent_share = (
+        over_share
+        and urgent
+        and cfg.urgent_five_hour_share is not None
+        and not reading.over(cfg.urgent_five_hour_share, cfg.seven_day_share)
+    )
+    limit_gate, limit_reached = _start_limit(item["kind"], gates, cfg)
+    closed = {
+        "infra-window": gates.infra_window,
+        "memory": low_memory,
+        limit_gate: limit_reached,
+        "usage-backoff": gates.usage_backoff,
+        "usage-share": gates.usage_unknown or (over_share and not urgent_share),
+        "seat": seat is None,
+    }
+    for gate, is_closed in closed.items():
+        if gate == "usage-share" and item["kind"] in STARTS_WHEN_PAUSED:
+            continue
+        if is_closed or gate in gates.unreadable:
+            return stopped(gate)
+    return Decision(
+        "none" if all_off else "start",
+        "stage-off" if all_off else None,
+        item,
+        **counts,
+        input_hash=input_hash,
+        cap_minutes=stage.cap_minutes,
+        seat=seat,
+        skipped=tuple(skipped),
+        alternated=alternated,
+        off=off,
+        urgent_share=urgent_share and item["kind"] not in STARTS_WHEN_PAUSED,
+    )
+
+
+def fields(decision: Decision, *, dry_run: bool) -> dict[str, object]:
+    """The decision as the tick's one `event=dispatch` line. Items are named by ID, stage
+    and subject (a repo and a number), never by text."""
+    out: dict[str, object] = {"queue": decision.queue, "running": decision.running}
+    if decision.does == "start":
+        out["does"] = "would-start" if dry_run else "start"
+    else:
+        out["does"] = "none"
+        out["gate"] = decision.gate
+    item = decision.item
+    if item is not None:
+        out |= {"item": item["id"], "stage": item["kind"], "urgent": "yes" if item.get("urgent") else "no"}
+        if item.get("subject"):
+            out["subject"] = str(item["subject"]).replace(" ", ":")
+    if decision.seat is not None:
+        out |= {"seat": decision.seat.name, "seat_type": decision.seat.type}
+    if decision.cap_minutes is not None:
+        out["cap_minutes"] = decision.cap_minutes
+    if decision.input_hash is not None:
+        out["hash"] = decision.input_hash[:12]
+    if decision.alternated:
+        out["alternated"] = "yes"
+    if decision.skipped:
+        out["skipped"] = ",".join(f"{item_id}:{why}" for item_id, why in decision.skipped)
+    if decision.off:
+        out["off"] = decision.off
+    if decision.unreadable:
+        out["unreadable"] = ",".join(decision.unreadable)
+    if decision.paused:
+        out["paused"] = "yes"
+    if decision.urgent_share:
+        out["passed"] = "usage-share"
+    return out

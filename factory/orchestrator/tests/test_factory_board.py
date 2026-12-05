@@ -1,0 +1,183 @@
+"""The dispatcher's board client: `claim` and `release` as the board's server answers them
+(factory-board, server.py and migrations/0011_seats_and_pause.sql). The MCP call is a fake."""
+
+import asyncio
+
+import pytest
+
+from factory.orchestrator.board import (
+    Claimed,
+    McpBoard,
+    McpDispatcherBoard,
+    McpRunBoard,
+    NotClaimed,
+    TokenCache,
+    refusal,
+)
+from factory.orchestrator.secret import Secret
+
+TOKEN = "run-token-s3cret-0123456789"
+
+
+class Calls(McpDispatcherBoard):
+    """The client with its MCP call replaced: each answer in turn, an Exception raised."""
+
+    def __init__(self, *answers):
+        super().__init__("https://board.invalid/mcp", TokenCache("op://v/i/f", None, read=lambda ref: "t"))
+        self.answers, self.calls = list(answers), []
+
+    async def _call(self, tool, arguments):
+        self.calls.append((tool, arguments))
+        answer = self.answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+
+def claim(board, input_hash=None):
+    return asyncio.run(board.claim("ass00001", "assess-1", 40, "lisbon", "normal", input_hash))
+
+
+def test_a_claim_sends_the_seat_its_type_the_cap_and_the_hash():
+    board = Calls({"status": "claimed", "token": TOKEN, "item": {"id": "ass00001"}})
+    assert isinstance(claim(board, "a" * 64), Claimed)
+    assert board.calls == [(
+        "claim",
+        {"item_id": "ass00001", "run_id": "assess-1", "cap_minutes": 40, "seat": "lisbon", "seat_type": "normal", "input_hash": "a" * 64},
+    )]
+
+
+def test_a_claim_answers_the_run_and_its_token_as_a_secret():
+    outcome = claim(Calls({"status": "claimed", "token": TOKEN, "item": {"id": "ass00001"}}))
+    assert isinstance(outcome, Claimed) and outcome.run_id == "assess-1" and outcome.token.reveal() == TOKEN
+    assert TOKEN not in repr(outcome)
+
+
+def test_a_claim_without_a_hash_sends_none():
+    board = Calls({"status": "claimed", "token": TOKEN})
+    claim(board)
+    assert "input_hash" not in board.calls[0][1]
+
+
+def test_a_stale_work_item_is_not_claimed():
+    assert claim(Calls({"status": "stale", "item": {"id": "ass00001"}})) == NotClaimed("stale")
+
+
+# The board's own messages, as claim_item raises them.
+@pytest.mark.parametrize(
+    ("message", "why"),
+    [
+        ("seat lisbon is taken by run assess-0", "seat-taken"),
+        ("the factory is paused: only a health or a digest item is claimed, not a assess item", "paused"),
+        ("item ass00001 is not claimable: it is held by run:x, deferred, waiting, or not a stage's item", "not-claimable"),
+        ("no item ass00001 to claim", "not-claimable"),
+        ("item ass00001 is closed and cannot be changed", "closed"),
+    ],
+)
+def test_the_boards_ordinary_refusals_are_told_apart(message, why):
+    assert refusal(message) == why
+    outcome = claim(Calls(RuntimeError(f"Error calling tool 'claim': {message}")))
+    assert isinstance(outcome, NotClaimed) and outcome.why == why and message in outcome.message
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "seat vienna is for an urgent item, and item ass00001 is not urgent",
+        "run assess-1 has claimed before; a run claims once",
+        "an assess item on an issue is claimed with the issue's hash",
+        "claim is not a tool of this caller's tier",
+        "Server returned an error response",
+    ],
+)
+def test_any_other_refusal_is_an_error(message):
+    assert refusal(message) is None
+    with pytest.raises(RuntimeError, match="claim|seat|run|assess|Server"):
+        claim(Calls(RuntimeError(message)))
+
+
+def test_a_claimed_answer_without_a_token_is_an_error():
+    with pytest.raises(RuntimeError, match="no token"):
+        claim(Calls({"status": "claimed"}))
+
+
+def test_a_release_sends_the_reason():
+    board = Calls({"status": "released"})
+    assert asyncio.run(board.release("ass00001", "start-failed")) == {"status": "released"}
+    assert board.calls == [("release", {"item_id": "ass00001", "reason": "start-failed"})]
+
+
+class DyingTokenClient:
+    """The MCP client as it behaves against the board: a tool's answer is checked against
+    the tool's output schema, and a session that has not listed the tools lists them after
+    the call. A close or a release kills the run's token, so that listing is refused."""
+
+    def __init__(self):
+        self.requests, self.listed, self.dead = [], False, False
+
+    async def list_tools(self):
+        self.requests.append("tools/list")
+        if self.dead:
+            raise RuntimeError("Server returned an error response")
+        self.listed = True
+        return []
+
+    async def call_tool(self, tool, arguments, timeout=None):
+        self.requests.append(tool)
+        if self.dead:
+            raise RuntimeError("Server returned an error response")
+        self.dead = tool in ("close_my_item", "release_my_item")
+        if not self.listed:
+            await self.list_tools()
+        return type("Answer", (), {"data": {"status": "ok", "arguments": arguments}})()
+
+
+def run_board():
+    board = McpRunBoard("https://board.invalid/mcp", Secret(TOKEN))
+    board._client = DyingTokenClient()
+    return board
+
+
+def test_a_close_that_worked_does_not_raise_on_the_dead_token():
+    board = run_board()
+    answer = asyncio.run(board.close_my_item({"outcome": "healthy"}))
+    assert answer["arguments"] == {"result": {"outcome": "healthy"}}
+    assert board._client.requests == ["tools/list", "close_my_item"]
+
+
+def test_a_release_that_worked_does_not_raise_on_the_dead_token():
+    board = run_board()
+    answer = asyncio.run(board.release_my_item("not-live", "2026-01-31T08:00:00+00:00"))
+    assert answer["arguments"] == {"reason": "not-live", "not_before": "2026-01-31T08:00:00+00:00"}
+    assert board._client.requests == ["tools/list", "release_my_item"]
+
+
+def test_a_call_that_leaves_the_token_alive_lists_nothing_first():
+    board = run_board()
+    asyncio.run(board.my_item())
+    assert board._client.requests == ["my_item", "tools/list"]
+
+
+class ReconcilerCalls(McpBoard):
+    """The reconciler's client with its MCP call replaced: it records each call."""
+
+    def __init__(self):
+        super().__init__("https://board.invalid/mcp", TokenCache("op://v/i/f", None, read=lambda ref: "t"))
+        self.calls = []
+
+    async def _call(self, tool, arguments):
+        self.calls.append((tool, arguments))
+        return {"status": "created"}
+
+
+def test_a_stage_item_is_sent_urgent_only_when_it_is():
+    # #3460: the board's write_stage_item takes `urgent` (factory-board#11); an ordinary
+    # write sends the arguments it always did.
+    board = ReconcilerCalls()
+    review = {"kind": "review", "repo": "sometimeskind/homelab", "number": 12, "head_sha": "a" * 40}
+    asyncio.run(board.write_stage_item(review, None, [], urgent=True))
+    asyncio.run(board.write_stage_item(review, None, []))
+    assert board.calls == [
+        ("write_stage_item", {"item": review, "not_before": None, "reasons": [], "urgent": True}),
+        ("write_stage_item", {"item": review, "not_before": None, "reasons": []}),
+    ]

@@ -1,0 +1,59 @@
+{
+  "model": "claude-sonnet-5-5",
+  "permissions": {
+    "allow": [
+      "Bash(kubectl get *)",
+      "Bash(kubectl describe *)",
+      "Bash(kubectl logs *)",
+      "Bash(kubectl top *)",
+      "Bash(kubectl events *)",
+      "Bash(gh pr view *)",
+      "Bash(gh pr diff *)",
+      "Bash(gh run list *)",
+      "Bash(gh run view *)",
+      "Bash(python3 kit/check/git_read.py *)",
+      "Bash(jq *)",
+      "Bash(date *)",
+      "Bash(python3 kit/check/result_check.py kit/check/result.schema.json result.json)",
+      "Write(result.json)",
+      "Edit(result.json)",
+      "mcp__grafana__grafana_search",
+      "mcp__grafana__grafana_execute"
+    ],
+    "deny": [
+      "Agent",
+      "Task",
+      "ListAgents",
+      "SendMessage",
+      "WebSearch",
+      "WebFetch",
+      "NotebookEdit",
+      "Bash(herdr *)",
+      "Bash(git *)"
+    ]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Write|Edit|MultiEdit|NotebookEdit|Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I \"$CLAUDE_PROJECT_DIR/kit/check/egress.py\" check"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Bash|mcp__grafana__grafana_execute",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I \"$CLAUDE_PROJECT_DIR/kit/check/egress.py\" record"
+          }
+        ]
+      }
+    ]
+  }
+}

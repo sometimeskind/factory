@@ -1,0 +1,107 @@
+{
+  "data": {
+    "rateLimit": {"cost": 6, "remaining": 4900},
+    "repository": {
+      "open": {
+        "pageInfo": {"hasNextPage": false, "endCursor": "c1"},
+        "nodes": [
+          {
+            "number": 101, "title": "a made-up issue", "body": "Intent.\r\n\r\nDone when: x", "state": "OPEN", "closedAt": null,
+            "author": {"__typename": "User", "login": "sometimeskind"},
+            "labels": {"nodes": [{"name": "bug"}]},
+            "subIssues": {"nodes": [
+              {"number": 105, "state": "OPEN", "closedAt": null, "repository": {"nameWithOwner": "sometimeskind/homelab"}},
+              {"number": 106, "state": "CLOSED", "closedAt": "2026-11-23T11:00:00Z", "repository": {"nameWithOwner": "sometimeskind/homelab"}}
+            ]},
+            "timelineItems": {"nodes": []}
+          },
+          {
+            "number": 102, "title": "from the App, reopened", "body": null, "state": "OPEN", "closedAt": null,
+            "author": {"__typename": "Bot", "login": "sometimeskind-pilot"},
+            "labels": {"nodes": [{"name": "parked"}]},
+            "subIssues": {"nodes": []},
+            "timelineItems": {"nodes": [{"createdAt": "2026-11-20T10:00:00Z"}]}
+          },
+          {
+            "number": 103, "title": "from a deleted account", "body": "x", "state": "OPEN", "closedAt": null,
+            "author": null,
+            "labels": {"nodes": []},
+            "subIssues": {"nodes": []},
+            "timelineItems": {"nodes": []}
+          }
+        ]
+      },
+      "closed": {
+        "pageInfo": {"hasNextPage": false},
+        "nodes": [
+          {
+            "number": 90, "title": "closed", "body": "y", "state": "CLOSED", "closedAt": "2026-11-23T08:00:00Z",
+            "author": {"__typename": "User", "login": "sometimeskind"},
+            "labels": {"nodes": []},
+            "subIssues": {"nodes": []},
+            "timelineItems": {"nodes": []}
+          }
+        ]
+      },
+      "workDocs": {
+        "entries": [
+          {"name": "101-a-plan.md", "oid": "aaaa", "type": "blob"},
+          {"name": "1010-other.md", "oid": "bbbb", "type": "blob"},
+          {"name": "101-dir", "oid": "cccc", "type": "tree"},
+          {"name": "README.md", "oid": "dddd", "type": "blob"}
+        ]
+      },
+      "openPrs": {
+        "pageInfo": {"hasNextPage": false},
+        "nodes": [
+          {
+            "number": 12, "state": "OPEN", "body": "A made-up change.\r\n\r\nRefs #101", "headRefName": "feat/101-a-change",
+            "headRefOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "isCrossRepository": false, "mergedAt": null, "closedAt": null,
+            "author": {"__typename": "User", "login": "sometimeskind"},
+            "mergeCommit": null,
+            "files": {"totalCount": 2, "nodes": [{"path": "kubernetes/apps/made-up.yaml"}, {"path": "docs/a-note.md"}]},
+            "closingIssuesReferences": {"nodes": []},
+            "isDraft": false, "mergeable": "MERGEABLE",
+            "latestOpinionatedReviews": {"nodes": []},
+            "commits": {"nodes": [{"commit": {"statusCheckRollup": {"contexts": {
+              "totalCount": 1,
+              "nodes": [{"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCESS"}]
+            }}}}]}
+          }
+        ]
+      },
+      "donePrs": {
+        "nodes": [
+          {
+            "number": 11, "state": "MERGED", "body": "Closes #90", "headRefName": "fix/loop-90",
+            "headRefOid": "dddddddddddddddddddddddddddddddddddddddd", "isCrossRepository": false,
+            "mergedAt": "2026-11-23T09:00:00Z", "closedAt": "2026-11-23T09:00:00Z",
+            "author": {"__typename": "Bot", "login": "sometimeskind-pilot"},
+            "mergeCommit": {"oid": "cccccccccccccccccccccccccccccccccccccccc"},
+            "files": {"totalCount": 1, "nodes": [{"path": "scripts/made-up.sh"}]},
+            "closingIssuesReferences": {"nodes": [{"number": 90, "repository": {"nameWithOwner": "sometimeskind/homelab"}}]}
+          },
+          {
+            "number": 10, "state": "CLOSED", "body": null, "headRefName": "feat/a-dropped-idea",
+            "headRefOid": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", "isCrossRepository": false,
+            "mergedAt": null, "closedAt": "2026-11-23T10:00:00Z",
+            "author": {"__typename": "User", "login": "sometimeskind"},
+            "mergeCommit": null,
+            "files": {"totalCount": 0, "nodes": []},
+            "closingIssuesReferences": {"nodes": []}
+          },
+          {
+            "number": 9, "state": "MERGED", "body": "Refs #90", "headRefName": "feat/90-long-ago",
+            "headRefOid": "ffffffffffffffffffffffffffffffffffffffff", "isCrossRepository": false,
+            "mergedAt": "2026-11-20T09:00:00Z", "closedAt": "2026-11-20T09:00:00Z",
+            "author": {"__typename": "User", "login": "sometimeskind"},
+            "mergeCommit": {"oid": "9999999999999999999999999999999999999999"},
+            "files": {"totalCount": 1, "nodes": [{"path": "docs/a-note.md"}]},
+            "closingIssuesReferences": {"nodes": []}
+          }
+        ]
+      },
+      "codeowners": {"text": "/kubernetes/apps/ @sometimeskind\n"}
+    }
+  }
+}

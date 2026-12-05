@@ -1,0 +1,962 @@
+"""The runner (runner.py): a run's start (the kit, the tokens, the record, the wrapper's call)
+and its end (collect, check, create, close or release, clean up), against fakes for the
+wrapper, the unit's state and the board. Nothing here calls sudo, systemd or the board."""
+
+import asyncio
+import dataclasses
+import io
+import json
+import os
+import shutil
+import stat
+import subprocess
+import tarfile
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+from helpers_factory import HOMELAB, STAGES, config
+
+from factory.orchestrator import dispatcher, usage
+from factory.orchestrator import runner as runner_module
+from factory.orchestrator.config import Seat
+from factory.orchestrator.runner import (
+    CollectRefused,
+    Run,
+    RunnerError,
+    SystemdRunner,
+    UnitState,
+)
+from factory.orchestrator.secret import Secret
+from factory.orchestrator.tokens import GitHubToken
+
+RESULTS = Path(__file__).resolve().parents[2] / "results"
+RUN_ID = "deploy-check-20261126T120000Z-abc123"
+RUN_TOKEN = "run-token-s3cret-0123456789"
+GH_TOKEN = "ghs_s3cretGitHubToken0123456789"
+ITEM = {
+    "id": "dck00001",
+    "kind": "deploy-check",
+    "urgent": False,
+    "subject": f"pr {HOMELAB}#77",
+    "fields": {"kind": "deploy-check", "repo": HOMELAB, "number": 77, "merge_sha": "c" * 40},
+}
+HEALTHY = {
+    "close": {
+        "outcome": "healthy",
+        "live": {"by": "revision", "on": "homelab", "value": "c" * 40},
+        "summary": "Synced at the merge commit, pods ready.",
+        "evidence": ["kubectl get application homelab -n argocd"],
+    }
+}
+STUCK = {
+    "create": [
+        {
+            "item": {
+                "kind": "decision",
+                "ticket": {"repo": HOMELAB, "number": 3001},
+                "summary": "Not live a day after the merge.",
+                "options": ["Sync it by hand", "Close the deploy check"],
+            },
+            "as": "decision",
+        }
+    ],
+    "close": {"outcome": "stuck", "summary": "Not live after a day.", "evidence": ["the Application's history"]},
+}
+RUNNING = UnitState("loaded", "active", "running")
+EXITED = UnitState("loaded", "active", "exited", "success", "0")
+FAILED = UnitState("loaded", "failed", "failed", "exit-code", "1")
+TIMEOUT = UnitState("loaded", "failed", "failed", "timeout", "15")
+GONE = UnitState("not-found", "inactive", "dead")
+
+
+def tar(files):
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w") as archive:
+        for name, data in files.items():
+            data = data if isinstance(data, bytes) else json.dumps(data).encode()
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            archive.addfile(info, io.BytesIO(data))
+    return buffer.getvalue()
+
+
+def untar(data):
+    with tarfile.open(fileobj=io.BytesIO(data)) as archive:
+        return {m.name: (archive.extractfile(m).read() if m.isfile() else None) for m in archive.getmembers()}
+
+
+def harness_tail(**fields):
+    end = {"type": "result", "subtype": "success", "is_error": False, "total_cost_usd": 0.31, **fields}
+    return (json.dumps({"type": "assistant"}) + "\n" + json.dumps(end) + "\n").encode()
+
+
+class FakeSudo:
+    """factory-run as the wrapper answers: `collect` sends `collected` (a dict of files, or
+    the bytes themselves), or refuses what the run left when `refuse_collect` is set."""
+
+    def __init__(self, collected=None, fail=(), refuse_collect=False):
+        self.calls, self.collected, self.fail, self.refuse_collect = [], collected or {}, set(fail), refuse_collect
+
+    def __call__(self, args, stdin):
+        self.calls.append((args, stdin))
+        if args[0] in self.fail:
+            raise RunnerError(f"factory-run {args[0]} failed (2): refused")
+        if args[0] == "collect" and self.refuse_collect:
+            raise CollectRefused("factory-run collect failed (3): left result.json that is not a regular file")
+        if args[0] == "collect":
+            return self.collected if isinstance(self.collected, bytes) else tar(self.collected)
+        return b""
+
+    def commands(self):
+        return [args[0] for args, _ in self.calls]
+
+
+class FakeRunBoard:
+    """A run's tools as the board answers them; `refuse` names a tool that raises, with
+    `said` as the board's message when it is given."""
+
+    def __init__(self, log, item=ITEM, refuse=None, work_note=None, said=None):
+        self.log, self.item, self.refuse, self.work_note, self.said = log, item, refuse, work_note, said
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return None
+
+    def _call(self, name, *args):
+        self.log.append((name, *args))
+        if name == self.refuse:
+            raise RuntimeError(self.said or f"Error calling tool '{name}': item dck00001 is closed and cannot be changed")
+
+    async def my_item(self):
+        self._call("my_item")
+        return self.item
+
+    async def create_item(self, item, key):
+        self._call("create_item", item["kind"], key)
+        made = sum(1 for call in self.log if call[0] == "create_item")
+        return {"status": "created", "item": {"id": f"dec0000{made}"}}
+
+    async def my_issue_items(self):
+        self._call("my_issue_items")
+        return ISSUE_ITEMS
+
+    async def write_work_item(self, work):
+        self._call("write_work_item", work)
+        return {"status": "created", "item": {"id": "wrk00001"}, **({"note": self.work_note} if self.work_note else {})}
+
+    async def close_my_item(self, result):
+        self._call("close_my_item", result)
+        return {"status": "closed"}
+
+    async def release_my_item(self, reason, not_before):
+        self._call("release_my_item", reason, not_before)
+        return {"status": "released"}
+
+
+ASSESS_RUN = "assess-20261126T120000Z-abc123"
+ASSESS_ITEM = {
+    "id": "ass00001",
+    "kind": "assess",
+    "urgent": False,
+    "subject": f"issue {HOMELAB}#3001",
+    "input_hash": "a" * 64,
+    "fields": {"kind": "assess", "issue": {"repo": HOMELAB, "number": 3001}},
+}
+ISSUE_ITEMS = {"subject": f"issue {HOMELAB}#3001", "items": [{"id": "dec00009", "kind": "decision", "open": False}], "more": False}
+RUBRIC = [{"check": name, "outcome": "pass"} for name in ("verifiable", "one-behaviour", "prs-alone", "located")]
+ASSESS_CLOSE = {"summary": "Why.", "done_when": [{"item": "1", "state": "unmet", "evidence": "the PR"}], "rubric": RUBRIC}
+WORK = {"repo": HOMELAB, "files": ["factory/factory.toml"]}
+DECISION = {"kind": "decision", "ticket": {"repo": HOMELAB, "number": 3001}, "summary": "Which?", "options": ["a", "b"]}
+
+
+class FakeDispatcher:
+    def __init__(self, fail=False):
+        self.releases, self.fail = [], fail
+
+    async def release(self, item_id, reason):
+        if self.fail:
+            raise RuntimeError("Error calling tool 'release': the claim on dck00001 has run out")
+        self.releases.append((item_id, reason))
+        return {"status": "released"}
+
+
+@pytest.fixture
+def definition(tmp_path):
+    """A fixture role for deploy-check, so these tests don't depend on the committed one."""
+    root = tmp_path / "factory"
+    role = root / "roles" / "deploy-check"
+    (role / "skills" / "look").mkdir(parents=True)
+    (role / "AGENTS.md").write_text("You check that a merged change is live and healthy.\n")
+    (role / "settings.json").write_text(json.dumps({"model": "sonnet", "permissions": {"deny": ["WebFetch"]}}))
+    (role / "skills" / "look" / "SKILL.md").write_text("---\nname: look\n---\nLook.\n")
+    (root / "results").mkdir()
+    shutil.copy(RESULTS / "deploy-check.json", root / "results" / "deploy-check.json")
+    return root
+
+
+def make(tmp_path, definition, *, sudo=None, state=EXITED, show=None, board_log=None, refuse=None, item=ITEM, issue_files=None, usage_probe=None, **changes):
+    log = [] if board_log is None else board_log
+    cfg = config(stages={**STAGES, "deploy-check": dataclasses.replace(STAGES["deploy-check"], kubectl=True)}, **changes)
+    runner = SystemdRunner(
+        cfg,
+        state_dir=tmp_path / "state",
+        runtime_dir=tmp_path / "runtime",
+        definition_dir=definition,
+        open_board=lambda token: FakeRunBoard(log, item, refuse) if token == Secret(RUN_TOKEN) else pytest.fail("wrong token"),
+        sudo=sudo or FakeSudo(),
+        show=show or (lambda run_id: state),
+        sha="abc1234",
+        usage_probe=usage_probe,
+        **({} if issue_files is None else {"issue_files": issue_files}),
+    )
+    return runner, log
+
+
+def a_run(github=True):
+    token = GitHubToken(Secret(GH_TOKEN), "2026-11-26T13:00:00Z", (HOMELAB,), {"contents": "read"}) if github else None
+    return Run(ITEM, RUN_ID, Secret(RUN_TOKEN), Seat("nairobi", "normal"), token, 30)
+
+
+def started(tmp_path, definition, **kwargs):
+    sudo = kwargs.pop("sudo", None) or FakeSudo()
+    runner, log = make(tmp_path, definition, sudo=sudo, **kwargs)
+    asyncio.run(runner.start(a_run()))
+    return runner, sudo, log
+
+
+# --- the start ---
+
+
+def test_a_start_hands_the_wrapper_the_run_the_cap_and_the_kit_on_stdin(tmp_path, definition):
+    _, sudo, log = started(tmp_path, definition)
+    ((args, stdin),) = sudo.calls
+    assert args == ["start", RUN_ID, "30", "yes"]
+    assert log == [("my_item",)]
+    kit = untar(stdin)
+    assert json.loads(kit["item.json"]) == ITEM
+    assert kit["system-prompt.md"] == b"You check that a merged change is live and healthy.\n"
+    assert {"role/settings.json", "role/skills/look/SKILL.md", "check/result_check.py", "check/git_read.py", "check/result.schema.json"} <= set(kit)
+    manifest = json.loads(kit["manifest.json"])
+    assert {k: manifest[k] for k in ("run_id", "item_id", "stage", "seat", "seat_type", "cap_minutes", "kubectl", "clone", "definition")} == {
+        "run_id": RUN_ID, "item_id": "dck00001", "stage": "deploy-check", "seat": "nairobi", "seat_type": "normal",
+        "cap_minutes": 30, "kubectl": True, "clone": [HOMELAB], "definition": "abc1234",
+    }
+    agent = json.loads(kit["agent.json"])
+    assert agent["harness"] == "claude" and agent["argv"][0] == "claude"
+    run_dir = f"/var/home/factory/runs/{RUN_ID}"
+    assert f"{run_dir}/kit/role" in agent["argv"] and manifest["session_id"] in agent["argv"]
+
+
+def test_a_deploy_check_gets_the_bumps_it_names_beside_its_own_in_its_item(tmp_path, definition):
+    # #3413: the earlier bumps whose check is still open, from the tick's read.
+    earlier = ({"repo": HOMELAB, "number": 70, "merge_sha": "d" * 40},)
+    sudo = FakeSudo()
+    runner, _ = make(tmp_path, definition, sudo=sudo)
+    asyncio.run(runner.start(dataclasses.replace(a_run(), alongside=earlier)))
+    item = json.loads(untar(sudo.calls[0][1])["item.json"])
+    assert item == {**ITEM, "alongside": [{"repo": HOMELAB, "number": 70, "merge_sha": "d" * 40}]}
+
+
+def test_the_board_token_stays_with_core_and_the_github_token_file_is_gone_after_the_start(tmp_path, definition):
+    seen = {}
+
+    class Watching(FakeSudo):
+        def __call__(self, args, stdin):
+            # What PID 1 reads as the unit starts: the file is there during the call.
+            seen["github"] = (tmp_path / "runtime" / "runs" / RUN_ID / "github-token").read_text()
+            return super().__call__(args, stdin)
+
+    started(tmp_path, definition, sudo=Watching())
+    secrets = tmp_path / "runtime" / "runs" / RUN_ID
+    assert seen["github"] == GH_TOKEN and not (secrets / "github-token").exists()
+    token = secrets / "board-token"
+    assert token.read_text() == RUN_TOKEN and stat.S_IMODE(token.stat().st_mode) == 0o600
+    assert stat.S_IMODE(secrets.stat().st_mode) == 0o700
+
+
+def test_no_token_is_in_the_kit_the_wrapper_s_arguments_or_the_record(tmp_path, definition):
+    _, sudo, _ = started(tmp_path, definition)
+    ((args, stdin),) = sudo.calls
+    record = (tmp_path / "state" / "runs" / f"{RUN_ID}.json").read_bytes()
+    for token in (RUN_TOKEN, GH_TOKEN):
+        assert token.encode() not in stdin and token not in " ".join(args) and token.encode() not in record
+
+
+def test_the_record_is_the_manifest_a_cleanup_reads(tmp_path, definition):
+    started(tmp_path, definition)
+    record = json.loads((tmp_path / "state" / "runs" / f"{RUN_ID}.json").read_text())
+    assert (record["run_id"], record["item_id"], record["seat"], record["stage"]) == (RUN_ID, "dck00001", "nairobi", "deploy-check")
+    assert datetime.fromisoformat(record["started_at"]).tzinfo is not None and "handled" not in record
+
+
+def test_a_stage_that_gets_no_issue_files_has_no_issues_directory(tmp_path, definition):
+    _, sudo, _ = started(tmp_path, definition)
+    assert not [name for name in untar(sudo.calls[0][1]) if name.startswith("issues")]
+
+
+def test_the_issue_files_are_read_for_the_listed_item_and_packed(tmp_path, definition):
+    asked = []
+
+    def issue_files(item):
+        asked.append(item)
+        return {"issues/3001.md": b"# the issue\n"}
+
+    _, sudo, _ = started(tmp_path, definition, issue_files=issue_files)
+    assert asked == [ITEM]
+    assert untar(sudo.calls[0][1])["issues/3001.md"] == b"# the issue\n"
+
+
+def test_no_issue_is_an_empty_directory_not_a_missing_one(tmp_path, definition):
+    _, sudo, _ = started(tmp_path, definition, issue_files=lambda item: {})
+    with tarfile.open(fileobj=io.BytesIO(sudo.calls[0][1])) as archive:
+        assert [member.isdir() for member in archive.getmembers() if member.name == "issues"] == [True]
+
+
+@pytest.mark.parametrize("name", ["issues/../item.json", "item.json", "issues/x.md", "issues/1.md/x"])
+def test_an_issue_file_can_t_replace_another_file_of_the_kit(tmp_path, definition, name):
+    with pytest.raises(RunnerError, match="is not an issue's file"):
+        started(tmp_path, definition, issue_files=lambda item: {name: b"x"})
+
+
+def test_issue_files_that_can_t_be_read_fail_the_start_before_anything_is_kept(tmp_path, definition):
+    def issue_files(item):
+        raise RuntimeError("gh issue view 7: no such issue")
+
+    sudo = FakeSudo()
+    runner, _ = make(tmp_path, definition, sudo=sudo, issue_files=issue_files)
+    with pytest.raises(RuntimeError, match="gh issue view 7"):
+        asyncio.run(runner.start(a_run()))
+    assert sudo.calls == [] and not runner.has_runs()
+    assert not (tmp_path / "runtime" / "runs" / RUN_ID).exists()
+
+
+def test_a_stage_without_a_github_token_starts_without_a_credential(tmp_path, definition):
+    sudo = FakeSudo()
+    runner, _ = make(tmp_path, definition, sudo=sudo)
+    asyncio.run(runner.start(a_run(github=False)))
+    assert sudo.calls[0][0] == ["start", RUN_ID, "30", "no"]
+    assert json.loads(untar(sudo.calls[0][1])["manifest.json"])["clone"] == []
+
+
+def test_a_wrapper_that_refuses_leaves_no_record_and_no_token(tmp_path, definition):
+    runner, _ = make(tmp_path, definition, sudo=FakeSudo(fail={"start"}))
+    with pytest.raises(RunnerError, match="refused"):
+        asyncio.run(runner.start(a_run()))
+    assert runner.records() == [] and not (tmp_path / "runtime" / "runs" / RUN_ID).exists()
+
+
+def test_a_stage_without_a_role_is_not_started(tmp_path, definition):
+    shutil.rmtree(definition / "roles")
+    sudo = FakeSudo()
+    runner, log = make(tmp_path, definition, sudo=sudo)
+    with pytest.raises(RunnerError, match="AGENTS.md"):
+        asyncio.run(runner.start(a_run()))
+    assert sudo.calls == [] and log == []
+
+
+def test_a_role_with_a_symlink_is_not_packed(tmp_path, definition):
+    (definition / "roles" / "deploy-check" / "leak").symlink_to("/etc/hostname")
+    runner, _ = make(tmp_path, definition)
+    with pytest.raises(RunnerError, match="symlink"):
+        asyncio.run(runner.start(a_run()))
+
+
+def test_my_item_must_answer_the_claimed_item(tmp_path, definition):
+    sudo = FakeSudo()
+    runner, _ = make(tmp_path, definition, sudo=sudo, item={**ITEM, "id": "other001"})
+    with pytest.raises(RunnerError, match="other001"):
+        asyncio.run(runner.start(a_run()))
+    assert sudo.calls == []
+
+
+def test_a_run_id_of_another_stage_is_refused(tmp_path, definition):
+    runner, _ = make(tmp_path, definition)
+    with pytest.raises(RunnerError, match="not a run ID"):
+        asyncio.run(runner.start(dataclasses.replace(a_run(), run_id="assess-20261126T120000Z-abc123")))
+
+
+# --- the end ---
+
+
+def finished(tmp_path, definition, collected, *, state=EXITED, refuse=None, release_fails=False, remove_fails=False, refuse_collect=False):
+    """Start a run, then one tick's finish with the unit in `state`."""
+    sudo = FakeSudo(collected, fail={"remove"} if remove_fails else (), refuse_collect=refuse_collect)
+    runner, _, log = started(tmp_path, definition, sudo=sudo, state=state, refuse=refuse)
+    queue = FakeDispatcher(fail=release_fails)
+    status = asyncio.run(runner.finish(queue))
+    return status, runner, sudo, log, queue
+
+
+def run_line(out):
+    (line,) = [line for line in out.splitlines() if line.startswith("event=run ")]
+    return dict(part.split("=", 1) for part in line.split())
+
+
+def test_what_a_run_wanted_is_on_its_run_line_without_the_why(tmp_path, definition, capsys):
+    wants = [
+        {"capability": "metrics", "effect": "blocked", "why": "the alert's history"},
+        {"capability": "web", "effect": "slower", "why": "the upstream changelog"},
+    ]
+    result = {"close": HEALTHY["close"] | {"wanted": wants}}
+    status, _, _, log, _ = finished(tmp_path, definition, {"result.json": result, "harness.tail": harness_tail()})
+    assert status == 0 and log[1:] == [("close_my_item", result["close"])]
+    out = capsys.readouterr().out
+    assert run_line(out)["wanted"] == "metrics:blocked,web:slower" and "history" not in out
+    # A run that lacked nothing has no such field.
+    assert runner_module._wanted(HEALTHY) == "" and runner_module._wanted({"release": {"reason": "not-live"}}) == ""
+
+
+def test_a_running_unit_is_left_alone(tmp_path, definition):
+    status, runner, sudo, log, _ = finished(tmp_path, definition, {}, state=RUNNING)
+    assert status == 0 and sudo.commands() == ["start"] and log == [("my_item",)] and len(runner.records()) == 1
+
+
+def test_a_close_is_submitted_with_the_run_s_token_then_cleaned_up(tmp_path, definition, capsys):
+    tail = harness_tail()
+    status, runner, sudo, log, queue = finished(tmp_path, definition, {"result.json": HEALTHY, "harness.tail": tail})
+    assert status == 0 and log[1:] == [("close_my_item", HEALTHY["close"])] and queue.releases == []
+    assert sudo.commands() == ["start", "collect", "remove"]
+    assert runner.records() == [] and not runner.has_runs() and not (tmp_path / "runtime" / "runs" / RUN_ID).exists()
+    fields = run_line(capsys.readouterr().out)
+    assert (fields["outcome"], fields["item"], fields["seat"], fields["harness"], fields["cost_usd"]) == ("closed", "dck00001", "nairobi", "finished", "0.31")
+
+
+def test_the_run_line_carries_the_windows_before_the_start_and_at_the_end(tmp_path, definition, capsys):
+    at = datetime(2026, 11, 26, 12, 0, tzinfo=UTC)
+    asked = []
+
+    def probe(now):
+        asked.append(now)
+        return usage.Reading(0.36, 0.31, None, now)
+
+    sudo = FakeSudo({"result.json": HEALTHY, "harness.tail": harness_tail()})
+    runner, _ = make(tmp_path, definition, sudo=sudo, usage_probe=probe)
+    asyncio.run(runner.start(dataclasses.replace(a_run(), usage=usage.Reading(0.33, 0.3, None, at))))
+    # The reading is in the runner's record and not in the kit the run reads.
+    with tarfile.open(fileobj=io.BytesIO(sudo.calls[0][1])) as archive:
+        manifest = json.load(archive.extractfile("manifest.json"))
+    assert "usage_start" in runner.records()[0] and "usage_start" not in manifest
+    assert asyncio.run(runner.finish(FakeDispatcher())) == 0
+    fields = run_line(capsys.readouterr().out)
+    assert (fields["w5_start"], fields["w5_end"], fields["w7_start"], fields["w7_end"]) == ("33", "36", "30", "31")
+    # The end's reading is stored: it is what a closed gate rests on for the next minutes.
+    assert len(asked) == 1 and usage.load(tmp_path / "state" / "usage.json").five_hour == 0.36
+
+
+def test_a_reading_that_can_t_be_stored_never_leaves_the_run_unhandled(tmp_path, definition, capsys, monkeypatch):
+    sudo = FakeSudo({"result.json": HEALTHY, "harness.tail": harness_tail()})
+    runner, _ = make(tmp_path, definition, sudo=sudo, usage_probe=lambda now: usage.Reading(0.36, 0.31, None, now))
+    asyncio.run(runner.start(a_run()))
+
+    def full(path, reading):
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr(usage, "store", full)
+    assert asyncio.run(runner.finish(FakeDispatcher())) == 0
+    out = capsys.readouterr().out
+    assert run_line(out)["w5_end"] == "36" and "usage.json not written" in out and runner.records() == []
+
+
+def test_a_run_line_without_readings_has_no_window_fields(tmp_path, definition, capsys):
+    finished(tmp_path, definition, {"result.json": HEALTHY, "harness.tail": harness_tail()})
+    assert not [name for name in run_line(capsys.readouterr().out) if name.startswith("w")]
+    sudo = FakeSudo({"result.json": HEALTHY, "harness.tail": harness_tail()})
+    runner, _ = make(tmp_path, definition, sudo=sudo, usage_probe=lambda now: None)
+    asyncio.run(runner.start(a_run()))
+    asyncio.run(runner.finish(FakeDispatcher()))
+    assert not [name for name in run_line(capsys.readouterr().out) if name.startswith("w")]
+    assert not (tmp_path / "state" / "usage.json").exists()
+
+
+def test_the_items_are_created_first_and_a_stuck_close_names_its_decision(tmp_path, definition, capsys):
+    status, _, _, log, _ = finished(tmp_path, definition, {"result.json": STUCK, "harness.tail": harness_tail()})
+    assert status == 0
+    assert log[1:] == [("create_item", "decision", None), ("close_my_item", {**STUCK["close"], "decision": "dec00001"})]
+    assert run_line(capsys.readouterr().out)["created"] == "dec00001"
+
+
+def test_a_release_in_the_result_is_the_run_s_own(tmp_path, definition, capsys):
+    release = {"release": {"reason": "not-live", "not_before": "2026-11-26T12:30:00+00:00"}}
+    _, _, _, log, queue = finished(tmp_path, definition, {"result.json": release})
+    assert log[1:] == [("release_my_item", "not-live", "2026-11-26T12:30:00+00:00")] and queue.releases == []
+    assert run_line(capsys.readouterr().out)["outcome"] == "released:not-live"
+
+
+def test_a_result_that_does_not_check_is_not_submitted_and_the_claim_is_released(tmp_path, definition, capsys):
+    bad = {"close": {**HEALTHY["close"], "verdict": "fine"}}
+    status, _, _, log, queue = finished(tmp_path, definition, {"result.json": bad})
+    out = capsys.readouterr().out
+    assert log == [("my_item",)] and queue.releases == [("dck00001", "result-refused")]
+    assert run_line(out)["outcome"] == "invalid" and "/close/verdict: unknown field" in out
+    assert finished_cleanly(tmp_path, status)
+
+
+def finished_cleanly(tmp_path, status):
+    return status == 0 and not list((tmp_path / "state" / "runs").glob("*.json"))
+
+
+def test_a_result_the_board_refuses_ends_the_run_and_the_claim_is_released(tmp_path, definition, capsys):
+    status, _, _, log, queue = finished(tmp_path, definition, {"result.json": STUCK}, refuse="close_my_item")
+    out = capsys.readouterr().out
+    assert [call[0] for call in log] == ["my_item", "create_item", "close_my_item"]
+    assert queue.releases == [("dck00001", "result-refused")]
+    fields = run_line(out)
+    # The decision item made before the refused close is named, so it can be found.
+    assert (fields["outcome"], fields["released"], fields["created"]) == ("refused", "result-refused", "dec00001")
+    assert "the board refused the result" in out and "closed and cannot be changed" in out
+    assert finished_cleanly(tmp_path, status)
+
+
+REVIEW_RUN = "review-20261126T120000Z-abc123"
+REVIEW_ITEM = {
+    "id": "rvw00001",
+    "kind": "review",
+    "urgent": False,
+    "subject": f"pr {HOMELAB}#88",
+    "fields": {"kind": "review", "repo": HOMELAB, "number": 88, "head_sha": "a" * 40},
+}
+REVIEW_CLOSE = {
+    "verdict": "block",
+    "block": "escalate",
+    "summary": "The change has no test.",
+    "checks": [{"check": name, "outcome": "pass"} for name in ("scope", "done-when", "test", "quoted-data")],
+    "comment": 4242,
+}
+
+
+def pydantic_error(loc, msg, kind):
+    return [f"result.{loc}", f"  {msg} [type={kind}, input_value=..., input_type=dict]", f"    For further information visit https://errors.pydantic.dev/2.14/v/{kind}"]
+
+
+# The board checks a close against the union of every stage's result, and pydantic lists the
+# errors branch by branch, deploy-check's first, whatever the run's stage (#3396).
+UNION_REFUSAL = "\n".join(
+    [
+        "Error calling tool 'close_my_item': 9 validation errors for call[close_my_item]",
+        *pydantic_error("DeployCheckResult.outcome", "Field required", "missing"),
+        *pydantic_error("DeployCheckResult.evidence", "Field required", "missing"),
+        *pydantic_error("DeployCheckResult.verdict", "Extra inputs are not permitted", "extra_forbidden"),
+        *pydantic_error("DeployCheckResult.checks", "Extra inputs are not permitted", "extra_forbidden"),
+        *pydantic_error("DeployCheckResult.comment", "Extra inputs are not permitted", "extra_forbidden"),
+        *pydantic_error("ReviewResult", "Value error, an escalate block needs a decision", "value_error"),
+        *pydantic_error("WorkResult.outcome", "Field required", "missing"),
+        *pydantic_error("WorkResult.verdict", "Extra inputs are not permitted", "extra_forbidden"),
+        *pydantic_error("AssessResult.rubric", "Field required", "missing"),
+    ]
+)
+
+
+def refused_error(out, run_id):
+    """The text of the run's `the board refused the result` line."""
+    (error,) = [json.loads(line.split(" error=", 1)[1]) for line in out.splitlines() if line.startswith("event=error ") and "the board refused the result" in line]
+    assert error.startswith(f"run {run_id}: the board refused the result: ")
+    return error
+
+
+def test_a_refused_review_close_logs_the_review_result_s_errors(tmp_path, definition, capsys):
+    role = definition / "roles" / "review"
+    role.mkdir()
+    (role / "AGENTS.md").write_text("You review a pull request.\n")
+    (role / "settings.json").write_text(json.dumps({"model": "sonnet", "permissions": {"deny": ["WebFetch"]}}))
+    shutil.copy(RESULTS / "review.json", definition / "results" / "review.json")
+    log = []
+    runner = SystemdRunner(
+        config(),
+        state_dir=tmp_path / "state",
+        runtime_dir=tmp_path / "runtime",
+        definition_dir=definition,
+        open_board=lambda token: FakeRunBoard(log, REVIEW_ITEM, "close_my_item", said=UNION_REFUSAL),
+        sudo=FakeSudo({"result.json": {"close": REVIEW_CLOSE}, "harness.tail": harness_tail()}),
+        show=lambda run_id: EXITED,
+        sha="abc1234",
+    )
+    asyncio.run(runner.start(Run(REVIEW_ITEM, REVIEW_RUN, Secret(RUN_TOKEN), Seat("dublin", "normal"), None, 40)))
+    queue = FakeDispatcher()
+    asyncio.run(runner.finish(queue))
+    out = capsys.readouterr().out
+    assert run_line(out)["outcome"] == "refused" and queue.releases == [("rvw00001", "result-refused")]
+    error = refused_error(out, REVIEW_RUN)
+    # The review's own branch says why; the other branches' errors are not the run's.
+    assert "result.ReviewResult" in error and "an escalate block needs a decision" in error
+    assert "DeployCheckResult" not in error and "WorkResult" not in error and "AssessResult" not in error
+    # The message's first line stays: it names the tool and the count.
+    assert "Error calling tool 'close_my_item': 9 validation errors" in error
+
+
+def test_a_refusal_that_names_no_branch_of_the_stage_keeps_its_first_thousand_characters(tmp_path, definition, capsys):
+    said = "Error calling tool 'close_my_item': " + "x" * 1500
+    runner, _ = make(tmp_path, definition, sudo=FakeSudo({"result.json": STUCK}))
+    runner._open_board = lambda token: FakeRunBoard([], ITEM, "close_my_item", said=said)
+    asyncio.run(runner.start(a_run()))
+    asyncio.run(runner.finish(FakeDispatcher()))
+    error = refused_error(capsys.readouterr().out, RUN_ID)
+    assert error.endswith("RuntimeError: " + said[: 1000 - len("RuntimeError: ")])
+
+
+def test_a_long_refusal_of_the_stage_s_branch_is_cut_at_a_thousand_characters():
+    said = "\n".join(["2 validation errors", *pydantic_error("ReviewResult.summary", "y" * 1200, "string_too_long")])
+    kept = runner_module._refusal(said, "ReviewResult")
+    assert len(kept) == 1000 and kept.startswith("2 validation errors\nresult.ReviewResult.summary\n")
+
+
+def test_a_stopped_unit_is_released_as_stopped(tmp_path, definition, capsys):
+    status, _, _, log, queue = finished(tmp_path, definition, {"result.json": HEALTHY}, state=GONE)
+    assert queue.releases == [("dck00001", "stopped")] and log == [("my_item",)]
+    assert run_line(capsys.readouterr().out)["outcome"] == "stopped" and finished_cleanly(tmp_path, status)
+
+
+def test_a_run_that_hit_its_cap_is_left_to_expire(tmp_path, definition, capsys):
+    status, _, sudo, log, queue = finished(tmp_path, definition, {}, state=TIMEOUT)
+    assert queue.releases == [] and log == [("my_item",)]
+    assert run_line(capsys.readouterr().out)["outcome"] == "cap" and finished_cleanly(tmp_path, status)
+    # Decided by systemd's word alone: nothing the run left is read, so a run can't turn its
+    # cap (an expiry, which counts) into a release.
+    assert sudo.commands() == ["start", "remove"]
+
+
+@pytest.mark.parametrize("state", [FAILED, EXITED])
+def test_a_run_with_no_result_is_released_at_once_and_counts(tmp_path, definition, capsys, state):
+    # 2026-11-27: a run that finished without a result held its seat for 40 minutes.
+    status, _, _, log, queue = finished(tmp_path, definition, {"harness.tail": harness_tail()}, state=state)
+    fields = run_line(capsys.readouterr().out)
+    assert queue.releases == [("dck00001", "result-refused")]
+    assert (fields["outcome"], fields["released"]) == ("no-result", "result-refused")
+    # Nothing was submitted with the run's token.
+    assert [call[0] for call in log] == ["my_item"]
+    assert finished_cleanly(tmp_path, status)
+
+
+def test_a_setup_marker_the_run_wrote_is_not_believed(tmp_path, definition, capsys):
+    # Finding 4: the runner read setup.json, which the agent could write, and released the
+    # claim as start-failed (uncounted). A failed setup now fails the start itself.
+    tail = harness_tail(is_error=True, result="API Error: 500", terminal_reason="api_error")
+    status, _, _, _, queue = finished(tmp_path, definition, {"setup.json": {"failed": "kubeconfig"}, "harness.tail": tail}, state=FAILED)
+    # No result either: released as a refused result, which counts.
+    assert queue.releases == [("dck00001", "result-refused")] and run_line(capsys.readouterr().out)["outcome"] == "no-result"
+    assert finished_cleanly(tmp_path, status)
+
+
+@pytest.mark.parametrize("collected", ["refused", "oversized", "not-a-tar"])
+def test_a_collect_that_can_t_be_taken_is_released_and_the_run_removed(tmp_path, definition, capsys, collected):
+    # Finding 5: an oversized collect raised, and the run was never submitted or removed.
+    if collected == "refused":
+        status, _, sudo, _, queue = finished(tmp_path, definition, {}, refuse_collect=True)
+    else:
+        data = b"\0" * (runner_module.COLLECT_MAX_BYTES + 1) if collected == "oversized" else b"not a tar" * 100
+        status, _, sudo, _, queue = finished(tmp_path, definition, data)
+    out = capsys.readouterr().out
+    fields = run_line(out)
+    assert (fields["outcome"], fields["released"]) == ("collect-refused", "result-refused") and queue.releases == [("dck00001", "result-refused")]
+    assert sudo.commands() == ["start", "collect", "remove"] and finished_cleanly(tmp_path, status)
+
+
+def test_a_wrapper_that_refuses_what_the_run_left_is_told_apart_from_a_failure(monkeypatch):
+    answers = {}
+
+    def run(argv, **kwargs):
+        return subprocess.CompletedProcess(argv, answers["rc"], b"", b"factory-run: it says why\n")
+
+    monkeypatch.setattr(runner_module.subprocess, "run", run)
+    answers["rc"] = 3
+    with pytest.raises(CollectRefused, match="it says why"):
+        runner_module.sudo_wrapper(["collect", RUN_ID], None)
+    # Any other failure of collect, or exit 3 of another command, is tried again next tick.
+    for args, rc in ((["collect", RUN_ID], 2), (["remove", RUN_ID], 3)):
+        answers["rc"] = rc
+        with pytest.raises(RunnerError) as raised:
+            runner_module.sudo_wrapper(args, None)
+        assert not isinstance(raised.value, CollectRefused)
+
+
+def test_what_the_harness_printed_can_t_forge_a_log_line(tmp_path, definition, capsys):
+    forged = "x\nevent=run run=other outcome=closed released=no"
+    tail = harness_tail(is_error=True, result="API Error", terminal_reason=forged)
+    finished(tmp_path, definition, {"harness.tail": tail}, state=FAILED)
+    out = capsys.readouterr().out
+    fields = run_line(out)
+    assert fields["outcome"] == "no-result" and " " not in fields["harness"] and "outcome=closed" not in out
+
+
+def test_a_usage_limit_writes_the_flag_the_dispatcher_backs_off_on(tmp_path, definition, capsys):
+    tail = harness_tail(is_error=True, result="Claude AI usage limit reached|1764172800")
+    _, _, _, _, queue = finished(tmp_path, definition, {"harness.tail": tail}, state=FAILED)
+    assert queue.releases == [("dck00001", "usage-limit")]
+    assert run_line(capsys.readouterr().out)["outcome"] == "usage-limit"
+    now = datetime.now(UTC)
+    gates = dispatcher.read_gates(config(), tmp_path / "state", tmp_path / "runtime", now)
+    assert gates.usage_backoff
+    later = dispatcher.read_gates(config(), tmp_path / "state", tmp_path / "runtime", now + timedelta(minutes=61))
+    assert not later.usage_backoff
+
+
+def test_one_item_can_close_the_usage_gate_once_a_day(tmp_path, definition, capsys):
+    # A usage-limit end is the agent's own text. A second one of the same item is released
+    # as `usage-limit-repeat` (the board counts it toward the decision, homelab#3272) and
+    # does not pause the factory again.
+    tail = harness_tail(is_error=True, result="Claude AI usage limit reached|1764172800")
+    flag = tmp_path / "state" / dispatcher.USAGE_LIMIT_FLAG
+    _, _, _, _, queue = finished(tmp_path, definition, {"harness.tail": tail}, state=FAILED)
+    # The believed end is released as `usage-limit`, which the board counts nowhere; the
+    # disbelieved one after it counts, so the item's next failure writes the decision (the
+    # security property: a run can't keep the item going by claiming a limit).
+    assert queue.releases == [("dck00001", "usage-limit")]
+    written = flag.stat().st_mtime
+    capsys.readouterr()
+    _, _, _, _, queue = finished(tmp_path, definition, {"harness.tail": tail}, state=FAILED)
+    fields = run_line(capsys.readouterr().out)
+    assert (fields["outcome"], fields["released"]) == ("usage-limit-repeat", "usage-limit-repeat")
+    assert queue.releases == [("dck00001", "usage-limit-repeat")]
+    assert flag.stat().st_mtime == written
+    # A day later it is believed again.
+    ends = tmp_path / "state" / runner_module.USAGE_LIMIT_ENDS
+    day_ago = (datetime.now(UTC) - timedelta(days=1, seconds=1)).isoformat()
+    ends.write_text(json.dumps({"dck00001": day_ago}))
+    _, _, _, _, queue = finished(tmp_path, definition, {"harness.tail": tail}, state=FAILED)
+    assert queue.releases == [("dck00001", "usage-limit")]
+
+
+def test_two_items_taking_turns_can_t_keep_the_usage_gate_closed(tmp_path, definition):
+    # The flag held only the last item, so A, B, A, B were each believed every time.
+    runner, _ = make(tmp_path, definition)
+    assert [runner._usage_limit(item) for item in ("A", "B", "A", "B")] == [True, True, False, False]
+
+
+def test_few_items_can_close_the_usage_gate_only_so_often_a_day(tmp_path, definition):
+    runner, _ = make(tmp_path, definition)
+    cap = runner_module.USAGE_LIMIT_DAILY_MAX
+    flag = tmp_path / "state" / dispatcher.USAGE_LIMIT_FLAG
+    assert all(runner._usage_limit(f"item{n:04d}") for n in range(cap))
+    written = flag.stat().st_mtime_ns
+    assert not runner._usage_limit("another1") and flag.stat().st_mtime_ns == written
+    # The ends of a day ago no longer count, and are pruned from the history.
+    ends = tmp_path / "state" / runner_module.USAGE_LIMIT_ENDS
+    day_ago = (datetime.now(UTC) - timedelta(days=1, seconds=1)).isoformat()
+    ends.write_text(json.dumps(dict.fromkeys(json.loads(ends.read_text()), day_ago)))
+    assert runner._usage_limit("another1") and list(json.loads(ends.read_text())) == ["another1"]
+
+
+@pytest.mark.parametrize("text", ["not json", "[1, 2]", '{"A": 5}', '{"A": "yesterday"}', '{"A": "2026-11-26T12:00:00"}'])
+def test_a_usage_limit_history_that_can_t_be_read_is_none(tmp_path, definition, text):
+    runner, _ = make(tmp_path, definition)
+    ends = tmp_path / "state" / runner_module.USAGE_LIMIT_ENDS
+    ends.parent.mkdir(parents=True)
+    ends.write_text(text)
+    assert runner._usage_limit("A")
+    assert list(json.loads(ends.read_text())) == ["A"]
+    assert dispatcher.read_gates(config(), tmp_path / "state", tmp_path / "runtime", datetime.now(UTC)).usage_backoff
+
+
+def test_a_result_written_before_the_usage_limit_is_still_submitted(tmp_path, definition):
+    tail = harness_tail(is_error=True, result="You've hit your limit")
+    _, _, _, log, queue = finished(tmp_path, definition, {"result.json": HEALTHY, "harness.tail": tail})
+    assert log[1][0] == "close_my_item" and queue.releases == []
+    assert (tmp_path / "state" / dispatcher.USAGE_LIMIT_FLAG).exists()
+
+
+def test_a_release_the_board_refuses_is_logged_and_the_run_still_cleaned_up(tmp_path, definition, capsys):
+    status, _, _, _, _ = finished(tmp_path, definition, {}, state=GONE, release_fails=True)
+    out = capsys.readouterr().out
+    assert run_line(out)["released"] == "no" and "release dck00001: Error calling tool 'release'" in out
+    assert finished_cleanly(tmp_path, status)
+
+
+def test_a_cleanup_that_fails_is_tried_again_without_submitting_twice(tmp_path, definition, capsys):
+    status, runner, sudo, log, _ = finished(tmp_path, definition, {"result.json": HEALTHY}, remove_fails=True)
+    assert status == 1 and runner.records()[0]["handled"] == "closed"
+    sudo.fail.clear()
+    assert asyncio.run(runner.finish(FakeDispatcher())) == 0
+    assert [call[0] for call in log].count("close_my_item") == 1 and sudo.commands()[-1] == "remove"
+    assert runner.records() == []
+
+
+def test_a_board_token_lost_to_a_reboot_releases_the_claim(tmp_path, definition, capsys):
+    runner, _, _ = started(tmp_path, definition, sudo=FakeSudo({"result.json": HEALTHY}))
+    shutil.rmtree(tmp_path / "runtime")
+    queue = FakeDispatcher()
+    assert asyncio.run(runner.finish(queue)) == 0
+    out = capsys.readouterr().out
+    # Not the result's fault: an interruption, released as `stopped`, which does not count.
+    assert queue.releases == [("dck00001", "stopped")] and "board token is gone" in out
+    assert run_line(out)["outcome"] == "token-gone"
+
+
+def test_no_token_reaches_the_log(tmp_path, definition, capsys):
+    finished(tmp_path, definition, {"result.json": STUCK}, refuse="close_my_item")
+    out = capsys.readouterr().out
+    assert RUN_TOKEN not in out and GH_TOKEN not in out
+
+
+def test_a_record_that_is_not_a_run_s_is_reported_and_skipped(tmp_path, definition, capsys):
+    runner, _ = make(tmp_path, definition)
+    (tmp_path / "state" / "runs").mkdir(parents=True)
+    (tmp_path / "state" / "runs" / "junk.json").write_text('{"run_id": "../../etc"}')
+    assert runner.records() == [] and "junk.json is not a run's record" in capsys.readouterr().out
+
+
+def test_the_kit_has_mode_600_files_so_factory_s_umask_keeps_them_private(tmp_path, definition):
+    _, sudo, _ = started(tmp_path, definition)
+    with tarfile.open(fileobj=io.BytesIO(sudo.calls[0][1])) as archive:
+        modes = {m.mode for m in archive.getmembers() if m.isfile()}
+    assert modes == {0o600}
+    assert os.environ.get("GH_TOKEN") != GH_TOKEN
+
+
+# --- an assess run: the board's two tools, reached through the runner ---
+
+
+def assess(tmp_path, definition, collected=None, *, work_note=None, refuse=None):
+    """Start an assess run and, with `collected`, finish it."""
+    role = definition / "roles" / "assess"
+    role.mkdir()
+    (role / "AGENTS.md").write_text("You assess one issue.\n")
+    (role / "settings.json").write_text(json.dumps({"model": "sonnet", "permissions": {"deny": ["WebFetch"]}}))
+    shutil.copy(RESULTS / "assess.json", definition / "results" / "assess.json")
+    log, sudo = [], FakeSudo(collected or {})
+    runner = SystemdRunner(
+        config(),
+        state_dir=tmp_path / "state",
+        runtime_dir=tmp_path / "runtime",
+        definition_dir=definition,
+        open_board=lambda token: FakeRunBoard(log, ASSESS_ITEM, refuse, work_note),
+        sudo=sudo,
+        show=lambda run_id: EXITED,
+        sha="abc1234",
+    )
+    asyncio.run(runner.start(Run(ASSESS_ITEM, ASSESS_RUN, Secret(RUN_TOKEN), Seat("lisbon", "normal"), None, 40)))
+    queue = FakeDispatcher()
+    if collected is not None:
+        asyncio.run(runner.finish(queue))
+    return sudo, log, queue
+
+
+def test_an_assess_run_s_kit_has_the_items_about_its_issue_and_no_other_stage_s_has(tmp_path, definition):
+    sudo, log, _ = assess(tmp_path, definition)
+    assert log == [("my_item",), ("my_issue_items",)]
+    assert json.loads(untar(sudo.calls[0][1])["issue-items.json"]) == ISSUE_ITEMS
+    _, other, log = started(tmp_path / "other", definition)
+    assert log == [("my_item",)] and "issue-items.json" not in untar(other.calls[0][1])
+
+
+def test_the_work_item_is_written_first_and_the_close_names_it(tmp_path, definition, capsys):
+    result = {"close": {**ASSESS_CLOSE, "outcome": "work"}, "work": WORK}
+    _, log, queue = assess(tmp_path, definition, {"result.json": result})
+    assert log[2:] == [("write_work_item", WORK), ("close_my_item", {**result["close"], "work": "wrk00001"})]
+    fields = run_line(capsys.readouterr().out)
+    assert (fields["outcome"], fields["created"]) == ("closed", "wrk00001") and queue.releases == []
+
+
+def test_an_assess_close_lists_every_item_created_for_it(tmp_path, definition, capsys):
+    creates = [{"item": DECISION, "as": "items"}, {"item": DECISION, "key": "second", "as": "items"}]
+    result = {"close": {**ASSESS_CLOSE, "outcome": "operator"}, "create": creates}
+    _, log, _ = assess(tmp_path, definition, {"result.json": result})
+    assert log[2:] == [
+        ("create_item", "decision", None),
+        ("create_item", "decision", "second"),
+        ("close_my_item", {**result["close"], "items": ["dec00001", "dec00002"]}),
+    ]
+    assert run_line(capsys.readouterr().out)["created"] == "dec00001,dec00002"
+
+
+def test_another_run_s_open_work_item_ends_the_run_before_anything_is_created(tmp_path, definition, capsys):
+    result = {"close": {**ASSESS_CLOSE, "outcome": "work"}, "work": WORK, "create": [{"item": DECISION}]}
+    _, log, queue = assess(tmp_path, definition, {"result.json": result}, work_note="A work item is open for this issue already.")
+    out = capsys.readouterr().out
+    assert [call[0] for call in log[2:]] == ["write_work_item"] and queue.releases == [("ass00001", "result-refused")]
+    assert run_line(out)["outcome"] == "refused" and "is open for the issue already" in out
+
+
+# --- a claim whose run never started (#3424) ---
+
+LOST_RUN = "work-20261126T120000Z-def456"
+# The time in LOST_RUN and RUN_ID: the tick that claimed.
+CLAIMED_AT = datetime(2026, 11, 26, 12, 0, tzinfo=UTC)
+
+
+def a_claim(run=LOST_RUN, item="wrk00001", stage="work", seat="oslo"):
+    """A running claim as `list_claimable` lists it under `running`."""
+    return {"run": run, "item": item, "stage": stage, "seat": seat, "seat_type": "normal", "urgent": False}
+
+
+def lost(runner, running, after, *, release_fails=False):
+    """One tick's look at the board's running claims, `after` past the claim's tick."""
+    queue = FakeDispatcher(fail=release_fails)
+    held = asyncio.run(runner.release_lost(queue, running, CLAIMED_AT + after))
+    return held, queue
+
+
+def test_a_claim_with_no_record_and_no_unit_past_two_minutes_is_released_as_start_failed(tmp_path, definition, capsys):
+    runner, _ = make(tmp_path, definition, state=GONE)
+    other = a_claim(run="r1", item="held0001", seat="dublin")
+    held, queue = lost(runner, [a_claim(), other], timedelta(minutes=2, seconds=1))
+    # The item goes back to the queue, and its seat is free for this tick's decision.
+    assert queue.releases == [("wrk00001", "start-failed")] and held == [other]
+    fields = run_line(capsys.readouterr().out)
+    assert {key: fields[key] for key in ("run", "item", "stage", "seat", "outcome", "released")} == {
+        "run": LOST_RUN, "item": "wrk00001", "stage": "work", "seat": "oslo", "outcome": "released", "released": "start-lost",
+    }
+
+
+def test_a_claim_younger_than_two_minutes_is_left_alone(tmp_path, definition, capsys):
+    # A tick could still be starting it: the claim comes before the record.
+    runner, _ = make(tmp_path, definition, state=GONE)
+    held, queue = lost(runner, [a_claim()], timedelta(minutes=1, seconds=59))
+    assert queue.releases == [] and held == [a_claim()] and "event=run" not in capsys.readouterr().out
+
+
+def test_a_claim_with_a_record_is_left_to_finish(tmp_path, definition, capsys):
+    runner, _, _ = started(tmp_path, definition, state=GONE)
+    mine = a_claim(run=RUN_ID, item="dck00001", stage="deploy-check", seat="nairobi")
+    held, queue = lost(runner, [mine], timedelta(minutes=5))
+    assert queue.releases == [] and held == [mine] and len(runner.records()) == 1
+
+
+@pytest.mark.parametrize("state", [RUNNING, EXITED, FAILED])
+def test_a_claim_whose_unit_is_there_is_left_alone(tmp_path, definition, state):
+    runner, _ = make(tmp_path, definition, state=state)
+    held, queue = lost(runner, [a_claim()], timedelta(minutes=5))
+    assert queue.releases == [] and held == [a_claim()]
+
+
+def test_a_claim_past_its_stage_s_cap_is_left_to_expire(tmp_path, definition):
+    # A run that hit its cap is removed with its record, and its claim is left to run out
+    # and count: it is older than the cap by then, which a lost start of this tick is not.
+    runner, _ = make(tmp_path, definition, state=GONE)
+    held, queue = lost(runner, [a_claim()], timedelta(minutes=181))
+    assert queue.releases == [] and held == [a_claim()]
+
+
+def test_the_tick_that_collects_a_capped_run_leaves_its_claim_to_expire(tmp_path, definition, capsys):
+    # The unit's cap counts from the end of its setup, a few seconds after the run ID's time,
+    # so the tick that collects a capped run may have started just under the cap by the run
+    # ID. Its `finish` removes the record and the unit, and the claim is still listed.
+    units = {RUN_ID: TIMEOUT}
+    runner, _ = make(tmp_path, definition, show=lambda run_id: units[run_id])
+    asyncio.run(runner.start(a_run()))
+    queue = FakeDispatcher()
+    assert asyncio.run(runner.finish(queue)) == 0 and runner.records() == []
+    # `factory-run remove` stopped and reset the unit.
+    units[RUN_ID] = GONE
+    mine = a_claim(run=RUN_ID, item="dck00001", stage="deploy-check", seat="nairobi")
+    held = asyncio.run(runner.release_lost(queue, [mine], CLAIMED_AT + timedelta(minutes=29, seconds=59)))
+    assert held == [mine] and queue.releases == []
+    assert run_line(capsys.readouterr().out)["outcome"] == "cap"
+
+
+@pytest.mark.parametrize("run", ["r1", "health-20261126T120000Z-abc123", "work-1", f"run:{LOST_RUN}x"])
+def test_a_claim_of_a_run_this_runner_does_not_start_is_left_alone(tmp_path, definition, run):
+    # A stage with no stage.toml (health, digest) runs from its own timer, with no record here.
+    runner, _ = make(tmp_path, definition, state=GONE)
+    held, queue = lost(runner, [a_claim(run=run)], timedelta(minutes=5))
+    assert queue.releases == [] and held == [a_claim(run=run)]
+
+
+def test_a_release_the_board_refuses_is_logged_and_the_claim_counted_as_held(tmp_path, definition, capsys):
+    runner, _ = make(tmp_path, definition, state=GONE)
+    held, _ = lost(runner, [a_claim()], timedelta(minutes=5), release_fails=True)
+    out = capsys.readouterr().out
+    assert held == [a_claim()] and "event=error" in out and "release wrk00001" in out
+    fields = run_line(out)
+    assert (fields["run"], fields["outcome"], fields["released"]) == (LOST_RUN, "start-lost", "no")

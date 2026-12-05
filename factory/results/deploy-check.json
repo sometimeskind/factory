@@ -1,0 +1,306 @@
+{
+  "board": {
+    "commit": "d2ee0e6dbb7f5aa01c9660a861b136a59895185c",
+    "pydantic": "2.14.4",
+    "repo": "sometimeskind/factory-board"
+  },
+  "close": {
+    "$defs": {
+      "Alerts": {
+        "additionalProperties": false,
+        "properties": {
+          "state": {
+            "$ref": "#/$defs/AlertsState"
+          },
+          "why": {
+            "anyOf": [
+              {
+                "maxLength": 300,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Why"
+          }
+        },
+        "required": [
+          "state"
+        ],
+        "title": "Alerts",
+        "type": "object"
+      },
+      "AlertsState": {
+        "description": "Whether a deploy-check run read the alert state of the namespaces its change touched\n(#3275): through Grafana, firing since the change went live and pending now.",
+        "enum": [
+          "read",
+          "unread"
+        ],
+        "title": "AlertsState",
+        "type": "string"
+      },
+      "Capability": {
+        "description": "What a stage's role may be given and a run did not have. A fixed list, so the wants\nof many runs can be counted.",
+        "enum": [
+          "metrics",
+          "library-docs",
+          "web",
+          "run-code",
+          "render",
+          "cluster",
+          "music",
+          "other-repos",
+          "subagents",
+          "github",
+          "other"
+        ],
+        "title": "Capability",
+        "type": "string"
+      },
+      "DeployOutcome": {
+        "description": "What a deploy-check run found, once it looked at a change that is live.",
+        "enum": [
+          "healthy",
+          "unhealthy",
+          "stuck"
+        ],
+        "title": "DeployOutcome",
+        "type": "string"
+      },
+      "Live": {
+        "additionalProperties": false,
+        "description": "What a deploy-check run took as \"the change is live\", and where it read it.",
+        "properties": {
+          "by": {
+            "$ref": "#/$defs/LiveBy"
+          },
+          "on": {
+            "pattern": "^[a-z0-9][a-z0-9./-]{0,199}$",
+            "title": "On",
+            "type": "string"
+          },
+          "value": {
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,254}$",
+            "title": "Value",
+            "type": "string"
+          }
+        },
+        "required": [
+          "by",
+          "on",
+          "value"
+        ],
+        "title": "Live",
+        "type": "object"
+      },
+      "LiveBy": {
+        "description": "How a deploy-check run saw that the change is live.",
+        "enum": [
+          "revision",
+          "image",
+          "chart"
+        ],
+        "title": "LiveBy",
+        "type": "string"
+      },
+      "Want": {
+        "additionalProperties": false,
+        "description": "One capability a run did not have and would have used. It grants nothing: the\noperator reads the count over many runs and decides what a role gets.",
+        "properties": {
+          "capability": {
+            "$ref": "#/$defs/Capability"
+          },
+          "effect": {
+            "$ref": "#/$defs/WantEffect"
+          },
+          "why": {
+            "maxLength": 300,
+            "minLength": 1,
+            "title": "Why",
+            "type": "string"
+          }
+        },
+        "required": [
+          "capability",
+          "effect",
+          "why"
+        ],
+        "title": "Want",
+        "type": "object"
+      },
+      "WantEffect": {
+        "enum": [
+          "blocked",
+          "slower"
+        ],
+        "title": "WantEffect",
+        "type": "string"
+      }
+    },
+    "additionalProperties": false,
+    "description": "A deploy-check run's close. A change that is not live yet is no result: the run\nreleases its claim until a later time instead.",
+    "properties": {
+      "alerts": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/Alerts"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      },
+      "decision": {
+        "anyOf": [
+          {
+            "pattern": "^[a-z0-9]{8}$",
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "title": "Decision"
+      },
+      "evidence": {
+        "items": {
+          "maxLength": 500,
+          "minLength": 1,
+          "type": "string"
+        },
+        "maxItems": 10,
+        "minItems": 1,
+        "title": "Evidence",
+        "type": "array"
+      },
+      "kind": {
+        "const": "deploy-check",
+        "default": "deploy-check",
+        "title": "Kind",
+        "type": "string"
+      },
+      "live": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/Live"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      },
+      "outcome": {
+        "$ref": "#/$defs/DeployOutcome"
+      },
+      "summary": {
+        "maxLength": 500,
+        "minLength": 1,
+        "title": "Summary",
+        "type": "string"
+      },
+      "wanted": {
+        "default": [],
+        "items": {
+          "$ref": "#/$defs/Want"
+        },
+        "maxItems": 5,
+        "title": "Wanted",
+        "type": "array"
+      }
+    },
+    "required": [
+      "outcome",
+      "summary",
+      "evidence"
+    ],
+    "title": "DeployCheckResult",
+    "type": "object"
+  },
+  "creates": {
+    "decision": {
+      "$defs": {
+        "Ticket": {
+          "additionalProperties": false,
+          "description": "The issue an operator item belongs to.",
+          "properties": {
+            "number": {
+              "exclusiveMinimum": 0,
+              "maximum": 2147483647,
+              "title": "Number",
+              "type": "integer"
+            },
+            "repo": {
+              "maxLength": 140,
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$",
+              "title": "Repo",
+              "type": "string"
+            }
+          },
+          "required": [
+            "repo",
+            "number"
+          ],
+          "title": "Ticket",
+          "type": "object"
+        }
+      },
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "decision",
+          "default": "decision",
+          "title": "Kind",
+          "type": "string"
+        },
+        "options": {
+          "items": {
+            "maxLength": 500,
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 10,
+          "minItems": 2,
+          "title": "Options",
+          "type": "array"
+        },
+        "summary": {
+          "maxLength": 500,
+          "minLength": 1,
+          "title": "Summary",
+          "type": "string"
+        },
+        "ticket": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Ticket"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "summary",
+        "options"
+      ],
+      "title": "Decision",
+      "type": "object"
+    }
+  },
+  "format": "result.json is {\"close\": <close>} or {\"release\": {\"reason\": ..., \"not_before\": ...}}, with an optional \"create\": [{\"item\": <one of creates>, \"key\": ..., \"as\": <close field>}] and, where work is not null, on a close an optional \"work\": <work>, whose item's ID becomes the close's `work`",
+  "releases": {
+    "not-live": {
+      "not_before": true
+    }
+  },
+  "stage": "deploy-check",
+  "work": null
+}

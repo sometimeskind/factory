@@ -1,0 +1,525 @@
+{
+  "board": {
+    "commit": "d2ee0e6dbb7f5aa01c9660a861b136a59895185c",
+    "pydantic": "2.14.4",
+    "repo": "sometimeskind/factory-board"
+  },
+  "close": {
+    "$defs": {
+      "AssessOutcome": {
+        "description": "What an assess run decided for its issue.",
+        "enum": [
+          "work",
+          "operator",
+          "wait",
+          "close",
+          "plan",
+          "none"
+        ],
+        "title": "AssessOutcome",
+        "type": "string"
+      },
+      "Capability": {
+        "description": "What a stage's role may be given and a run did not have. A fixed list, so the wants\nof many runs can be counted.",
+        "enum": [
+          "metrics",
+          "library-docs",
+          "web",
+          "run-code",
+          "render",
+          "cluster",
+          "music",
+          "other-repos",
+          "subagents",
+          "github",
+          "other"
+        ],
+        "title": "Capability",
+        "type": "string"
+      },
+      "CheckOutcome": {
+        "enum": [
+          "pass",
+          "fail",
+          "not-applicable"
+        ],
+        "title": "CheckOutcome",
+        "type": "string"
+      },
+      "DoneWhen": {
+        "additionalProperties": false,
+        "description": "One done-when item of the issue, and where it stands.",
+        "properties": {
+          "evidence": {
+            "maxLength": 500,
+            "minLength": 1,
+            "title": "Evidence",
+            "type": "string"
+          },
+          "item": {
+            "maxLength": 500,
+            "minLength": 1,
+            "title": "Item",
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/$defs/DoneWhenState"
+          }
+        },
+        "required": [
+          "item",
+          "state",
+          "evidence"
+        ],
+        "title": "DoneWhen",
+        "type": "object"
+      },
+      "DoneWhenState": {
+        "enum": [
+          "met",
+          "unmet",
+          "cannot-judge"
+        ],
+        "title": "DoneWhenState",
+        "type": "string"
+      },
+      "RubricCheck": {
+        "description": "The pick-up rubric, a line each: what an issue needs before work starts on it.",
+        "enum": [
+          "verifiable",
+          "one-behaviour",
+          "prs-alone",
+          "located"
+        ],
+        "title": "RubricCheck",
+        "type": "string"
+      },
+      "RubricChecked": {
+        "additionalProperties": false,
+        "description": "One line of the pick-up rubric.",
+        "properties": {
+          "check": {
+            "$ref": "#/$defs/RubricCheck"
+          },
+          "note": {
+            "anyOf": [
+              {
+                "maxLength": 500,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Note"
+          },
+          "outcome": {
+            "$ref": "#/$defs/CheckOutcome"
+          }
+        },
+        "required": [
+          "check",
+          "outcome"
+        ],
+        "title": "RubricChecked",
+        "type": "object"
+      },
+      "Wait": {
+        "additionalProperties": false,
+        "description": "When to assess the issue again, and what to check then.",
+        "properties": {
+          "not_before": {
+            "format": "date-time",
+            "title": "Not Before",
+            "type": "string"
+          },
+          "note": {
+            "maxLength": 500,
+            "minLength": 1,
+            "title": "Note",
+            "type": "string"
+          }
+        },
+        "required": [
+          "not_before",
+          "note"
+        ],
+        "title": "Wait",
+        "type": "object"
+      },
+      "Want": {
+        "additionalProperties": false,
+        "description": "One capability a run did not have and would have used. It grants nothing: the\noperator reads the count over many runs and decides what a role gets.",
+        "properties": {
+          "capability": {
+            "$ref": "#/$defs/Capability"
+          },
+          "effect": {
+            "$ref": "#/$defs/WantEffect"
+          },
+          "why": {
+            "maxLength": 300,
+            "minLength": 1,
+            "title": "Why",
+            "type": "string"
+          }
+        },
+        "required": [
+          "capability",
+          "effect",
+          "why"
+        ],
+        "title": "Want",
+        "type": "object"
+      },
+      "WantEffect": {
+        "enum": [
+          "blocked",
+          "slower"
+        ],
+        "title": "WantEffect",
+        "type": "string"
+      }
+    },
+    "additionalProperties": false,
+    "description": "An assess run's close: what it decided for the issue, where each done-when item\nstands, and the rubric. What follows is on the board already (the `work` item, the\noperator's items) or is written by the board from this close (the dated `assess` item\nof a `wait`).",
+    "properties": {
+      "comment": {
+        "anyOf": [
+          {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740992,
+            "type": "integer"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "title": "Comment"
+      },
+      "done_when": {
+        "default": [],
+        "items": {
+          "$ref": "#/$defs/DoneWhen"
+        },
+        "maxItems": 30,
+        "title": "Done When",
+        "type": "array"
+      },
+      "items": {
+        "default": [],
+        "items": {
+          "pattern": "^[a-z0-9]{8}$",
+          "type": "string"
+        },
+        "maxItems": 10,
+        "title": "Items",
+        "type": "array"
+      },
+      "kind": {
+        "const": "assess",
+        "default": "assess",
+        "title": "Kind",
+        "type": "string"
+      },
+      "outcome": {
+        "$ref": "#/$defs/AssessOutcome"
+      },
+      "rubric": {
+        "items": {
+          "$ref": "#/$defs/RubricChecked"
+        },
+        "maxItems": 4,
+        "minItems": 4,
+        "title": "Rubric",
+        "type": "array"
+      },
+      "summary": {
+        "maxLength": 500,
+        "minLength": 1,
+        "title": "Summary",
+        "type": "string"
+      },
+      "wait": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/Wait"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      },
+      "wanted": {
+        "default": [],
+        "items": {
+          "$ref": "#/$defs/Want"
+        },
+        "maxItems": 5,
+        "title": "Wanted",
+        "type": "array"
+      },
+      "work": {
+        "anyOf": [
+          {
+            "pattern": "^[a-z0-9]{8}$",
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "title": "Work"
+      }
+    },
+    "required": [
+      "outcome",
+      "summary",
+      "rubric"
+    ],
+    "title": "AssessResult",
+    "type": "object"
+  },
+  "creates": {
+    "decision": {
+      "$defs": {
+        "Ticket": {
+          "additionalProperties": false,
+          "description": "The issue an operator item belongs to.",
+          "properties": {
+            "number": {
+              "exclusiveMinimum": 0,
+              "maximum": 2147483647,
+              "title": "Number",
+              "type": "integer"
+            },
+            "repo": {
+              "maxLength": 140,
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$",
+              "title": "Repo",
+              "type": "string"
+            }
+          },
+          "required": [
+            "repo",
+            "number"
+          ],
+          "title": "Ticket",
+          "type": "object"
+        }
+      },
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "decision",
+          "default": "decision",
+          "title": "Kind",
+          "type": "string"
+        },
+        "options": {
+          "items": {
+            "maxLength": 500,
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 10,
+          "minItems": 2,
+          "title": "Options",
+          "type": "array"
+        },
+        "summary": {
+          "maxLength": 500,
+          "minLength": 1,
+          "title": "Summary",
+          "type": "string"
+        },
+        "ticket": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Ticket"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "summary",
+        "options"
+      ],
+      "title": "Decision",
+      "type": "object"
+    },
+    "session": {
+      "$defs": {
+        "Ticket": {
+          "additionalProperties": false,
+          "description": "The issue an operator item belongs to.",
+          "properties": {
+            "number": {
+              "exclusiveMinimum": 0,
+              "maximum": 2147483647,
+              "title": "Number",
+              "type": "integer"
+            },
+            "repo": {
+              "maxLength": 140,
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$",
+              "title": "Repo",
+              "type": "string"
+            }
+          },
+          "required": [
+            "repo",
+            "number"
+          ],
+          "title": "Ticket",
+          "type": "object"
+        }
+      },
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "session",
+          "default": "session",
+          "title": "Kind",
+          "type": "string"
+        },
+        "prompt": {
+          "maxLength": 2000,
+          "minLength": 1,
+          "title": "Prompt",
+          "type": "string"
+        },
+        "summary": {
+          "maxLength": 500,
+          "minLength": 1,
+          "title": "Summary",
+          "type": "string"
+        },
+        "ticket": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Ticket"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "summary",
+        "prompt"
+      ],
+      "title": "Session",
+      "type": "object"
+    }
+  },
+  "format": "result.json is {\"close\": <close>} or {\"release\": {\"reason\": ..., \"not_before\": ...}}, with an optional \"create\": [{\"item\": <one of creates>, \"key\": ..., \"as\": <close field>}] and, where work is not null, on a close an optional \"work\": <work>, whose item's ID becomes the close's `work`",
+  "releases": {},
+  "stage": "assess",
+  "work": {
+    "$defs": {
+      "PullRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "number": {
+            "exclusiveMinimum": 0,
+            "maximum": 2147483647,
+            "title": "Number",
+            "type": "integer"
+          },
+          "repo": {
+            "maxLength": 140,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$",
+            "title": "Repo",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo",
+          "number"
+        ],
+        "title": "PullRequest",
+        "type": "object"
+      },
+      "Ticket": {
+        "additionalProperties": false,
+        "description": "The issue an operator item belongs to.",
+        "properties": {
+          "number": {
+            "exclusiveMinimum": 0,
+            "maximum": 2147483647,
+            "title": "Number",
+            "type": "integer"
+          },
+          "repo": {
+            "maxLength": 140,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$",
+            "title": "Repo",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo",
+          "number"
+        ],
+        "title": "Ticket",
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "description": "The `work` item of an issue: its next PR, in one repo. It is no member of StageItem.\nAn assess run writes the first, with write_work_item. When a PR whose work run said\n`more` is live and healthy, the board writes the next from the one before (`follows`),\nso one agent takes the issue from its first PR to its last. The continuation item\n(`Work`), for a PR that goes back to work, stays the reconciler's.",
+    "properties": {
+      "evidence": {
+        "default": [],
+        "items": {
+          "maxLength": 500,
+          "minLength": 1,
+          "type": "string"
+        },
+        "maxItems": 10,
+        "title": "Evidence",
+        "type": "array"
+      },
+      "files": {
+        "items": {
+          "pattern": "^[A-Za-z0-9._][A-Za-z0-9._/@+-]{0,254}$",
+          "type": "string"
+        },
+        "maxItems": 30,
+        "minItems": 1,
+        "title": "Files",
+        "type": "array"
+      },
+      "pull_requests": {
+        "default": 1,
+        "maximum": 3,
+        "minimum": 1,
+        "title": "Pull Requests",
+        "type": "integer"
+      },
+      "repo": {
+        "maxLength": 140,
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$",
+        "title": "Repo",
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo",
+      "files"
+    ],
+    "title": "IssueWork",
+    "type": "object"
+  }
+}

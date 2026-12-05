@@ -1,0 +1,387 @@
+"""The reconciler's issue side: which issues need an `assess` item, from GitHub facts.
+The PR side is pull_requests.py; both return the `Action`s that `apply` carries out.
+
+`decide` is pure: issues, the board's open assess items and its last assessments in, actions
+out. It keeps nothing between ticks, so a lost, repeated or late tick changes nothing: every
+tick re-reads the state and writes only what is missing.
+
+The rules (work/3001-backlog-loop.md, "The loop"):
+
+- Only an issue opened by a trusted author is assessed. Anyone else's open issue is a
+  `decision` item for the operator that withholds the title; in build step 3 that item is
+  only logged.
+- A `parked` issue gets nothing, and its unclaimed assess item is closed as superseded.
+- An open issue is assessed when it was never assessed (`new`), or when its staleness hash
+  differs from the one its last assessment ran under (`changed`, or `reopened` when it was
+  reopened after that assessment).
+- A closed issue is assessed once (`closed-elsewhere`) unless assess closed it itself. Only
+  issues closed within the lookback window are looked at. An unclaimed assess item on an
+  issue closed before the window is closed as superseded (`closed-past-lookback`): nothing
+  could claim it any more, so an issue that waited longer is not assessed (#3238).
+- An assess item a run holds is left alone: after its close the hash decides.
+- An open issue the operator holds (`operator_holds`: an open operator item that holds it,
+  an open PR of a trusted author that references it, an open sub-issue) gets no `new`, `changed` or `reopened`
+  item, and an unclaimed item with only those reasons is superseded as `held` (#3499): the
+  run could only say the issue is covered. Once nothing holds it, its hash still differs
+  from its last assessment, so the next pass writes the item with its usual reason. The
+  board's own wakes (`dated`, `deploy-checks-closed`, `operator-items-closed`, …) are
+  left alone.
+- An open parent whose sub-issue closed (as completed or as not planned) after its last
+  assessment began is assessed again (`sub-issue-closed`, #3480), whether or not the
+  operator holds it: an open sibling holds it from the reasons above, not from this one, so
+  assess can file the next sub-issue or close the parent. "Began" is the assessment's
+  newest claim, or its close when the board lists no claim; the sub-issues' state and close
+  times come from the same query as the parent, so nothing new is kept. A parent never
+  assessed gets `new` instead; a closed, parked or untrusted parent gets nothing; a
+  reopened sub-issue is open again and wakes nothing.
+- A write carries a `not_before` one quiet period from now. The board keeps the earlier
+  date when it merges into an open item, and the reconciler writes again only for a reason
+  the item does not have yet, so a run of edits is assessed once, a quiet period after the
+  first edit was seen.
+
+The orphaned sweep (`decide_orphans`) is the backstop for a missed wake: an open issue of a
+trusted author, not parked, assessed under its current hash, with nothing open that could
+move it (no stage item, no item of the operator's that holds it, no open PR of a trusted
+author that references it, no open sub-issue, no action decided in this pass) is assessed again with the reason
+`orphaned`, due at once. After `orphan_limit` assessments in a row that only the sweep woke,
+the next one is a `decision` item instead: assess keeps leaving the issue with nothing open.
+"""
+
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Any
+
+from .board import Board
+from .config import Config
+from .github import Issue, PullRequest
+from .hashing import input_hash
+
+# Assess's outcome when it closes the issue itself ("Stages: contracts and credentials").
+CLOSED_BY_ASSESS = "close"
+# The reasons the reconciler writes for an open issue, as against the board's own wakes.
+OWN_REASONS = frozenset({"new", "changed", "reopened"})
+# Why an unclaimed assess item of those reasons is superseded while the operator holds the issue.
+HELD = "held"
+# Why an open parent is assessed again: a sub-issue closed since its last assessment began
+# (#3480). The board must know the reason, or it refuses the write.
+SUB_ISSUE_CLOSED = "sub-issue-closed"
+# Why an assess item on an issue closed before the window is superseded: the dispatcher
+# claims it with the issue's hash, which the reconciler no longer reads (#3238).
+PAST_LOOKBACK = "closed-past-lookback"
+# The identity that holds the pr-approve items the reconciler writes.
+RECONCILER = "process:reconciler"
+
+
+@dataclass(frozen=True)
+class Action:
+    # A write: "assess", "review", "work" (a continuation), "merge", "deploy-check",
+    # "pr-approve", "session" (a dependency bump an interactive session merges, under its
+    # `item_key`), "assess-pr" (an assess item on a dependency PR red for a day) or
+    # "hold-nudge" (an urgent item: a repo's bumps held for a week, under its `item_key`). A close: "supersede" (the fact went away) or "done" (it came about: a
+    # pr-approve, pr-merge or merge item).
+    # "verdict": a commit status on a PR's head, written to GitHub by verdicts.py, not here.
+    # "tripwire": a verdict nothing on the board accounts for: the pause and an urgent decision.
+    # "decision": an item for the operator, logged only in build step 3.
+    kind: str
+    repo: str
+    number: int
+    # The assess reasons, or the cause of any other action.
+    why: tuple[str, ...]
+    not_before: datetime | None = None
+    item_id: str | None = None
+    # What `number` counts: "issue" or "pr".
+    subject: str = "issue"
+    # A PR's head commit when the action was decided, so a new head is a new action.
+    head: str | None = None
+    # The PR side's item, in the shape the board's tool takes; a verdict's description and URL.
+    item: dict[str, Any] | None = field(default=None, compare=False)
+    # A deploy-check that needs no session is written closed, with this outcome.
+    closed_as: str | None = None
+    # The board key of an item that is about no issue (the tripwire's).
+    item_key: str | None = None
+    # A deploy-check's operator items, as (key, item): written first, and the deploy-check
+    # waits on them (`after`). The terraform-apply items of a hand-applied change (#3312).
+    after_items: tuple[tuple[str, dict[str, Any]], ...] = field(default=(), compare=False)
+    # A PR's review, merge or deploy-check item written urgent: the PR references an issue
+    # with an open urgent item, or came from an urgent `work` item (#3460).
+    urgent: bool = False
+
+    @property
+    def key(self) -> str:
+        if self.subject == "issue":
+            return f"{self.kind} {self.repo}#{self.number} {','.join(self.why)}"
+        return f"{self.kind} pr {self.repo}#{self.number} {','.join(self.why)} {(self.head or '')[:12]}"
+
+
+def issue_hash(issue: Issue, parked_label: str) -> str:
+    return input_hash(
+        title=issue.title,
+        body=issue.body,
+        is_open=issue.is_open,
+        parked=parked_label in issue.labels,
+        sub_issues=issue.sub_issues,
+        work_docs=issue.work_docs,
+    )
+
+
+def _by_issue(items: list[dict[str, Any]], repo: str, *, want_open: bool) -> dict[int, dict[str, Any]]:
+    """Assess items of the repo by issue number. `list_pipeline_items` returns every stage's.
+    An assess item on a PR (factory-board#18: `issue` null, `pr` set) is on no issue: it is
+    not here, so it neither stands in for an issue's item nor is superseded for one."""
+    found = {}
+    for item in items:
+        ticket = (item.get("fields") or {}).get("issue") or {}
+        if item.get("kind") == "assess" and ticket.get("repo") == repo and item.get("open") is want_open:
+            found[ticket["number"]] = item
+    return found
+
+
+def _time(text: str | None) -> datetime | None:
+    return None if text is None else datetime.fromisoformat(text)
+
+
+def _reason(issue: Issue, last: dict[str, Any] | None, current: str, cfg: Config, now: datetime) -> str | None:
+    # An item closed without a run (superseded, rejected) has no hash and is no assessment.
+    assessed = last is not None and last.get("input_hash") is not None
+    if assessed and last["input_hash"] == current:
+        return None
+    closed_item = _time(last.get("closed_at")) if assessed else None
+    if issue.is_open:
+        if not assessed:
+            return "new"
+        reopened = issue.reopened_at is not None and closed_item is not None and issue.reopened_at > closed_item
+        return "reopened" if reopened else "changed"
+    if issue.closed_at is None or issue.closed_at < now - cfg.closed_lookback:
+        return None
+    by_assess = (
+        assessed
+        and (last.get("result") or {}).get("outcome") == CLOSED_BY_ASSESS
+        and closed_item is not None
+        and closed_item >= issue.closed_at
+    )
+    return None if by_assess else "closed-elsewhere"
+
+
+def _assessed_from(last: dict[str, Any] | None) -> datetime | None:
+    """When the issue's last assessment began: its newest claim, or its close when the board
+    lists no claim. None when it has had no assessment (an item closed without a run has no
+    hash)."""
+    if last is None or last.get("input_hash") is None:
+        return None
+    claims = [_time(claim["claimed_at"]) for claim in last.get("claims") or [] if claim.get("claimed_at")]
+    return max(claims) if claims else _time(last.get("closed_at"))
+
+
+def _sub_issue_closed(issue: Issue, last: dict[str, Any] | None) -> bool:
+    """A sub-issue of the open issue closed after its last assessment began: that assessment
+    saw it open."""
+    since = _assessed_from(last)
+    return issue.is_open and since is not None and any(at > since for _, at in issue.closed_sub_issues)
+
+
+def operator_holds(
+    issues: list[Issue], prs: list[PullRequest], operator_items: list[dict[str, Any]], cfg: Config
+) -> set[tuple[str, int]]:
+    """The issues the operator holds: named by an open operator item that holds (an item
+    written with `holds: false` doesn't), referenced by an open PR of a trusted author and
+    not from a fork, or with an open sub-issue. Stage items are not counted: the reconciler
+    writes some of them itself. A PR by anyone else holds nothing: two of the factory's repos
+    are public, and a stranger's `Refs #<n>` must not keep an issue from being assessed."""
+    pr_issues = {(pr.repo, pr.number): {(cfg.issue_repo, number) for number in pr.issues} for pr in prs}
+    found: set[tuple[str, int]] = set()
+    for item in operator_items:
+        if item.get("open", True) and item.get("holds", True):
+            found |= _tickets(item, {})
+    for pr in prs:
+        if pr.state == "open" and pr.author in cfg.trusted_authors and not pr.from_fork:
+            found |= pr_issues[(pr.repo, pr.number)]
+    open_refs = {f"{issue.repo}#{issue.number}" for issue in issues if issue.is_open}
+    for issue in issues:
+        if open_refs.intersection(issue.sub_issues):
+            found.add((issue.repo, issue.number))
+    return found
+
+
+def decide(
+    issues: list[Issue],
+    pipeline_items: list[dict[str, Any]],
+    assessments: list[dict[str, Any]],
+    cfg: Config,
+    now: datetime,
+    cut: frozenset[str] | set[str] = frozenset(),
+    *,
+    prs: list[PullRequest] = (),
+    operator_items: list[dict[str, Any]] = (),
+) -> list[Action]:
+    """`cut` names the repos whose read of closed issues left the oldest out (over 100 in
+    the window): an issue missing from such a read may still be inside the window. `prs`
+    and `operator_items` say which issues the operator holds (`operator_holds`)."""
+    actions = []
+    holding = operator_holds(issues, list(prs), list(operator_items), cfg)
+    repos = {issue.repo for issue in issues}
+    open_items = {repo: _by_issue(pipeline_items, repo, want_open=True) for repo in repos}
+    last_closed = {repo: _by_issue(assessments, repo, want_open=False) for repo in repos}
+    for issue in sorted(issues, key=lambda i: (i.repo, i.number)):
+        item = open_items[issue.repo].get(issue.number)
+        held = item is not None and item.get("held_by") is not None
+        if cfg.parked_label in issue.labels:
+            if item is not None and not held:
+                actions.append(Action("supersede", issue.repo, issue.number, ("parked",), item_id=item["id"]))
+            continue
+        if issue.author not in cfg.trusted_authors:
+            if issue.is_open:
+                actions.append(Action("decision", issue.repo, issue.number, ("untrusted-author",)))
+            continue
+        if held:
+            continue
+        if item is not None and _past_lookback(issue, cfg, now):
+            actions.append(Action("supersede", issue.repo, issue.number, (PAST_LOOKBACK,), item_id=item["id"]))
+            continue
+        last = last_closed[issue.repo].get(issue.number)
+        has = set(item.get("reasons") or []) if item is not None else set()
+        woken = _sub_issue_closed(issue, last) and SUB_ISSUE_CLOSED not in has
+        why: list[str] = []
+        if issue.is_open and (issue.repo, issue.number) in holding:
+            # A sub-issue's wake merges into the open item instead.
+            if not woken and item is not None and has and has <= OWN_REASONS and not item.get("urgent"):
+                actions.append(Action("supersede", issue.repo, issue.number, (HELD,), item_id=item["id"]))
+        else:
+            reason = _reason(issue, last, issue_hash(issue, cfg.parked_label), cfg, now)
+            if reason is not None and reason not in has:
+                why.append(reason)
+        if woken:
+            why.append(SUB_ISSUE_CLOSED)
+        if why:
+            actions.append(Action("assess", issue.repo, issue.number, tuple(why), not_before=now + cfg.quiet_period))
+    # Every open issue of a repo with issues is read (a failed read fails the pass), so an
+    # issue missing from the read is closed and out of the window, unless the read of closed
+    # issues was cut: then it may be one of those left out.
+    for repo in (repo.name for repo in cfg.repos if repo.issues and repo.name not in cut):
+        read = {issue.number for issue in issues if issue.repo == repo}
+        for number, item in sorted(_by_issue(pipeline_items, repo, want_open=True).items()):
+            if number not in read and item.get("held_by") is None:
+                actions.append(Action("supersede", repo, number, (PAST_LOOKBACK,), item_id=item["id"]))
+    return actions
+
+
+def _past_lookback(issue: Issue, cfg: Config, now: datetime) -> bool:
+    return not issue.is_open and issue.closed_at is not None and issue.closed_at < now - cfg.closed_lookback
+
+
+def _tickets(item: dict[str, Any], pr_issues: dict[tuple[str, int], set[tuple[str, int]]]) -> set[tuple[str, int]]:
+    """The issues an item is about: its own, its ticket, a deploy-check's, its PR's. An
+    assess item on a PR is about the issues that PR references, if it now references any."""
+    fields = item.get("fields") or {}
+    named = [fields.get("issue"), fields.get("ticket"), *(fields.get("issues") or [])]
+    found = {(ticket["repo"], ticket["number"]) for ticket in named if ticket}
+    if "repo" in fields and "number" in fields:
+        found |= pr_issues.get((fields["repo"], fields["number"]), set())
+    if fields.get("pr"):
+        found |= pr_issues.get((fields["pr"]["repo"], fields["pr"]["number"]), set())
+    return found
+
+
+def decide_orphans(
+    issues: list[Issue],
+    prs: list[PullRequest],
+    pipeline_items: list[dict[str, Any]],
+    assessments: list[dict[str, Any]],
+    operator_items: list[dict[str, Any]],
+    decided: list[Action],
+    cfg: Config,
+) -> list[Action]:
+    pr_issues = {(pr.repo, pr.number): {(cfg.issue_repo, number) for number in pr.issues} for pr in prs}
+    covered = operator_holds(issues, prs, operator_items, cfg)
+    for item in pipeline_items:
+        if item.get("open"):
+            covered |= _tickets(item, pr_issues)
+    for action in decided:
+        if action.subject == "issue":
+            covered.add((action.repo, action.number))
+        else:
+            covered |= pr_issues.get((action.repo, action.number), set())
+    actions = []
+    for issue in sorted(issues, key=lambda i: (i.repo, i.number)):
+        if not issue.is_open or (issue.repo, issue.number) in covered:
+            continue
+        if cfg.parked_label in issue.labels or issue.author not in cfg.trusted_authors:
+            continue
+        last = _by_issue(assessments, issue.repo, want_open=False).get(issue.number)
+        if last is None or last.get("input_hash") != issue_hash(issue, cfg.parked_label):
+            continue
+        # Its closed assessments, the newest first: how many in a row did only the sweep wake?
+        closed = sorted(
+            (
+                item for item in pipeline_items
+                if item.get("kind") == "assess" and not item.get("open")
+                and item.get("input_hash") is not None
+                and (issue.repo, issue.number) in _tickets(item, {})
+            ),
+            key=lambda item: item["closed_at"],
+            reverse=True,
+        )
+        streak = 0
+        for item in closed:
+            if item.get("reasons") != ["orphaned"]:
+                break
+            streak += 1
+        if streak >= cfg.orphan_limit:
+            actions.append(Action("decision", issue.repo, issue.number, ("orphaned-limit",)))
+        else:
+            actions.append(Action("assess", issue.repo, issue.number, ("orphaned",)))
+    return actions
+
+
+async def apply(actions: list[Action], board: Board, *, write: bool) -> tuple[int, list[str]]:
+    """Carry the actions out. Returns how many were written and the errors; one failed write
+    does not stop the rest, and the next tick tries it again."""
+    written, errors = 0, []
+    if not write:
+        return written, errors
+    for action in actions:
+        try:
+            if action.kind == "assess":
+                await board.write_stage_item(
+                    {"kind": "assess", "issue": {"repo": action.repo, "number": action.number}},
+                    None if action.not_before is None else action.not_before.isoformat(),
+                    list(action.why),
+                )
+            elif action.kind in ("review", "work", "merge", "deploy-check"):
+                # The items it waits on first; a refused one leaves both for the next pass,
+                # where the board answers an apply item that is already open by its key.
+                after = []
+                for key, item in action.after_items:
+                    after.append((await board.write_operator_item(item, key=key))["item"]["id"])
+                await board.write_stage_item(
+                    action.item,
+                    None if action.not_before is None else action.not_before.isoformat(),
+                    [],
+                    closed_as=action.closed_as,
+                    after=after or None,
+                    urgent=action.urgent,
+                )
+            elif action.kind == "pr-approve":
+                await board.write_operator_item(action.item)
+            elif action.kind == "session":
+                await board.write_operator_item(action.item, key=action.item_key)
+            elif action.kind == "hold-nudge":
+                # Urgent, and holding nothing: the issue's fix stays the agents' to make.
+                await board.write_operator_item(action.item, key=action.item_key, urgent=True, holds=False)
+            elif action.kind == "assess-pr":
+                # An assess item about a PR, with no reasons: the board's reasons are an
+                # issue's, and the item's note says why.
+                await board.write_stage_item(action.item, None, [])
+            elif action.kind == "tripwire":
+                # The pause first: it is kept when it already stands, and a refused item
+                # then still leaves the factory paused. The next tick writes the item.
+                await board.pause(f"tripwire: {action.item['summary']}"[:500])
+                await board.write_operator_item(action.item, key=action.item_key, urgent=True)
+            elif action.kind in ("supersede", "done"):
+                await board.close_for_fact(action.item_id, action.why[0], superseded=action.kind == "supersede")
+            else:
+                # A decision is only logged, and a verdict is verdicts.py's to write.
+                continue
+            written += 1
+        except Exception as exc:  # noqa: BLE001 - the board's refusal is the message
+            errors.append(f"{action.key}: {str(exc)[:200]}")
+    return written, errors

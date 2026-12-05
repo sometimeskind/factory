@@ -1,0 +1,270 @@
+"""The run's result file and its check (result_check.py), against the committed schema files
+in factory/results/, which refresh.py writes from the board's models."""
+
+import copy
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from factory.orchestrator import result_check
+
+RESULTS = Path(__file__).resolve().parents[2] / "results"
+CHECK = Path(result_check.__file__)
+TICKET = {"repo": "sometimeskind/homelab", "number": 3001}
+HEALTHY = {
+    "close": {
+        "outcome": "healthy",
+        "live": {"by": "revision", "on": "homelab", "value": "c" * 40},
+        "summary": "The Application is synced at the merge commit and its pods are ready.",
+        "evidence": ["kubectl get application homelab -n argocd"],
+    }
+}
+STUCK = {
+    "create": [
+        {
+            "item": {
+                "kind": "decision",
+                "ticket": TICKET,
+                "summary": "The change is not live a day after the merge.",
+                "options": ["Sync it by hand", "Close the deploy check"],
+            },
+            "as": "decision",
+        }
+    ],
+    "close": {"outcome": "stuck", "summary": "Not live after a day.", "evidence": ["the Application's history"]},
+}
+NOT_LIVE = {"release": {"reason": "not-live", "not_before": "2026-11-26T15:00:00+00:00"}}
+
+
+def schema(stage="deploy-check"):
+    return result_check.load_schema(RESULTS / f"{stage}.json")
+
+
+def test_every_stage_the_board_has_a_result_for_has_a_schema_file_with_its_source():
+    files = sorted(path.stem for path in RESULTS.glob("*.json"))
+    assert files == ["assess", "deploy-check", "review", "work"]
+    data = json.loads((RESULTS / "deploy-check.json").read_text())
+    assert data["board"]["repo"] == "sometimeskind/factory-board" and len(data["board"]["commit"]) == 40
+    assert set(data["creates"]) == {"decision"} and data["releases"] == {"not-live": {"not_before": True}}
+    # Only an assess run writes a work item.
+    assert data["work"] is None and json.loads((RESULTS / "review.json").read_text())["work"] is None
+
+
+@pytest.mark.parametrize("result", [HEALTHY, STUCK, NOT_LIVE], ids=["healthy", "stuck-with-decision", "not-live"])
+def test_a_result_of_the_right_shape_checks(result):
+    assert result_check.check(result, schema()) == []
+
+
+@pytest.mark.parametrize(
+    ("change", "said"),
+    [
+        (lambda r: r["close"].update(extra="x"), "/close/extra: unknown field"),
+        (lambda r: r.update(note="x"), "/note: unknown field"),
+        (lambda r: r["close"].update(outcome="fine"), "/close/outcome: must be one of"),
+        (lambda r: r["close"].pop("summary"), "/close/summary: required"),
+        (lambda r: r["close"].update(evidence=[]), "/close/evidence: at least 1 entries"),
+        (lambda r: r["close"].update(evidence=["x"] * 11), "/close/evidence: at most 10 entries"),
+        (lambda r: r["close"].update(summary="two\nlines"), "control or format character U+000A"),
+        (lambda r: r["close"].update(summary=" padded"), "leading or trailing whitespace"),
+        (lambda r: r["close"].update(summary="x" * 501), "at most 500 characters"),
+        (lambda r: r["close"]["live"].update(on="Not A Name"), "/close/live/on: does not match"),
+        (lambda r: r["close"]["live"].update(by=1), "/close/live/by: must be string"),
+        (lambda r: r["close"].update(kind="review"), '/close/kind: must be "deploy-check"'),
+        (lambda r: r.update(release={"reason": "not-live", "not_before": "2026-11-26T15:00:00+00:00"}), "not both"),
+    ],
+)
+def test_a_close_of_the_wrong_shape_is_refused(change, said):
+    result = copy.deepcopy(HEALTHY)
+    change(result)
+    problems = result_check.check(result, schema())
+    assert any(said in problem for problem in problems), problems
+
+
+def test_neither_a_close_nor_a_release_is_refused():
+    assert result_check.check({}, schema()) == ["/: one of close or release, not both and not neither"]
+    assert result_check.check([], schema()) == ["/: the result is an object"]
+
+
+@pytest.mark.parametrize(
+    ("release", "said"),
+    [
+        ({"reason": "not-live"}, "not-live needs it"),
+        ({"reason": "not-live", "not_before": "2026-11-26T15:00:00"}, "with its UTC offset"),
+        ({"reason": "not-live", "not_before": "tomorrow"}, "with its UTC offset"),
+        ({"reason": "stopped"}, "releases with not-live, not 'stopped'"),
+        ({"reason": "not-live", "not_before": "2026-11-26T15:00:00+00:00", "why": "x"}, "/release/why: unknown"),
+    ],
+)
+def test_a_release_with_a_reason_the_stage_may_not_give_or_without_its_time_is_refused(release, said):
+    problems = result_check.check({"release": release}, schema())
+    assert any(said in problem for problem in problems), problems
+
+
+def test_a_created_item_must_be_a_kind_the_stage_may_write_and_fit_its_model():
+    manual = copy.deepcopy(STUCK)
+    manual["create"][0]["item"] = {"kind": "manual", "summary": "x", "command": "ls", "machine": "pilot"}
+    assert any("creates decision, not 'manual'" in p for p in result_check.check(manual, schema()))
+    one_option = copy.deepcopy(STUCK)
+    one_option["create"][0]["item"]["options"] = ["only"]
+    assert any("/create/0/item/options: at least 2" in p for p in result_check.check(one_option, schema()))
+    keyed = copy.deepcopy(STUCK)
+    keyed["create"][0]["key"] = "not a key"
+    assert any("/create/0/key" in p for p in result_check.check(keyed, schema()))
+
+
+def test_as_fills_a_field_of_the_close_and_only_of_a_close():
+    # The close may not carry the field itself: it is the created item's ID.
+    both = copy.deepcopy(STUCK)
+    both["close"]["decision"] = "abcd1234"
+    assert any("filled from `work` or create's `as`" in p for p in result_check.check(both, schema()))
+    release = {"release": NOT_LIVE["release"], "create": copy.deepcopy(STUCK["create"])}
+    assert any("only a close takes" in p for p in result_check.check(release, schema()))
+    # Without `as`, a stuck close has no decision: the shape allows it, the board refuses it.
+    unnamed = copy.deepcopy(STUCK)
+    del unnamed["create"][0]["as"]
+    assert result_check.check(unnamed, schema()) == []
+
+
+def test_a_stage_without_a_result_model_can_not_close(tmp_path):
+    path = tmp_path / "review.json"
+    path.write_text(json.dumps({"stage": "review", "close": None, "creates": {}, "releases": {}}))
+    assert result_check.check(HEALTHY, result_check.load_schema(path)) == [
+        "/close: the board has no result fields for a review run yet"
+    ]
+
+
+def test_a_schema_keyword_the_checker_does_not_know_fails_loudly(tmp_path):
+    data = json.loads((RESULTS / "deploy-check.json").read_text())
+    data["close"]["properties"]["summary"]["if"] = {}
+    path = tmp_path / "deploy-check.json"
+    path.write_text(json.dumps(data))
+    with pytest.raises(result_check.SchemaError, match="if"):
+        result_check.load_schema(path)
+
+
+def run_check(tmp_path, content):
+    result = tmp_path / "result.json"
+    result.write_text(content if isinstance(content, str) else json.dumps(content))
+    # As the agent runs it in its unit: the file alone, with the system python, isolated.
+    return subprocess.run(
+        [sys.executable, "-I", str(CHECK), str(RESULTS / "deploy-check.json"), str(result)],
+        capture_output=True, text=True, check=False, cwd=tmp_path,
+    )
+
+
+def test_the_check_command_says_ok_for_a_good_file(tmp_path):
+    done = run_check(tmp_path, HEALTHY)
+    assert (done.returncode, done.stdout) == (0, "ok\n")
+
+
+def test_the_check_command_lists_each_problem_and_fails(tmp_path):
+    bad = copy.deepcopy(HEALTHY)
+    bad["close"].update(outcome="fine", extra=1)
+    done = run_check(tmp_path, bad)
+    assert done.returncode == 1 and len(done.stdout.splitlines()) == 2
+    assert run_check(tmp_path, "{not json").stdout.startswith("result.json: not JSON")
+
+
+def test_a_result_file_too_large_is_not_read(tmp_path):
+    path = tmp_path / "result.json"
+    path.write_text(" " * (result_check.MAX_BYTES + 1))
+    assert result_check.read(path)[1] == [f"result.json: larger than {result_check.MAX_BYTES} bytes"]
+    assert result_check.read(tmp_path / "missing.json")[1] == ["missing.json: missing"]
+
+
+# --- the review stage's result ---
+
+CHECKS = ("scope", "done-when", "test", "quoted-data")
+
+
+def review_close(**fields):
+    checks = [{"check": name, "outcome": "pass"} for name in CHECKS]
+    return {"close": {"verdict": "pass", "summary": "The diff does what the issue asks.", "comment": 4242, "checks": checks, **fields}}
+
+
+def test_a_review_pass_and_an_escalated_block_check():
+    assert result_check.check(review_close(), schema("review")) == []
+    failed = [{"check": name, "outcome": "fail", "note": "why"} for name in CHECKS]
+    block = review_close(verdict="block", block="escalate", checks=failed)
+    block["create"] = [{"item": {"kind": "decision", "summary": "Which of the two?", "options": ["a", "b"]}, "as": "decision"}]
+    assert result_check.check(block, schema("review")) == []
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [{"verdict": "approve"}, {"comment": 0}, {"comment": "4242"}, {"checks": []}, {"block": "maybe"}, {"extra": 1}],
+)
+def test_a_review_result_of_another_shape_is_refused(fields):
+    assert result_check.check(review_close(**fields), schema("review"))
+
+
+def test_a_review_run_may_not_release():
+    assert result_check.check({"release": {"reason": "not-live", "not_before": "2026-01-31T08:00:00+00:00"}}, schema("review"))
+
+
+# --- the assess stage's result ---
+
+RUBRIC = ("verifiable", "one-behaviour", "prs-alone", "located")
+WORK = {"repo": "sometimeskind/homelab", "files": ["factory/factory.toml"], "evidence": ["the factory-tick journal"]}
+DECISION = {"kind": "decision", "ticket": TICKET, "summary": "Which of the two?", "options": ["a", "b"]}
+SESSION = {"kind": "session", "ticket": TICKET, "summary": "Too large for one PR.", "prompt": "Plan #3001 with me."}
+
+
+def assess_close(outcome, done_when=("unmet",), **fields):
+    rows = [{"item": str(index + 1), "state": state, "evidence": "the PR"} for index, state in enumerate(done_when)]
+    rubric = [{"check": name, "outcome": "pass"} for name in RUBRIC]
+    return {"close": {"outcome": outcome, "summary": "Why.", "done_when": rows, "rubric": rubric, **fields}}
+
+
+def test_the_assess_schema_has_the_work_item_and_the_two_kinds_a_run_writes():
+    data = json.loads((RESULTS / "assess.json").read_text())
+    assert set(data["creates"]) == {"decision", "session"} and data["releases"] == {}
+    # The board fills the issue and the kind from the run's own item.
+    assert set(data["work"]["properties"]) == {"repo", "files", "evidence", "pull_requests"} and data["work"]["additionalProperties"] is False
+    assert result_check.list_fields(schema("assess")) >= {"items", "done_when", "rubric"}
+    assert "decision" not in result_check.list_fields(schema())
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        {**assess_close("work"), "work": WORK},
+        {**assess_close("operator"), "create": [{"item": DECISION, "as": "items"}, {"item": DECISION, "key": "second", "as": "items"}]},
+        {**assess_close("plan"), "create": [{"item": SESSION, "as": "items"}]},
+        assess_close("wait", ("met", "cannot-judge"), wait={"not_before": "2026-12-05T08:00:00+00:00", "note": "The soak is over."}),
+        assess_close("close", ("met",), comment=4242),
+        assess_close("none"),
+    ],
+    ids=["work", "operator", "plan", "wait", "close", "none"],
+)
+def test_an_assess_result_of_each_outcome_checks(result):
+    assert result_check.check(result, schema("assess")) == []
+
+
+def test_a_work_item_is_for_a_close_of_a_stage_that_writes_one_and_fills_its_field():
+    assert "/work: a deploy-check run writes no work item" in result_check.check({**HEALTHY, "work": WORK}, schema())
+    named = {**assess_close("work", work="abcd1234"), "work": WORK}
+    assert any("/close/work: filled from `work`" in p for p in result_check.check(named, schema("assess")))
+    for change, said in (({"files": []}, "/work/files: at least 1 entries"), ({"issue": TICKET}, "/work/issue: unknown field")):
+        assert said in result_check.check({**assess_close("work"), "work": {**WORK, **change}}, schema("assess"))
+
+
+def test_an_assess_run_writes_no_item_with_a_command_and_does_not_release():
+    manual = {"kind": "manual", "ticket": TICKET, "summary": "Run it.", "machine": "pilot", "command": "true"}
+    problems = result_check.check({**assess_close("operator"), "create": [{"item": manual, "as": "items"}]}, schema("assess"))
+    assert any("assess run creates decision, session" in p for p in problems)
+    assert result_check.check({"release": {"reason": "not-live", "not_before": "2026-01-31T08:00:00+00:00"}}, schema("assess"))
+    # The close may not list items itself: each is one this run created.
+    listed = {**assess_close("operator", items=["abcd1234"]), "create": [{"item": DECISION, "as": "items"}]}
+    assert any("/close/items: filled from" in p for p in result_check.check(listed, schema("assess")))
+
+
+def test_a_helm_chart_live_by_chart_and_a_dependency_block_as_operator_check():
+    # homelab#3394 and #3395: the shapes factory-board#33 added pass the run's own check.
+    by_chart = {"close": {**HEALTHY["close"], "live": {"by": "chart", "on": "loki", "value": "21.6.4"}}}
+    assert result_check.check(by_chart, schema("deploy-check")) == []
+    failed = [{"check": name, "outcome": "fail", "note": "why"} for name in CHECKS]
+    assert result_check.check(review_close(verdict="block", block="operator", checks=failed), schema("review")) == []

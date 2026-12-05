@@ -1,0 +1,57 @@
+{
+  "model": "claude-fable-5-2",
+  "effortLevel": "high",
+  "permissions": {
+    "allow": [
+      "Bash(gh pr view *)",
+      "Bash(gh pr diff *)",
+      "Bash(gh run list *)",
+      "Bash(gh run view *)",
+      "Bash(gh release view *)",
+      "Bash(gh pr comment * --body-file comment.md)",
+      "Bash(python3 kit/check/git_read.py *)",
+      "Bash(python3 kit/check/result_check.py kit/check/result.schema.json result.json)",
+      "Write(comment.md)",
+      "Edit(comment.md)",
+      "Write(result.json)",
+      "Edit(result.json)",
+      "mcp__grafana__grafana_search",
+      "mcp__grafana__grafana_execute"
+    ],
+    "deny": [
+      "Agent",
+      "Task",
+      "ListAgents",
+      "SendMessage",
+      "WebSearch",
+      "WebFetch",
+      "NotebookEdit",
+      "Bash(herdr *)",
+      "Bash(git *)"
+    ]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Write|Edit|MultiEdit|NotebookEdit|Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I \"$CLAUDE_PROJECT_DIR/kit/check/egress.py\" check"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Bash|mcp__grafana__grafana_execute",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I \"$CLAUDE_PROJECT_DIR/kit/check/egress.py\" record"
+          }
+        ]
+      }
+    ]
+  }
+}

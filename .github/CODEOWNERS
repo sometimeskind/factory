@@ -1,0 +1,4 @@
+# Every change to the factory's program needs the operator's approval (homelab#3254): the
+# ruleset asks for a code owner's review, and the repo's entry in factory/factory.toml sets
+# approve_every_pr, so the factory merges a PR only once its head is approved.
+* @sometimeskind

@@ -1,0 +1,152 @@
+"""The runner's one adapter for Claude Code (#3001, build step 4): everything only Claude Code
+understands. The runner core says "start an agent in this run directory with this role, this
+system prompt and this prompt"; this module turns that into a command line, and turns what
+the session printed at its end into an `AgentEnd`. Another harness gets a module of its own
+with the same two functions, `argv` and `ending`, and its own name in the launcher's list
+(`ucore/factory/factory-run-unit.sh`).
+
+The session is `claude -p` in the foreground of the run's unit, so "the agent finished" is
+"the process exited", and the unit's exit status is the session's. The flags are the ones
+phase 0 tested (work doc, "Build step 4: phase 0 results"):
+
+- `--setting-sources ''`: none of factory's own or a clone's CLAUDE.md, skills or settings.
+- `--plugin-dir <role>`: the role's `skills/`, named `<role>:<skill>`.
+- `--settings <role>/settings.json`: the role's allowlist, denies and model.
+- `--append-system-prompt-file`: the role's AGENTS.md (and later its stage's notes), which
+  the runner puts into one file.
+- `--permission-mode dontAsk`: read-only commands inside the working directory run, anything
+  else needs an allow rule; the run directory is the working directory, so its clones are in
+  reach and nothing outside is.
+- `--strict-mcp-config`: no MCP server but the run's own `--mcp-config`, so never the board.
+  A stage with `grafana = true` gets `kit/mcp.json`, the Grafana gate's socket (#3275,
+  docs/pilot/README.md, "Grafana in a run"); a stage without starts with no server at all.
+- `--session-id`: the runner picks it, so the run's record names the trace
+  (`claude/projects/…/<session id>.jsonl` in the run's directory, kept as
+  `~/transcripts/<run>/projects/…` in factory's home when the run is removed), and the
+  operator can `claude --resume` it. `--bg` would refuse it.
+
+The login is not this module's: the launcher sets `CLAUDE_CODE_OAUTH_TOKEN` and
+`CLAUDE_CONFIG_DIR` (the run's own `claude/`) for the session.
+- `--output-format stream-json --verbose`: the launcher writes it to `harness.out`; its last
+  `result` event is what `ending` reads.
+"""
+
+import json
+from dataclasses import dataclass
+from datetime import UTC, datetime
+
+NAME = "claude"
+ROLE_SETTINGS = "settings.json"
+
+
+@dataclass(frozen=True)
+class AgentJob:
+    """What the runner core asks of a harness. Paths are as the unit sees them."""
+
+    run_dir: str
+    role_dir: str
+    system_prompt_file: str
+    prompt: str
+    session_id: str
+    # True for a run that goes on in a parked run's directory: the session is resumed.
+    resume: bool = False
+    # A model in place of the role's (`--model`, which wins over the settings file's): the
+    # stage's fallback while the role's model is past its usage limit (#3235). None: the role's.
+    model: str | None = None
+    # The run's MCP config (`kit/mcp.json`: the Grafana gate, #3275), or None for no server.
+    mcp_config: str | None = None
+
+
+@dataclass(frozen=True)
+class AgentEnd:
+    # "finished" (the session ended without an error), "usage-limit", "error" (with `detail`,
+    # a short name), or "unknown" (no end was printed: killed, or crashed).
+    outcome: str
+    detail: str = ""
+    cost_usd: float | None = None
+    session_id: str | None = None
+    # On a usage-limit end: when the refused limit resets, as the stream's rate_limit_event
+    # says (`resetsAt`). None when it said nothing.
+    resets_at: datetime | None = None
+
+
+def argv(job: AgentJob) -> list[str]:
+    """The command line the launcher runs. argv[0] is the harness's name: the launcher maps it
+    to factory's own binary and refuses any other."""
+    return [
+        NAME,
+        "-p",
+        "--output-format", "stream-json",
+        "--verbose",
+        # A new session under the runner's ID, or the ticket's own, resumed where it stopped.
+        *(("--resume", job.session_id) if job.resume else ("--session-id", job.session_id)),
+        "--setting-sources", "",
+        "--plugin-dir", job.role_dir,
+        "--settings", f"{job.role_dir}/{ROLE_SETTINGS}",
+        *(("--model", job.model) if job.model else ()),
+        "--append-system-prompt-file", job.system_prompt_file,
+        "--permission-mode", "dontAsk",
+        # Variadic: a flag must follow it, or the prompt would be read as a second config.
+        *(("--mcp-config", job.mcp_config) if job.mcp_config else ()),
+        "--strict-mcp-config",
+        # The runner's own text, which never starts with a dash.
+        job.prompt,
+    ]
+
+
+# How Claude Code says the subscription's limit was reached. Read from 2.1.332's binary,
+# never seen live: the spike in docs/pilot/README.md ("The runner") is to see one.
+_USAGE_WORDS = ("usage limit reached", "hit your limit", "limit reached")
+
+
+def _events(tail: bytes) -> list[dict]:
+    events = []
+    # The tail starts mid-line: the first line may be cut, and is skipped when it is.
+    for line in tail.decode("utf-8", "replace").splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict):
+            events.append(event)
+    return events
+
+
+def _resets_at(info: dict) -> datetime | None:
+    """`resetsAt` of a refused limit, seconds since the epoch (seen 2026-11-29 on the Fable
+    limit: `rateLimitType` seven_day_overage_included, which names no model)."""
+    value = info.get("resetsAt")
+    if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+        return None
+    try:
+        return datetime.fromtimestamp(value, UTC)
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def ending(tail: bytes) -> AgentEnd:
+    """What the session's last lines say about how it ended."""
+    events = _events(tail)
+    refusals = [
+        event.get("rate_limit_info") or {}
+        for event in events
+        if event.get("type") == "rate_limit_event" and (event.get("rate_limit_info") or {}).get("status") == "rejected"
+    ]
+    rejected = bool(refusals)
+    resets_at = _resets_at(refusals[-1]) if refusals else None
+    result = next((event for event in reversed(events) if event.get("type") == "result"), None)
+    if result is None:
+        return AgentEnd("usage-limit", resets_at=resets_at) if rejected else AgentEnd("unknown")
+    cost = result.get("total_cost_usd")
+    cost = float(cost) if isinstance(cost, (int, float)) and not isinstance(cost, bool) else None
+    session = result.get("session_id") if isinstance(result.get("session_id"), str) else None
+    if not result.get("is_error"):
+        return AgentEnd("finished", cost_usd=cost, session_id=session)
+    said = str(result.get("result") or "").lower()
+    if rejected or any(words in said for words in _USAGE_WORDS):
+        return AgentEnd("usage-limit", cost_usd=cost, session_id=session, resets_at=resets_at)
+    # An error result can still carry subtype "success" (#1719): terminal_reason first.
+    detail = str(result.get("terminal_reason") or result.get("subtype") or "error")[:40]
+    if "authenticat" in said or "oauth" in said:
+        detail = "login"
+    return AgentEnd("error", detail=detail, cost_usd=cost, session_id=session)

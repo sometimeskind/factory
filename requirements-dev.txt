@@ -1,0 +1,4 @@
+# CI's tools, pinned so a new release can't turn CI red on an unrelated PR; Dependabot keeps
+# them current. The tests need nothing else: the board, gh and the harness are fakes.
+ruff==0.17.6
+pytest==9.2.0

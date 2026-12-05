@@ -1,0 +1,467 @@
+"""Reads factory/factory.toml and each stage's factory/stages/<stage>/stage.toml. An unknown
+key is an error: a typo must not become a default."""
+
+import re
+import tomllib
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import timedelta
+from pathlib import Path
+from types import MappingProxyType
+
+DEFAULT_PATH = Path(__file__).resolve().parent.parent / "factory.toml"
+MODES = ("github-only", "log-only", "write")
+# The dispatcher: off; the whole decision logged with nothing claimed; or `run`: claim, mint
+# the run's GitHub token and start the run's unit (runner.py). With no stage switched on,
+# `run` starts nothing.
+RUN_MODE = "run"
+DISPATCHER_MODES = ("off", "dry-run", RUN_MODE)
+# The merge script (merge.py): off; what it would merge logged, with the PR read again and
+# nothing merged; or `run`: it merges. It runs after the dispatcher's read of the pause, so it
+# needs a dispatcher that is not off.
+MERGE_MODES = ("off", "dry-run", RUN_MODE)
+# The stages a stage.toml may define: the board's stage kinds but `merge`, which is a script
+# in the tick and takes no seat. A misspelt directory must not leave a stage unread.
+STAGE_NAMES = ("assess", "work", "review", "deploy-check", "retro", "health", "digest")
+SEAT_TYPES = ("normal", "urgent")
+# The board's rule for a seat's name (factory-board, kinds.py `Seat`).
+SEAT_NAME = re.compile(r"[a-z]+(-[a-z]+)*")
+SEAT_NAME_MAX = 40
+# The board's limit on a claim's time cap (claim_item).
+CAP_MAX_MINUTES = 1440
+# Which repos a stage's GitHub token reaches: the item's own; the item's and homelab (the
+# repo with issues = true, which every repo deploys through); every repo in [[github.repos]].
+TOKEN_REPOS = ("item", "item-and-homelab", "all")
+# The repository permissions GitHub accepts on an installation token, with their levels (the
+# `app-permissions` schema of GitHub's REST API description, read 2026-11-26). Organization
+# and account permissions are refused too: no stage needs one.
+TOKEN_PERMISSIONS: Mapping[str, tuple[str, ...]] = MappingProxyType(
+    {
+        name: ("read", "write")
+        for name in (
+            "actions", "administration", "artifact_metadata", "attestations", "checks",
+            "code_quality", "codespaces", "contents", "dependabot_secrets", "deployments",
+            "discussions", "environments", "issues", "merge_queues", "metadata", "packages",
+            "pages", "pull_requests", "repository_custom_properties", "repository_hooks",
+            "secret_scanning_alerts", "secrets", "security_events", "single_file", "statuses",
+            "vulnerability_alerts",
+        )
+    }
+    | {"repository_projects": ("read", "write", "admin"), "workflows": ("write",)}
+)
+
+
+class ConfigError(ValueError):
+    pass
+
+
+@dataclass(frozen=True)
+class Repo:
+    name: str
+    issues: bool = False
+    work_docs: str | None = None
+    # Path prefixes whose change deploys something. A merged PR that touches none of them
+    # gets its deploy-check written closed, as "nothing to deploy".
+    deploy_paths: tuple[str, ...] = ()
+    # A satellite's merge deploys nothing by itself: its image goes live through a PR in
+    # this repo, so its deploy-check is written closed, as "deploys through homelab".
+    deploys_through: str | None = None
+    # The factory may merge this repo's PRs: the reconciler writes a `merge` item for a PR
+    # that meets every condition, and the merge script merges it. Without it nothing here
+    # is merged by the factory.
+    merge: bool = False
+    # Path prefixes, each with its Terraform root module, whose change only the operator
+    # applies and nothing at home shows. A merged PR that touches one gets a terraform-apply
+    # item per module, and its deploy-check waits on them (#3312).
+    hand_applied: tuple[tuple[str, str], ...] = ()
+    # Path prefixes a dependency bump there takes an infra window or the workstation to roll
+    # out (the `dependency-upgrades` skill's types B to E): a dependency PR that touches one
+    # is merged by the operator's interactive session, never by the factory.
+    session_paths: tuple[str, ...] = ()
+    # Every PR in this repo merges only with the operator's approval of its head, whatever
+    # its CODEOWNERS says, as `[merge] approve_every_pr` does for all repos. For the repos
+    # whose code authenticates or runs the factory (factory-board), so the gate does not
+    # rest on a file in that repo (homelab#3254).
+    approve_every_pr: bool = False
+
+
+# The Terraform root modules the board's terraform-apply item takes.
+TERRAFORM_MODULES = frozenset({"talos", "backblaze", "desec", "cloudflare", "tailscale", "hetzner", "uptimerobot"})
+
+
+@dataclass(frozen=True)
+class Seat:
+    # A capital city's name, unique across the factory: the board shows it on the claim.
+    name: str
+    # "normal" takes any item, "urgent" an urgent item only.
+    type: str
+
+
+@dataclass(frozen=True)
+class TokenSpec:
+    """What a run's GitHub token is narrowed to."""
+
+    # One of TOKEN_REPOS.
+    repos: str
+    permissions: Mapping[str, str]
+
+
+@dataclass(frozen=True)
+class Stage:
+    name: str
+    # Minutes a run may take. The board ends the claim ten minutes after it.
+    cap_minutes: int
+    seats: tuple[Seat, ...]
+    # None: the run gets no GitHub token.
+    token: TokenSpec | None = None
+    # The run reads the cluster: its unit checks factory's kubeconfig before the agent starts.
+    kubectl: bool = False
+    # The model a run starts on while the role's own is past its usage limit (#3235). None:
+    # the stage has no fallback, and a usage limit stops every stage, as before.
+    fallback_model: str | None = None
+    # The run gets the Grafana gate as its one MCP server (#3275): Prometheus, alert state
+    # and Loki, through /run/factory-grafana-mcp.sock (docs/pilot/README.md, "Grafana in a run").
+    grafana: bool = False
+    # The review stage only (#3411): the model a review of a Renovate or Dependabot PR starts
+    # on, in place of the role's own. None: every review starts on the role's model.
+    dependency_model: str | None = None
+    # The review stage only (#3429): the model a review of a PR of at most `small_lines` changed
+    # lines (additions + deletions) starts on, in place of the role's own. A dependency PR keeps
+    # `dependency_model`. None: every other review starts on the role's model.
+    small_model: str | None = None
+    small_lines: int | None = None
+
+
+@dataclass(frozen=True)
+class Config:
+    board_url: str
+    reconciler_token: str
+    dispatcher_token: str
+    trusted_authors: frozenset[str]
+    # Dependency bots: their PRs get nothing in build step 3's dry run.
+    ignored_authors: frozenset[str]
+    # The login whose approval on a PR's head counts.
+    operator: str
+    parked_label: str
+    repos: tuple[Repo, ...]
+    mode: str
+    quiet_period: timedelta
+    closed_lookback: timedelta
+    full_read: timedelta
+    item_lookback: timedelta
+    deploy_check_delay: timedelta
+    continuation_limit: int
+    # Of those, how many may be for a `fixable` review block (#3001: two rounds a PR).
+    fixable_rounds: int
+    # A `work` ticket's cap: points of the 5-hour window its runs may use before the operator
+    # is asked (ticket_caps.py). The operator, 2026-11-29: in usage, not dollars.
+    ticket_points: int
+    orphan_sweep: bool
+    orphan_limit: int
+    dispatcher_mode: str
+    # The stages a run may be started for. A defined stage that is not listed starts nothing.
+    switched_on: frozenset[str]
+    # Pilot's limit: at most this many seats of each type ("normal", "urgent") occupied at
+    # once, across every stage.
+    pilot_seats: Mapping[str, int]
+    memory_floor_mb: int
+    # Starts in any hour, across every stage but deploy-check: a guard against runaway starts.
+    starts_per_hour: int
+    # Deploy-check starts in any hour, counted apart (#3414): a burst of these short runs no
+    # longer holds the other stages, and a deploy check retried in a loop is still capped.
+    deploy_check_starts_per_hour: int
+    usage_backoff: timedelta
+    # No run starts while this share of the 5-hour window, or that share of the weekly one,
+    # is used (#3240). A run that is going finishes.
+    five_hour_share: float
+    seven_day_share: float
+    # How long a stored reading of the windows is believed while the gate is closed.
+    usage_reading: timedelta
+    # factory/stages/<stage>/stage.toml, by stage. A stage without one is never started.
+    stages: Mapping[str, Stage]
+    # One of MERGE_MODES. Which repos it merges in is each repo's `merge`.
+    merge_mode: str = "off"
+    # Every PR merges only with the operator's approval of its head, code-owned or not
+    # (2026-11-29: until the stages can read alert state and Loki).
+    approve_every_pr: bool = False
+    # An urgent item starts while the 5-hour window is under this share, past
+    # `five_hour_share` (#3453); the weekly share holds it as any other. None: an urgent item
+    # is held at `five_hour_share` like any other.
+    urgent_five_hour_share: float | None = None
+
+    @property
+    def issue_repo(self) -> str:
+        """The repo whose issues PRs reference: the first with issues = true."""
+        return next(repo.name for repo in self.repos if repo.issues)
+
+
+def _take(table: dict, name: str, keys: dict[str, type], optional: frozenset[str] = frozenset()) -> dict:
+    unknown = sorted(set(table) - set(keys))
+    if unknown:
+        raise ConfigError(f"[{name}] has unknown key(s): {', '.join(unknown)}")
+    for key, kind in keys.items():
+        if key not in table:
+            if key in optional:
+                continue
+            raise ConfigError(f"[{name}] needs {key}")
+        # bool is an int in Python; a number where a flag belongs (or the reverse) is a mistake.
+        if type(table[key]) is not kind:
+            raise ConfigError(f"[{name}] {key} must be a {kind.__name__}")
+    return table
+
+
+def _token(where: str, table: dict) -> TokenSpec:
+    _take(table, f"{where} token", {"repos": str, "permissions": dict})
+    if table["repos"] not in TOKEN_REPOS:
+        raise ConfigError(f"[{where} token] repos must be one of: {', '.join(TOKEN_REPOS)}")
+    # GitHub reads a token call without permissions as "all the App has": never that.
+    if not table["permissions"]:
+        raise ConfigError(f"[{where} token.permissions] names no permission")
+    for permission, level in table["permissions"].items():
+        if permission not in TOKEN_PERMISSIONS:
+            raise ConfigError(f"[{where} token.permissions] {permission} is not a repository permission GitHub knows")
+        if level not in TOKEN_PERMISSIONS[permission]:
+            allowed = ", ".join(TOKEN_PERMISSIONS[permission])
+            raise ConfigError(f"[{where} token.permissions] {permission} is {allowed}, not {level!r}")
+    return TokenSpec(table["repos"], MappingProxyType(dict(table["permissions"])))
+
+
+# A model ID as the harness takes it on its command line: never an option.
+MODEL = re.compile(r"claude-[a-z0-9]+(?:-[a-z0-9]+){0,6}")
+
+
+def _stage(name: str, table: dict) -> Stage:
+    where = f"stages/{name}"
+    if name not in STAGE_NAMES:
+        raise ConfigError(f"[{where}] is not a stage: {', '.join(STAGE_NAMES)}")
+    _take(
+        table,
+        where,
+        {
+            "cap_minutes": int, "seats": list, "token": dict, "kubectl": bool, "fallback_model": str, "grafana": bool,
+            "dependency_model": str, "small_model": str, "small_lines": int,
+        },
+        optional=frozenset({
+            "token", "kubectl", "fallback_model", "grafana", "dependency_model", "small_model", "small_lines",
+        }),
+    )
+    for key in ("fallback_model", "dependency_model", "small_model"):
+        if key in table and not MODEL.fullmatch(table[key]):
+            raise ConfigError(f"[{where}] {key} {table[key]!r} is not a model ID: claude-<name>")
+    if "dependency_model" in table and name != "review":
+        raise ConfigError(f"[{where}] dependency_model is the review stage's: no other stage's item is a PR to review")
+    for key in ("small_model", "small_lines"):
+        if key in table and name != "review":
+            raise ConfigError(f"[{where}] {key} is the review stage's: no other stage's item is a PR to review")
+    if ("small_model" in table) != ("small_lines" in table):
+        raise ConfigError(f"[{where}] small_model and small_lines go together: one without the other names no small PR")
+    if "small_lines" in table and table["small_lines"] < 1:
+        raise ConfigError(f"[{where}] small_lines must be 1 or more")
+    if not 1 <= table["cap_minutes"] <= CAP_MAX_MINUTES:
+        raise ConfigError(f"[{where}] cap_minutes must be 1 to {CAP_MAX_MINUTES}")
+    if not table["seats"]:
+        raise ConfigError(f"[{where}] has no seat: no run could start")
+    seats = []
+    for entry in table["seats"]:
+        if type(entry) is not dict:
+            raise ConfigError(f"[[{where} seats]] must be tables")
+        _take(entry, f"{where} seats", {"name": str, "type": str})
+        if len(entry["name"]) > SEAT_NAME_MAX or not SEAT_NAME.fullmatch(entry["name"]):
+            raise ConfigError(
+                f"[[{where} seats]] {entry['name']!r} is not a seat's name: lower-case letters and"
+                f" single hyphens, at most {SEAT_NAME_MAX}"
+            )
+        if entry["type"] not in SEAT_TYPES:
+            raise ConfigError(f"[[{where} seats]] {entry['name']} is normal or urgent, not {entry['type']!r}")
+        seats.append(Seat(entry["name"], entry["type"]))
+    token = _token(where, table["token"]) if "token" in table else None
+    return Stage(
+        name, table["cap_minutes"], tuple(seats), token, table.get("kubectl", False), table.get("fallback_model"),
+        table.get("grafana", False), table.get("dependency_model"), table.get("small_model"),
+        table.get("small_lines"),
+    )
+
+
+def parse(data: dict, stages: dict[str, dict]) -> Config:
+    """`data` is factory.toml, `stages` each stage.toml by its directory's name."""
+    unknown = sorted(set(data) - {"board", "github", "reconciler", "dispatcher", "merge"})
+    if unknown:
+        raise ConfigError(f"unknown section(s): {', '.join(unknown)}")
+    board = _take(data.get("board", {}), "board", {"url": str, "reconciler_token": str, "dispatcher_token": str})
+    github = _take(
+        data.get("github", {}),
+        "github",
+        {"trusted_authors": list, "ignored_authors": list, "operator": str, "parked_label": str, "repos": list},
+    )
+    rec = _take(
+        data.get("reconciler", {}),
+        "reconciler",
+        {
+            "mode": str,
+            "quiet_period_minutes": int,
+            "closed_lookback_hours": int,
+            "full_read_minutes": int,
+            "item_lookback_days": int,
+            "deploy_check_delay_minutes": int,
+            "continuation_limit": int,
+            "fixable_rounds": int,
+            "ticket_points": int,
+            "orphan_sweep": bool,
+            "orphan_limit": int,
+        },
+    )
+    if rec["mode"] not in MODES:
+        raise ConfigError(f"[reconciler] mode must be one of: {', '.join(MODES)}")
+    disp = _take(
+        data.get("dispatcher", {}),
+        "dispatcher",
+        {
+            "mode": str,
+            "switched_on": list,
+            "memory_floor_mb": int,
+            "starts_per_hour": int,
+            "deploy_check_starts_per_hour": int,
+            "usage_backoff_minutes": int,
+            "five_hour_share": float,
+            "seven_day_share": float,
+            "urgent_five_hour_share": float,
+            "usage_reading_minutes": int,
+            "pilot_seats": dict,
+        },
+        optional=frozenset({"urgent_five_hour_share"}),
+    )
+    if disp["mode"] not in DISPATCHER_MODES:
+        raise ConfigError(f"[dispatcher] mode must be one of: {', '.join(DISPATCHER_MODES)}")
+    pilot = _take(disp["pilot_seats"], "dispatcher.pilot_seats", {kind: int for kind in SEAT_TYPES})
+    if any(count < 0 for count in pilot.values()):
+        raise ConfigError("[dispatcher.pilot_seats] a count can't be negative")
+
+    merge = _take(data.get("merge", {}), "merge", {"mode": str, "approve_every_pr": bool}, optional=frozenset({"approve_every_pr"}))
+    if merge["mode"] not in MERGE_MODES:
+        raise ConfigError(f"[merge] mode must be one of: {', '.join(MERGE_MODES)}")
+    if merge["mode"] != "off" and disp["mode"] == "off":
+        raise ConfigError("[merge] needs a dispatcher that is not off: only its read shows the pause")
+
+    defined = {name: _stage(name, table) for name, table in sorted(stages.items())}
+    seen: dict[str, str] = {}
+    for stage in defined.values():
+        for seat in stage.seats:
+            if seat.name in seen:
+                raise ConfigError(f"seat {seat.name} is at {seen[seat.name]} and at {stage.name}: a seat's name is unique")
+            seen[seat.name] = stage.name
+    for name in disp["switched_on"]:
+        if name not in defined:
+            raise ConfigError(f"[dispatcher] switched_on names {name!r}, which has no stages/{name}/stage.toml")
+    if len(set(disp["switched_on"])) != len(disp["switched_on"]):
+        raise ConfigError("[dispatcher] switched_on names a stage twice")
+
+    repos = []
+    for entry in github["repos"]:
+        keys = {"name", "issues", "work_docs", "deploy_paths", "deploys_through", "merge", "hand_applied", "session_paths", "approve_every_pr"}
+        extra = sorted(set(entry) - keys)
+        if extra or "name" not in entry:
+            raise ConfigError(f"[[github.repos]] needs name and has unknown key(s): {extra}")
+        if "deploy_paths" in entry and "deploys_through" in entry:
+            raise ConfigError(f"[[github.repos]] {entry['name']} has both deploy_paths and deploys_through")
+        for flag in ("merge", "approve_every_pr"):
+            if type(entry.get(flag, False)) is not bool:
+                raise ConfigError(f"[[github.repos]] {entry['name']} {flag} must be a bool")
+        deploy_paths = tuple(entry.get("deploy_paths", ()))
+        hand_applied = entry.get("hand_applied", {})
+        if not isinstance(hand_applied, dict):
+            raise ConfigError(f"[[github.repos]] {entry['name']} hand_applied must be a table of prefix = module")
+        for prefix, module in hand_applied.items():
+            if module not in TERRAFORM_MODULES:
+                raise ConfigError(f"[[github.repos]] {entry['name']} hand_applied names {module!r}, not a module")
+            if not prefix.startswith(deploy_paths) or not deploy_paths:
+                raise ConfigError(f"[[github.repos]] {entry['name']} hand_applied {prefix!r} is under none of its deploy_paths")
+        session_paths = entry.get("session_paths", [])
+        if not isinstance(session_paths, list) or not all(isinstance(path, str) and path for path in session_paths):
+            raise ConfigError(f"[[github.repos]] {entry['name']} session_paths must be a list of path prefixes")
+        for prefix in session_paths:
+            if not deploy_paths or not prefix.startswith(deploy_paths):
+                raise ConfigError(f"[[github.repos]] {entry['name']} session_paths {prefix!r} is under none of its deploy_paths")
+        repos.append(
+            Repo(
+                entry["name"],
+                bool(entry.get("issues", False)),
+                entry.get("work_docs"),
+                deploy_paths,
+                entry.get("deploys_through"),
+                entry.get("merge", False),
+                tuple(sorted(hand_applied.items())),
+                tuple(session_paths),
+                entry.get("approve_every_pr", False),
+            )
+        )
+    if len({repo.name for repo in repos}) != len(repos):
+        raise ConfigError("[[github.repos]] names a repo twice")
+    if not any(repo.issues for repo in repos):
+        raise ConfigError("[[github.repos]] has no repo with issues = true")
+    names = {repo.name for repo in repos}
+    for repo in repos:
+        if repo.deploys_through is not None and repo.deploys_through not in names:
+            raise ConfigError(f"[[github.repos]] {repo.name} deploys through a repo that is not listed")
+    for share in ("five_hour_share", "seven_day_share"):
+        if not 0 < disp[share] <= 1:
+            raise ConfigError(f"[dispatcher] {share} is a share of the window, above 0 and at most 1.0")
+    urgent_share = disp.get("urgent_five_hour_share")
+    if urgent_share is not None and not disp["five_hour_share"] <= urgent_share <= 1:
+        raise ConfigError("[dispatcher] urgent_five_hour_share is a share of the window, from five_hour_share to 1.0")
+    if disp["usage_reading_minutes"] < 1:
+        raise ConfigError("[dispatcher] usage_reading_minutes must be at least 1")
+    return Config(
+        board_url=board["url"],
+        reconciler_token=board["reconciler_token"],
+        dispatcher_token=board["dispatcher_token"],
+        trusted_authors=frozenset(github["trusted_authors"]),
+        ignored_authors=frozenset(github["ignored_authors"]),
+        operator=github["operator"],
+        parked_label=github["parked_label"],
+        repos=tuple(repos),
+        mode=rec["mode"],
+        quiet_period=timedelta(minutes=rec["quiet_period_minutes"]),
+        closed_lookback=timedelta(hours=rec["closed_lookback_hours"]),
+        full_read=timedelta(minutes=rec["full_read_minutes"]),
+        item_lookback=timedelta(days=rec["item_lookback_days"]),
+        deploy_check_delay=timedelta(minutes=rec["deploy_check_delay_minutes"]),
+        continuation_limit=rec["continuation_limit"],
+        fixable_rounds=rec["fixable_rounds"],
+        ticket_points=rec["ticket_points"],
+        orphan_sweep=rec["orphan_sweep"],
+        orphan_limit=rec["orphan_limit"],
+        dispatcher_mode=disp["mode"],
+        switched_on=frozenset(disp["switched_on"]),
+        pilot_seats=MappingProxyType(dict(pilot)),
+        memory_floor_mb=disp["memory_floor_mb"],
+        starts_per_hour=disp["starts_per_hour"],
+        deploy_check_starts_per_hour=disp["deploy_check_starts_per_hour"],
+        usage_backoff=timedelta(minutes=disp["usage_backoff_minutes"]),
+        five_hour_share=disp["five_hour_share"],
+        seven_day_share=disp["seven_day_share"],
+        usage_reading=timedelta(minutes=disp["usage_reading_minutes"]),
+        stages=MappingProxyType(defined),
+        merge_mode=merge["mode"],
+        approve_every_pr=merge.get("approve_every_pr", False),
+        urgent_five_hour_share=urgent_share,
+    )
+
+
+def read_stages(stages_dir: Path) -> dict[str, dict]:
+    """Each stages/<stage>/stage.toml, by the directory's name. A directory without a
+    stage.toml is an error: it is a stage that would silently never start."""
+    found = {}
+    for directory in sorted(path for path in stages_dir.iterdir() if path.is_dir()):
+        path = directory / "stage.toml"
+        if not path.is_file():
+            raise ConfigError(f"stages/{directory.name} has no stage.toml")
+        with path.open("rb") as handle:
+            found[directory.name] = tomllib.load(handle)
+    return found
+
+
+def load(path: Path = DEFAULT_PATH) -> Config:
+    with path.open("rb") as handle:
+        data = tomllib.load(handle)
+    stages_dir = path.parent / "stages"
+    return parse(data, read_stages(stages_dir) if stages_dir.is_dir() else {})
