@@ -4,7 +4,9 @@ decision, from the repo root.
 Prints key=value lines (journald keeps them: `journalctl --user -u factory-tick`). One
 `event=tick` line a pass with what the poll cost (`written` counts the board's items and the
 commit statuses of verdicts.py); one `event=action` line per action the first time it is
-decided, so a mode that writes nothing does not repeat itself every minute;
+decided, so a mode that writes nothing does not repeat itself every minute; one
+`event=rerun` line per workflow run the pass re-ran (#3416, counted as `reruns=` on the tick
+line), so a flaky job can be found (#3098);
 and, unless the dispatcher is off, one `event=dispatch` line a pass: the item the next run
 would be started on and its seat, or the gate that stops it. In `run` mode a start adds one
 `event=start` line: the run's ID and how the claim and the start went; and a run that ended
@@ -38,6 +40,7 @@ from . import (
     dependencies,
     dispatcher,
     pull_requests,
+    selfstop,
     ticket_caps,
     tickets,
     tokens,
@@ -65,9 +68,11 @@ from .github import (
     pr_author,
     pr_branch,
     pr_lines,
+    pr_merge,
 )
 from .reconciler import Action, apply, decide, decide_orphans, issue_hash
-from .runner import START_FAILED, Run, Runner, SystemdRunner
+from .runner import START_FAILED, Run, Runner, SystemdRunner, show_unit, sudo_wrapper
+from .shadow import IDLE_GATES, ShadowRunner
 
 
 @dataclass(frozen=True)
@@ -84,6 +89,8 @@ class Starter:
     # Without a path no reading is taken, and the `usage-share` gate rests on the stored one.
     usage_path: Path | None = None
     usage_probe: usage.Probe = usage.probe
+    # The shadow reviewers (#3410): stepped once a tick after the decision. None: no shadow run.
+    shadows: ShadowRunner | None = None
 
 
 def _state_dir() -> Path:
@@ -132,12 +139,14 @@ async def _start(
     now: datetime,
     reading: usage.Reading | None = None,
     alongside: dict[str, list[dict]] | None = None,
+    decisions: Callable[[dict], Awaitable[dict | None]] | None = None,
 ) -> int:
     """Claim the decision's item from its seat, then mint the run's GitHub token and hand both
     to the runner. A claimed run that can't be started is released at once as `start-failed`,
     so the item goes back to the queue instead of waiting for the claim to run out.
     `alongside`: the bumps each dependency PR's deploy check names beside its own, by item
-    ID (`pull_requests.alongside`, #3413)."""
+    ID (`pull_requests.alongside`, #3413). `decisions`: for a review item, the operator's
+    answered decision it follows, or None (`pull_requests.answered_decision`, #3746)."""
     item, seat = decision.item, decision.seat
     assert item is not None and seat is not None and decision.cap_minutes is not None
     if starter is None:
@@ -161,9 +170,13 @@ async def _start(
         dispatcher.record_start(starts, now)
         step = "mint"
         github_token = tokens.mint(cfg.stages[item["kind"]], item, cfg, starter.mint)
+        step = "decision"
+        answered = await decisions(item) if decisions is not None and item["kind"] == "review" else None
         step = "start"
         named = tuple((alongside or {}).get(item["id"], ()))
-        await starter.runner.start(Run(item, run_id, claim.token, seat, github_token, decision.cap_minutes, reading, named))
+        await starter.runner.start(
+            Run(item, run_id, claim.token, seat, github_token, decision.cap_minutes, reading, named, decision=answered)
+        )
     except Exception as exc:  # noqa: BLE001 - every failure after the claim releases it
         said = _scrubbed(
             f"{type(exc).__name__}: {exc}",
@@ -207,6 +220,35 @@ async def _with_reading(gates: dispatcher.Gates, starter: Starter, now: datetime
     return dataclasses.replace(gates, usage=reading)
 
 
+async def _shadow(
+    cfg: config_module.Config,
+    starter: Starter,
+    gates: dispatcher.Gates,
+    decision: dispatcher.Decision,
+    paused: bool,
+    now: datetime,
+) -> int:
+    """Step the shadow reviewers (shadow.py, #3410). Nothing starts under the pause, an infra
+    window, low memory or a gate whose file can't be read; an arm on the Claude subscription
+    only while the dispatcher had nothing to start and the usage windows are under the shares,
+    read in this tick when the stored reading is too old."""
+    assert starter.shadows is not None
+    low_memory = gates.memory_available_mb is not None and gates.memory_available_mb < cfg.memory_floor_mb
+    may_start = not (paused or gates.infra_window or low_memory or gates.unreadable)
+
+    async def may_start_claude() -> bool:
+        if decision.gate not in IDLE_GATES or gates.usage_backoff:
+            return False
+        read = gates
+        if read.usage is None and starter.usage_path is not None:
+            read = await _with_reading(gates, starter, now)
+        under_ceiling = read.usage is not None and not read.usage.over(cfg.five_hour_share, cfg.seven_day_share)
+        # A shadow run spends the factory's own share too (#3753).
+        return under_ceiling and not read.unreadable and not dispatcher.own_over(read, cfg)
+
+    return await starter.shadows.step(may_start=may_start, may_start_claude=may_start_claude, now=now)
+
+
 async def dispatch(
     cfg: config_module.Config,
     board: DispatcherBoard | None,
@@ -218,11 +260,13 @@ async def dispatch(
     starter: Starter | None = None,
     merges: Callable[[bool], Awaitable[int]] | None = None,
     alongside: dict[str, list[dict]] | None = None,
+    decisions: Callable[[dict], Awaitable[dict | None]] | None = None,
 ) -> int:
     """The dispatcher's part of a tick: submit the results of the runs that ended, decide and
     log, and in `run` mode start the run. Then the merge script (`merges`, called with the
     pause this read showed): only here is the pause known, and never after a failed pass.
-    `alongside` is the pass's `pull_requests.alongside`, for a deploy check's start.
+    `alongside` is the pass's `pull_requests.alongside`, for a deploy check's start;
+    `decisions` reads the answered decision a review's start follows (#3746).
     Returns the exit status: 1 when the board could not be read, a start failed, a run could
     not be finished or a merge failed."""
 
@@ -250,6 +294,14 @@ async def dispatch(
                         gates = dataclasses.replace(gates, usage_backoff=True)
                 except dispatcher.Unreadable:
                     gates = dataclasses.replace(gates, unreadable=(*gates.unreadable, "usage-backoff"))
+            if starter is not None and "own-share" not in gates.unreadable:
+                # The runs collected just now added their points to the factory's own ledger
+                # (#3753) after the gates were read: read it again, as the back-off.
+                try:
+                    own = dispatcher.own_points(starter.starts_path.parent / usage.OWN_FILE, now)
+                    gates = dataclasses.replace(gates, own_points=own)
+                except dispatcher.Unreadable:
+                    gates = dataclasses.replace(gates, unreadable=(*gates.unreadable, "own-share"))
             if not reconciled:
                 return unreconciled() | finished
             listing = await board.list_claimable()
@@ -275,13 +327,22 @@ async def dispatch(
             said = dispatcher.fields(decision, dry_run=not run_mode)
             if decision.gate == "usage-share":
                 said |= usage.points(gates.usage) or {"usage": "unknown"}
+            elif decision.gate == "own-share":
+                # The factory's own points in each window (#3753).
+                said |= {"own_w5": str(gates.own_points[0]), "own_w7": str(gates.own_points[1])}
             elif decision.urgent_share:
                 # An urgent start past five_hour_share (#3453): the points it passed at.
                 said |= usage.points(gates.usage)
             _line(event="dispatch", mode=cfg.dispatcher_mode, **said)
             status = finished
             if run_mode and decision.does == "start":
-                status |= await _start(cfg, board, decision, starter, now, gates.usage, alongside)
+                status |= await _start(cfg, board, decision, starter, now, gates.usage, alongside, decisions)
+            if run_mode and starter is not None and starter.shadows is not None:
+                try:
+                    status |= await _shadow(cfg, starter, gates, decision, paused, now)
+                except Exception as exc:  # noqa: BLE001 - a shadow is never in the way of the merges
+                    _line(event="error", error=json.dumps(f"shadow: {type(exc).__name__}: {str(exc)[:200]}"))
+                    status = 1
             if merges is not None:
                 status |= await merges(paused)
             return status
@@ -344,8 +405,10 @@ async def tick(
     dispatcher_board: DispatcherBoard | None = None,
     gates: dispatcher.Gates | None = None,
     starter: Starter | None = None,
+    checkout: Path = selfstop.CHECKOUT,
 ) -> int:
-    """One pass. Returns the exit status: 1 when a read or a write failed."""
+    """One pass. Returns the exit status: 1 when a read or a write failed. `checkout` is the
+    homelab checkout whose Argo CD manifests say where a merged path deploys (the self-stop)."""
     started = time.monotonic()
     actions, sources, issues, prs, owners = [], [], [], [], {}
     # The board first: a PR with an open pr-approve item has its reviews probed between full
@@ -391,15 +454,35 @@ async def tick(
     operator_items = await board.list_operator_items()
     actions += decide(issues, items, assessments, cfg, now, cut=cut, prs=prs, operator_items=operator_items)
     held = frozenset(dependencies.holds(issues, cfg.trusted_authors))
-    actions += pull_requests.decide(prs, items, owners, cfg, now=now, held=held, operator_items=operator_items)
+    # The failed heads run again in this pass (#3416), decided first: the factory's own PR
+    # gets no failed-check continuation while its head is run again.
+    reruns_path = seen_path.with_name(pull_requests.RERUNS_FILE)
+    asked = pull_requests.asked_heads(reruns_path)
+    reruns = pull_requests.reruns(prs, cfg, asked)
+    rerunning = frozenset(action.head for action in reruns if action.head)
+    # The decisions of escalate blocks that left the operator's open items, read one by one:
+    # an answered one has its head reviewed again (#3746). A failed read fails the pass, after
+    # the writes, as a failed write does.
+    answered, read_errors = await pull_requests.read_decisions(board, pull_requests.decisions_to_read(prs, items, operator_items, cfg))
+    actions += pull_requests.decide(
+        prs, items, owners, cfg, now=now, held=held, operator_items=operator_items, rerunning=rerunning, answered=answered
+    )
     actions += pull_requests.hold_nudges(issues, items, cfg, now)
     if cfg.orphan_sweep:
         actions += decide_orphans(issues, prs, items, assessments, operator_items, actions, cfg)
     actions += verdicts.decide_tripwire(prs, items, cfg)
+    # A page soon after a factory merge in its namespace gets the merge as a lead (#3475,
+    # #3697). The manifests are read only once the board lists a page: until then no route
+    # is needed.
+    if selfstop.pages(items):
+        actions += selfstop.decide(prs, items, selfstop.routes(checkout), cfg)
     # After the PR side: a review item it supersedes on a head that stays is a review cancelled.
     actions += verdicts.decide(prs, items, cfg, actions)
+    # After the orphaned sweep, which a re-run must not stand in for: it is no item.
+    actions += reruns
     writes = [action for action in actions if action.kind != "decision"]
     written, errors = await apply(writes, board, write=cfg.mode == "write")
+    errors = read_errors + errors
     # The caps on `work` tickets, from the runner's state on pilot. Items this pass closed
     # already are not closed again.
     closed = {action.item_id for action in writes if action.item_id}
@@ -416,6 +499,21 @@ async def tick(
     )
     written += statuses + requested
     errors += status_errors + request_errors
+    # The re-runs (#3416): the heads are recorded first, so a head is asked about once,
+    # whatever GitHub answers. A record that can't be written fails the pass and runs nothing.
+    rerun_done: list[pull_requests.Rerun] = []
+    if cfg.mode == "write" and reruns:
+        try:
+            pull_requests.record_asked(reruns_path, asked, reruns, prs)
+        except OSError as exc:
+            errors.append(f"reruns: {pull_requests.RERUNS_FILE} not written: {str(exc)[:120]}")
+        else:
+            rerun_done, rerun_errors = await asyncio.to_thread(pull_requests.rerun, writes, github, write=True)
+            errors += rerun_errors
+    for done in rerun_done:
+        # One line a run, so a flaky job can be counted by workflow (#3098).
+        said = {"run": done.run_id, "workflow": json.dumps(done.workflow)} if done.run_id is not None else {"run": "none"}
+        _line(event="rerun", pr=f"{done.repo}#{done.number}", head=done.head[:12], **said)
     for action in _new_actions(actions, seen_path):
         does = "write" if cfg.mode == "write" and action.kind != "decision" else "would-write"
         about = {action.subject: f"{action.repo}#{action.number}"}
@@ -449,6 +547,7 @@ async def tick(
         written=written,
         errors=len(errors),
         heartbeat=beat,
+        reruns=sum(done.run_id is not None for done in rerun_done),
         secs=f"{time.monotonic() - started:.1f}",
     )
     status = 1 if errors else 0
@@ -457,6 +556,11 @@ async def tick(
 
         async def merges(paused: bool) -> int:
             return await _merge(cfg, github, board, items, owners, actions, seen_path.with_name("logged-merges.json"), paused=paused)
+
+        async def decisions(item: dict) -> dict | None:
+            # With the reconciler's board, which the dispatcher's token does not stand in for:
+            # the same read as the pass's `read_decisions` (#3746).
+            return await pull_requests.answered_decision(board, items, item)
 
         status |= await dispatch(
             cfg,
@@ -468,6 +572,7 @@ async def tick(
             starter=starter,
             merges=merges,
             alongside=pull_requests.alongside(prs, items, cfg),
+            decisions=decisions,
         )
     return status
 
@@ -508,11 +613,24 @@ async def _main(args: argparse.Namespace) -> int:
     # started before the mode was changed.
     # One probe a tick at most, shared by the runs it collects and the start it makes.
     probe = usage.once(usage.probe, _line)
+    definition = args.config.resolve().parent
+    shadows = ShadowRunner(
+        cfg,
+        state_dir=_state_dir(),
+        runtime_dir=_runtime_dir(),
+        definition_dir=definition,
+        sudo=sudo_wrapper,
+        show=show_unit,
+        issue_files=lambda item: _kit_issues(cfg, item),
+        mint=tokens.gh_app_token,
+        critical_namespaces=lambda: runner.critical_namespaces(),
+        sha=os.environ.get("FACTORY_SHA", "unknown"),
+    )
     runner = SystemdRunner(
         cfg,
         state_dir=_state_dir(),
         runtime_dir=_runtime_dir(),
-        definition_dir=args.config.resolve().parent,
+        definition_dir=definition,
         open_board=lambda token: McpRunBoard(cfg.board_url, token),
         sha=os.environ.get("FACTORY_SHA", "unknown"),
         issue_files=lambda item: _kit_issues(cfg, item),
@@ -520,10 +638,16 @@ async def _main(args: argparse.Namespace) -> int:
         pr_branch=pr_branch,
         pr_author=pr_author,
         pr_lines=pr_lines,
+        pr_merge=pr_merge,
         usage_probe=probe,
+        on_review=shadows.queue,
     )
     starter = Starter(
-        runner, _state_dir() / dispatcher.STARTS_FILE, usage_path=_state_dir() / usage.READING_FILE, usage_probe=probe
+        runner,
+        _state_dir() / dispatcher.STARTS_FILE,
+        usage_path=_state_dir() / usage.READING_FILE,
+        usage_probe=probe,
+        shadows=shadows if shadows.arms else None,
     )
     async with board:
         return await tick(cfg, github, board, now, seen_path, dispatcher_board=queue, gates=gates, starter=starter)

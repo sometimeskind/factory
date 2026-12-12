@@ -1,11 +1,10 @@
 {
-  "model": "claude-opus-5-5",
+  "model": "claude-sonnet-5-5",
   "effortLevel": "high",
   "permissions": {
     "allow": [
       "Bash(kubectl get *)",
       "Bash(kubectl describe *)",
-      "Bash(kubectl logs *)",
       "Bash(kubectl top *)",
       "Bash(kubectl events *)",
       "Bash(gh issue view *)",
@@ -20,8 +19,13 @@
       "Bash(date *)",
       "Bash(python3 kit/role/issue.py revise --file revised.txt)",
       "Bash(python3 kit/role/issue.py close --file comment.md)",
+      "Bash(python3 kit/role/issue.py close --not-planned --file comment.md)",
       "Bash(python3 kit/role/issue.py comment --file comment.md)",
       "Bash(python3 kit/role/issue.py file --title-file title.txt --file issue.md)",
+      "Bash(python3 kit/role/issue.py severity P0)",
+      "Bash(python3 kit/role/issue.py severity P1)",
+      "Bash(python3 kit/role/issue.py severity P2)",
+      "Bash(python3 kit/role/issue.py severity P3)",
       "Bash(python3 kit/check/result_check.py kit/check/result.schema.json result.json)",
       "Write(revised.txt)",
       "Edit(revised.txt)",

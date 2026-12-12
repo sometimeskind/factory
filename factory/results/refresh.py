@@ -32,13 +32,16 @@ NEEDS_NOT_BEFORE = {"not-live"}
 WRITES_WORK = {"assess": "IssueWork"}
 # `follows` is on the items the board itself writes, for an issue's next pull request.
 FILLED_BY_THE_BOARD = ("kind", "issue", "follows")
+# The runner copies the close's done-when rows into the work item (`runner.work_rows`, #3639),
+# so the run writes them once.
+FILLED_BY_THE_RUNNER = ("done_when",)
 
 
 def _work_schema(model) -> dict:
     schema = model.model_json_schema()
-    for name in FILLED_BY_THE_BOARD:
+    for name in FILLED_BY_THE_BOARD + FILLED_BY_THE_RUNNER:
         del schema["properties"][name]
-    schema["required"] = [name for name in schema.get("required", []) if name not in FILLED_BY_THE_BOARD]
+    schema["required"] = [name for name in schema.get("required", []) if name not in FILLED_BY_THE_BOARD + FILLED_BY_THE_RUNNER]
     return schema
 
 

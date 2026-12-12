@@ -86,6 +86,105 @@ deploys_through = "sometimeskind/homelab"
 merge = true
 approve_every_pr = true
 
+# The tool gateway (homelab#3241): it holds a cluster write credential, so every PR waits on
+# the operator's approval of its head, as factory-board's do. Its image joins [chain] once
+# homelab pins it (#3241 step 5).
+[[github.repos]]
+name = "sometimeskind/factory-gateway"
+deploys_through = "sometimeskind/homelab"
+merge = true
+approve_every_pr = true
+
+# The factory's own program (homelab#3254): the tick on pilot runs this repo's trunk, so every
+# PR waits on the operator's approval of its head, as factory-board's do. A merge deploys
+# nothing through homelab (the tick picks trunk up itself), so no deploy_paths: its
+# deploy-check closes as nothing-to-deploy.
+[[github.repos]]
+name = "sometimeskind/factory"
+merge = true
+approve_every_pr = true
+
+# The satellite chain (#3477): a merge that builds one of our images goes live through
+# Renovate's digest PR in homelab that pins it, and that PR's deploy check is the real one.
+# A digest PR carries a merge when the org.opencontainers.image.revision label of a digest
+# it pins is that merge or a later commit of the image's repo (factory/orchestrator/chain.py).
+# Each image of ours the cluster pins is in [[chain.images]] or in `outside`.
+[chain]
+registry = "ghcr.io/sometimeskind"
+# A merge whose image built and that no digest PR carries after this long: a decision item
+# for the operator (the build pushed nothing, or Renovate has not run).
+digest_wait_hours = 3
+# Our images the chain leaves out; a merge that builds only one of them keeps the deploy
+# check it had before. proton-bridge: its build sets no revision label and its bumps are held
+# for manual review (the operator, 2026-12-09), so a homelab PR that changes only
+# docker/proton-bridge/ is as before. factory-board: not among the issue's six satellites.
+# prins.id: built in a repo the factory does not list.
+outside = ["proton-bridge", "factory-board", "prins.id"]
+
+# The six satellites, by the workflow (its name) whose run on a merge to the default
+# branch builds and pushes the image. One merge in music-pipeline builds two images.
+[[chain.images]]
+name = "document-pipeline"
+repo = "sometimeskind/document-pipeline"
+workflow = "CI"
+
+[[chain.images]]
+name = "music-pipeline"
+repo = "sometimeskind/music-pipeline"
+workflow = "CI"
+
+[[chain.images]]
+name = "music-mcp"
+repo = "sometimeskind/music-pipeline"
+workflow = "CI"
+
+[[chain.images]]
+name = "omada-exporter"
+repo = "sometimeskind/omada-exporter"
+workflow = "Docker"
+
+[[chain.images]]
+name = "bridge-monitor"
+repo = "sometimeskind/bridge-monitor"
+workflow = "CI"
+
+[[chain.images]]
+name = "transaction-pipeline"
+repo = "sometimeskind/transaction-pipeline"
+workflow = "CI"
+
+[[chain.images]]
+name = "meals-mcp"
+repo = "sometimeskind/meals-mcp"
+workflow = "CI"
+
+# Built from homelab's own docker/<image>/ by .github/workflows/<image>.yml. A homelab PR
+# that changes one is chained as a whole: its manifests are live long before, and the digest
+# PR's whole-cluster check covers both.
+[[chain.images]]
+name = "goimapnotify"
+repo = "sometimeskind/homelab"
+workflow = "goimapnotify"
+path = "docker/goimapnotify/"
+
+[[chain.images]]
+name = "calendar-sync"
+repo = "sometimeskind/homelab"
+workflow = "calendar-sync"
+path = "docker/calendar-sync/"
+
+[[chain.images]]
+name = "etcd-backup"
+repo = "sometimeskind/homelab"
+workflow = "etcd-backup"
+path = "docker/etcd-backup/"
+
+[[chain.images]]
+name = "mail-sync"
+repo = "sometimeskind/homelab"
+workflow = "mail-sync"
+path = "docker/mail-sync/"
+
 [reconciler]
 # github-only: reads GitHub, never connects to the board, logs what it would write against
 #              an empty board. For measuring the poll before the board has the tools.
@@ -148,11 +247,19 @@ starts_per_hour = 12
 deploy_check_starts_per_hour = 12
 # After a session ends on a usage-limit error nothing starts for this long.
 usage_backoff_minutes = 60
-# No run starts while this share of the subscription's 5-hour window is used, or that share
-# of the weekly one (#3240). The operator's own sessions count: the window is one. A run that
-# is going finishes. 0.50 is the operator's first value (2026-11-29), to be iterated on.
-five_hour_share = 0.50
+# The combined ceiling (#3240, #3753): no run starts while this share of the subscription's
+# 5-hour window is used, or that share of the weekly one, by the factory and the operator's
+# own sessions together, so the operator always keeps headroom. A run that is going finishes.
+# The factory's own budget is own_five_hour_share and own_seven_day_share below.
+five_hour_share = 0.85
 seven_day_share = 0.85
+# The factory's own share (#3753): no run starts while the factory's own runs have used this
+# share of the current 5-hour window, or that share of the current week, whatever the
+# operator's sessions used (the operator, 2026-12-10). Counted from each collected run's
+# points (usage.py's ledger, own-usage.json); a run's points include whatever else ran
+# beside it, so it stops early rather than late. An urgent item is held by the weekly one only.
+own_five_hour_share = 0.50
+own_seven_day_share = 0.50
 # An urgent item starts while the 5-hour window is under this share (#3453): a fix for
 # something broken doesn't wait hours for the window to start again. Not 1.0: the reconciler
 # and the board write urgent items with nobody's say (an alert's, an unhealthy deploy

@@ -184,9 +184,9 @@ def test_an_urgent_or_running_item_on_a_held_issue_is_left_alone():
         assert held_decide([issue(body="new")], [item], [assessed(issue(body="old"))], operator=[operator_item()]) == []
 
 
-def test_a_closed_issue_a_pr_still_references_is_assessed_once():
+def test_a_closed_issue_a_pr_still_references_gets_nothing():
     closed = issue(is_open=False, closed_at=NOW - timedelta(hours=1))
-    assert why(held_decide([closed], prs=[pr(issues=(101,))])) == [("assess", 101, ("closed-elsewhere",))]
+    assert held_decide([closed], prs=[pr(issues=(101,))]) == []
 
 
 def test_without_prs_or_operator_items_nothing_is_held():
@@ -333,37 +333,54 @@ def closed(hours_ago=1, **kw):
     return issue(is_open=False, closed_at=NOW - timedelta(hours=hours_ago), **kw)
 
 
-def test_an_issue_closed_by_someone_else_gets_one_assessment():
-    assert why(decide([closed()], [], [], CFG, NOW)) == [("assess", 101, ("closed-elsewhere",))]
+# A closed issue gets no assess run: the role's rule already says its outcome is `none`
+# (#3750). The one exception is an urgent item, a deploy check's unhealthy wake: a fault on
+# a closed issue's merge still needs an issue filed for its cause.
+
+
+def test_a_closed_issue_gets_no_assess_item():
+    # Never assessed, closed by a merge:
+    assert decide([closed()], [], [], CFG, NOW) == []
     # Assessed while open, then closed by a merge:
-    assert why(decide([closed()], [], [assessed(issue())], CFG, NOW)) == [("assess", 101, ("closed-elsewhere",))]
-    # Once that run has closed under the closed issue's hash, nothing more:
-    assert decide([closed()], [], [assessed(closed())], CFG, NOW) == []
-
-
-def test_an_issue_assess_closed_itself_gets_nothing():
-    # The item's hash is the open issue's: assess closed the issue, then its item.
-    last = assessed(issue(), closed_at=NOW - timedelta(minutes=59), result={"outcome": "close"})
-    assert decide([closed(hours_ago=1)], [], [last], CFG, NOW) == []
-
-
-def test_closed_again_by_someone_else_after_assess_closed_it():
-    last = assessed(issue(), closed_at=NOW - timedelta(hours=5), result={"outcome": "close"})
-    assert why(decide([closed(hours_ago=1)], [], [last], CFG, NOW)) == [("assess", 101, ("closed-elsewhere",))]
-
-
-def test_another_outcome_is_not_a_close_by_assess():
-    last = assessed(issue(), closed_at=NOW - timedelta(minutes=59), result={"outcome": "work"})
-    assert why(decide([closed(hours_ago=1)], [], [last], CFG, NOW)) == [("assess", 101, ("closed-elsewhere",))]
+    assert decide([closed()], [], [assessed(issue())], CFG, NOW) == []
+    # Closed by assess itself, by someone else after assess closed it, after another outcome:
+    for hours_ago, outcome in ((59 / 60, "close"), (5, "close"), (59 / 60, "work")):
+        last = assessed(issue(), closed_at=NOW - timedelta(hours=hours_ago), result={"outcome": outcome})
+        assert decide([closed(hours_ago=1)], [], [last], CFG, NOW) == [], (hours_ago, outcome)
 
 
 def test_an_issue_closed_before_the_window_gets_nothing():
     assert decide([closed(hours_ago=49)], [], [], CFG, NOW) == []
 
 
-def test_a_close_adds_its_reason_to_the_open_item():
-    waiting = assess_item(reasons=["new"])
-    assert why(decide([closed()], [waiting], [], CFG, NOW)) == [("assess", 101, ("closed-elsewhere",))]
+def test_an_unclaimed_item_on_a_closed_issue_is_superseded_as_closed():
+    # Whoever wrote it: the reconciler's own reasons, an older reconciler's `closed-elsewhere`,
+    # or the board's wakes on an issue that was already closed.
+    for reasons in (
+        ["closed-elsewhere"], ["operator-items-closed"], ["deploy-checks-closed"], ["dated"], ["new"], ["changed", "dated"],
+    ):
+        waiting = assess_item(item_id="abcd1234", reasons=reasons)
+        (action,) = decide([closed()], [waiting], [], CFG, NOW)
+        assert (action.kind, action.number, action.why, action.item_id) == ("supersede", 101, ("closed",), "abcd1234"), reasons
+
+
+def test_an_urgent_item_on_a_closed_issue_is_kept():
+    # An unhealthy deploy check's wake: assess files an issue for the fault's cause.
+    urgent = dict(assess_item(reasons=["deploy-checks-closed"]), urgent=True)
+    assert decide([closed()], [urgent], [], CFG, NOW) == []
+    assert decide([closed()], [urgent], [assessed(issue())], CFG, NOW) == []
+
+
+def test_a_running_item_on_a_closed_issue_is_left_alone():
+    running = assess_item(held_by="run:assess-1", reasons=["operator-items-closed"])
+    assert decide([closed()], [running], [], CFG, NOW) == []
+
+
+def test_an_issue_reopened_after_a_close_is_still_reopened():
+    # Its item was superseded while it was closed; the last assessment ran while it was open.
+    last = assessed(issue(body="old"), closed_at=NOW - timedelta(days=2))
+    reopened = issue(reopened_at=NOW - timedelta(hours=1))
+    assert why(decide([reopened], [], [last], CFG, NOW)) == [("assess", 101, ("reopened",))]
 
 
 # An open assess item on an issue closed before the window can never be claimed: the
@@ -394,9 +411,16 @@ def test_a_repo_whose_closed_read_was_cut_supersedes_nothing_missing_from_it():
     assert why(actions) == [("supersede", 103, ("closed-past-lookback",))]
 
 
-def test_the_item_of_an_issue_closed_inside_the_window_is_left_open():
-    waiting = assess_item(reasons=["closed-elsewhere"])
+def test_the_urgent_item_of_an_issue_closed_inside_the_window_is_left_open():
+    waiting = dict(assess_item(reasons=["deploy-checks-closed"]), urgent=True)
     assert decide([closed(hours_ago=47)], [waiting], [], CFG, NOW) == []
+
+
+def test_the_urgent_item_of_an_issue_closed_before_the_window_is_superseded_all_the_same():
+    # Nothing could claim it: the dispatcher needs the hash of an issue no longer read.
+    waiting = dict(assess_item(item_id="abcd1234", reasons=["deploy-checks-closed"]), urgent=True)
+    (action,) = decide([closed(hours_ago=49)], [waiting], [], CFG, NOW)
+    assert (action.kind, action.why, action.item_id) == ("supersede", ("closed-past-lookback",), "abcd1234")
 
 
 def test_a_held_item_of_an_issue_out_of_the_window_is_left_alone():
@@ -692,6 +716,21 @@ def test_apply_writes_the_apply_items_first_and_the_deploy_check_after_them():
     assert board.operator_writes == [(desec, "apply:homelab:12:desec", False), (hetzner, "apply:homelab:12:hetzner", False)]
     assert board.writes == [(item, NOW.isoformat(), [], None)]
     assert board.afters == [["op000001", "op000002"]]
+
+
+def test_apply_writes_a_deploy_check_after_an_open_item_by_its_id():
+    # A merged session bump's check waits on the session item already open (#3738): no
+    # operator item is written for it.
+    board = FakeBoard()
+    item = {"kind": "deploy-check", "repo": HOMELAB, "number": 12, "merge_sha": MERGE, "issues": []}
+    hetzner = {"kind": "terraform-apply", "module": "hetzner"}
+    action = Action(
+        "deploy-check", HOMELAB, 12, ("merged",), subject="pr", head=HEAD, item=item, not_before=NOW,
+        after_ids=("ses00012",), after_items=(("apply:homelab:12:hetzner", hetzner),),
+    )
+    assert asyncio.run(apply([action], board, write=True)) == (1, [])
+    assert board.operator_writes == [(hetzner, "apply:homelab:12:hetzner", False)]
+    assert board.afters == [["ses00012", "op000001"]]
 
 
 def test_a_refused_apply_item_writes_no_deploy_check():

@@ -1,8 +1,9 @@
 """Reads issue and PR facts from GitHub through pilot's `gh` (the App's token; no credential here),
-and writes three things there: the verdict, a commit status (`write_verdict`, for verdicts.py),
+and writes four things there: the verdict, a commit status (`write_verdict`, for verdicts.py),
 the operator's review request on a PR that gets a `pr-approve` item (`request_review`, for
-pull_requests.py), and a merge (`merge`, for merge.py, which reads the one PR again first:
-`pull_request`).
+pull_requests.py), a re-run of a failed workflow run's failed jobs (`rerun_failed_jobs`, for
+pull_requests.py, #3416: the App needs actions: write), and a merge (`merge`, for merge.py,
+which reads the one PR again first: `pull_request`).
 
 A full read of a repo is one GraphQL query a page, which costs rate-limit points. So between
 full reads the repo is only asked "did anything change?" with conditional REST requests: a
@@ -23,10 +24,16 @@ the PR and reused at the next full read while the head stays.
 
 Every open PR not from a fork has its head's patch ID (`patch_id`, #3520): a dependency PR's
 from the diff the digest rule reads, any other's from one REST request per head. The cache
-keeps the IDs of a PR's head and of every head its review items name (`reviewed_heads`), and
-a full read asks for any it lacks, a lost cache included: an old head's diff from the merge
-base is what it always was. So a review's pass carries over a rebase that leaves the change
-as it was (verdicts.carried), a bot's rebase after a merge to trunk included.
+keeps the IDs of a PR's head and of every head its review items name (`reviewed_heads`), each
+with the base branch it was read against (#3541), and a full read asks for any it lacks, a
+lost cache included: an old head's diff from the merge base is what it always was, on the
+same base branch. A PR retargeted to another base has its cached IDs dropped. So a review's
+pass carries over a rebase that leaves the change as it was (verdicts.carried), a bot's
+rebase after a merge to trunk included.
+
+The satellite chain (#3477) has two reads of its own, asked one at a time and not cached here:
+whether one commit includes another (`includes`), and how the build of a merge commit went
+(`build`).
 
 The tick reads the repos side by side, one thread a repo, so `read` may run in several
 threads at once: the counters and the cache file are changed under a lock.
@@ -46,8 +53,9 @@ from pathlib import Path
 
 from .config import Repo
 
-# Bumped when the query's shape changes, so an older cache is read again in full.
-CACHE_VERSION = 10
+# Bumped when the query's shape changes, or the cache's (11: each patch ID kept with its base
+# and read again under `patch_id`'s rule of #3541), so an older cache is read again in full.
+CACHE_VERSION = 11
 # The orchestrator's own verdict (build step 4) is not a CI check.
 VERDICT_CONTEXT = "pipeline/review"
 # GitHub's limit on a commit status's description.
@@ -169,6 +177,16 @@ _REVERTS = re.compile(r"\breverts\s+(?:([A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9
 # nothing about what was bumped.
 _VERSION_IN_LINE = re.compile(r"[0-9]+\.[0-9]+")
 
+# The satellite chain's reads (#3477, `GitHub.build`): how a merge's image build went.
+BUILT, BUILDING, BUILD_FAILED, NO_BUILD = "built", "building", "failed", "none"
+# A full commit SHA, the only ref the chain's reads put in a request's path.
+_COMMIT = re.compile(r"[0-9a-f]{40}")
+
+# The conclusions of a workflow run that a re-run may turn green (#3416). A cancelled run was
+# stopped on purpose (a newer push, a concurrency group), and a startup failure is the workflow
+# file's own, which a re-run repeats.
+RERUN_CONCLUSIONS = ("failure", "timed_out")
+
 # The issues a PR body names after a closing keyword or `Refs`, outside code. The same
 # grammar as scripts/backlog-queue.py (body_refs): keep the two in step.
 _KEYWORD = r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|refs?)\b:?\s+"
@@ -276,6 +294,11 @@ class PullRequest:
     # and got no answer: the tripwire leaves a success it can't back alone until the next
     # full read asks again.
     patch_ids_unread: bool = False
+    # The PR's base branch, by name (`baseRefName`), as this read saw it.
+    base_ref: str = ""
+    # The base branch each of `patch_ids` was read against, as (SHA, name) pairs (#3541): a
+    # pass carries only between heads read on `base_ref` (verdicts.carried).
+    patch_bases: tuple[tuple[str, str], ...] = ()
 
 
 # A read's note when its closed issues are cut: an issue missing from it may still be
@@ -351,6 +374,34 @@ def pr_lines(repo: str, number: int, run: Run = _run) -> int | None:
     if any(type(count) is not int or count < 0 for count in (additions, deletions)):
         return None
     return additions + deletions
+
+
+@dataclass(frozen=True)
+class Merge:
+    """A merged pull request as a deploy check's start reads it (#3657): when it merged, its
+    changed paths, and whether those are all of them (gh gives the first 100)."""
+
+    merged_at: datetime
+    files: tuple[str, ...]
+    files_complete: bool
+
+
+def pr_merge(repo: str, number: int, run: Run = _run) -> Merge | None:
+    """A merged pull request's merge time and paths, or None when it is not merged or GitHub
+    did not say."""
+    done = run(["pr", "view", str(number), "--repo", repo, "--json", "mergedAt,files,changedFiles"])
+    if done.returncode != 0:
+        return None
+    try:
+        found = json.loads(done.stdout)
+        merged_at = datetime.fromisoformat(found["mergedAt"])
+        files = tuple(entry["path"] for entry in found["files"])
+        total = found["changedFiles"]
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return None
+    if merged_at.tzinfo is None or type(total) is not int or not all(isinstance(path, str) for path in files):
+        return None
+    return Merge(merged_at, files, len(files) >= total)
 
 
 def _time(text: str | None) -> datetime | None:
@@ -499,6 +550,7 @@ def _pr(repo: str, node: dict, issue_repo: str) -> PullRequest:
         from_fork=bool(node.get("isCrossRepository")),
         head_ref=node["headRefName"],
         head_sha=head,
+        base_ref=node.get("baseRefName") or "",
         conflicting=node.get("mergeable") == "CONFLICTING",
         checks=_checks(node),
         approved_by=frozenset(
@@ -565,12 +617,18 @@ def digest_only(files: list[dict]) -> bool:
 def patch_id(files: list[dict]) -> str | None:
     """The patch ID of a PR's head (#3520), from its files as REST `compare/<base>...<head>`
     lists them, the diff against its merge base: every file's status, old and new name and
-    patch, with the hunk headers left out. A hunk header holds the line numbers, which a
-    rebase onto a moved trunk changes, and the line git shows for the enclosing function.
-    Context lines and whitespace stay in (git's `patch-id --verbatim`): indentation is part of
-    a change, and a change around a hunk is reviewed again. None for no file, a list that may
-    be cut (`_FILES_PAGE`), or a file GitHub gives no patch for (binary, too large, a rename
-    alone): such a head is always reviewed."""
+    patch, with only the line numbers of each hunk header left out. A rebase onto a moved
+    trunk changes those. The function context git writes after a header's second `@@` stays
+    in (#3541): `@@ -a,b +c,d @@ def tick():` is hashed as `@@ def tick():`, and a header
+    with none as `@@`. So the same hunk text placed in another function, with the same lines
+    around it, is another change, while the same hunk in the same function at another line is
+    not: a hunk repeated within one function (a list item, a closing brace) can still be
+    moved there unseen, since the ID keeps no position. Context lines and whitespace stay in
+    (git's `patch-id --verbatim`): indentation is part of a change, and a change around a
+    hunk is reviewed again. The ID is of a diff against one base branch: the cache keeps the
+    branch's name with it (`GitHub._patch_ids`). None for no file, a list that may be cut
+    (`_FILES_PAGE`), or a file GitHub gives no patch for (binary, too large, a rename alone):
+    such a head is always reviewed."""
     if not files or len(files) >= _FILES_PAGE:
         return None
     digest = hashlib.sha256()
@@ -581,8 +639,36 @@ def patch_id(files: list[dict]) -> str | None:
         digest.update(json.dumps([entry.get("status"), entry.get("previous_filename"), entry.get("filename")]).encode() + b"\n")
         # On "\n" only, as git writes a diff (`digest_only`).
         for line in patch.split("\n"):
-            digest.update(b"@@\n" if line.startswith("@@") else line.encode() + b"\n")
+            digest.update((_hunk_header(line) if line.startswith("@@") else line).encode() + b"\n")
     return digest.hexdigest()
+
+
+def _hunk_header(line: str) -> str:
+    """A hunk header as `patch_id` hashes it: `@@` and the function context git writes after
+    the header's second `@@`, without the line numbers between them."""
+    end = line.find("@@", 2)
+    return "@@" if end < 0 else "@@" + line[end + 2 :]
+
+
+def _patch_entry(entry: object) -> bool:
+    """A cached head's patch ID in its shape since #3541: `[ID or None, base branch]`."""
+    return (
+        isinstance(entry, list)
+        and len(entry) == 2
+        and (entry[0] is None or isinstance(entry[0], str))
+        and isinstance(entry[1], str)
+    )
+
+
+def _with_patch_ids(pr: PullRequest, heads: dict, unread: bool) -> PullRequest:
+    """The PR with the patch IDs `_patch_ids` kept for it, and the bases they were read on."""
+    entries = [(sha, entry) for sha, entry in (heads or {}).items() if _patch_entry(entry)]
+    return replace(
+        pr,
+        patch_ids=tuple((sha, entry[0]) for sha, entry in entries),
+        patch_bases=tuple((sha, entry[1]) for sha, entry in entries),
+        patch_ids_unread=unread,
+    )
 
 
 def version_lines(files: list[dict]) -> list[list[str]]:
@@ -799,9 +885,7 @@ class GitHub:
         prs = []
         for node in data["open_prs"]:
             pr = _pr(repo.name, node, issue_repo)
-            pr = replace(
-                pr, patch_ids=tuple((patch_ids.get(str(pr.number)) or {}).items()), patch_ids_unread=str(pr.number) in unread
-            )
+            pr = _with_patch_ids(pr, patch_ids.get(str(pr.number)) or {}, str(pr.number) in unread)
             if pr.author in DEPENDENCY_AUTHORS:
                 pr = replace(pr, reverted_by=reverted_by(node.get("versionLines"), reverts, now))
             prs.append(pr)
@@ -836,6 +920,50 @@ class GitHub:
             None,
         )
 
+    def includes(self, repo: str, commit: str, later: str) -> bool | None:
+        """Whether `later` is `commit` or a commit after it in the repo's history: the satellite
+        chain's link (#3477), where `later` is the revision label of an image a digest PR pins
+        and `commit` a merge. GitHub's compare from `commit` to `later` is `identical` or
+        `ahead` then, and `behind` or `diverged` otherwise. None when GitHub did not answer,
+        or for anything but two full commit SHAs."""
+        if not (_COMMIT.fullmatch(commit) and _COMMIT.fullmatch(later)):
+            return None
+        # One commit a page and only the status: the compare lists files and commits too.
+        done = self._run(["api", f"repos/{repo}/compare/{commit}...{later}?per_page=1", "--jq", ".status"])
+        if done.returncode != 0:
+            return None
+        with self._lock:
+            self.rest_calls += 1
+        return {"identical": True, "ahead": True, "behind": False, "diverged": False}.get(done.stdout.strip())
+
+    def build(self, repo: str, sha: str, workflow: str) -> str | None:
+        """How the build of a merge went (#3477): the runs of the workflow named `workflow` that
+        a push of the commit `sha` started. `BUILT` when one succeeded; else `BUILDING` while
+        one has not finished; else `BUILD_FAILED` when one ended otherwise; `NO_BUILD` when
+        none ran, or each was skipped. None when GitHub did not answer. A run GitHub has not
+        created yet reads as none: the caller gives a merge time before it believes that."""
+        if not _COMMIT.fullmatch(sha):
+            return None
+        done = self._run(["api", f"repos/{repo}/actions/runs?head_sha={sha}&event=push&per_page=100"])
+        if done.returncode != 0:
+            return None
+        try:
+            runs = json.loads(done.stdout)["workflow_runs"]
+        except (ValueError, KeyError, TypeError):
+            return None
+        if not isinstance(runs, list):
+            return None
+        with self._lock:
+            self.rest_calls += 1
+        mine = [run for run in runs if isinstance(run, dict) and run.get("name") == workflow and run.get("head_sha") == sha]
+        if any(run.get("conclusion") == "success" for run in mine):
+            return BUILT
+        if any(run.get("status") != "completed" for run in mine):
+            return BUILDING
+        if any(run.get("conclusion") != "skipped" for run in mine):
+            return BUILD_FAILED
+        return NO_BUILD
+
     def write_verdict(self, repo: str, sha: str, state: str, description: str, url: str | None = None) -> None:
         """Write the `pipeline/review` status on the commit, as whoever `gh` is: on pilot the
         App (`core`), the only identity that holds statuses: write. A status is on a commit,
@@ -857,6 +985,43 @@ class GitHub:
         done = self._run(["api", "-X", "POST", f"repos/{repo}/pulls/{number}/requested_reviewers", "-f", f"reviewers[]={login}"])
         if done.returncode != 0:
             raise GitHubError(f"{repo}#{number} review request: {done.stderr.strip()[:200]}")
+        with self._lock:
+            self.rest_calls += 1
+
+    def failed_runs(self, repo: str, sha: str) -> list[tuple[int, str]]:
+        """The workflow runs on the commit that failed on their first attempt (a conclusion in
+        `RERUN_CONCLUSIONS`), as (run ID, workflow name) in ID order, asked for now. A run that
+        is still going, and one someone re-ran already (`run_attempt` over 1, the operator's
+        included), are left out: a run is re-run once (#3416). The newest hundred are read."""
+        done = self._run(["api", f"repos/{repo}/actions/runs?head_sha={sha}&per_page=100"])
+        if done.returncode != 0:
+            raise GitHubError(f"{repo} runs of {sha[:12]}: {done.stderr.strip()[:200]}")
+        with self._lock:
+            self.rest_calls += 1
+        try:
+            runs = json.loads(done.stdout).get("workflow_runs") or []
+        except (ValueError, AttributeError) as exc:
+            raise GitHubError(f"{repo} runs of {sha[:12]}: not a list of runs") from exc
+        found = []
+        for run in runs:
+            if not isinstance(run, dict) or type(run.get("id")) is not int:
+                continue
+            if (
+                run.get("head_sha") == sha
+                and run.get("status") == "completed"
+                and run.get("conclusion") in RERUN_CONCLUSIONS
+                and run.get("run_attempt", 1) == 1
+            ):
+                found.append((run["id"], str(run.get("name") or "")))
+        return sorted(found)
+
+    def rerun_failed_jobs(self, repo: str, run_id: int) -> None:
+        """Run the failed jobs of a workflow run again (`gh run rerun --failed`), as whoever `gh`
+        is: on pilot the App, which needs actions: write for it (#3416). GitHub refuses a run
+        that is still going."""
+        done = self._run(["run", "rerun", str(run_id), "--failed", "--repo", repo])
+        if done.returncode != 0:
+            raise GitHubError(f"{repo} rerun of run {run_id}: {done.stderr.strip()[:200]}")
         with self._lock:
             self.rest_calls += 1
 
@@ -891,7 +1056,7 @@ class GitHub:
             data = (self._cache.get(repo) or {}).get("data") or {}
             cached, cached_reverts = dict(data.get("patchIds") or {}), data.get("reverts")
         kept, unread = self._patch_ids(repo, [node], cached, {number: reviewed_heads})
-        found = replace(found, patch_ids=tuple((kept.get(str(number)) or {}).items()), patch_ids_unread=bool(unread))
+        found = _with_patch_ids(found, kept.get(str(number)) or {}, bool(unread))
         if found.author not in DEPENDENCY_AUTHORS:
             return found
         now = datetime.now(UTC)
@@ -986,12 +1151,21 @@ class GitHub:
         self, repo: str, nodes: list[dict], cached: dict, reviewed_heads: Mapping[int, Collection[str]]
     ) -> tuple[dict[str, dict[str, str | None]], list[str]]:
         """The patch IDs of each open PR's head and of the heads its review items name, by
-        its number (a string, as JSON keeps it) and SHA: `cached`'s, and from each head's
-        diff when it has none there, one REST request a head. A dependency PR's head that
-        `_mark_digests` compared in this read has its ID from that diff (`_HEAD_PATCH`),
-        asked no second time. Not a fork's. Any other head is dropped, a closed PR's all.
+        its number (a string, as JSON keeps it) and SHA, each as `[ID, base]`: the ID and the
+        base branch's name it was read against (#3541). `cached`'s, and from each head's diff
+        against the PR's base now when it has none there, one REST request a head. A
+        dependency PR's head that `_mark_digests` compared in this read has its ID from that
+        diff (`_HEAD_PATCH`), asked no second time. Not a fork's. Any other head is dropped, a
+        closed PR's all.
+
+        A PR whose base branch is another than a cached head's (it was retargeted) has that
+        head's ID dropped: the head keeps the old base and no ID, and is not read again
+        against the new one, whose diff from it no review saw. So no pass carries from a head
+        of the old base or onto one (`verdicts.carried`), and the next head is reviewed. A
+        cached entry of another shape (an older cache) is asked for again.
+
         Also the PRs a head of which failed to read: the next full read asks again."""
-        kept: dict[str, dict[str, str | None]] = {}
+        kept: dict[str, dict[str, list]] = {}
         asked: list[tuple[dict, str]] = []
         compared: list[tuple[tuple[dict, str], tuple[bool, str | None]]] = []
         for node in nodes:
@@ -1001,8 +1175,10 @@ class GitHub:
             had = cached.get(str(node["number"])) or {}
             heads = kept[str(node["number"])] = {}
             for sha in [node["headRefOid"], *sorted(set(reviewed_heads.get(node["number"]) or ()) - {node["headRefOid"]})]:
-                if sha in had:
-                    heads[sha] = had[sha]
+                entry = had.get(sha)
+                if _patch_entry(entry):
+                    value, base = entry
+                    heads[sha] = [value if base == node["baseRefName"] else None, base]
                 elif sha == node["headRefOid"] and digest_diff is not None:
                     compared.append(((node, sha), digest_diff))
                 else:
@@ -1012,15 +1188,19 @@ class GitHub:
         unread = set()
         for (node, sha), (read, value) in [*compared, *zip(asked, found, strict=True)]:
             if read:
-                kept[str(node["number"])][sha] = value
+                kept[str(node["number"])][sha] = [value, node["baseRefName"]]
             else:
                 unread.add(str(node["number"]))
         return kept, sorted(unread)
 
     def _patch_id(self, repo: str, base: str, sha: str) -> tuple[bool, str | None]:
         """The patch ID of a head, by its SHA, and whether GitHub answered. Three dots compare
-        from the merge base, as the PR's own diff does: an earlier head's diff is the one it
-        had, whatever the base branch did since."""
+        from the merge base, as the PR's own diff does: an earlier head's diff from `base` is
+        the one it had, whatever that branch did since. Only while the PR's base is `base`: a
+        diff from another branch is another diff, so the cache keeps the name with the ID and
+        drops a retargeted PR's (`_patch_ids`, #3541). The ID covers what `patch_id` says: the
+        files, their status and names, and every hunk's lines and function context, not its
+        line numbers."""
         done = self._run(["api", f"repos/{repo}/compare/{base}...{sha}"])
         if done.returncode != 0:
             return False, None

@@ -1,6 +1,7 @@
 """A run's git reads (git_read.py): seven verbs on a clone, every option on a list. The
 last tests run real git against a throwaway repo, with a program that would leave a file."""
 
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -116,6 +117,73 @@ def test_a_refusal_is_one_line_and_status_2_and_git_is_not_run(repos, capsys):
     assert status == 2 and ran == []
     assert capsys.readouterr().err.startswith("refused: --open-files is not an option `grep` takes here")
     assert git_read.main(["homelab"], repos=repos) == 2
+
+
+# --- every listed option of every verb (#3229) ---
+
+
+def _given_in_full():
+    """Each listed option of each verb, in every form the script takes it."""
+    for verb, spec in sorted(git_read.VERBS.items()):
+        for flag in sorted(spec.flags):
+            yield verb, (flag,)
+        for name in sorted(spec.values):
+            yield verb, (f"{name}=1",)
+        for short in sorted(spec.short):
+            yield verb, (f"{short}1",)
+            yield verb, (short, "1")
+        if spec.dash_number:
+            yield verb, ("-5",)
+
+
+def _not_as_listed():
+    """Each listed option of each verb, in a form the script does not take: one letter
+    short, a value where it takes none, no value where it needs one, a dashed next value,
+    or another short option clustered on."""
+    for verb, spec in sorted(git_read.VERBS.items()):
+        for name in sorted(option for option in spec.flags | spec.values if option.startswith("--")):
+            cut = name[:-1]
+            if cut not in spec.flags:
+                yield verb, (cut,)
+            if cut not in spec.values:
+                yield verb, (f"{cut}=1",)
+            if name not in spec.values:
+                yield verb, (f"{name}=1",)
+            if name not in spec.flags:
+                yield verb, (name,)
+        for short in sorted(spec.short):
+            if not (verb == "grep" and short == "-e"):
+                yield verb, (short, "--ext-diff")
+        for flag in sorted(spec.flags):
+            if re.fullmatch(r"-[A-Za-z]", flag) and flag not in spec.short:
+                yield verb, (f"{flag}Oecho",)
+
+
+def _ids(case):
+    return " ".join(case) if isinstance(case, tuple) else case
+
+
+@pytest.mark.parametrize(("verb", "options"), list(_given_in_full()), ids=_ids)
+def test_every_listed_option_of_every_verb_reaches_git_as_given(repos, verb, options):
+    built = line("homelab", verb, *options, "abc", "--", "p", repos=repos)
+    hardening = list(git_read.VERBS[verb].hardening)
+    assert built == [
+        "git", "--no-pager", "-c", "core.pager=cat", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+        "-C", str(repos / "homelab"), verb, *options, "abc", *hardening, "--", "p",
+    ]  # fmt: skip
+
+
+@pytest.mark.parametrize(("verb", "options"), list(_not_as_listed()), ids=_ids)
+def test_every_listed_option_of_every_verb_is_refused_in_any_other_form(repos, verb, options):
+    with pytest.raises(git_read.Refused):
+        line("homelab", verb, *options, "abc", repos=repos)
+
+
+def test_the_option_lists_cover_every_verb_and_the_cases_are_not_empty():
+    assert set(git_read.VERBS) == {"log", "show", "diff", "merge-base", "rev-parse", "grep", "ls-tree"}
+    given = {verb for verb, _ in _given_in_full()}
+    refused = {verb for verb, _ in _not_as_listed()}
+    assert given == refused == set(git_read.VERBS)
 
 
 # --- against real git ---

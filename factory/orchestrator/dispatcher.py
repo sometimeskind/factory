@@ -50,7 +50,8 @@ planned"):
     hour's deploy-check starts are used up (`deploy_check_starts_per_hour`), so a deploy
     check that is released and retried in a loop is still capped.
   - `usage-backoff`: a session ended on a usage-limit error within the back-off.
-  - `usage-share`: the 5-hour window is at or above `five_hour_share`, or the weekly one at
+  - `usage-share`: the combined ceiling on the account, the operator's sessions included:
+    the 5-hour window is at or above `five_hour_share`, or the weekly one at
     or above `seven_day_share` (#3240, usage.py). It holds starts only: a run that is going
     finishes, whatever the window reads. `read_gates` gives the stored reading while it is
     younger than `usage_reading_minutes` and its window has not started again, so a closed
@@ -63,6 +64,12 @@ planned"):
     failed probe hold it as any other. A start past `five_hour_share` says
     `passed=usage-share` on its line, with the window's points. Without `urgent_five_hour_share` it is held like any
     other item.
+  - `own-share`: the factory's own points (#3753, usage.py's ledger of its collected runs)
+    in the current 5-hour window are at or above `own_five_hour_share`, or in the current
+    week at or above `own_seven_day_share`, whatever the operator's sessions spent. An
+    urgent item is not held by the 5-hour share, only by the weekly one; a `health` or a
+    `digest` item by neither, as under `usage-share`. Without a key that half is off. The
+    tick reads the ledger again after it collects the ended runs (`__main__.py`).
   - `seat`: no seat is free for the item. A seat is free when no running claim sits in it
     (`running` in the answer of `list_claimable`) and pilot's limit on occupied seats of
     its type (`[dispatcher.pilot_seats]`) is not reached. A normal seat takes any item, an
@@ -105,8 +112,9 @@ DEPLOY_CHECK = "deploy-check"
 DEPLOY_CHECK_STARTS_FILE = "deploy-check-starts.json"
 MEMINFO = Path("/proc/meminfo")
 # The stages that still start while the factory is paused, and whatever the usage windows
-# read (`usage-share`).
+# read (`usage-share`) or the factory's own points are (`own-share`).
 STARTS_WHEN_PAUSED = frozenset({"health", "digest"})
+USAGE_SHARES = frozenset({"usage-share", "own-share"})
 
 
 @dataclass(frozen=True)
@@ -122,10 +130,14 @@ class Gates:
     # The tick probed for a start and got no reading.
     usage_unknown: bool = False
     # The gates (`memory`, `start-limit`, `deploy-check-start-limit`, `usage-backoff`,
-    # `usage-share`) whose file is there and could not be read or parsed. Each is closed.
+    # `usage-share`, `own-share`) whose file is there and could not be read or parsed. Each
+    # is closed.
     unreadable: tuple[str, ...] = ()
     # The deploy checks started in the last hour: counted apart from `starts_last_hour`.
     deploy_check_starts_last_hour: int = 0
+    # The factory's own points in the current 5-hour and weekly window (#3753, usage.py's
+    # ledger), as they stood when the gates were read.
+    own_points: tuple[int, int] = (0, 0)
 
 
 @dataclass(frozen=True)
@@ -219,6 +231,15 @@ def _fresh_usage(path: Path, now: datetime, max_age: timedelta) -> usage_module.
     return reading if reading is not None and reading.fresh(now, max_age) else None
 
 
+def own_points(path: Path, now: datetime) -> tuple[int, int]:
+    """The factory's own points in the current 5-hour and weekly window, from the ledger
+    (`own-usage.json`, usage.py). No ledger is none spent."""
+    try:
+        return usage_module.load_own(path).at(now)
+    except usage_module.Unreadable as exc:
+        raise Unreadable from exc
+
+
 def read_gates(cfg: Config, state_dir: Path, runtime_dir: Path, now: datetime, meminfo: Path = MEMINFO) -> Gates:
     """The gates as pilot has them now. `runtime_dir` is /run/user/<uid>, `state_dir` the
     factory's state directory. A missing file leaves its gate open; one that is there and
@@ -233,6 +254,7 @@ def read_gates(cfg: Config, state_dir: Path, runtime_dir: Path, now: datetime, m
         ),
         "usage-backoff": ("usage_backoff", lambda: backing_off(state_dir / USAGE_LIMIT_FLAG, now, cfg.usage_backoff)),
         "usage-share": ("usage", lambda: _fresh_usage(state_dir / usage_module.READING_FILE, now, cfg.usage_reading)),
+        "own-share": ("own_points", lambda: own_points(state_dir / usage_module.OWN_FILE, now)),
     }
     values: dict[str, Any] = {}
     unreadable = []
@@ -307,6 +329,16 @@ def _start_limit(kind: str, gates: Gates, cfg: Config) -> tuple[str, bool]:
     return gate, reached or gate in gates.unreadable
 
 
+def own_over(gates: Gates, cfg: Config, *, urgent: bool = False) -> bool:
+    """Whether the factory's own points hold a start (#3753): the current 5-hour window at or
+    above `own_five_hour_share`, which does not hold an urgent item, or the current week at
+    or above `own_seven_day_share`. A share that is not configured holds nothing."""
+    five_hour, seven_day = gates.own_points
+    over_five_hour = cfg.own_five_hour_share is not None and five_hour / 100 >= cfg.own_five_hour_share
+    over_seven_day = cfg.own_seven_day_share is not None and seven_day / 100 >= cfg.own_seven_day_share
+    return (over_five_hour and not urgent) or over_seven_day
+
+
 def decide(
     queue: list[dict[str, Any]],
     last_claims: list[dict[str, Any]],
@@ -378,10 +410,11 @@ def decide(
         limit_gate: limit_reached,
         "usage-backoff": gates.usage_backoff,
         "usage-share": gates.usage_unknown or (over_share and not urgent_share),
+        "own-share": own_over(gates, cfg, urgent=urgent),
         "seat": seat is None,
     }
     for gate, is_closed in closed.items():
-        if gate == "usage-share" and item["kind"] in STARTS_WHEN_PAUSED:
+        if gate in USAGE_SHARES and item["kind"] in STARTS_WHEN_PAUSED:
             continue
         if is_closed or gate in gates.unreadable:
             return stopped(gate)

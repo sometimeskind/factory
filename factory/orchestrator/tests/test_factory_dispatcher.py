@@ -135,7 +135,7 @@ def test_low_memory_stops_the_start_and_a_missing_meminfo_does_not():
     assert run(queue, gates=Gates(memory_available_mb=None)).does == "start"
 
 
-@pytest.mark.parametrize("gate", ["memory", "start-limit", "usage-backoff", "usage-share"])
+@pytest.mark.parametrize("gate", ["memory", "start-limit", "usage-backoff", "usage-share", "own-share"])
 def test_a_gate_whose_file_is_unreadable_is_closed(gate):
     decision = run([item("review", "rev00001", urgent=True)], gates=Gates(unreadable=(gate,)))
     assert (decision.does, decision.gate, decision.unreadable) == ("none", gate, (gate,))
@@ -270,6 +270,40 @@ def test_no_reading_leaves_the_gate_open_and_a_failed_probe_closes_it():
     # No stored reading: the tick probes before a real start, and decides again.
     assert run(queue, gates=Gates(usage=None)).does == "start"
     assert run(queue, gates=Gates(usage_unknown=True)).gate == "usage-share"
+
+
+# --- the factory's own share (#3753) ---
+
+
+def test_the_factory_s_own_points_at_their_share_hold_a_start_whatever_the_account_reads():
+    queue = [item("review", "rev00001")]
+    # The account past the factory's own share, under the combined ceiling.
+    assert run(queue, gates=Gates(usage=reading(0.6), own_points=(49, 49)), five_hour_share=0.85).does == "start"
+    assert run(queue, gates=Gates(usage=reading(0.1), own_points=(50, 0))).gate == "own-share"
+    assert run(queue, gates=Gates(usage=reading(0.1), own_points=(0, 50))).gate == "own-share"
+    # The combined ceiling is reported first.
+    assert run(queue, gates=Gates(usage=reading(0.85), own_points=(50, 0)), five_hour_share=0.85).gate == "usage-share"
+
+
+def test_the_own_shares_are_the_config_s_and_a_missing_one_holds_nothing():
+    queue = [item("review", "rev00001")]
+    assert run(queue, gates=Gates(own_points=(60, 0)), own_five_hour_share=0.65).does == "start"
+    assert run(queue, gates=Gates(own_points=(0, 30)), own_seven_day_share=0.3).gate == "own-share"
+    assert run(queue, gates=Gates(own_points=(100, 100)), own_five_hour_share=None, own_seven_day_share=None).does == "start"
+
+
+def test_an_urgent_item_is_held_by_the_own_weekly_share_only():
+    urgent = [item("review", "rev00001", urgent=True)]
+    decision = run(urgent, gates=Gates(own_points=(80, 10)))
+    assert (decision.does, decision.seat) == ("start", Seat("hanoi", "urgent"))
+    assert run(urgent, gates=Gates(own_points=(10, 50))).gate == "own-share"
+    # The combined ceiling still holds it at urgent_five_hour_share.
+    assert run(urgent, gates=Gates(usage=reading(0.85), own_points=(80, 10)), five_hour_share=0.85).gate == "usage-share"
+
+
+def test_the_line_of_a_start_held_by_the_own_share_names_the_gate():
+    line = fields(run([item("review", "rev00001")], gates=Gates(own_points=(55, 20))), dry_run=True)
+    assert (line["does"], line["gate"], line["item"]) == ("none", "own-share", "rev00001")
 
 
 def test_one_ordinary_run_at_a_time_on_pilot():
@@ -463,11 +497,20 @@ def test_health_and_digest_still_start_while_paused(stage):
 
 
 @pytest.mark.parametrize("stage", ["health", "digest"])
-@pytest.mark.parametrize("gates", [Gates(usage=reading(0.9, 0.9)), Gates(usage_unknown=True), Gates(unreadable=("usage-share",))])
-def test_health_and_digest_are_not_held_by_the_usage_windows(stage, gates):
+@pytest.mark.parametrize(
+    "gates, gate",
+    [
+        (Gates(usage=reading(0.9, 0.9)), "usage-share"),
+        (Gates(usage_unknown=True), "usage-share"),
+        (Gates(unreadable=("usage-share",)), "usage-share"),
+        (Gates(own_points=(90, 90)), "own-share"),
+        (Gates(unreadable=("own-share",)), "own-share"),
+    ],
+)
+def test_health_and_digest_are_not_held_by_the_usage_windows(stage, gates, gate):
     queue = [item(stage, "hlt00001", on_issue=False)]
     assert run(queue, gates=gates, **WITH_HEALTH).does == "start"
-    assert run([item("review", "rev00001")], gates=gates, **WITH_HEALTH).gate == "usage-share"
+    assert run([item("review", "rev00001")], gates=gates, **WITH_HEALTH).gate == gate
     # The back-off after a limit end still holds them.
     assert run(queue, gates=dataclasses.replace(gates, usage_backoff=True), **WITH_HEALTH).gate == "usage-backoff"
 
@@ -510,6 +553,22 @@ def test_the_stored_reading_is_a_gate_s_while_it_is_fresh(tmp_path):
     assert gates().usage is None
     (tmp_path / "usage.json").write_text("{")
     assert gates().usage is None and gates().unreadable == ("usage-share",)
+
+
+def test_the_factory_s_own_points_are_read_from_its_ledger(tmp_path):
+    from factory.orchestrator import usage
+
+    def gates(now=NOW):
+        return read_gates(config(), tmp_path, tmp_path, now, tmp_path / "missing")
+
+    assert gates().own_points == (0, 0)
+    week = NOW + timedelta(days=2)
+    usage.store_own(tmp_path / "own-usage.json", usage.Own(usage.Spent(31, NOW + timedelta(hours=1)), usage.Spent(12, week)))
+    assert gates().own_points == (31, 12)
+    # A window that has started again is at zero.
+    assert gates(NOW + timedelta(hours=1)).own_points == (0, 12)
+    (tmp_path / "own-usage.json").write_text("{")
+    assert gates().own_points == (0, 0) and gates().unreadable == ("own-share",)
 
 
 def test_the_gates_are_read_from_pilots_files(tmp_path):

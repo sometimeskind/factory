@@ -168,6 +168,38 @@ def test_the_check_command_lists_each_problem_and_fails(tmp_path):
     assert run_check(tmp_path, "{not json").stdout.startswith("result.json: not JSON")
 
 
+def test_a_release_the_runner_refuses_is_a_problem_and_a_close_is_not():
+    # #3657: the runner's word from the start, in the kit's check/release.json.
+    refused = ["sometimeskind/homelab#77 merged 24 hours or more before this run: close it (role step 4)"]
+    assert result_check.refused_release(NOT_LIVE, refused) == [f"/release: refused: {refused[0]}"]
+    assert result_check.refused_release(HEALTHY, refused) == []
+    assert result_check.refused_release(NOT_LIVE, []) == []
+
+
+def test_the_check_command_reads_the_refusals_beside_the_schema(tmp_path):
+    # As the kit has them: check/result.schema.json and, for a deploy check, check/release.json.
+    check = tmp_path / "check"
+    check.mkdir()
+    (check / "result.schema.json").write_text((RESULTS / "deploy-check.json").read_text())
+    result = tmp_path / "result.json"
+
+    def run(content):
+        result.write_text(json.dumps(content))
+        return subprocess.run(
+            [sys.executable, "-I", str(CHECK), str(check / "result.schema.json"), str(result)],
+            capture_output=True, text=True, check=False, cwd=tmp_path,
+        )
+
+    # No file (another stage's kit, or a run started before it existed): nothing is refused.
+    assert run(NOT_LIVE).stdout == "ok\n"
+    (check / "release.json").write_text(json.dumps({"refused": ["every changed path is hand-applied: close it (role step 4)"]}))
+    done = run(NOT_LIVE)
+    assert done.returncode == 1 and done.stdout == "/release: refused: every changed path is hand-applied: close it (role step 4)\n"
+    assert run(HEALTHY).stdout == "ok\n"
+    (check / "release.json").write_text(json.dumps({"refused": []}))
+    assert run(NOT_LIVE).stdout == "ok\n"
+
+
 def test_a_result_file_too_large_is_not_read(tmp_path):
     path = tmp_path / "result.json"
     path.write_text(" " * (result_check.MAX_BYTES + 1))
@@ -228,6 +260,62 @@ def test_the_assess_schema_has_the_work_item_and_the_two_kinds_a_run_writes():
     assert "decision" not in result_check.list_fields(schema())
 
 
+PROBES = [
+    {"source": "prometheus", "query": 'sum(up{job="widgets"})', "expect": {"type": "compare", "op": ">=", "value": 1}},
+    {"source": "loki", "query": '{namespace="widgets"} |= "synced"', "expect": {"type": "some"}, "reason": "the sync logs a line a run"},
+    {"source": "kubectl", "namespace": "widgets", "resource": "deployment", "name": "widgets", "jsonpath": "{.spec.replicas}", "expect": {"type": "equals", "value": "1"}},
+]
+
+
+def test_a_done_when_row_says_how_its_item_is_verified():
+    result = {**assess_close("work"), "work": WORK}
+    rows = [{**result["close"]["done_when"][0], "kind": "probe", "probe": probe} for probe in PROBES]
+    rows.append({**result["close"]["done_when"][0], "kind": "ci"})
+    assert result_check.check({**result, "close": {**result["close"], "done_when": rows}}, schema("assess")) == []
+    for change, said in (
+        ({"kind": "manual"}, "/close/done_when/0/kind"),
+        ({"kind": "probe", "probe": {**PROBES[1], "reason": None}}, "/close/done_when/0/probe"),
+        ({"kind": "probe", "probe": {**PROBES[0], "expect": {"type": "most"}}}, "/close/done_when/0/probe"),
+    ):
+        bad = [{**rows[0], **change}]
+        assert any(said in p for p in result_check.check({**result, "close": {**result["close"], "done_when": bad}}, schema("assess")))
+
+
+@pytest.mark.parametrize("outcome", ["work", "operator", "plan", "wait", "close", "none"])
+@pytest.mark.parametrize("row", [{"kind": "probe"}, {"kind": "probe", "probe": None}], ids=["no-probe", "null-probe"])
+def test_a_probe_row_without_its_probe_is_refused_whatever_the_outcome(outcome, row):
+    """homelab#3781: the board refuses a `probe` row with no probe for every outcome, so the
+    run's own check does too, before the runner submits it."""
+    result = assess_close(outcome)
+    result["close"]["done_when"][0].update(row)
+    assert "/close/done_when/0/probe: a row of kind probe carries its probe" in result_check.check(result, schema("assess"))
+    # With its probe, or with no kind, the same row checks (a `work` close's other rules aside).
+    result["close"]["done_when"][0].update(probe=PROBES[0])
+    assert not any("/close/done_when/0/probe" in p for p in result_check.check(result, schema("assess")))
+    del result["close"]["done_when"][0]["kind"], result["close"]["done_when"][0]["probe"]
+    assert not any("/close/done_when/0/probe" in p for p in result_check.check(result, schema("assess")))
+
+
+def test_the_assess_roles_work_example_checks_and_gives_each_row_a_kind():
+    """homelab#3678: the `work` close the assess role shows is one the board takes, with a
+    kind on every done-when row and a probe on each `probe` row, and step 3 says how."""
+    text = (RESULTS.parent / "roles" / "assess" / "AGENTS.md").read_text()
+    section = text.split("\n## The result\n", 1)[1]
+    example = json.loads(section.split("```json\n", 1)[1].split("\n```", 1)[0])
+    assert example["close"]["outcome"] == "work"
+    assert result_check.check(example, schema("assess")) == []
+    rows = example["close"]["done_when"]
+    assert {row.get("kind") for row in rows} == {"ci", "probe", "operator"}
+    assert all(row.get("probe") for row in rows if row["kind"] == "probe")
+    step = " ".join(text.split("3. **Write the done-when rows.**", 1)[1].split("\n4. ", 1)[0].split())
+    assert all(f'"type": "{form}"' in step for form in ("none", "some", "compare", "equals"))
+    assert all(f'"source": "{source}"' in step for source in ("prometheus", "loki", "kubectl"))
+    assert "`critical_namespaces`" in step and "is `operator`, not `probe`" in step
+    # homelab#3781: the rule holds for every outcome, and an unwritten probe means no kind.
+    assert "always carries its `probe`, whatever the outcome" in step and "gets no `kind`" in step
+    assert "Other outcomes may give kinds and need not." not in step
+
+
 @pytest.mark.parametrize(
     "result",
     [
@@ -248,7 +336,9 @@ def test_a_work_item_is_for_a_close_of_a_stage_that_writes_one_and_fills_its_fie
     assert "/work: a deploy-check run writes no work item" in result_check.check({**HEALTHY, "work": WORK}, schema())
     named = {**assess_close("work", work="abcd1234"), "work": WORK}
     assert any("/close/work: filled from `work`" in p for p in result_check.check(named, schema("assess")))
-    for change, said in (({"files": []}, "/work/files: at least 1 entries"), ({"issue": TICKET}, "/work/issue: unknown field")):
+    # The runner copies the close's done-when rows into the work item: the run writes them once.
+    filled = (({"issue": TICKET}, "/work/issue: unknown field"), ({"done_when": []}, "/work/done_when: unknown field"))
+    for change, said in (({"files": []}, "/work/files: at least 1 entries"), *filled):
         assert said in result_check.check({**assess_close("work"), "work": {**WORK, **change}}, schema("assess"))
 
 

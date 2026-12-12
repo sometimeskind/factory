@@ -68,7 +68,7 @@ def test_only_the_oldest_bump_of_a_repo_starts():
 
 @pytest.mark.parametrize(
     "change",
-    [{"is_draft": True}, {"checks": "pending"}, {"checks": "failed"}, {"conflicting": True}, {"approved_by": ["sometimeskind"]}],
+    [{"is_draft": True}, {"checks": "pending"}, {"checks": "failed"}, {"conflicting": True}],
 )
 def test_a_bump_that_cant_start_leaves_the_turn_to_the_next(change):
     assert what([bump(12, **change), bump(13)]) == [("review", 13, ("dependency",))]
@@ -130,17 +130,178 @@ def test_a_major_gets_no_pr_approve_item_before_its_review():
     assert what([bump(labels=("update:major",))]) == [("review", 12, ("dependency",))]
 
 
-def test_a_blocked_patch_goes_to_the_operator_and_merges_on_the_approval():
+def test_a_blocked_patch_merges_on_the_approval_of_its_merge_anyway():
     found = bump(verdict="failure")
     block = reviewed_item("block", item_id="rev00012", summary="The notes change a default our values set.")
-    (action,) = actions([found], [block])
+    # Merge anyway: the pr-approve item as before the decision, the block among its reasons.
+    answered = block_decision(is_open=False, option="Merge anyway: made up")
+    (action,) = actions([found], [block, answered])
     assert action.kind == "pr-approve" and "the review blocked it" in action.item["summary"]
     # The approval closes the item, writes a mechanical success, and overrides the block.
     approved = bump(verdict="success", approved_by=["sometimeskind"])
-    items = [block, pr_item("pr-approve", item_id="apr00012", held_by=RECONCILER)]
+    items = [block, answered, pr_item("pr-approve", item_id="apr00012", held_by=RECONCILER)]
     assert what([approved], items) == [("done", 12, ("approved",)), ("merge", 12, ("passed-and-green",))]
-    closed = [block, pr_item("pr-approve", item_id="apr00012", held_by=RECONCILER, is_open=False, resolution="done")]
+    closed = [
+        block,
+        answered,
+        pr_item("pr-approve", item_id="apr00012", held_by=RECONCILER, is_open=False, resolution="done"),
+    ]
     assert what([approved], closed) == [("merge", 12, ("passed-and-green",))]
+
+
+# A review block on a bump (#3458): the operator is asked what to do about it, with the block's
+# reason first, and not only for an approval that would override it.
+
+BLOCK_KEY = f"dependency-block:homelab:12:{HEAD[:12]}"
+
+
+def block_decision(number=12, *, head=HEAD, is_open=True, option=None, resolution=None, hours_ago=1, item_id="dec00012", held_by=RECONCILER):
+    """The reconciler's decision on a blocked bump's head, as `list_pipeline_items` lists it:
+    open, or closed with the option the operator picked (`result.option`)."""
+    item = {
+        "id": item_id, "assignee": "operator", "kind": "decision", "key": f"dependency-block:homelab:{number}:{head[:12]}",
+        "held_by": held_by, "open": is_open, "created_at": (NOW - timedelta(hours=hours_ago)).isoformat(),
+        "fields": {"kind": "decision", "ticket": None, "summary": "The review blocked it.", "options": ["a", "b", "c"]},
+    }
+    if not is_open:
+        answered = option is not None
+        item |= {
+            "closed_at": (NOW - timedelta(minutes=30)).isoformat(),
+            "resolution": resolution or ("answered" if answered else "superseded"),
+            "result": {"option": option} if answered else None,
+        }
+    return item
+
+
+def test_a_blocked_bump_gets_a_decision_with_the_blocks_reason_first_and_no_pr_approve():
+    block = reviewed_item("block", item_id="rev00012", summary="Release 1.2 renames an option our values still set.")
+    (action,) = actions([bump(verdict="failure")], [block])
+    assert (action.kind, action.number, action.why, action.head) == ("block-decision", 12, ("review-block",), HEAD)
+    assert action.item_key == BLOCK_KEY
+    item = action.item
+    assert item["kind"] == "decision" and len(item["summary"]) <= 500
+    assert item["summary"].startswith(f"The review blocked homelab#12 at {HEAD[:12]}: Release 1.2 renames an option")
+    assert [option.split(":")[0] for option in item["options"]] == ["Fix first", "Merge anyway", "Close"]
+    assert all(len(option) <= 500 for option in item["options"])
+    assert "ticket" not in item or item["ticket"] is None
+
+
+def test_a_blocked_bumps_decision_names_the_issue_it_references():
+    block = reviewed_item("block", item_id="rev00012")
+    (action,) = actions([bump(verdict="failure", issues=(3081,))], [block])
+    assert action.item["ticket"] == {"repo": HOMELAB, "number": 3081}
+
+
+def test_a_blocked_major_gets_the_decision_too():
+    block = reviewed_item("block", item_id="rev00012")
+    assert what([bump(verdict="failure", labels=("update:major",))], [block]) == [("block-decision", 12, ("review-block",))]
+
+
+def test_a_hold_with_no_block_still_gets_a_pr_approve_item():
+    review = reviewed_item("pass", item_id="rev00012")
+    assert what([major(12)], [review]) == [("pr-approve", 12, ("dependency",))]
+
+
+@pytest.mark.parametrize(
+    "decision",
+    [
+        block_decision(),
+        block_decision(is_open=False),
+        block_decision(is_open=False, option="Close: made up"),
+        block_decision(is_open=False, resolution="rejected"),
+    ],
+    ids=["open", "superseded", "close", "rejected"],
+)
+def test_a_blocked_bumps_decision_is_written_once_a_head(decision):
+    block = reviewed_item("block", item_id="rev00012")
+    assert [entry for entry in what([bump(verdict="failure")], [block, decision]) if entry[1] == 12] == []
+
+
+def test_a_new_head_gets_its_own_decision_and_the_old_one_goes():
+    old = block_decision()
+    block = reviewed_item("block", item_id="rev00012", head_sha=NEW_HEAD)
+    found = what([bump(verdict="failure", head_sha=NEW_HEAD)], [old, block])
+    assert found == [("supersede", 12, ("head-moved",)), ("block-decision", 12, ("review-block",))]
+
+
+def test_a_decision_someone_else_holds_is_left_alone():
+    old = block_decision(held_by="human:tom")
+    block = reviewed_item("block", item_id="rev00012", head_sha=NEW_HEAD)
+    assert what([bump(verdict="failure", head_sha=NEW_HEAD)], [old, block]) == [("block-decision", 12, ("review-block",))]
+
+
+def test_the_operators_approval_closes_the_open_decision_and_holds_the_repo():
+    # The pass that reads the approval: the block's failure is still the head's status (the
+    # approval's success is written in this pass), so no merge item yet, and no other start.
+    block = reviewed_item("block", 12, item_id="rev00012")
+    approved = bump(12, verdict="failure", approved_by=APPROVED)
+    assert what([approved, bump(13)], [block, block_decision()]) == [("done", 12, ("approved",))]
+
+
+@pytest.mark.parametrize(
+    "decision",
+    [block_decision(is_open=False, resolution="done"), block_decision(is_open=False, option="Close: made up")],
+    ids=["closed-on-the-approval", "answered-close"],
+)
+def test_an_approved_bump_whose_decision_is_closed_gets_its_merge_item(decision):
+    # The pass after: the approval's success shows, and the approval overrides the block.
+    block = reviewed_item("block", 12, item_id="rev00012")
+    approved = bump(12, verdict="success", approved_by=APPROVED)
+    assert what([approved, bump(13)], [block, decision]) == [("merge", 12, ("passed-and-green",))]
+
+
+@pytest.mark.parametrize("state", ["merged", "closed"])
+def test_a_closed_or_merged_bump_supersedes_its_open_decision(state):
+    gone = merged_bump(12) if state == "merged" else bump(12, state="closed", closed_at=NOW - timedelta(hours=1))
+    found = what([gone], [reviewed_item("block", item_id="rev00012"), block_decision()])
+    assert ("supersede", 12, (state,)) in found
+
+
+def test_fix_first_writes_one_assess_item_on_the_pr_and_no_work_item():
+    block = reviewed_item("block", item_id="rev00012", summary="Release 1.2 renames an option our values still set.")
+    decision = block_decision(is_open=False, option="Fix first: made up")
+    (action,) = actions([bump(verdict="failure")], [block, decision])
+    assert (action.kind, action.number, action.why, action.head) == ("assess-pr", 12, ("fix-first",), HEAD)
+    assert action.item["kind"] == "assess" and action.item["pr"] == {"repo": HOMELAB, "number": 12} and "issue" not in action.item
+    note = action.item["note"]
+    assert f" {HEAD[:12]} " in f" {note} " and "Release 1.2 renames an option" in note and len(note) <= 500
+    # Once a head: the assess item, open or closed, settles it.
+    written = {
+        "id": "ass00012", "kind": "assess", "subject": f"pr {HOMELAB}#12", "open": True,
+        "fields": {"kind": "assess", "issue": None, "pr": {"repo": HOMELAB, "number": 12}, "note": note},
+    }
+    found = what([bump(verdict="failure")], [block, decision, written])
+    assert found == [] and not any(kind == "work" for kind, _, _ in found)
+
+
+def test_fix_first_frees_the_repo_for_its_next_bump():
+    block = reviewed_item("block", 12, item_id="rev00012")
+    written = {
+        "id": "ass00012", "kind": "assess", "subject": f"pr {HOMELAB}#12", "open": True,
+        "fields": {"kind": "assess", "issue": None, "pr": {"repo": HOMELAB, "number": 12}, "note": f"Blocked {HEAD[:12]} fix first"},
+    }
+    items = [block, block_decision(is_open=False, option="Fix first: made up"), written]
+    assert what([bump(12, verdict="failure"), bump(13)], items) == [("review", 13, ("dependency",))]
+
+
+def test_merge_anyway_keeps_the_bump_in_flight_until_its_pr_approve_item_is_written():
+    block = reviewed_item("block", 12, item_id="rev00012")
+    items = [block, block_decision(is_open=False, option="Merge anyway: made up")]
+    assert what([bump(12, verdict="failure"), bump(13)], items) == [("pr-approve", 12, ("dependency",))]
+
+
+def test_an_open_decision_holds_the_repo_for_six_hours():
+    block = reviewed_item("block", 12, item_id="rev00012")
+    assert what_now([bump(12, verdict="failure"), bump(13)], [block, block_decision(hours_ago=5)]) == []
+    assert what_now([bump(12, verdict="failure"), bump(13)], [block, block_decision(hours_ago=7)]) == [("review", 13, ("dependency",))]
+
+
+def test_the_block_decision_is_written_under_its_key():
+    board = FakeBoard()
+    item = {"kind": "decision", "summary": "The review blocked it.", "options": ["a", "b", "c"]}
+    action = Action("block-decision", HOMELAB, 12, ("review-block",), subject="pr", head=HEAD, item=item, item_key=BLOCK_KEY)
+    assert asyncio.run(apply([action], board, write=True)) == (1, [])
+    assert board.operator_writes == [(item, BLOCK_KEY, False)]
 
 
 def test_a_rejected_pr_approve_item_is_not_written_again_and_frees_the_repo():
@@ -524,6 +685,213 @@ def test_the_bump_that_started_meanwhile_holds_the_repo_as_before():
     prs = [merged_bump(11), merged_bump(12), bump(13)]
     items = [OPEN_CHECK, waiting_on("decision", 8), pr_item("deploy-check", 12, item_id="dc000012", merge_sha=MERGE, issues=[])]
     assert what_now(prs, items) == []
+
+
+# A merged bump under the session paths waits on its own session item (#3738): until the
+# operator marks it Done, the session has not rolled it out, so it holds no turn and its
+# deploy check doesn't start.
+
+TALOS = ("talos/variables.tf",)
+
+
+def session_item(number=11, *, is_open=True, item_id="ses00011"):
+    """The operator's session item for a bump, as the board lists it: no `fields.pr`, only
+    its key names the PR."""
+    return {
+        "id": item_id, "kind": "session", "key": f"dependency-session:homelab:{number}", "subject": "issue x",
+        "assignee": "operator", "held_by": None, "open": is_open, "fields": {},
+        "created_at": (NOW - timedelta(minutes=5)).isoformat(),
+    }
+
+
+@pytest.mark.parametrize("listed", ["pipeline", "operator"])
+def test_a_hand_merged_session_bump_holds_no_turn_from_the_first_pass(listed):
+    # No deploy check yet: the pass writes it, and the next bump starts beside it.
+    items, operator = ([session_item()], []) if listed == "pipeline" else ([], [session_item()])
+    found = what_now([merged_bump(11, files=TALOS), bump(12)], items, operator)
+    assert found == [("deploy-check", 11, ("merged",)), ("review", 12, ("dependency",))]
+
+
+def test_a_hand_merged_session_bump_whose_check_waits_on_its_session_item_holds_no_turn():
+    assert what_now([merged_bump(11, files=TALOS), bump(12)], [OPEN_CHECK, session_item()]) == [("review", 12, ("dependency",))]
+
+
+def test_a_session_bump_is_in_flight_once_its_session_item_is_done():
+    # The item's Done started the deploy check: the change is live, and the lane holds.
+    assert what_now([merged_bump(11, files=TALOS), bump(12)], [OPEN_CHECK, session_item(is_open=False)]) == []
+
+
+@pytest.mark.parametrize(
+    "session",
+    [session_item(number=10, item_id="ses00010"), {**session_item(), "key": "dependency-session:music:11"}],
+    ids=["another-prs", "another-repos"],
+)
+def test_an_ordinary_merged_bump_is_in_flight_as_before(session):
+    assert what_now([merged_bump(11), bump(12)], [session]) == [("deploy-check", 11, ("merged",))]
+    assert what_now([merged_bump(11), bump(12)], [OPEN_CHECK, session]) == []
+
+
+def test_a_hand_merged_session_bumps_deploy_check_waits_on_its_session_item():
+    (action,) = decide([merged_bump(11, files=TALOS)], [session_item()], OWNERS, CFG, now=NOW)
+    assert (action.kind, action.why, action.closed_as) == ("deploy-check", ("merged",), None)
+    # The open item itself: nothing is written for it again.
+    assert action.after_ids == ("ses00011",) and action.after_items == ()
+    assert "hand_applied" not in action.item
+
+
+def test_a_session_bump_whose_session_item_is_done_gets_its_deploy_check_as_before():
+    (action,) = decide([merged_bump(11, files=TALOS)], [session_item(is_open=False)], OWNERS, CFG, now=NOW)
+    assert (action.kind, action.why, action.after_ids, action.after_items) == ("deploy-check", ("merged",), (), ())
+
+
+# The same rule before the merge (#3536): an open bump whose pr-approve item on its head has
+# waited 6 hours on the operator no longer holds the repo's next bump.
+
+
+def asking(hours_ago, number=12, **kw):
+    """The reconciler's open pr-approve item on a bump's head, written `hours_ago`."""
+    item = pr_item("pr-approve", number, item_id=f"apr{number:05d}", held_by=RECONCILER, **kw)
+    item["created_at"] = (NOW - timedelta(hours=hours_ago)).isoformat()
+    return item
+
+
+def major(number=12, **kw):
+    """A major bump whose review passed: it merges only with the operator's approval."""
+    return bump(number, labels=("update:major",), verdict="success", **kw)
+
+
+APPROVED = ["sometimeskind"]
+
+
+def test_a_bump_starts_once_the_open_ones_pr_approve_item_has_waited_six_hours():
+    items = [reviewed_item("pass", 12, item_id="rev00012"), asking(6)]
+    assert what_now([major(12), bump(13)], items) == [("review", 13, ("dependency",))]
+
+
+def test_a_blocked_bump_waiting_six_hours_on_the_operator_frees_the_repo_too():
+    items = [reviewed_item("block", 12, item_id="rev00012"), asking(7)]
+    assert what_now([bump(12, verdict="failure"), bump(13)], items) == [("review", 13, ("dependency",))]
+
+
+def test_a_digest_only_bump_waiting_six_hours_on_the_operator_frees_the_repo_too():
+    waiting = bump(12, digest_only=True, verdict="success", files=("kubernetes/apps/made-up.yaml",))
+    assert what_now([waiting, bump(13)], [asking(6)]) == [("review", 13, ("dependency",))]
+
+
+def test_under_six_hours_the_open_bump_still_holds_the_repo():
+    items = [reviewed_item("pass", 12, item_id="rev00012"), asking(5.9)]
+    assert what_now([major(12), bump(13)], items) == []
+
+
+@pytest.mark.parametrize("change", ["without-now", "no-creation-time", "item-on-a-head-it-left"])
+def test_a_pr_approve_wait_that_does_not_count_holds_as_before(change):
+    approval = asking(8, head_sha="b" * 40) if change == "item-on-a-head-it-left" else asking(8)
+    if change == "no-creation-time":
+        del approval["created_at"]
+    items = [reviewed_item("pass", 12, item_id="rev00012"), approval]
+    prs = [major(12), bump(13)]
+    found = what(prs, items) if change == "without-now" else what_now(prs, items)
+    assert [entry for entry in found if entry[1] == 13] == []
+
+
+def test_a_pr_merge_item_holds_the_repo_however_long_it_waits():
+    # GitHub refused the approved bump's merge: the rule covers the approval only.
+    refused = asking(8, number=12)
+    refused |= {"id": "prm00012", "kind": "pr-merge", "fields": {**refused["fields"], "kind": "pr-merge"}}
+    items = [reviewed_item("pass", 12, item_id="rev00012"), dict(asking(9), open=False, resolution="done"), refused]
+    assert what_now([major(12, approved_by=APPROVED), bump(13)], items) == []
+
+
+def test_the_operators_approval_puts_the_waiting_bump_in_flight_again():
+    review = reviewed_item("pass", 12, item_id="rev00012")
+    # The pass that reads the approval closes the item and writes the merge: #13 doesn't start.
+    assert what_now([major(12, approved_by=APPROVED), bump(13)], [review, asking(8)]) == [
+        ("done", 12, ("approved",)),
+        ("merge", 12, ("passed-and-green",)),
+    ]
+    closed = dict(asking(8), open=False, resolution="done")
+    assert what_now([major(12, approved_by=APPROVED), bump(13)], [review, closed]) == [("merge", 12, ("passed-and-green",))]
+
+
+def test_an_approved_bump_merges_beside_the_bump_that_started_while_it_waited():
+    # #13 started while #12 waited; the approval doesn't wait for #13: both go on.
+    # #14 waits: both are in flight.
+    items = [
+        reviewed_item("pass", 12, item_id="rev00012"),
+        dict(asking(8), open=False, resolution="done"),
+        pr_item("review", 13, item_id="rev00013"),
+    ]
+    found = what_now([major(12, approved_by=APPROVED), bump(13), bump(14)], items)
+    assert found == [("merge", 12, ("passed-and-green",))]
+
+
+# A bump the operator approved before any review (#3737): the approval of its head is its
+# verdict, so it starts in its repo's turn with its merge item and no review.
+
+
+def approved_bump(number=12, **kw):
+    """A bump the operator approved on its head, with the success the approval is written as."""
+    return bump(number, **{"approved_by": APPROVED, "verdict": "success", **kw})
+
+
+@pytest.mark.parametrize(
+    "change",
+    [{}, {"labels": ("update:major",)}, {"labels": ("update:patch", "manual-review")}, {"files": ("kubernetes/apps/made-up.yaml",)}],
+    ids=["patch", "major", "manual-review", "code-owned"],
+)
+def test_an_approved_bump_starts_with_its_merge_item_and_no_review(change):
+    assert what([approved_bump(12, **change), bump(13)]) == [("merge", 12, ("passed-and-green",))]
+
+
+def test_an_approved_bump_whose_merge_item_is_open_holds_the_repo():
+    assert what([approved_bump(12), bump(13)], [pr_item("merge", 12, item_id="mrg00012")]) == []
+
+
+def test_an_approved_bump_keeps_its_turn_until_the_approvals_success_shows():
+    # The pass that reads the approval writes its success; the merge item follows on the next.
+    assert what([approved_bump(12, verdict=None), bump(13)]) == []
+
+
+def test_an_approved_bump_that_conflicts_gets_nothing():
+    assert what([approved_bump(12, conflicting=True), bump(13)]) == [("review", 13, ("dependency",))]
+
+
+def test_an_approved_bump_under_the_session_paths_still_gets_only_its_session_item():
+    found = approved_bump(12, files=("talos/variables.tf",))
+    assert what([found]) == [("session", 12, ("dependency-session",))]
+    written = {"id": "ses00012", "kind": "session", "key": "dependency-session:homelab:12", "subject": "issue x", "open": False, "fields": {}}
+    assert what([found, bump(13)], [written]) == [("review", 13, ("dependency",))]
+
+
+def test_a_bump_approved_on_an_older_head_only_starts_with_a_review():
+    # The read keeps only approvals of the head: the rebased head has none, and the merge item
+    # the approved head got goes with it.
+    moved = bump(12, head_sha=NEW_HEAD)
+    assert what([moved], [pr_item("merge", 12, item_id="mrg00012")]) == [
+        ("supersede", 12, ("head-moved",)),
+        ("review", 12, ("dependency",)),
+    ]
+
+
+def test_an_approved_bump_waits_its_turn():
+    assert what([bump(11), approved_bump(12)]) == [("review", 11, ("dependency",))]
+    assert what([bump(11), approved_bump(12)], [pr_item("review", 11, item_id="rev00011")]) == []
+    assert what([merged_bump(11), approved_bump(12)], [pr_item("deploy-check", 11, item_id="dc000011", merge_sha=MERGE)]) == []
+    # Nor while an unhealthy bump's issue holds the repo.
+    assert decide([approved_bump(12)], [], OWNERS, CFG, held=frozenset({HOMELAB})) == []
+
+
+def test_an_approved_bump_in_a_repo_the_factory_does_not_merge_leaves_the_turn_to_the_next():
+    cfg = dataclasses.replace(CFG, repos=tuple(dataclasses.replace(repo, merge=False) for repo in CFG.repos))
+    assert what([approved_bump(12), bump(13)], cfg=cfg) == [("review", 13, ("dependency",))]
+
+
+@pytest.mark.parametrize(("first", "second"), [(12, 13), (13, 12)])
+def test_whichever_of_the_two_merges_second_has_its_deploy_check_name_the_other(first, second):
+    prs = [landed(first, 3, labels=("update:major",)), landed(second, 1)]
+    assert alongside(prs, [check(12), check(13)], CFG) == {
+        f"dc{second:06d}": [{"repo": HOMELAB, "number": first, "merge_sha": f"{first:040d}"}],
+    }
 
 
 # The bumps a deploy check names beside its own (#3413): merged before it, their check open.

@@ -2,7 +2,7 @@
 
 An assess run's token may write issues in every repo, and the run reads text that is not all
 its author's. So the role allows no `gh issue` write: it allows this script, which writes
-four things and nothing else, each to the one place the run's own item names.
+five things and nothing else, each to the one place the run's own item names.
 
     python3 kit/role/issue.py revise --file revised.txt
         Add `Intent revised <today, UTC>: <the file's one line>` to the end of the item's
@@ -10,6 +10,11 @@ four things and nothing else, each to the one place the run's own item names.
     python3 kit/role/issue.py close --file comment.md
         Comment on the item's issue with the file, then close it as completed. Prints
         `comment <id>`: the `comment` of the run's result.
+    python3 kit/role/issue.py close --not-planned --file comment.md
+        The same, closed as not planned, on the operator's word alone (#3643): refused
+        unless `kit/issue-items.json` holds a `decision` item on the issue whose options
+        include `Close as not planned` and the latest such item was answered with it. The
+        comment starts with a line the script writes, which names that item and its answer.
     python3 kit/role/issue.py comment --file comment.md
         Comment on the item's issue with the run's reasoning for a `decision` item
         (#3252), under a first line the script writes: whose text it is, the run, and that
@@ -20,7 +25,15 @@ four things and nothing else, each to the one place the run's own item names.
         the pull request references no issue): open the issue for it, in the repository
         whose issues are assessed. Prints `issue <number>`. For a merged dependency bump
         the issue's last line also holds the repository's other bumps while it is open
-        (#3001): the reconciler reads it, and the label `hold-lifted` lifts it.
+        (#3001): the reconciler reads it, and the label `hold-lifted` lifts it. For an
+        alert-born item (a page, #3700) the same, with the alert's name and the page's key
+        as where it came from.
+    python3 kit/role/issue.py severity <P0|P1|P2|P3>
+        Set the item's issue's severity (#3711): add that label and remove any other of the
+        four, so the issue carries exactly one. Prints `severity <level> <repo>#<n>, was ...`
+        with what it carried before (`none`, `P1,P3`), or `unchanged <repo>#<n> <level>`
+        when the issue carries that level alone already. The labels are github/labels.tf's:
+        on a repo that lacks them gh refuses, and so does the script.
 
 No text is posted that holds one of the unit's credentials (the run's GitHub token, the
 harness's): a run that was talked into reading one can't publish it through this script
@@ -44,6 +57,13 @@ from pathlib import Path
 ITEM = Path(__file__).resolve().parent.parent / "item.json"
 # The run's ID is the runner's, in the kit's manifest beside the item.
 MANIFEST = "manifest.json"
+# The board's items about the issue, as the runner read them at the start (`my_issue_items`),
+# beside the item: the operator's answers are read from here alone.
+ISSUE_ITEMS = "issue-items.json"
+# The option of the "should it be done" decision item that lets the run close as not planned
+# (#3643). The board's `answer` closes a decision as `answered`, with the chosen option's
+# text as `result.answer`.
+NOT_PLANNED = "Close as not planned"
 RUN_ID = re.compile(r"assess-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6}")
 # Where an issue for a pull request without one is filed: the repo whose issues are assessed
 # (factory.toml, [github] issue_repo).
@@ -56,6 +76,9 @@ HOLD_LIFTED = "hold-lifted"
 # The line `file` appends is the script's own: no text a run gives it may hold its opening, so
 # a run talked into it can't plant a hold on another repo (#3001).
 SOURCE = "Filed by the factory's assess stage for "
+# The severity scale (#3711): the labels github/labels.tf declares, most severe first. Their
+# meaning is in docs/pilot/README.md ("Severity"). GitHub matches label names without case.
+SEVERITIES = ("P0", "P1", "P2", "P3")
 REVISED_MAX = 500
 TITLE_MAX = 200
 BODY_MAX = 60_000
@@ -166,6 +189,69 @@ def close(item: dict, path: Path, gh) -> str:
     return f"comment {found.group(1)}"
 
 
+def _about(entry: dict, repo: str, number: int) -> bool:
+    """The board's item is about the issue: its ticket, or its subject, names it."""
+    ticket = (entry.get("fields") or {}).get("ticket")
+    if isinstance(ticket, dict) and ticket.get("repo") == repo and ticket.get("number") == number:
+        return True
+    return entry.get("subject") == f"issue {repo}#{number}"
+
+
+def _not_planned_answer(issue_items_path: Path, repo: str, number: int) -> dict:
+    """The decision item on the issue whose answer lets the run close it as not planned.
+
+    Among the closed `decision` items on the issue that offered `Close as not planned`, the
+    latest closed is the operator's last word on the question: it must be answered with that
+    option. A later one answered otherwise (`Do it as written`, a reply, a rejection) takes the
+    earlier answer back."""
+    try:
+        data = json.loads(issue_items_path.read_text())
+    except (OSError, ValueError) as exc:
+        raise Refused(f"{issue_items_path.name}: can't be read ({type(exc).__name__})") from exc
+    entries = data.get("items") if isinstance(data, dict) else None
+    if not isinstance(entries, list):
+        raise Refused(f"{issue_items_path.name} holds no list of items")
+    # The board lists the newest items only. A question asked before them and answered after
+    # the one found here would be missed, so a cut list closes nothing.
+    if data.get("more") is not False:
+        raise Refused(f"{issue_items_path.name} leaves older items out: the operator's last answer can't be told")
+    asked = [
+        entry
+        for entry in entries
+        if isinstance(entry, dict)
+        and entry.get("kind") == "decision"
+        and entry.get("open") is False
+        and NOT_PLANNED in ((entry.get("fields") or {}).get("options") or ())
+        and _about(entry, repo, number)
+    ]
+    if not asked:
+        raise Refused(f"no closed decision item on {repo}#{number} offers {NOT_PLANNED!r}")
+    last = max(asked, key=lambda entry: str(entry.get("closed_at") or ""))
+    result = last.get("result") if isinstance(last.get("result"), dict) else {}
+    if last.get("resolution") != "answered" or result.get("answer") != NOT_PLANNED:
+        raise Refused(f"the operator's last answer on {repo}#{number} (item {last.get('id')}) is not {NOT_PLANNED!r}")
+    return last
+
+
+def close_not_planned(item: dict, path: Path, gh, issue_items_path: Path) -> str:
+    repo, number = _subject(item, "issue")
+    text = _text(path, BODY_MAX, "the comment")
+    _no_credential(text, "the comment", _credentials())
+    answered = _not_planned_answer(issue_items_path, repo, number)
+    _open_issue(repo, number, gh)
+    # Written by the script, so the issue always names the operator's answer it was closed on.
+    item_id = str(answered.get("id") or "")
+    if not re.fullmatch(r"[a-z0-9]{8}", item_id):
+        raise Refused("the answered decision item has no board ID")
+    first = f"**Closed as not planned on the operator's answer to the board's decision item `{item_id}`: {NOT_PLANNED}.**"
+    url = gh(["issue", "comment", str(number), "--repo", repo, "--body", f"{first}\n\n{text.strip()}\n"]).strip()
+    found = re.search(r"#issuecomment-([0-9]+)$", url)
+    if not found:
+        raise Refused("the comment was posted, and gh printed no comment ID: the issue is not closed")
+    gh(["issue", "close", str(number), "--repo", repo, "--reason", "not planned"])
+    return f"comment {found.group(1)}"
+
+
 def _run_id(manifest_path: Path) -> str:
     try:
         run_id = json.loads(manifest_path.read_text()).get("run_id")
@@ -193,6 +279,31 @@ def comment(item: dict, path: Path, gh, run_id: str) -> str:
     return f"comment {found.group(1)}\nhttps://github.com/{repo}/issues/{number}#issuecomment-{found.group(1)}"
 
 
+def severity(item: dict, level: str, gh) -> str:
+    """Leave the item's issue with the one severity label `level`."""
+    if level not in SEVERITIES:
+        raise Refused(f"{level!r} is not a severity ({', '.join(SEVERITIES)})")
+    repo, number = _subject(item, "issue")
+    try:
+        found = json.loads(gh(["issue", "view", str(number), "--repo", repo, "--json", "labels,state"]))
+    except ValueError as exc:
+        raise Refused("gh printed no issue") from exc
+    if str(found.get("state") or "").upper() != "OPEN":
+        raise Refused(f"{repo}#{number} is not open")
+    names = [str((label or {}).get("name") or "") for label in found.get("labels") or ()]
+    held = [name for name in names if name.upper() in SEVERITIES]
+    others = [name for name in held if name.upper() != level]
+    if len(held) == 1 and not others:
+        return f"unchanged {repo}#{number} {level}"
+    args = ["issue", "edit", str(number), "--repo", repo]
+    if len(held) == len(others):
+        args += ["--add-label", level]
+    if others:
+        args += ["--remove-label", ",".join(others)]
+    gh(args)
+    return f"severity {level} {repo}#{number}, was {','.join(held) or 'none'}"
+
+
 def _merged_bump(repo: str, number: int, gh) -> bool:
     """The pull request is a dependency bot's, and merged."""
     try:
@@ -203,16 +314,31 @@ def _merged_bump(repo: str, number: int, gh) -> bool:
     return login in DEPENDENCY_BOTS and found.get("state") == "MERGED"
 
 
+def _page(item: dict) -> str | None:
+    """An alert-born item's page (#3700), as the issue names it: `the page <alertname>
+    (<key>)`. None for an item with no `fields.alert`."""
+    alert = (item.get("fields") or {}).get("alert")
+    if item.get("kind") != "assess" or not isinstance(alert, dict):
+        return None
+    key, name = item.get("key"), (alert.get("labels") or {}).get("alertname")
+    if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", key):
+        raise Refused("the item's key is not a key")
+    if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,199}", name):
+        raise Refused("the item's alertname is not an alert's name")
+    return f"the page {name} ({key})"
+
+
 def file(item: dict, title_path: Path, path: Path, gh) -> str:
-    repo, number = _subject(item, "pr")
+    page = _page(item)
+    repo, number = _subject(item, "pr") if page is None else ("", 0)
     title = _one_line(title_path, TITLE_MAX, "the title")
     body = _text(path, BODY_MAX, "the issue's text")
     _no_credential(f"{title}\n{body}", "the issue", _credentials())
     _no_source(f"{title}\n{body}", "the issue")
-    # The pull request is named by the script, so the issue always says where it came from;
-    # a merged bump's also holds its repo's other bumps until it closes.
-    source = f"{SOURCE}{repo}#{number}"
-    if _merged_bump(repo, number, gh):
+    # The pull request or the page is named by the script, so the issue always says where
+    # it came from; a merged bump's also holds its repo's other bumps until it closes.
+    source = f"{SOURCE}{page or f'{repo}#{number}'}"
+    if page is None and _merged_bump(repo, number, gh):
         source += (
             f", a dependency bump: the factory starts no other bump in {repo} while this issue is open,"
             f" unless it carries the label `{HOLD_LIFTED}`"
@@ -233,11 +359,18 @@ def main(argv: list[str], gh=_gh, item_path: Path = ITEM, today: str | None = No
         command.add_argument("--file", type=Path, required=True)
         if name == "file":
             command.add_argument("--title-file", type=Path, required=True)
+        if name == "close":
+            command.add_argument("--not-planned", action="store_true")
+    commands.add_parser("severity").add_argument("level", choices=SEVERITIES)
     args = parser.parse_args(argv)
     try:
         item = json.loads(item_path.read_text())
-        if args.command == "revise":
+        if args.command == "severity":
+            said = severity(item, args.level, gh)
+        elif args.command == "revise":
             said = revise(item, args.file, gh, today or datetime.now(UTC).strftime("%Y-%m-%d"))
+        elif args.command == "close" and args.not_planned:
+            said = close_not_planned(item, args.file, gh, item_path.parent / ISSUE_ITEMS)
         elif args.command == "close":
             said = close(item, args.file, gh)
         elif args.command == "comment":

@@ -184,9 +184,10 @@ def test_a_fallback_model_is_a_model_id(model):
         _stage("assess", table)
 
 
-@pytest.mark.parametrize(("stage", "model"), [("assess", "claude-opus-5-5"), ("review", "claude-fable-5-2")])
+@pytest.mark.parametrize(("stage", "model"), [("assess", "claude-sonnet-5-5"), ("review", "claude-opus-5-5")])
 def test_assess_and_review_fall_back_to_another_model(stage, model):
-    # Every assess run starts on Opus (#3454); code review keeps Fable where depth pays.
+    # Every assess run starts on Sonnet (#3842, Opus since #3454 until then), and every code
+    # review on Opus (#3701).
     own = json.loads((FACTORY / "roles" / stage / "settings.json").read_text())["model"]
     fallback = tomllib.loads((FACTORY / "stages" / stage / "stage.toml").read_text())["fallback_model"]
     assert own == model and fallback != own

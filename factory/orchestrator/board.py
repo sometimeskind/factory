@@ -29,6 +29,7 @@ class Board(Protocol):
     async def list_pipeline_items(self, closed_since: str | None = None) -> list[dict[str, Any]]: ...
     async def list_assessments(self, repo: str) -> list[dict[str, Any]]: ...
     async def list_operator_items(self) -> list[dict[str, Any]]: ...
+    async def get_item(self, item_id: str) -> dict[str, Any]: ...
     async def write_stage_item(
         self,
         item: dict[str, Any],
@@ -45,6 +46,7 @@ class Board(Protocol):
     async def close_for_fact(self, item_id: str, cause: str, *, superseded: bool = True) -> dict[str, Any]: ...
     async def heartbeat(self) -> dict[str, Any]: ...
     async def pause(self, reason: str) -> dict[str, Any]: ...
+    async def record_lead(self, item_id: str, lead: dict[str, Any]) -> dict[str, Any]: ...
 
 
 @dataclass(frozen=True)
@@ -113,6 +115,9 @@ class NoBoard:
     async def list_operator_items(self) -> list[dict[str, Any]]:
         return []
 
+    async def get_item(self, item_id: str) -> dict[str, Any]:
+        raise RuntimeError(f"github-only mode has no board to read item {item_id} from")
+
     async def write_stage_item(self, item, not_before, reasons, *, closed_as=None, after=None, urgent=False):
         raise RuntimeError("github-only mode has no board to write to")
 
@@ -126,6 +131,9 @@ class NoBoard:
         raise RuntimeError("github-only mode has no board to write to")
 
     async def pause(self, reason):
+        raise RuntimeError("github-only mode has no board to write to")
+
+    async def record_lead(self, item_id, lead):
         raise RuntimeError("github-only mode has no board to write to")
 
 
@@ -332,6 +340,16 @@ class McpBoard(_McpClient):
         `list_items` since factory-board#14."""
         return (await self._call("list_items", {"include_deferred": True}))["items"]
 
+    async def get_item(self, item_id: str) -> dict[str, Any]:
+        """One item by its ID, open or closed, with its `resolution` and `result` (#3746): the
+        decision a review's `escalate` block wrote. `list_pipeline_items` lists only the
+        reconciler's own operator items, and `list_items` only open ones, so nothing else
+        shows how a run's decision closed. The board's answer is the item, or the item under
+        `item` as `create_item` answers: both are taken."""
+        answer = await self._call("get_item", {"item_id": item_id})
+        found = answer.get("item")
+        return found if isinstance(found, dict) else answer
+
     async def write_stage_item(self, item, not_before, reasons, *, closed_as=None, after=None, urgent=False):
         """`after` (factory-board#32) is sent only when set: a hand-applied change's check.
         `urgent` (the tool's since factory-board#11) only when true: a PR's item for an urgent
@@ -367,3 +385,8 @@ class McpBoard(_McpClient):
         """Pause the factory. A pause that already stands is kept, with its own reason; only
         the operator lifts one."""
         return await self._call("pause", {"reason": reason})
+
+    async def record_lead(self, item_id, lead):
+        """Record a factory merge on an open page's assess item as a lead (#3697): once per
+        PR; a closed item is left as it is."""
+        return await self._call("record_lead", {"item_id": item_id, "lead": lead})

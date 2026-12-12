@@ -23,7 +23,8 @@ phase 0 tested (work doc, "Build step 4: phase 0 results"):
 - `--session-id`: the runner picks it, so the run's record names the trace
   (`claude/projects/…/<session id>.jsonl` in the run's directory, kept as
   `~/transcripts/<run>/projects/…` in factory's home when the run is removed), and the
-  operator can `claude --resume` it. `--bg` would refuse it.
+  operator can `claude --resume` it. `--bg` would refuse it: `claude_bg.py` is the background
+  session's adapter (#3242), whose session the end names.
 
 The login is not this module's: the launcher sets `CLAUDE_CODE_OAUTH_TOKEN` and
 `CLAUDE_CONFIG_DIR` (the run's own `claude/`) for the session.
@@ -37,6 +38,8 @@ from datetime import UTC, datetime
 
 NAME = "claude"
 ROLE_SETTINGS = "settings.json"
+# The runner picks the session (`--session-id`); claude_bg.py's end names its own.
+SESSION_FROM_END = False
 
 
 @dataclass(frozen=True)
@@ -68,6 +71,24 @@ class AgentEnd:
     # On a usage-limit end: when the refused limit resets, as the stream's rate_limit_event
     # says (`resetsAt`). None when it said nothing.
     resets_at: datetime | None = None
+    # The session's tokens (#3692), from the result event's `usage`: fresh input, output, and
+    # the input read from and written to the prompt cache. None when the end did not say.
+    tokens_in: int | None = None
+    tokens_out: int | None = None
+    cache_read: int | None = None
+    cache_write: int | None = None
+
+
+# The AgentEnd field each count is kept in, and the `usage` key Claude Code names it by (seen
+# on 2026-12-10 in a 2.1.339 session's `harness.out`). `input_tokens` is the input that was
+# neither read from nor written to the cache: the four add up to the session's whole input
+# and output.
+TOKENS = {
+    "tokens_in": "input_tokens",
+    "tokens_out": "output_tokens",
+    "cache_read": "cache_read_input_tokens",
+    "cache_write": "cache_creation_input_tokens",
+}
 
 
 def argv(job: AgentJob) -> list[str]:
@@ -124,6 +145,20 @@ def _resets_at(info: dict) -> datetime | None:
         return None
 
 
+def _tokens(result: dict) -> dict[str, int]:
+    """The result event's token counts, by AgentEnd field. A count that is missing or not a
+    whole number is left out, as `total_cost_usd` is."""
+    usage = result.get("usage")
+    if not isinstance(usage, dict):
+        return {}
+    counts = {}
+    for name, key in TOKENS.items():
+        value = usage.get(key)
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            counts[name] = value
+    return counts
+
+
 def ending(tail: bytes) -> AgentEnd:
     """What the session's last lines say about how it ended."""
     events = _events(tail)
@@ -140,13 +175,14 @@ def ending(tail: bytes) -> AgentEnd:
     cost = result.get("total_cost_usd")
     cost = float(cost) if isinstance(cost, (int, float)) and not isinstance(cost, bool) else None
     session = result.get("session_id") if isinstance(result.get("session_id"), str) else None
+    tokens = _tokens(result)
     if not result.get("is_error"):
-        return AgentEnd("finished", cost_usd=cost, session_id=session)
+        return AgentEnd("finished", cost_usd=cost, session_id=session, **tokens)
     said = str(result.get("result") or "").lower()
     if rejected or any(words in said for words in _USAGE_WORDS):
-        return AgentEnd("usage-limit", cost_usd=cost, session_id=session, resets_at=resets_at)
+        return AgentEnd("usage-limit", cost_usd=cost, session_id=session, resets_at=resets_at, **tokens)
     # An error result can still carry subtype "success" (#1719): terminal_reason first.
     detail = str(result.get("terminal_reason") or result.get("subtype") or "error")[:40]
     if "authenticat" in said or "oauth" in said:
         detail = "login"
-    return AgentEnd("error", detail=detail, cost_usd=cost, session_id=session)
+    return AgentEnd("error", detail=detail, cost_usd=cost, session_id=session, **tokens)

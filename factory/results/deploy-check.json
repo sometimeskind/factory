@@ -1,6 +1,6 @@
 {
   "board": {
-    "commit": "d2ee0e6dbb7f5aa01c9660a861b136a59895185c",
+    "commit": "18ef1b022d10d6909cefe16194ed8abea0b45ae9",
     "pydantic": "2.14.4",
     "repo": "sometimeskind/factory-board"
   },
@@ -68,6 +68,57 @@
           "stuck"
         ],
         "title": "DeployOutcome",
+        "type": "string"
+      },
+      "Friction": {
+        "additionalProperties": false,
+        "description": "One thing in the code or the tooling that cost a run (homelab#3579): not a\ncapability it lacked (that is `Want`), and not the item's own task. The board stores\nit; the operator and the retro stage read the count over many runs.",
+        "properties": {
+          "cost": {
+            "$ref": "#/$defs/FrictionCost"
+          },
+          "kind": {
+            "$ref": "#/$defs/FrictionKind"
+          },
+          "where": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Where",
+            "type": "string"
+          },
+          "why": {
+            "maxLength": 300,
+            "minLength": 1,
+            "title": "Why",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "where",
+          "cost",
+          "why"
+        ],
+        "title": "Friction",
+        "type": "object"
+      },
+      "FrictionCost": {
+        "enum": [
+          "minutes",
+          "wrong-turn"
+        ],
+        "title": "FrictionCost",
+        "type": "string"
+      },
+      "FrictionKind": {
+        "enum": [
+          "slow",
+          "misleading",
+          "flaky",
+          "toil",
+          "bug-seen"
+        ],
+        "title": "FrictionKind",
         "type": "string"
       },
       "Live": {
@@ -176,6 +227,15 @@
         "maxItems": 10,
         "minItems": 1,
         "title": "Evidence",
+        "type": "array"
+      },
+      "friction": {
+        "default": [],
+        "items": {
+          "$ref": "#/$defs/Friction"
+        },
+        "maxItems": 5,
+        "title": "Friction",
         "type": "array"
       },
       "kind": {

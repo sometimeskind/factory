@@ -20,7 +20,8 @@ result on the PR's head commit and the read shows another verdict there, or none
   new head gets its own review item, and its own verdict.
 - **A rebase keeps a pass** (`carried`, #3520): a head no review closed on takes the pass
   of the PR's review that closed last on a head with this head's patch ID (the same change
-  on another base, `github.patch_id`). The success says it is carried over and from which
+  on another commit of the same base branch, `github.patch_id`; both IDs read against the
+  PR's base branch now, #3541). The success says it is carried over and from which
   head, and links that review's comment. Not a block, and not on a fork's PR. A dependency
   PR's pass carries too: the bots rebase every open PR after a merge to trunk.
 - A merged or closed PR gets nothing.
@@ -216,9 +217,11 @@ def reviewed(
 def carried(items: list[dict[str, Any]], pr: PullRequest) -> dict[str, Any] | None:
     """The pass a rebase keeps (#3520). Of the PR's reviews that closed with a verdict on
     another head with the PR's head's patch ID (`github.patch_id`: the same change, on
-    another base), the one that closed last, when it passed. It comes back with
-    `CARRIED_FROM`, that head. None when no such review passed last, when the head has no
-    ID, and for a fork's PR. A dependency PR's pass carries as any other's (#3520): the
+    another commit of the base branch), the one that closed last, when it passed. It comes
+    back with `CARRIED_FROM`, that head. Both IDs must have been read against the PR's base
+    branch now (`PullRequest.patch_bases`, #3541): after a PR is retargeted, the next head is
+    reviewed. None when no such review passed last, when the head has no ID, and for a
+    fork's PR. A dependency PR's pass carries as any other's (#3520): the
     bump keeps its turn (`pull_requests._in_flight`) and goes on to its pr-approve or merge
     item. A review of another change, closing whenever, doesn't touch it. The read keeps
     the IDs of every head a review names (`PullRequest.patch_ids`), so the tripwire and
@@ -231,17 +234,20 @@ def carried(items: list[dict[str, Any]], pr: PullRequest) -> dict[str, Any] | No
 
 
 def _same_change(items: list[dict[str, Any]], pr: PullRequest) -> list[dict[str, Any]]:
-    """The PR's reviews with a verdict on another head with its head's patch ID."""
+    """The PR's reviews with a verdict on another head with its head's patch ID, both IDs read
+    against the PR's base branch now (#3541)."""
     if pr.from_fork:
         return []
-    ids = dict(pr.patch_ids)
+    ids, bases = dict(pr.patch_ids), dict(pr.patch_bases)
     mine = ids.get(pr.head_sha)
-    if mine is None:
+    if mine is None or bases.get(pr.head_sha) != pr.base_ref:
         return []
     return [
         item
         for item in _reviews(items, pr.repo, pr.number)
-        if item["fields"].get("head_sha") != pr.head_sha and ids.get(item["fields"].get("head_sha")) == mine
+        if item["fields"].get("head_sha") != pr.head_sha
+        and ids.get(item["fields"].get("head_sha")) == mine
+        and bases.get(item["fields"].get("head_sha")) == pr.base_ref
     ]
 
 

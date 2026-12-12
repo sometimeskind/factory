@@ -7,9 +7,10 @@
 cap_minutes = 40
 # The model a run starts on while the role's own (settings.json) is past its usage limit
 # (#3235): until the limit resets, this stage's runs go on with it and no other stage waits.
-# The role runs on Opus (#3454: on Fable an assessment used about six times the points), so
-# Fable, the role's model until then, is the one left to go on with.
-fallback_model = "claude-fable-5-2"
+# The role runs on Sonnet as a trial (#3842: an Opus assessment used about twice a Sonnet
+# deploy check's points). Opus, its model before, is the one to go on with: Fable used about
+# six times Opus's points an assessment (#3454).
+fallback_model = "claude-opus-5-5"
 
 # The run reads the cluster with factory's read-only kubeconfig (ServiceAccount
 # kube-system/factory-agent): its unit checks the kubeconfig before the agent starts.

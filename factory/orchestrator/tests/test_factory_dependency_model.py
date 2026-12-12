@@ -110,7 +110,8 @@ def test_only_the_review_stage_takes_a_dependency_model():
 def test_the_review_stage_reviews_dependency_prs_on_sonnet():
     table = tomllib.loads((FACTORY / "stages" / "review" / "stage.toml").read_text())
     assert _stage("review", table).dependency_model == DEPENDENCY
-    assert json.loads((FACTORY / "roles" / "review" / "settings.json").read_text())["model"] == OWN
+    # The role's own model: Opus since #3701.
+    assert json.loads((FACTORY / "roles" / "review" / "settings.json").read_text())["model"] == "claude-opus-5-5"
 
 
 def answered(code, out):

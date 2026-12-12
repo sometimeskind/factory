@@ -167,6 +167,32 @@ def test_a_major_the_fresh_read_shows_is_not_merged_without_the_approval():
     assert done == [("skip", 12, "not-approved")] and github.merges == []
 
 
+def test_a_dependency_pr_the_operator_approved_is_merged_without_a_review():
+    # #3737: the approval of the head is the record a bot PR merges on.
+    approved = passed(
+        author="app/renovate", labels=("update:major",), files=("kubernetes/made-up/deployment.yaml",), approved_by=["sometimeskind"]
+    )
+    github = FakeMerges(approved)
+    assert step(github, [pr_item("merge", item_id="mrg00012")])[0] == [("merged", 12, "")]
+    assert github.merges == [(HOMELAB, 12, HEAD)]
+
+
+@pytest.mark.parametrize(
+    ("change", "why"),
+    [({"approved_by": frozenset()}, "no-review-record"), ({"conflicting": True}, "conflict"), ({"files": ("talos/variables.tf",)}, "dependency-session")],
+    ids=["approval-dismissed", "conflict", "session-paths"],
+)
+def test_a_dependency_pr_the_operator_approved_still_meets_every_other_condition(change, why):
+    approved = passed(
+        author="app/renovate", labels=("update:patch",), files=("kubernetes/made-up/deployment.yaml",), approved_by=["sometimeskind"]
+    )
+    cfg = merging(merge_mode="run")
+    cfg = dataclasses.replace(cfg, repos=tuple(dataclasses.replace(repo, session_paths=("talos/",)) for repo in cfg.repos))
+    github = FakeMerges(dataclasses.replace(approved, **change))
+    assert step(github, [pr_item("merge", item_id="mrg00012")], cfg=cfg)[0] == [("skip", 12, why)]
+    assert github.merges == []
+
+
 def test_another_prs_review_does_not_count():
     github = FakeMerges(passed())
     items = [pr_item("merge", item_id="mrg00012"), reviewed_item("pass", 13, item_id="rev00013")]

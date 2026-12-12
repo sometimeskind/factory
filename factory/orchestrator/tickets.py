@@ -11,7 +11,9 @@ finds that directory again:
      "home": "<the run whose directory the ticket's runs use>",
      "session_id": "<Claude Code's session in it>",
      "pull_requests": [{"repo": …, "number": …}],     # what the ticket's runs closed with
-     "runs": 3, "points": 12, "cost_usd": 4.31}       # the 5-hour window's points, and dollars
+     "runs": 3, "points": 12, "cost_usd": 4.31,       # the 5-hour window's points, and dollars
+     "tokens_in": 812, "tokens_out": 90311,           # the runs' tokens, summed (#3692): fresh
+     "cache_read": 6120544, "cache_write": 402117}    # input, output, and the prompt cache's
 
 A run's item names its ticket: an issue's `work` item by `fields.issue`, a continuation item
 by its pull request, which an earlier run of the ticket closed with. A continuation item no
@@ -92,14 +94,26 @@ def drop(directory: Path, ticket: dict[str, Any]) -> None:
         _path(directory, issue).unlink(missing_ok=True)
 
 
-def ended(ticket: dict[str, Any], run_id: str, session_id: str, close: Any, points: int, cost_usd: float | None) -> dict[str, Any]:
-    """The ticket after one more of its runs: where it is parked, and what it has used."""
+def ended(
+    ticket: dict[str, Any],
+    run_id: str,
+    session_id: str | None,
+    close: Any,
+    points: int,
+    cost_usd: float | None,
+    tokens: dict[str, int | None] | None = None,
+) -> dict[str, Any]:
+    """The ticket after one more of its runs: where it is parked, and what it has used.
+    `tokens` are the run's token counts by name (`tokens_in`, `cache_read`, …); the ticket
+    keeps the sum of each, and a count the run did not have adds nothing, as a missing cost."""
     after = dict(ticket)
     after.setdefault("home", run_id)
     after["session_id"] = session_id
     after["runs"] = int(ticket.get("runs", 0)) + 1
     after["points"] = int(ticket.get("points", 0)) + max(points, 0)
     after["cost_usd"] = round(float(ticket.get("cost_usd", 0.0)) + (cost_usd or 0.0), 2)
+    for name, count in (tokens or {}).items():
+        after[name] = int(ticket.get(name, 0)) + max(count or 0, 0)
     pull_request = _named(close.get("pr")) if isinstance(close, dict) else None
     known = [_named(one) for one in ticket.get("pull_requests", [])]
     if pull_request is not None and pull_request not in known:

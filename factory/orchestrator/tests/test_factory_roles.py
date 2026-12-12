@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from factory.orchestrator import config, runner
+from factory.orchestrator import agy, claude_bg, config, runner
 
 DEFINITION = config.DEFAULT_PATH.parent
 ROLES = sorted(path.name for path in (DEFINITION / "roles").iterdir() if path.is_dir())
@@ -48,7 +48,9 @@ def test_a_role_has_what_the_runner_packs(role):
 def test_a_roles_settings_name_a_model_and_keep_the_denies(role):
     data = settings(role)
     # effortLevel is Claude Code's settings key for the effort; a role may leave it out.
-    assert {"model", "permissions"} <= set(data) <= {"model", "permissions", "effortLevel", "hooks"}
+    # worktree is for a stage on `claude --bg` (#3242): its edits stay in its clones.
+    assert {"model", "permissions"} <= set(data) <= {"model", "permissions", "effortLevel", "hooks", "worktree"}
+    assert data.get("worktree", {"bgIsolation": "none"}) == {"bgIsolation": "none"}
     assert data.get("effortLevel", "high") in ("low", "medium", "high", "xhigh")
     assert data["model"].startswith("claude-")
     assert set(data["permissions"]) == {"allow", "deny"}
@@ -119,9 +121,15 @@ def test_assess_reads_and_writes_the_issue_through_its_script_alone():
         "python3 kit/check/git_read.py *",
         "python3 kit/check/result_check.py kit/check/result.schema.json result.json",
         "python3 kit/role/issue.py close --file comment.md",
+        "python3 kit/role/issue.py close --not-planned --file comment.md",
         "python3 kit/role/issue.py comment --file comment.md",
         "python3 kit/role/issue.py file --title-file title.txt --file issue.md",
         "python3 kit/role/issue.py revise --file revised.txt",
+        # #3711: each severity spelled out, so no other argument gets through.
+        "python3 kit/role/issue.py severity P0",
+        "python3 kit/role/issue.py severity P1",
+        "python3 kit/role/issue.py severity P2",
+        "python3 kit/role/issue.py severity P3",
     ]
     assert (DEFINITION / "roles" / "assess" / "issue.py").is_file()
     files = {rule.split("(")[1].rstrip(")") for rule in tool_rules(permissions)}
@@ -208,6 +216,20 @@ def test_the_review_role_has_the_dependency_checklist():
     assert "Missing notes for a step fail it" not in flat
 
 
+def test_the_review_role_says_how_to_use_an_answered_decision():
+    """homelab#3746: a review the reconciler wrote after the operator answered the head's
+    escalate decision has that decision in `item.json` (`decision`). An "as built" answer that
+    a matching `Intent revised` line carries is a scope pass; no answer is a verdict."""
+    text = (DEFINITION / "roles" / "review" / "AGENTS.md").read_text()
+    section = " ".join(text.split("## A review after an answered decision", 1)[1].split("\n## ", 1)[0].split())
+    assert "`decision`" in section and "`kit/item.json`" in section
+    assert "`Intent revised`" in section and "as built" in section and "`scope` passes" in section
+    assert "not a verdict" in section
+    # The item lists it among what a run has.
+    have = " ".join(text.split("## What you have", 1)[1].split("\n## ", 1)[0].split())
+    assert "`decision`" in have and "#a-review-after-an-answered-decision" in have
+
+
 def test_a_review_reads_unchanged_files_at_the_base_branchs_tip():
     """homelab#3422: a review judges the files as they would be after the merge. A file the
     pull request changes is read at `head_sha`; every other file, and every grep for what
@@ -270,6 +292,26 @@ def test_a_late_deploy_check_judges_a_bounded_window():
     assert "at the window's end, and at the time it went live" in bump
 
 
+def test_assess_asks_before_it_closes_an_issue_as_not_planned():
+    """homelab#3643: "should it be done?" fails for five reasons only, asks the operator in a
+    decision with three fixed options, and the close as not planned follows their answer
+    alone, through the script, naming the item for the board (factory-board's `not_planned`)."""
+    text = (DEFINITION / "roles" / "assess" / "AGENTS.md").read_text()
+    steps = text.split("## Steps", 1)[1].split("\n## ", 1)[0]
+    should = steps.split("9. **Should it be done?**", 1)[1].split("\n10. ", 1)[0]
+    for reason in ("a duplicate of an open issue", "superseded or obsolete", "its premise is false", "binding `decision` note", "make something worse"):
+        assert reason in should
+    assert "Low value, cost or priority are not reasons" in should
+    assert "`Close as not planned`,\n   `Do it as written` and `Revise it`, in that order" in should
+    dropped = steps.split("4. **Did the operator drop it?**", 1)[1].split("\n5. ", 1)[0]
+    assert "(#closing-as-not-planned)" in dropped and "Only the last one counts" in dropped
+    close = text.split("### Closing as not planned", 1)[1].split("\n## ", 1)[0]
+    assert "python3 kit/role/issue.py close --not-planned --file comment.md" in close
+    assert "`not_planned`" in close and "never close it as completed instead" in close
+    schema = json.loads((DEFINITION / "results" / "assess.json").read_text())
+    assert "not_planned" in schema["close"]["properties"]
+
+
 def test_assess_tracks_a_fault_that_has_cleared():
     """homelab#3415: a fault an unhealthy deploy check found, gone by the time assess looks,
     still gets an issue (or a named open one); `none` only when the check's evidence was
@@ -291,3 +333,84 @@ def test_a_helm_sourced_application_is_live_by_its_chart():
     assert "- `chart`:" in step and "`spec.source.chart`" in step and "`targetRevision`" in step
     assert "`chart` when it is a Helm chart's version" in step
     assert "`by` `chart` with the Application's name" in text
+
+
+def test_step_4_names_the_runner_s_refusal_of_a_release():
+    """homelab#3657: a hand-applied change's check and one a day after its merge were released
+    not-live again and again; the runner refuses both releases, and step 4 says so and what
+    to close with instead. Step 6's wait gives way to it."""
+    text = (DEFINITION / "roles" / "deploy-check" / "AGENTS.md").read_text()
+    step = " ".join(text.split("4. **Not live.**", 1)[1].split("\n5. ", 1)[0].split())
+    assert "**The runner refuses those two releases** (#3657)" in step
+    assert "`kit/check/release.json`" in step and "`/release: refused: …`" in step
+    assert "`healthy` or `unhealthy` for a hand-applied change" in step
+    assert "`stuck` with a `decision` item for a change that is not live a day after its merge" in step
+    decide = " ".join(text.split("6. **Decide.**", 1)[1].split("\n## ", 1)[0].split())
+    assert "When `kit/check/release.json` refuses a release (step 4), don't wait" in decide
+
+
+def test_review_agy_settings_match_the_shadow_allowlist_and_disable_auto_mode():
+    """homelab#3410: the review role's agy settings pin default/request-review mode (never
+    `auto`, which auto-approves workspace edits and sandboxed/safe commands), deny MCP, web
+    and PR writes, and allow only the review role's read commands and local output files."""
+    data = json.loads((DEFINITION / "roles" / "review" / agy.ROLE_SETTINGS).read_text())
+    assert data["agentMode"] == ""
+    assert data["toolPermission"] == "request-review"
+    assert data["enableTerminalSandbox"] is False
+    assert data["allowNonWorkspaceAccess"] is False
+    assert data["useG1Credits"] is False
+    assert data["disableSlashCommands"] is True
+    permissions = data["permissions"]
+    assert set(permissions) == {"allow", "deny"}
+    assert permissions["allow"] == [
+        "command(gh pr view)",
+        "command(gh pr diff)",
+        "command(gh run list)",
+        "command(gh run view)",
+        "command(gh release view)",
+        "command(python3 kit/check/git_read.py)",
+        "command(python3 kit/check/result_check.py kit/check/result.schema.json result.json)",
+        "write_file(comment.md)",
+        "write_file(result.json)",
+    ]
+    assert {
+        "command(git)",
+        "command(herdr)",
+        "command(gh pr comment)",
+        # An explicit deny returns a tool error and the turn goes on; a command that is
+        # neither allowed nor denied falls to Ask, which ends the run (#3410).
+        "command(ls)",
+        "command(cat)",
+        "command(head)",
+        "command(tail)",
+        "command(less)",
+        "command(grep)",
+        "command(rg)",
+        "command(find)",
+        "command(sed)",
+        "command(awk)",
+        "command(wc)",
+        "command(stat)",
+        "command(tree)",
+        "write_file(repos)",
+        "write_file(/var/home/factory/.gemini)",
+        "write_file(/var/home/factory/.config)",
+        "read_file(/var/home/factory/.gemini/antigravity-cli/antigravity-oauth-token)",
+        "read_file(/var/home/factory/.config/antigravity)",
+        "read_file(/run/credentials)",
+        "read_url(*)",
+        "execute_url(*)",
+        "download_url(*)",
+        "mcp(*)",
+    } <= set(permissions["deny"])
+    # agy truncates standalone rule files over 24,000 bytes (antigravity.google/docs/rules).
+    assert len((DEFINITION / "roles" / "review" / "AGENTS.md").read_bytes()) <= 24_000
+
+
+def test_every_stage_on_bg_has_a_role_that_keeps_its_edits_in_its_clones():
+    # #3242: the runner refuses the start otherwise; this catches it before a run does.
+    stages = config.load().stages
+    on_bg = sorted(name for name, stage in stages.items() if stage.harness == claude_bg.NAME)
+    assert on_bg == ["work"]
+    for name in on_bg:
+        assert claude_bg.role_problem(settings(name)) is None

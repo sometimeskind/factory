@@ -29,8 +29,10 @@ with what you can see and say what you could not see.
   and go on. If a check still can't be run, judge on what you could see, name what you
   could not check in the summary, and write your result all the same: a run that stops
   without `result.json` tells nobody anything, and the item is run again from the start.
-- `kubectl`, read-only (`get`, `describe`, `logs`, `top`, `events`). It can't read Secrets and
-  can't write.
+- `kubectl`, read-only (`get`, `describe`, `top`, `events`). It can't read Secrets and
+  can't write. No `kubectl logs`: your ServiceAccount has no `pods/log` (#3698), so it
+  answers `Forbidden` in every namespace. A pod's log is in Loki, through the gate
+  ([below](#grafana)).
 - `gh`, read-only: `gh pr view`, `gh pr diff`, `gh run list`, `gh run view`.
 - Grafana, read-only, through the gate ([below](#grafana)): the alert state, Prometheus and
   Loki.
@@ -117,6 +119,15 @@ the cluster's state.
    `hetzner`, the `Edge*` alerts by `alertname`, such as `EdgeUnreachable`,
    `EdgeBackendDown` and `EdgeCertExpiringSoon`, and Loki `{source="edge"}`), and say in the
    summary what of it could not be seen. Any other part of the change is checked as above.
+
+   **The runner refuses those two releases** (#3657): a release when every path of the
+   change that deploys is under a module your item names in `hand_applied`, and a release
+   24 hours or more after the merge. It worked them out from the pull request when this run
+   started, and `kit/check/release.json` lists the ones that hold for this run; your
+   result check then says `/release: refused: …` for a release. Such a release is never
+   submitted: the claim is released as a refused result, which counts against the item.
+   So when the file names one, close: `healthy` or `unhealthy` for a hand-applied change,
+   `stuck` with a `decision` item for a change that is not live a day after its merge.
 5. **Is it healthy.** Only once everything is live. Look at what the change touched, in
    **the window**: from the time it went live to three hours after it, or to now if that is
    sooner (a dependency bump looks at the whole cluster:
@@ -150,9 +161,12 @@ the cluster's state.
      query of [the bump's section](#a-dependency-bump-the-whole-cluster-counts), on the
      namespace, tells a restart in the window from a later one);
    - Warning events in the namespace in the window (`kubectl events -n <namespace> --types=Warning`);
-   - the logs of the pods the change replaced or reconfigured, from when they started to the
-     window's end (`kubectl logs`, and `--previous` for a container that restarted): errors that repeat,
-     a crash, a failed migration, a config key it refuses;
+   - the logs of the pods the change replaced or reconfigured, in Loki through the gate
+     (`{namespace="<ns>", pod=~"<workload>-.*"}`), from when they started to the window's
+     end: errors that repeat, a crash, a failed migration, a config key it refuses. A
+     container that crashed before its lines were shipped has none in Loki: judge it by its
+     restarts and `kubectl describe pod` (the last state's reason and exit code), and say in
+     the summary that its log could not be read;
    - for a CronJob, a Job or anything that only runs on a schedule: whether a run happened
      since the change, and how it ended. If none ran yet, say so; that alone is not unhealthy.
    - for a change with no workload (a PrometheusRule, a NetworkPolicy, a ConfigMap nothing
@@ -163,7 +177,9 @@ the cluster's state.
      live, or an alert in those namespaces went pending in the window and is still
      pending. Three hours after it went live, an alert that went pending in the window and
      is still pending is `unhealthy`, and the summary names it. A fault seen sooner needs no
-     wait.
+     wait. When `kit/check/release.json` refuses a release (step 4), don't wait: decide on
+     what the window shows so far, and say in the summary how long it was and which alert
+     is still pending.
    - `healthy`: live, and nothing above shows a fault in the window.
    - `unhealthy`: live, and a fault that started in the window, on something the
      change touched or that plainly follows from it (a firing alert is one). It wakes an urgent assessment, so it
@@ -287,9 +303,9 @@ shell redirect or heredoc is refused), check it as your prompt says, and stop. O
   is none.
 - `summary`: one or two sentences, at most 500 characters. What is live where, and what you
   found.
-- `evidence`: 1 to 10 lines, each a pointer a person can follow: the command you ran, the
-  resource, the pod and container, the time. For example
-  `kubectl logs -n music deploy/navidrome --since-time=2026-01-31T08:00:00Z: a panic at start, three times`.
+- `evidence`: 1 to 10 lines, each a pointer a person can follow: the query or command you
+  ran, the resource, the pod and container, the time. For example
+  `Loki {namespace="music", pod=~"navidrome-.*"} |~ "(?i)panic", 2026-01-31 08:00 to 08:30 UTC: a panic at start, three times`.
 
 The summary, the evidence and a decision item are what leaves this network here:
 point at where a fault is, the reader has the cluster.
@@ -303,7 +319,7 @@ program). So everything you write out holds operational
 text only: commands, resource, pod, workload and alert names, queries, revisions, counts,
 times, and a fault's kind in your own words.
 
-- Never quote a log line (from `kubectl logs` or Loki), an event message or an alert's
+- Never quote a log line read in Loki, an event's message or an alert's
   annotation: point at where it is (the command or the query, the pod, the time).
 - A query you cite filters only on words of an error's kind (`error`, `panic`, `timeout`),
   never on text copied from a log.

@@ -147,12 +147,13 @@ def test_only_the_review_stage_takes_a_small_model(stage):
         _stage(stage, table)
 
 
-def test_the_review_stage_reviews_small_code_prs_on_opus():
+def test_the_review_stage_reviews_every_code_pr_on_its_own_model():
+    # Since #3701 the role's own model is Opus, the small model's, so there is none (#3429).
     table = tomllib.loads((FACTORY / "stages" / "review" / "stage.toml").read_text())
     stage = _stage("review", table)
-    assert (stage.small_model, stage.small_lines) == ("claude-opus-5-5", 100)
+    assert (stage.small_model, stage.small_lines) == (None, None)
     assert stage.dependency_model == DEPENDENCY
-    assert json.loads((FACTORY / "roles" / "review" / "settings.json").read_text())["model"] == OWN
+    assert json.loads((FACTORY / "roles" / "review" / "settings.json").read_text())["model"] == "claude-opus-5-5"
 
 
 def answered(code, out):

@@ -257,8 +257,17 @@ def add(work: Work, given: list[str]) -> str:
     paths = work.paths(given)
     work.git("add", "--all", "--", *paths)
     staged = work.git("diff", "--staged", "--name-only", "--no-renames", "--no-ext-diff").stdout.split("\n")
-    # A directory's add may have swept a withheld path in: nothing of those is ever staged.
+    # A directory's add may have swept a withheld path in: nothing the run changed of those
+    # is ever staged.
     swept = [name for name in staged if name and any(name == w or name.startswith(f"{w}/") for w in WITHHELD)]
+    if swept:
+        # A merge of the default branch (`sync`) stages that branch's own changes to them (a
+        # `work/` file it deleted): those stay, or the merge commit would revert them. Only a
+        # path staged otherwise than `origin/<default>` has it is the run's change. The
+        # pathspecs are the withheld directories, so the two lists name a path alike.
+        theirs = work.git("diff", "--staged", "--name-only", "--no-renames", "--no-ext-diff", f"origin/{work.default()}", "--", *WITHHELD)
+        changed = set(theirs.stdout.split("\n"))
+        swept = [name for name in swept if name in changed]
     if swept:
         work.git("reset", "--quiet", "--", *swept)
         raise Refused(f"not staged, a work run does not change them: {', '.join(swept[:5])}")

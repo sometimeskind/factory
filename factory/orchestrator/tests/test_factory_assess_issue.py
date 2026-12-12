@@ -1,14 +1,17 @@
-"""The assess run's issue script (factory/roles/assess/issue.py): its four writes, each to
+"""The assess run's issue script (factory/roles/assess/issue.py): its five writes, each to
 the place the run's own item names, against a fake gh."""
 
 import importlib.util
 import json
+import re
 from pathlib import Path
 
 import pytest
+from helpers_factory import homelab_tree_only
 
 from factory.orchestrator.dependencies import HOLD_LIFTED, holds
 from factory.orchestrator.github import Issue
+from factory.orchestrator.reconciler import issue_hash
 
 SCRIPT = Path(__file__).resolve().parents[2] / "roles" / "assess" / "issue.py"
 spec = importlib.util.spec_from_file_location("assess_issue", SCRIPT)
@@ -18,21 +21,29 @@ spec.loader.exec_module(issue)
 HOMELAB = "sometimeskind/homelab"
 ON_ISSUE = {"id": "ass00001", "kind": "assess", "fields": {"kind": "assess", "issue": {"repo": HOMELAB, "number": 3001}}}
 ON_PR = {"id": "ass00002", "kind": "assess", "fields": {"kind": "assess", "pr": {"repo": "sometimeskind/factory-board", "number": 24}}}
+# An alert-born item (#3700): the Alertmanager hook's key, no issue and no pull request.
+ON_PAGE = {
+    "id": "ass00003",
+    "kind": "assess",
+    "key": "alert:ca2ed1b4e034fa33",
+    "fields": {"kind": "assess", "issue": None, "pr": None, "alert": {"group_key": "{}:{}", "labels": {"alertname": "WallTabletChargerPlugUnavailable"}}},
+}
 
 
 RUN = "assess-20261129T120000Z-0a1b2c"
 
 
 class Gh:
-    def __init__(self, body="The intent.\n", state="OPEN", pr=None):
-        self.calls, self.body, self.state = [], body, state
+    def __init__(self, body="The intent.\n", state="OPEN", pr=None, labels=()):
+        self.calls, self.body, self.state, self.labels = [], body, state, list(labels)
         # The pull request a `file` names, as `gh pr view --json author,state` prints it.
         self.pr = pr if pr is not None else {"author": {"login": "sometimeskind"}, "state": "MERGED"}
 
     def __call__(self, args):
         self.calls.append(args)
         if args[:2] == ["issue", "view"]:
-            return json.dumps({"body": self.body, "state": self.state})
+            labels = [{"name": name, "description": "", "color": "ededed"} for name in self.labels]
+            return json.dumps({"body": self.body, "state": self.state, "labels": labels})
         if args[:2] == ["issue", "comment"]:
             return f"https://github.com/{HOMELAB}/issues/3001#issuecomment-4242\n"
         if args[:2] == ["issue", "create"]:
@@ -85,6 +96,89 @@ def test_close_comments_then_closes_and_prints_the_comment_s_id(tmp_path, capsys
     ]
 
 
+SHOULD_IT = ["Close as not planned", "Do it as written", "Revise it"]
+NOT_PLANNED = ["close", "--not-planned", "--file", "comment.md"]
+
+
+def decision(answer="Close as not planned", item_id="dec00001", closed_at="2026-12-08T10:00:00+00:00", **changes):
+    """A `decision` item on the issue as `my_issue_items` shows it, closed with the board's `answer`."""
+    option = SHOULD_IT.index(answer) + 1 if answer in SHOULD_IT else None
+    entry = {
+        "id": item_id, "assignee": "operator", "kind": "decision", "subject": f"issue {HOMELAB}#3001",
+        "open": False, "closed_at": closed_at, "resolution": "answered",
+        "result": {"option": option, "answer": answer} if option else {"answer": answer},
+        "fields": {"kind": "decision", "ticket": {"repo": HOMELAB, "number": 3001}, "summary": "Should it be done?", "options": SHOULD_IT},
+        "replies": [],
+    }
+    return entry | changes
+
+
+def with_items(tmp_path, *entries):
+    (tmp_path / "issue-items.json").write_text(json.dumps({"items": list(entries), "more": False}))
+
+
+def test_close_not_planned_on_the_operator_s_answer_names_it_and_closes_as_not_planned(tmp_path, capsys):
+    with_items(tmp_path, decision())
+    status, gh = run(tmp_path, NOT_PLANNED, comment_md="A duplicate of #2999.\n")
+    assert status == 0 and capsys.readouterr().out == "comment 4242\n"
+    (comment, closed) = gh.writes()
+    assert comment[:6] == ["issue", "comment", "3001", "--repo", HOMELAB, "--body"]
+    first, blank, rest = comment[6].split("\n", 2)
+    assert first == "**Closed as not planned on the operator's answer to the board's decision item `dec00001`: Close as not planned.**"
+    assert blank == "" and rest == "A duplicate of #2999.\n"
+    assert closed == ["issue", "close", "3001", "--repo", HOMELAB, "--reason", "not planned"]
+
+
+@pytest.mark.parametrize(
+    "entries",
+    [
+        None,
+        [],
+        [decision("Do it as written")],
+        [decision("Revise it")],
+        [decision(answer="Close it, but later")],
+        [decision(open=True, resolution=None, result=None)],
+        [decision(resolution="rejected", result={"reason": "Not now."})],
+        [decision(resolution="replied", result=None)],
+        [decision(subject=f"issue {HOMELAB}#3002", fields={"kind": "decision", "ticket": {"repo": HOMELAB, "number": 3002}, "options": SHOULD_IT})],
+        [decision(fields={"kind": "decision", "ticket": {"repo": HOMELAB, "number": 3001}, "options": ["Close as completed", "Keep it"]}, result={"answer": "Close as not planned"})],
+        [decision(kind="session")],
+        [decision(), decision("Do it as written", item_id="dec00002", closed_at="2026-12-09T10:00:00+00:00")],
+    ],
+    ids=[
+        "no-file", "no-items", "do-it", "revise", "own-text", "still-open", "rejected", "replied",
+        "another-issue", "not-the-should-it-question", "not-a-decision", "taken-back-later",
+    ],
+)
+def test_close_not_planned_is_refused_without_the_operator_s_answer(tmp_path, capsys, entries):
+    if entries is not None:
+        with_items(tmp_path, *entries)
+    status, gh = run(tmp_path, NOT_PLANNED, comment_md="A duplicate of #2999.\n")
+    assert status == 1 and gh.writes() == [] and capsys.readouterr().err.startswith("refused: ")
+
+
+@pytest.mark.parametrize("listed", [{"items": [decision()], "more": True}, {"items": [decision()]}, [decision()]], ids=["cut", "no-more", "bare-list"])
+def test_close_not_planned_is_refused_on_a_list_that_may_leave_an_answer_out(tmp_path, capsys, listed):
+    """The board lists the newest items only: an older question answered later may be missing."""
+    (tmp_path / "issue-items.json").write_text(json.dumps(listed))
+    status, gh = run(tmp_path, NOT_PLANNED, comment_md="A duplicate of #2999.\n")
+    assert status == 1 and gh.writes() == []
+    assert capsys.readouterr().err.startswith("refused: ")
+
+
+def test_the_latest_answer_counts_whatever_the_file_s_order(tmp_path, capsys):
+    later = decision(item_id="dec00002", closed_at="2026-12-09T10:00:00+00:00")
+    with_items(tmp_path, later, decision("Do it as written", closed_at="2026-12-08T10:00:00+00:00"))
+    status, gh = run(tmp_path, NOT_PLANNED, comment_md="Obsolete since #2990.\n")
+    assert status == 0 and "`dec00002`" in gh.writes()[0][6]
+
+
+def test_close_not_planned_writes_nothing_to_a_closed_issue(tmp_path, capsys):
+    with_items(tmp_path, decision())
+    status, gh = run(tmp_path, NOT_PLANNED, gh=Gh(state="CLOSED"), comment_md="A duplicate.\n")
+    assert status == 1 and gh.writes() == [] and "is not open" in capsys.readouterr().err
+
+
 def test_comment_posts_the_reasoning_under_the_script_s_own_first_line_and_closes_nothing(tmp_path, capsys):
     status, gh = run(tmp_path, ["comment", "--file", "comment.md"], comment_md="\nOption 1 keeps the timer.\n")
     url = f"https://github.com/{HOMELAB}/issues/3001#issuecomment-4242"
@@ -131,6 +225,28 @@ def test_file_opens_the_issue_for_a_pull_request_s_item_and_names_the_pull_reque
     assert body == "What is wrong.\n\nFiled by the factory's assess stage for sometimeskind/factory-board#24.\n"
 
 
+def test_file_opens_the_issue_for_a_page_and_names_the_alert_and_its_key(tmp_path, capsys):
+    status, gh = run(tmp_path, ["file", "--title-file", "title.txt", "--file", "issue.md"], item=ON_PAGE, title_txt="The plug drops off\n", issue_md="What is wrong.\n")
+    assert status == 0 and capsys.readouterr().out == "issue 3300\n"
+    ((*head, body),) = gh.writes()
+    assert head == ["issue", "create", "--repo", HOMELAB, "--title", "The plug drops off", "--body"]
+    assert body == (
+        "What is wrong.\n\nFiled by the factory's assess stage for the page WallTabletChargerPlugUnavailable"
+        " (alert:ca2ed1b4e034fa33).\n"
+    )
+    # A page is no pull request: nothing asks whether it is a merged bump.
+    assert [call for call in gh.calls if call[:2] == ["pr", "view"]] == []
+
+
+@pytest.mark.parametrize(
+    "broken",
+    [{"key": "alert ca2ed1b4"}, {"fields": {**ON_PAGE["fields"], "alert": {"labels": {"alertname": "Two words"}}}}],
+)
+def test_file_refuses_a_page_whose_key_or_alertname_it_can_t_write(tmp_path, capsys, broken):
+    status, gh = run(tmp_path, ["file", "--title-file", "title.txt", "--file", "issue.md"], item={**ON_PAGE, **broken}, title_txt="A title", issue_md="Text.")
+    assert status == 1 and gh.calls == [] and "is not" in capsys.readouterr().err
+
+
 def test_file_is_for_a_pull_request_s_item_only(tmp_path, capsys):
     status, gh = run(tmp_path, ["file", "--title-file", "title.txt", "--file", "issue.md"], title_txt="A title", issue_md="Text.")
     assert status == 1 and gh.calls == [] and "not an assess item about a pull request" in capsys.readouterr().err
@@ -156,6 +272,7 @@ def test_no_text_with_one_of_the_unit_s_credentials_is_posted(tmp_path, capsys, 
     leaks = "The token is ghs_s3cretGitHubToken0123456789."
     for argv, item, files in (
         (["close", "--file", "comment.md"], ON_ISSUE, {"comment_md": leaks}),
+        (NOT_PLANNED, ON_ISSUE, {"comment_md": leaks}),
         (["comment", "--file", "comment.md"], ON_ISSUE, {"comment_md": leaks}),
         (["revise", "--file", "revised.txt"], ON_ISSUE, {"revised_txt": leaks}),
         (["file", "--title-file", "title.txt", "--file", "issue.md"], ON_PR, {"title_txt": "A title", "issue_md": leaks}),
@@ -221,3 +338,114 @@ def test_file_refuses_text_that_holds_the_scripts_own_line(tmp_path, capsys, arg
 def test_revise_refuses_the_scripts_own_line(tmp_path, capsys):
     status, gh = run(tmp_path, ["revise", "--file", "revised.txt"], revised_txt="Filed by the factory's assess stage for a/b#1")
     assert status == 1 and gh.writes() == [] and "the script writes itself" in capsys.readouterr().err
+
+
+# The severity label (#3711): one level of the scale on each issue assess assesses.
+
+GOLDEN = Path(__file__).resolve().parents[2] / "golden" / "assess" / "severity-label.md"
+
+
+def labels_after(before, writes):
+    """The issue's labels once gh has made the script's writes, as GitHub would."""
+    labels = list(before)
+    for args in writes:
+        assert args[:5] == ["issue", "edit", "3001", "--repo", HOMELAB]
+        flags = dict(zip(args[5::2], args[6::2], strict=True))
+        assert set(flags) <= {"--add-label", "--remove-label"}
+        labels += [name for name in flags.get("--add-label", "").split(",") if name]
+        removed = {name.casefold() for name in flags.get("--remove-label", "").split(",") if name}
+        labels = [name for name in labels if name.casefold() not in removed]
+    return labels
+
+
+def test_severity_sets_one_level_on_an_issue_with_none(tmp_path, capsys):
+    status, gh = run(tmp_path, ["severity", "P2"], gh=Gh(labels=["bug"]))
+    assert status == 0 and capsys.readouterr().out == f"severity P2 {HOMELAB}#3001, was none\n"
+    assert gh.writes() == [["issue", "edit", "3001", "--repo", HOMELAB, "--add-label", "P2"]]
+    assert ["issue", "view", "3001", "--repo", HOMELAB, "--json", "labels,state"] in gh.calls
+
+
+def test_severity_leaves_one_level_on_an_issue_with_two(tmp_path, capsys):
+    status, gh = run(tmp_path, ["severity", "P0"], gh=Gh(labels=["P1", "enhancement", "P3"]))
+    assert status == 0 and capsys.readouterr().out == f"severity P0 {HOMELAB}#3001, was P1,P3\n"
+    assert gh.writes() == [["issue", "edit", "3001", "--repo", HOMELAB, "--add-label", "P0", "--remove-label", "P1,P3"]]
+    assert labels_after(["P1", "enhancement", "P3"], gh.writes()) == ["enhancement", "P0"]
+
+
+def test_severity_keeps_a_level_the_issue_carries_and_drops_the_other(tmp_path, capsys):
+    status, gh = run(tmp_path, ["severity", "P1"], gh=Gh(labels=["P1", "P3"]))
+    assert status == 0 and capsys.readouterr().out == f"severity P1 {HOMELAB}#3001, was P1,P3\n"
+    assert gh.writes() == [["issue", "edit", "3001", "--repo", HOMELAB, "--remove-label", "P3"]]
+
+
+def test_severity_writes_nothing_when_the_level_is_already_the_only_one(tmp_path, capsys):
+    status, gh = run(tmp_path, ["severity", "P3"], gh=Gh(labels=["P3", "bug"]))
+    assert status == 0 and gh.writes() == [] and capsys.readouterr().out == f"unchanged {HOMELAB}#3001 P3\n"
+
+
+def test_severity_is_for_an_open_issue_s_item(tmp_path, capsys):
+    for item, gh in ((ON_ISSUE, Gh(state="CLOSED")), (ON_PR, Gh()), (ON_PAGE, Gh())):
+        status, gh = run(tmp_path, ["severity", "P2"], item=item, gh=gh)
+        assert status == 1 and gh.writes() == [] and capsys.readouterr().err.startswith("refused: ")
+
+
+@pytest.mark.parametrize("argv", [["severity", "P4"], ["severity", "p2"], ["severity"], ["severity", "P2", "3001"], ["severity", "P2", "--repo", "a/b"]])
+def test_severity_takes_one_level_of_the_scale_and_nothing_else(argv):
+    with pytest.raises(SystemExit):
+        issue.main(argv, gh=Gh())
+
+
+def test_severity_says_so_when_gh_refuses_the_label(tmp_path, capsys):
+    """A repo without the labels (github/labels.tf not applied there): gh fails the edit."""
+
+    def gh(args):
+        if args[:2] == ["issue", "edit"]:
+            raise issue.Refused("gh issue edit failed: 'P2' not found")
+        return Gh(labels=[])(args)
+
+    status, _ = run(tmp_path, ["severity", "P2"], gh=gh)
+    assert status == 1 and capsys.readouterr().err.startswith("refused: gh issue edit failed")
+
+
+@homelab_tree_only
+def test_the_scale_is_the_labels_terraform_declares():
+    labels = (Path(__file__).resolve().parents[3] / "github" / "labels.tf").read_text()
+    block = labels.split("severity_labels = {", 1)[1].split("\n  }\n", 1)[0]
+    assert tuple(re.findall(r"^    (P[0-9]) = \{$", block, flags=re.MULTILINE)) == issue.SEVERITIES
+
+
+def golden_cases():
+    """The cases, or none where the file is absent: it was adapted from real issues (#3107), so
+    scripts/factory-import.py leaves it out of the public factory repo, whose CI then skips these."""
+    if not GOLDEN.exists():
+        return []
+    found = re.search(r"```json\n(.*?)\n```", GOLDEN.read_text(), flags=re.DOTALL)
+    return json.loads(found.group(1))
+
+
+@pytest.mark.skipif(not GOLDEN.exists(), reason="the golden file is homelab's only (#3107)")
+def test_the_golden_set_has_a_case_with_no_level_and_one_with_two():
+    before = [[name for name in case["labels"] if name.upper() in issue.SEVERITIES] for case in golden_cases()]
+    assert [] in before and any(len(held) == 2 for held in before)
+
+
+@pytest.mark.parametrize("case", golden_cases(), ids=lambda case: case["case"])
+def test_the_golden_severity_cases(tmp_path, capsys, case):
+    status, gh = run(tmp_path, ["severity", case["level"]], gh=Gh(labels=case["labels"]))
+    assert status == 0
+    after = labels_after(case["labels"], gh.writes())
+    assert sorted(after) == sorted(case["after"])
+    assert [name for name in after if name.upper() in issue.SEVERITIES] == [case["level"]]
+
+
+def test_a_severity_label_does_not_wake_assess_again():
+    """The label is assess's own write: were it in the issue's hash, setting it would make
+    the issue `changed` and start another assessment of it."""
+
+    def labelled(labels):
+        return Issue(
+            repo=HOMELAB, number=3001, title="A title", body="The intent.", is_open=True, author="sometimeskind",
+            labels=frozenset(labels), sub_issues=(), work_docs=(), closed_at=None, reopened_at=None,
+        )
+
+    assert issue_hash(labelled([]), "parked") == issue_hash(labelled(["P2"]), "parked") == issue_hash(labelled(["P0", "P3"]), "parked")

@@ -1,6 +1,6 @@
 {
   "board": {
-    "commit": "d2ee0e6dbb7f5aa01c9660a861b136a59895185c",
+    "commit": "18ef1b022d10d6909cefe16194ed8abea0b45ae9",
     "pydantic": "2.14.4",
     "repo": "sometimeskind/factory-board"
   },
@@ -46,9 +46,21 @@
         "title": "CheckOutcome",
         "type": "string"
       },
+      "CompareOp": {
+        "enum": [
+          "==",
+          "!=",
+          "<",
+          "<=",
+          ">",
+          ">="
+        ],
+        "title": "CompareOp",
+        "type": "string"
+      },
       "DoneWhen": {
         "additionalProperties": false,
-        "description": "One done-when item of the issue, and where it stands.",
+        "description": "One done-when item of the issue, how it is verified, and where it stands.",
         "properties": {
           "evidence": {
             "maxLength": 500,
@@ -62,6 +74,47 @@
             "title": "Item",
             "type": "string"
           },
+          "kind": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/DoneWhenKind"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "probe": {
+            "anyOf": [
+              {
+                "discriminator": {
+                  "mapping": {
+                    "kubectl": "#/$defs/KubectlProbe",
+                    "loki": "#/$defs/LokiProbe",
+                    "prometheus": "#/$defs/PrometheusProbe"
+                  },
+                  "propertyName": "source"
+                },
+                "oneOf": [
+                  {
+                    "$ref": "#/$defs/PrometheusProbe"
+                  },
+                  {
+                    "$ref": "#/$defs/LokiProbe"
+                  },
+                  {
+                    "$ref": "#/$defs/KubectlProbe"
+                  }
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Probe"
+          },
           "state": {
             "$ref": "#/$defs/DoneWhenState"
           }
@@ -74,6 +127,16 @@
         "title": "DoneWhen",
         "type": "object"
       },
+      "DoneWhenKind": {
+        "description": "How a done-when item is verified, fixed by assess before work starts (homelab#3638).",
+        "enum": [
+          "ci",
+          "probe",
+          "operator"
+        ],
+        "title": "DoneWhenKind",
+        "type": "string"
+      },
       "DoneWhenState": {
         "enum": [
           "met",
@@ -82,6 +145,331 @@
         ],
         "title": "DoneWhenState",
         "type": "string"
+      },
+      "ExpectCompare": {
+        "additionalProperties": false,
+        "description": "One number, compared with `value`: the value of a Prometheus query's only series, the\nnumber of lines a Loki query returns, or for kubectl the number of objects listed or,\nwith a jsonpath, its output read as a number.",
+        "properties": {
+          "op": {
+            "$ref": "#/$defs/CompareOp"
+          },
+          "type": {
+            "const": "compare",
+            "default": "compare",
+            "title": "Type",
+            "type": "string"
+          },
+          "value": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "number"
+              }
+            ],
+            "title": "Value"
+          }
+        },
+        "required": [
+          "op",
+          "value"
+        ],
+        "title": "ExpectCompare",
+        "type": "object"
+      },
+      "ExpectEquals": {
+        "additionalProperties": false,
+        "description": "kubectl's jsonpath output, exactly.",
+        "properties": {
+          "type": {
+            "const": "equals",
+            "default": "equals",
+            "title": "Type",
+            "type": "string"
+          },
+          "value": {
+            "maxLength": 500,
+            "title": "Value",
+            "type": "string"
+          }
+        },
+        "required": [
+          "value"
+        ],
+        "title": "ExpectEquals",
+        "type": "object"
+      },
+      "ExpectNone": {
+        "additionalProperties": false,
+        "description": "Nothing comes back: no series, no log line, no object.",
+        "properties": {
+          "type": {
+            "const": "none",
+            "default": "none",
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "title": "ExpectNone",
+        "type": "object"
+      },
+      "ExpectSome": {
+        "additionalProperties": false,
+        "description": "At least one series, log line or object.",
+        "properties": {
+          "type": {
+            "const": "some",
+            "default": "some",
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "title": "ExpectSome",
+        "type": "object"
+      },
+      "Friction": {
+        "additionalProperties": false,
+        "description": "One thing in the code or the tooling that cost a run (homelab#3579): not a\ncapability it lacked (that is `Want`), and not the item's own task. The board stores\nit; the operator and the retro stage read the count over many runs.",
+        "properties": {
+          "cost": {
+            "$ref": "#/$defs/FrictionCost"
+          },
+          "kind": {
+            "$ref": "#/$defs/FrictionKind"
+          },
+          "where": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Where",
+            "type": "string"
+          },
+          "why": {
+            "maxLength": 300,
+            "minLength": 1,
+            "title": "Why",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "where",
+          "cost",
+          "why"
+        ],
+        "title": "Friction",
+        "type": "object"
+      },
+      "FrictionCost": {
+        "enum": [
+          "minutes",
+          "wrong-turn"
+        ],
+        "title": "FrictionCost",
+        "type": "string"
+      },
+      "FrictionKind": {
+        "enum": [
+          "slow",
+          "misleading",
+          "flaky",
+          "toil",
+          "bug-seen"
+        ],
+        "title": "FrictionKind",
+        "type": "string"
+      },
+      "KubectlProbe": {
+        "additionalProperties": false,
+        "description": "A read-only `kubectl get <resource> [<name>] -n <namespace>`, with `-o name`, or with\n`-o jsonpath=<jsonpath>` when one is given.",
+        "properties": {
+          "expect": {
+            "discriminator": {
+              "mapping": {
+                "compare": "#/$defs/ExpectCompare",
+                "equals": "#/$defs/ExpectEquals",
+                "none": "#/$defs/ExpectNone",
+                "some": "#/$defs/ExpectSome"
+              },
+              "propertyName": "type"
+            },
+            "oneOf": [
+              {
+                "$ref": "#/$defs/ExpectNone"
+              },
+              {
+                "$ref": "#/$defs/ExpectSome"
+              },
+              {
+                "$ref": "#/$defs/ExpectCompare"
+              },
+              {
+                "$ref": "#/$defs/ExpectEquals"
+              }
+            ],
+            "title": "Expect"
+          },
+          "jsonpath": {
+            "anyOf": [
+              {
+                "maxLength": 300,
+                "pattern": "^\\{.+\\}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Jsonpath"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "maxLength": 253,
+                "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Name"
+          },
+          "namespace": {
+            "maxLength": 63,
+            "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
+            "title": "Namespace",
+            "type": "string"
+          },
+          "resource": {
+            "maxLength": 253,
+            "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$",
+            "title": "Resource",
+            "type": "string"
+          },
+          "source": {
+            "const": "kubectl",
+            "default": "kubectl",
+            "title": "Source",
+            "type": "string"
+          }
+        },
+        "required": [
+          "namespace",
+          "resource",
+          "expect"
+        ],
+        "title": "KubectlProbe",
+        "type": "object"
+      },
+      "LokiProbe": {
+        "additionalProperties": false,
+        "description": "A LogQL log query, over the time since the PR went live: the runner sets the window.",
+        "properties": {
+          "expect": {
+            "discriminator": {
+              "mapping": {
+                "compare": "#/$defs/ExpectCompare",
+                "equals": "#/$defs/ExpectEquals",
+                "none": "#/$defs/ExpectNone",
+                "some": "#/$defs/ExpectSome"
+              },
+              "propertyName": "type"
+            },
+            "oneOf": [
+              {
+                "$ref": "#/$defs/ExpectNone"
+              },
+              {
+                "$ref": "#/$defs/ExpectSome"
+              },
+              {
+                "$ref": "#/$defs/ExpectCompare"
+              },
+              {
+                "$ref": "#/$defs/ExpectEquals"
+              }
+            ],
+            "title": "Expect"
+          },
+          "query": {
+            "maxLength": 1000,
+            "minLength": 1,
+            "title": "Query",
+            "type": "string"
+          },
+          "reason": {
+            "maxLength": 500,
+            "minLength": 1,
+            "title": "Reason",
+            "type": "string"
+          },
+          "source": {
+            "const": "loki",
+            "default": "loki",
+            "title": "Source",
+            "type": "string"
+          }
+        },
+        "required": [
+          "query",
+          "expect",
+          "reason"
+        ],
+        "title": "LokiProbe",
+        "type": "object"
+      },
+      "PrometheusProbe": {
+        "additionalProperties": false,
+        "description": "An instant PromQL query.",
+        "properties": {
+          "expect": {
+            "discriminator": {
+              "mapping": {
+                "compare": "#/$defs/ExpectCompare",
+                "equals": "#/$defs/ExpectEquals",
+                "none": "#/$defs/ExpectNone",
+                "some": "#/$defs/ExpectSome"
+              },
+              "propertyName": "type"
+            },
+            "oneOf": [
+              {
+                "$ref": "#/$defs/ExpectNone"
+              },
+              {
+                "$ref": "#/$defs/ExpectSome"
+              },
+              {
+                "$ref": "#/$defs/ExpectCompare"
+              },
+              {
+                "$ref": "#/$defs/ExpectEquals"
+              }
+            ],
+            "title": "Expect"
+          },
+          "query": {
+            "maxLength": 1000,
+            "minLength": 1,
+            "title": "Query",
+            "type": "string"
+          },
+          "source": {
+            "const": "prometheus",
+            "default": "prometheus",
+            "title": "Source",
+            "type": "string"
+          }
+        },
+        "required": [
+          "query",
+          "expect"
+        ],
+        "title": "PrometheusProbe",
+        "type": "object"
       },
       "RubricCheck": {
         "description": "The pick-up rubric, a line each: what an issue needs before work starts on it.",
@@ -209,6 +597,15 @@
         "title": "Done When",
         "type": "array"
       },
+      "friction": {
+        "default": [],
+        "items": {
+          "$ref": "#/$defs/Friction"
+        },
+        "maxItems": 5,
+        "title": "Friction",
+        "type": "array"
+      },
       "items": {
         "default": [],
         "items": {
@@ -224,6 +621,19 @@
         "default": "assess",
         "title": "Kind",
         "type": "string"
+      },
+      "not_planned": {
+        "anyOf": [
+          {
+            "pattern": "^[a-z0-9]{8}$",
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "title": "Not Planned"
       },
       "outcome": {
         "$ref": "#/$defs/AssessOutcome"
@@ -429,6 +839,360 @@
   "stage": "assess",
   "work": {
     "$defs": {
+      "CompareOp": {
+        "enum": [
+          "==",
+          "!=",
+          "<",
+          "<=",
+          ">",
+          ">="
+        ],
+        "title": "CompareOp",
+        "type": "string"
+      },
+      "DoneWhenCheck": {
+        "additionalProperties": false,
+        "description": "One done-when item of the issue and how it is verified, as assess fixed it before\nwork started. The `work` item carries a row per item, from the assess run's close.",
+        "properties": {
+          "item": {
+            "maxLength": 500,
+            "minLength": 1,
+            "title": "Item",
+            "type": "string"
+          },
+          "kind": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/DoneWhenKind"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "probe": {
+            "anyOf": [
+              {
+                "discriminator": {
+                  "mapping": {
+                    "kubectl": "#/$defs/KubectlProbe",
+                    "loki": "#/$defs/LokiProbe",
+                    "prometheus": "#/$defs/PrometheusProbe"
+                  },
+                  "propertyName": "source"
+                },
+                "oneOf": [
+                  {
+                    "$ref": "#/$defs/PrometheusProbe"
+                  },
+                  {
+                    "$ref": "#/$defs/LokiProbe"
+                  },
+                  {
+                    "$ref": "#/$defs/KubectlProbe"
+                  }
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Probe"
+          }
+        },
+        "required": [
+          "item"
+        ],
+        "title": "DoneWhenCheck",
+        "type": "object"
+      },
+      "DoneWhenKind": {
+        "description": "How a done-when item is verified, fixed by assess before work starts (homelab#3638).",
+        "enum": [
+          "ci",
+          "probe",
+          "operator"
+        ],
+        "title": "DoneWhenKind",
+        "type": "string"
+      },
+      "ExpectCompare": {
+        "additionalProperties": false,
+        "description": "One number, compared with `value`: the value of a Prometheus query's only series, the\nnumber of lines a Loki query returns, or for kubectl the number of objects listed or,\nwith a jsonpath, its output read as a number.",
+        "properties": {
+          "op": {
+            "$ref": "#/$defs/CompareOp"
+          },
+          "type": {
+            "const": "compare",
+            "default": "compare",
+            "title": "Type",
+            "type": "string"
+          },
+          "value": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "number"
+              }
+            ],
+            "title": "Value"
+          }
+        },
+        "required": [
+          "op",
+          "value"
+        ],
+        "title": "ExpectCompare",
+        "type": "object"
+      },
+      "ExpectEquals": {
+        "additionalProperties": false,
+        "description": "kubectl's jsonpath output, exactly.",
+        "properties": {
+          "type": {
+            "const": "equals",
+            "default": "equals",
+            "title": "Type",
+            "type": "string"
+          },
+          "value": {
+            "maxLength": 500,
+            "title": "Value",
+            "type": "string"
+          }
+        },
+        "required": [
+          "value"
+        ],
+        "title": "ExpectEquals",
+        "type": "object"
+      },
+      "ExpectNone": {
+        "additionalProperties": false,
+        "description": "Nothing comes back: no series, no log line, no object.",
+        "properties": {
+          "type": {
+            "const": "none",
+            "default": "none",
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "title": "ExpectNone",
+        "type": "object"
+      },
+      "ExpectSome": {
+        "additionalProperties": false,
+        "description": "At least one series, log line or object.",
+        "properties": {
+          "type": {
+            "const": "some",
+            "default": "some",
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "title": "ExpectSome",
+        "type": "object"
+      },
+      "KubectlProbe": {
+        "additionalProperties": false,
+        "description": "A read-only `kubectl get <resource> [<name>] -n <namespace>`, with `-o name`, or with\n`-o jsonpath=<jsonpath>` when one is given.",
+        "properties": {
+          "expect": {
+            "discriminator": {
+              "mapping": {
+                "compare": "#/$defs/ExpectCompare",
+                "equals": "#/$defs/ExpectEquals",
+                "none": "#/$defs/ExpectNone",
+                "some": "#/$defs/ExpectSome"
+              },
+              "propertyName": "type"
+            },
+            "oneOf": [
+              {
+                "$ref": "#/$defs/ExpectNone"
+              },
+              {
+                "$ref": "#/$defs/ExpectSome"
+              },
+              {
+                "$ref": "#/$defs/ExpectCompare"
+              },
+              {
+                "$ref": "#/$defs/ExpectEquals"
+              }
+            ],
+            "title": "Expect"
+          },
+          "jsonpath": {
+            "anyOf": [
+              {
+                "maxLength": 300,
+                "pattern": "^\\{.+\\}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Jsonpath"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "maxLength": 253,
+                "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Name"
+          },
+          "namespace": {
+            "maxLength": 63,
+            "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
+            "title": "Namespace",
+            "type": "string"
+          },
+          "resource": {
+            "maxLength": 253,
+            "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$",
+            "title": "Resource",
+            "type": "string"
+          },
+          "source": {
+            "const": "kubectl",
+            "default": "kubectl",
+            "title": "Source",
+            "type": "string"
+          }
+        },
+        "required": [
+          "namespace",
+          "resource",
+          "expect"
+        ],
+        "title": "KubectlProbe",
+        "type": "object"
+      },
+      "LokiProbe": {
+        "additionalProperties": false,
+        "description": "A LogQL log query, over the time since the PR went live: the runner sets the window.",
+        "properties": {
+          "expect": {
+            "discriminator": {
+              "mapping": {
+                "compare": "#/$defs/ExpectCompare",
+                "equals": "#/$defs/ExpectEquals",
+                "none": "#/$defs/ExpectNone",
+                "some": "#/$defs/ExpectSome"
+              },
+              "propertyName": "type"
+            },
+            "oneOf": [
+              {
+                "$ref": "#/$defs/ExpectNone"
+              },
+              {
+                "$ref": "#/$defs/ExpectSome"
+              },
+              {
+                "$ref": "#/$defs/ExpectCompare"
+              },
+              {
+                "$ref": "#/$defs/ExpectEquals"
+              }
+            ],
+            "title": "Expect"
+          },
+          "query": {
+            "maxLength": 1000,
+            "minLength": 1,
+            "title": "Query",
+            "type": "string"
+          },
+          "reason": {
+            "maxLength": 500,
+            "minLength": 1,
+            "title": "Reason",
+            "type": "string"
+          },
+          "source": {
+            "const": "loki",
+            "default": "loki",
+            "title": "Source",
+            "type": "string"
+          }
+        },
+        "required": [
+          "query",
+          "expect",
+          "reason"
+        ],
+        "title": "LokiProbe",
+        "type": "object"
+      },
+      "PrometheusProbe": {
+        "additionalProperties": false,
+        "description": "An instant PromQL query.",
+        "properties": {
+          "expect": {
+            "discriminator": {
+              "mapping": {
+                "compare": "#/$defs/ExpectCompare",
+                "equals": "#/$defs/ExpectEquals",
+                "none": "#/$defs/ExpectNone",
+                "some": "#/$defs/ExpectSome"
+              },
+              "propertyName": "type"
+            },
+            "oneOf": [
+              {
+                "$ref": "#/$defs/ExpectNone"
+              },
+              {
+                "$ref": "#/$defs/ExpectSome"
+              },
+              {
+                "$ref": "#/$defs/ExpectCompare"
+              },
+              {
+                "$ref": "#/$defs/ExpectEquals"
+              }
+            ],
+            "title": "Expect"
+          },
+          "query": {
+            "maxLength": 1000,
+            "minLength": 1,
+            "title": "Query",
+            "type": "string"
+          },
+          "source": {
+            "const": "prometheus",
+            "default": "prometheus",
+            "title": "Source",
+            "type": "string"
+          }
+        },
+        "required": [
+          "query",
+          "expect"
+        ],
+        "title": "PrometheusProbe",
+        "type": "object"
+      },
       "PullRequest": {
         "additionalProperties": false,
         "properties": {

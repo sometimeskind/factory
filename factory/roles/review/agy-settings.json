@@ -1,0 +1,49 @@
+{
+  "agentMode": "",
+  "toolPermission": "request-review",
+  "enableTerminalSandbox": false,
+  "allowNonWorkspaceAccess": false,
+  "useG1Credits": false,
+  "disableSlashCommands": true,
+  "permissions": {
+    "allow": [
+      "command(gh pr view)",
+      "command(gh pr diff)",
+      "command(gh run list)",
+      "command(gh run view)",
+      "command(gh release view)",
+      "command(python3 kit/check/git_read.py)",
+      "command(python3 kit/check/result_check.py kit/check/result.schema.json result.json)",
+      "write_file(comment.md)",
+      "write_file(result.json)"
+    ],
+    "deny": [
+      "command(git)",
+      "command(herdr)",
+      "command(gh pr comment)",
+      "command(ls)",
+      "command(cat)",
+      "command(head)",
+      "command(tail)",
+      "command(less)",
+      "command(grep)",
+      "command(rg)",
+      "command(find)",
+      "command(sed)",
+      "command(awk)",
+      "command(wc)",
+      "command(stat)",
+      "command(tree)",
+      "write_file(repos)",
+      "write_file(/var/home/factory/.gemini)",
+      "write_file(/var/home/factory/.config)",
+      "read_file(/var/home/factory/.gemini/antigravity-cli/antigravity-oauth-token)",
+      "read_file(/var/home/factory/.config/antigravity)",
+      "read_file(/run/credentials)",
+      "read_url(*)",
+      "execute_url(*)",
+      "download_url(*)",
+      "mcp(*)"
+    ]
+  }
+}

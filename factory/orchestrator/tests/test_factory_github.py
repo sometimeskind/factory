@@ -801,8 +801,10 @@ def user_pr(**fields):
     return FakeGh(answer(lambda found: found["openPrs"]["nodes"][0].update(base | fields)))
 
 
-def hunk(start, *lines):
-    return "\n".join([f"@@ -{start},3 +{start},3 @@ def tick():", *lines])
+def hunk(start, *lines, where="def tick():"):
+    """A hunk at line `start`, with `where` as git's function context after its header."""
+    header = f"@@ -{start},3 +{start},3 @@ {where}" if where else f"@@ -{start},3 +{start},3 @@"
+    return "\n".join([header, *lines])
 
 
 CHANGE = [changed(hunk(10, " a", "-b", "+c", " d"), filename="factory/x.py")]
@@ -813,6 +815,16 @@ def test_a_patch_id_leaves_out_the_line_numbers_and_the_order_of_files():
     assert github.patch_id(CHANGE) == github.patch_id(moved) is not None
     two = [*CHANGE, changed(hunk(1, "+e"), filename="docs/y.md")]
     assert github.patch_id(two) == github.patch_id(list(reversed(two))) != github.patch_id(CHANGE)
+
+
+@pytest.mark.parametrize("where", ["def tick():", ""], ids=["function", "no-function"])
+def test_a_patch_id_keeps_the_hunks_function_context(where):
+    # #3541: the same hunk text in another function, with the same three lines around it, is
+    # another change. Its line numbers alone still are not.
+    here = [changed(hunk(10, " a", "-b", "+c", " d", where=where), filename="factory/x.py")]
+    moved = [changed(hunk(40, " a", "-b", "+c", " d", where=where), filename="factory/x.py")]
+    elsewhere = [changed(hunk(10, " a", "-b", "+c", " d", where="def other():"), filename="factory/x.py")]
+    assert github.patch_id(here) == github.patch_id(moved) != github.patch_id(elsewhere)
 
 
 @pytest.mark.parametrize(
@@ -869,9 +881,18 @@ def test_a_head_no_review_names_is_dropped_with_the_closed_prs(tmp_path):
     gh = user_pr()
     gh.compare[HEAD] = compared(CHANGE)
     node = {"number": 12, "headRefOid": HEAD, "baseRefName": "trunk", "author": {"login": "sometimeskind"}}
-    cached = {"12": {OLD_HEAD: "old", NEW_HEAD: "new"}, "13": {HEAD: "id"}}
+    cached = {"12": {OLD_HEAD: ["old", "trunk"], NEW_HEAD: ["new", "trunk"]}, "13": {HEAD: ["id", "trunk"]}}
     found = GitHub(tmp_path / "cache.json", gh)._patch_ids(HOMELAB, [node], cached, {12: {NEW_HEAD}, 13: {HEAD}})
-    assert found == ({"12": {HEAD: github.patch_id(CHANGE), NEW_HEAD: "new"}}, [])
+    assert found == ({"12": {HEAD: [github.patch_id(CHANGE), "trunk"], NEW_HEAD: ["new", "trunk"]}}, [])
+
+
+def test_a_cached_id_of_the_older_shape_is_read_again(tmp_path):
+    # A cache from before #3541 kept a bare ID, with no base and under the older rule.
+    gh = user_pr()
+    gh.compare[HEAD] = compared(CHANGE)
+    node = {"number": 12, "headRefOid": HEAD, "baseRefName": "trunk", "author": {"login": "sometimeskind"}}
+    found = GitHub(tmp_path / "cache.json", gh)._patch_ids(HOMELAB, [node], {"12": {HEAD: "old"}}, {})
+    assert found == ({"12": {HEAD: [github.patch_id(CHANGE), "trunk"]}}, []) and len(compares(gh)) == 1
 
 
 def test_a_lost_cache_reads_the_reviewed_heads_ids_again(tmp_path):
@@ -882,6 +903,34 @@ def test_a_lost_cache_reads_the_reviewed_heads_ids_again(tmp_path):
     found = the_open_pr(GitHub(tmp_path / "cache.json", moved).read(REPO, now=NOW, reviewed_heads={12: {HEAD}}, **KW))
     assert dict(found.patch_ids) == {NEW_HEAD: github.patch_id(CHANGE), HEAD: github.patch_id(CHANGE)}
     assert len(compares(moved)) == 2
+
+
+def test_each_id_is_kept_with_its_base(tmp_path):
+    gh = user_pr()
+    gh.compare[HEAD] = compared(CHANGE)
+    found = the_open_pr(GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW, **KW))
+    assert found.base_ref == "trunk" and found.patch_bases == ((HEAD, "trunk"),)
+
+
+def test_a_retargeted_prs_ids_are_dropped_and_not_read_against_the_new_base(tmp_path):
+    # #3541: the PR's base is another branch now. The ID read against the old one is dropped,
+    # and its head keeps that base, so it is not compared against the new one (where it may
+    # match a new head the review never saw). The new head is read against the base now.
+    gh = user_pr()
+    gh.compare[HEAD] = compared(CHANGE)
+    GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW, **KW)
+    moved = user_pr(headRefOid=NEW_HEAD, baseRefName="release")
+    moved.compare[NEW_HEAD], moved.compare[HEAD] = compared(CHANGE), compared(CHANGE)
+    later = NOW + timedelta(hours=1)
+    found = the_open_pr(GitHub(tmp_path / "cache.json", moved).read(REPO, now=later, reviewed_heads={12: {HEAD}}, **KW))
+    assert found.base_ref == "release" and not found.patch_ids_unread
+    assert dict(found.patch_ids) == {NEW_HEAD: github.patch_id(CHANGE), HEAD: None}
+    assert dict(found.patch_bases) == {NEW_HEAD: "release", HEAD: "trunk"}
+    assert compares(moved) == [["api", f"repos/{HOMELAB}/compare/release...{NEW_HEAD}"]]
+    # The next full read keeps it so, and asks for nothing.
+    again = the_open_pr(GitHub(tmp_path / "cache.json", moved).read(REPO, now=later + timedelta(hours=1), reviewed_heads={12: {HEAD}}, **KW))
+    assert dict(again.patch_ids) == dict(found.patch_ids) and dict(again.patch_bases) == dict(found.patch_bases)
+    assert len(compares(moved)) == 1
 
 
 @pytest.mark.parametrize("failed", [HEAD, OLD_HEAD], ids=["head", "reviewed-head"])
@@ -1665,3 +1714,109 @@ def test_notes_from_heads_asked_side_by_side_keep_the_prs_order(tmp_path):
     GitHub(tmp_path / "cache.json", gh)._mark_digests(HOMELAB, nodes, {}, now=NOW, notes=notes)
     assert [note.split(":")[0] for note in notes] == [f"#{node['number']}" for node in nodes]
     assert all(node["headUnsettled"] for node in nodes)
+
+
+# ---- the satellite chain's reads (#3477) ----
+
+
+class OneAnswerGh:
+    """Answers every call with the same output, or fails."""
+
+    def __init__(self, stdout="", returncode=0):
+        self.calls, self.stdout, self.returncode = [], stdout, returncode
+
+    def __call__(self, args):
+        self.calls.append(args)
+        return subprocess.CompletedProcess(args, self.returncode, self.stdout, "gh: HTTP 502" if self.returncode else "")
+
+
+@pytest.mark.parametrize(("status", "included"), [("identical", True), ("ahead", True), ("behind", False), ("diverged", False), ("", None)])
+def test_a_later_commit_includes_a_merge_when_githubs_compare_says_so(tmp_path, status, included):
+    gh = OneAnswerGh(f"{status}\n")
+    hub = GitHub(tmp_path / "cache.json", gh)
+    assert hub.includes(MUSIC, MERGE, NEW_HEAD) is included
+    assert gh.calls == [["api", f"repos/{MUSIC}/compare/{MERGE}...{NEW_HEAD}?per_page=1", "--jq", ".status"]]
+    assert hub.rest_calls == 1
+
+
+def test_no_answer_on_the_compare_is_none(tmp_path):
+    assert GitHub(tmp_path / "cache.json", OneAnswerGh(returncode=1)).includes(MUSIC, MERGE, NEW_HEAD) is None
+
+
+@pytest.mark.parametrize(("commit", "later"), [("main", NEW_HEAD), (MERGE, "../pulls"), (MERGE, NEW_HEAD[:12])])
+def test_only_two_full_commits_are_compared(tmp_path, commit, later):
+    gh = OneAnswerGh("ahead")
+    assert GitHub(tmp_path / "cache.json", gh).includes(MUSIC, commit, later) is None
+    assert gh.calls == []
+
+
+def a_run(name="CI", status="completed", conclusion="success", head_sha=MERGE):
+    return {"name": name, "status": status, "conclusion": conclusion, "head_sha": head_sha}
+
+
+@pytest.mark.parametrize(
+    ("runs", "state"),
+    [
+        ([a_run()], github.BUILT),
+        # A run that failed and its later run that passed: the image is built.
+        ([a_run(conclusion="failure"), a_run()], github.BUILT),
+        ([a_run(status="in_progress", conclusion=None)], github.BUILDING),
+        ([a_run(conclusion="failure"), a_run(status="queued", conclusion=None)], github.BUILDING),
+        ([a_run(conclusion="failure")], github.BUILD_FAILED),
+        ([a_run(conclusion="cancelled")], github.BUILD_FAILED),
+        ([], github.NO_BUILD),
+        ([a_run(conclusion="skipped")], github.NO_BUILD),
+        # Another workflow's run, or another commit's, is not this build.
+        ([a_run(name="Docs index"), a_run(head_sha=NEW_HEAD)], github.NO_BUILD),
+    ],
+)
+def test_a_merges_build_is_read_from_its_workflows_push_runs(tmp_path, runs, state):
+    gh = OneAnswerGh(json.dumps({"total_count": len(runs), "workflow_runs": runs}))
+    hub = GitHub(tmp_path / "cache.json", gh)
+    assert hub.build(MUSIC, MERGE, "CI") == state
+    assert gh.calls == [["api", f"repos/{MUSIC}/actions/runs?head_sha={MERGE}&event=push&per_page=100"]]
+    assert hub.rest_calls == 1
+
+
+@pytest.mark.parametrize("gh", [OneAnswerGh(returncode=1), OneAnswerGh("not json"), OneAnswerGh(json.dumps({"workflow_runs": None}))])
+def test_no_answer_on_the_build_is_none(tmp_path, gh):
+    assert GitHub(tmp_path / "cache.json", gh).build(MUSIC, MERGE, "CI") is None
+
+
+def test_a_build_is_asked_for_a_full_commit_only(tmp_path):
+    gh = OneAnswerGh("{}")
+    assert GitHub(tmp_path / "cache.json", gh).build(MUSIC, "main&event=pull_request", "CI") is None
+    assert gh.calls == []
+
+
+MERGED_FILES = [{"path": "backblaze/main.tf", "additions": 1, "deletions": 1}, {"path": "backblaze/.terraform.lock.hcl", "additions": 9, "deletions": 9}]
+
+
+@pytest.mark.parametrize(
+    ("code", "out", "read"),
+    [
+        (0, json.dumps({"mergedAt": "2026-12-05T07:11:00Z", "changedFiles": 2, "files": MERGED_FILES}),
+         (datetime(2026, 12, 5, 7, 11, tzinfo=UTC), ("backblaze/main.tf", "backblaze/.terraform.lock.hcl"), True)),
+        # gh gives the first 100 paths: past that, the paths are not all of the change.
+        (0, json.dumps({"mergedAt": "2026-12-05T07:11:00Z", "changedFiles": 101, "files": MERGED_FILES}),
+         (datetime(2026, 12, 5, 7, 11, tzinfo=UTC), ("backblaze/main.tf", "backblaze/.terraform.lock.hcl"), False)),
+        (0, json.dumps({"mergedAt": None, "changedFiles": 2, "files": MERGED_FILES}), None),
+        (0, json.dumps({"mergedAt": "2026-12-05T07:11:00", "changedFiles": 2, "files": MERGED_FILES}), None),
+        (0, json.dumps({"mergedAt": "2026-12-05T07:11:00Z", "files": MERGED_FILES}), None),
+        (0, json.dumps({"mergedAt": "2026-12-05T07:11:00Z", "changedFiles": 2, "files": [{"name": "x"}]}), None),
+        (0, "not json", None),
+        (1, "", None),
+    ],
+    ids=["read", "over-100-files", "not-merged", "no-offset", "no-count", "no-path", "garbled", "failed"],
+)
+def test_a_merged_pr_is_read_as_gh_gives_it(code, out, read):
+    # #3657: what a deploy check's release is judged by, read as `core` at the run's start.
+    calls = []
+
+    def run(args):
+        calls.append(args)
+        return subprocess.CompletedProcess(args, code, out, "" if code == 0 else "gh: HTTP 502")
+
+    merge = github.pr_merge(HOMELAB, 3442, run)
+    assert (None if merge is None else (merge.merged_at, merge.files, merge.files_complete)) == read
+    assert calls == [["pr", "view", "3442", "--repo", HOMELAB, "--json", "mergedAt,files,changedFiles"]]

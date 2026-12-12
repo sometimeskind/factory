@@ -62,6 +62,46 @@ def test_a_usage_limit_is_told_apart_from_other_errors():
     assert login.detail == "login"
 
 
+# A session's last line as Claude Code 2.1.339 prints it (#3692): the `usage` keys are the ones
+# its assistant events carried in a live run's `harness.out` on 2026-12-10; the numbers and IDs
+# are made up.
+RESULT_LINE = (
+    b'{"type":"result","subtype":"success","is_error":false,"api_error_status":null,'
+    b'"duration_ms":1834221,"duration_api_ms":1240117,"num_turns":87,"result":"Done.",'
+    b'"stop_reason":"end_turn","session_id":"0b9e3c2a-5d1f-4c8e-9a7b-123456789abc",'
+    b'"total_cost_usd":3.0712,"usage":{"input_tokens":214,"cache_creation_input_tokens":182330,'
+    b'"cache_read_input_tokens":4410985,"output_tokens":41207,"server_tool_use":'
+    b'{"web_search_requests":0,"web_fetch_requests":0},"service_tier":"standard","cache_creation":'
+    b'{"ephemeral_1h_input_tokens":182330,"ephemeral_5m_input_tokens":0},"inference_geo":"global",'
+    b'"speed":"standard"},"modelUsage":{"claude-opus-5-5":{"inputTokens":214,"outputTokens":41207,'
+    b'"cacheReadInputTokens":4410985,"cacheCreationInputTokens":182330,"costUSD":3.0712}},'
+    b'"permission_denials":[],"uuid":"5e0f2a51-0c55-4d55-9d0e-6a2b8f1c7d10"}\n'
+)
+
+
+def test_the_token_split_is_read_from_the_result_s_usage():
+    end = claude_code.ending(tail({"type": "assistant"}) + RESULT_LINE)
+    assert end == AgentEnd(
+        "finished",
+        cost_usd=3.0712,
+        session_id=JOB.session_id,
+        tokens_in=214,
+        tokens_out=41207,
+        cache_read=4410985,
+        cache_write=182330,
+    )
+
+
+def test_a_count_that_is_missing_or_not_whole_is_absent():
+    usage = {"input_tokens": "214", "output_tokens": True, "cache_read_input_tokens": 1.5, "cache_creation_input_tokens": 9}
+    end = claude_code.ending(tail(result(usage=usage)))
+    assert (end.tokens_in, end.tokens_out, end.cache_read, end.cache_write) == (None, None, None, 9)
+    assert claude_code.ending(tail(result(usage="none"))).tokens_in is None
+    # An error end keeps what the session used.
+    failed = claude_code.ending(tail(result(is_error=True, terminal_reason="api_error", usage={"output_tokens": 12})))
+    assert (failed.outcome, failed.tokens_out, failed.tokens_in) == ("error", 12, None)
+
+
 def test_no_result_event_is_an_unknown_end():
     assert claude_code.ending(b"").outcome == "unknown"
     assert claude_code.ending(tail({"type": "assistant"})).outcome == "unknown"

@@ -20,6 +20,14 @@ is closed: one per `usage_reading_minutes`, not one a tick.
 
 A tick probes once at most (`once`): the runs it collects and the start it makes share the
 reading, and each probe has one `event=usage-probe` line with what it read and what it cost.
+
+The factory's own points (#3753): the reading is the account's, sessions included, so the
+factory keeps a ledger of what its own runs spent, `own-usage.json` in the state directory.
+Each collected run with a reading before its start and one at its end adds its points of
+each window (`run_points`) to the window they fell in, keyed by that window's reset time in
+the end reading (`spend`). A window that has started again starts at zero. A run's points
+include whatever an operator session or another run spent at the same time: that overcounts,
+which stops the factory early rather than late. The dispatcher's `own-share` gate reads it.
 """
 
 import json
@@ -32,6 +40,8 @@ from pathlib import Path
 from typing import Any
 
 READING_FILE = "usage.json"
+# The factory's own points per window (#3753).
+OWN_FILE = "own-usage.json"
 # The tick probes once at most (`once`), and its cap (factory-tick.service) counts this
 # bound in (#3352). A probe takes about 5 s. The wrapper kills the
 # session after 10 s (and 2 more for a kill); this bounds the call, sudo included. One that
@@ -199,3 +209,105 @@ def points(reading: Reading | None) -> dict[str, str]:
     if reading is None:
         return {}
     return {"w5": str(round(reading.five_hour * 100)), "w7": str(round(reading.seven_day * 100))}
+
+
+@dataclass(frozen=True)
+class Spent:
+    """The factory's own points in one window, and when that window starts again."""
+
+    points: int = 0
+    resets: datetime | None = None
+
+    def at(self, now: datetime) -> int:
+        """The points while their window is the current one; zero once it has started again,
+        and zero for points whose window is not known."""
+        return self.points if self.resets is not None and now < self.resets else 0
+
+
+@dataclass(frozen=True)
+class Own:
+    """The ledger of the factory's own points (#3753), one entry a window."""
+
+    five_hour: Spent = Spent()
+    seven_day: Spent = Spent()
+
+    def at(self, now: datetime) -> tuple[int, int]:
+        """The own points in the current 5-hour and weekly window."""
+        return self.five_hour.at(now), self.seven_day.at(now)
+
+
+def run_points(start: Reading, end: Reading) -> tuple[int, int]:
+    """The points of the 5-hour and the weekly window a run spent, from the reading before its
+    start and the one at its end. A window that started again during the run (the start's
+    reset time had passed at the end, or the end reads lower) counts the end reading: that is
+    what is known to be used since."""
+
+    def spent(before: float, after: float, resets: datetime | None) -> int:
+        first, last = round(before * 100), round(after * 100)
+        restarted = last < first or (resets is not None and end.at >= resets)
+        return last if restarted else last - first
+
+    return (
+        spent(start.five_hour, end.five_hour, start.five_hour_resets),
+        spent(start.seven_day, end.seven_day, start.seven_day_resets),
+    )
+
+
+def _add(spent: Spent, points: int, resets: datetime | None, at: datetime) -> Spent:
+    """`points` added to the window the end reading at `at` was in: the ledger's entry while
+    that window is still going, else a new entry from zero. An end reading that does not say
+    when its window starts again adds to the ledger's entry while it is current, and to
+    nothing otherwise: points with no reset time would never go back to zero."""
+    current = spent.at(at)
+    if resets is None:
+        return Spent(current + points, spent.resets) if spent.resets is not None and at < spent.resets else spent
+    return Spent(current + points, resets)
+
+
+def spend(own: Own, start: Reading, end: Reading) -> Own:
+    """The ledger after one more collected run."""
+    five_hour, seven_day = run_points(start, end)
+    return Own(
+        _add(own.five_hour, five_hour, end.five_hour_resets, end.at),
+        _add(own.seven_day, seven_day, end.seven_day_resets, end.at),
+    )
+
+
+def _spent_json(spent: Spent) -> dict[str, Any]:
+    return {"points": spent.points, "resets": None if spent.resets is None else spent.resets.isoformat()}
+
+
+def _spent_from_json(data: Any) -> Spent:
+    points, resets = data["points"], data["resets"]
+    if isinstance(points, bool) or not isinstance(points, int) or points < 0:
+        raise ValueError(points)
+    when = None if resets is None else datetime.fromisoformat(resets)
+    if when is not None and when.tzinfo is None:
+        raise ValueError(resets)
+    return Spent(points, when)
+
+
+def load_own(path: Path) -> Own:
+    """The ledger; an empty one when there is none yet. Raises Unreadable when the file is
+    there and can't be read or parsed: rewriting it would lift the gate."""
+    try:
+        data = json.loads(path.read_text())
+        return Own(_spent_from_json(data["five_hour"]), _spent_from_json(data["seven_day"]))
+    except FileNotFoundError:
+        return Own()
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise Unreadable from exc
+
+
+def store_own(path: Path, own: Own) -> None:
+    """Written whole and renamed, as `store`."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial = path.with_suffix(".tmp")
+    partial.write_text(json.dumps({"five_hour": _spent_json(own.five_hour), "seven_day": _spent_json(own.seven_day)}))
+    os.replace(partial, path)
+
+
+def own_points(own: Own, now: datetime) -> dict[str, str]:
+    """The own points of each window as two fields of a log line."""
+    five_hour, seven_day = own.at(now)
+    return {"own_w5": str(five_hour), "own_w7": str(seven_day)}

@@ -136,6 +136,86 @@ def test_a_tick_s_probe_without_an_answer_is_not_asked_again():
     assert lines == [{"event": "usage-probe", "usage": "unknown"}]
 
 
+# --- the factory's own points (#3753) ---
+
+WEEK_RESETS = NOW + timedelta(days=3)
+
+
+def at(five_hour, seven_day, when, five_hour_resets=RESETS, seven_day_resets=WEEK_RESETS):
+    return Reading(five_hour, seven_day, five_hour_resets, when, seven_day_resets)
+
+
+def test_a_run_inside_a_window_adds_its_delta_to_it():
+    start, end = at(0.20, 0.40, NOW), at(0.27, 0.42, NOW + timedelta(minutes=30))
+    assert usage.run_points(start, end) == (7, 2)
+    own = usage.spend(usage.Own(), start, end)
+    assert own == usage.Own(usage.Spent(7, RESETS), usage.Spent(2, WEEK_RESETS))
+    # A second run in the same windows adds to them.
+    later = usage.spend(own, at(0.30, 0.43, NOW + timedelta(hours=1)), at(0.33, 0.44, NOW + timedelta(hours=1, minutes=20)))
+    assert later.at(NOW + timedelta(hours=1, minutes=20)) == (10, 3)
+
+
+def test_a_run_spanning_a_restart_counts_the_end_reading_in_the_new_window():
+    new_resets = RESETS + timedelta(hours=5)
+    start = at(0.45, 0.40, RESETS - timedelta(minutes=20))
+    # The new window already reads more than the old one did at the start: still the end's.
+    end = at(0.48, 0.43, RESETS + timedelta(minutes=30), five_hour_resets=new_resets)
+    assert usage.run_points(start, end) == (48, 3)
+    # And one that reads lower at the end without a reset time to say so.
+    assert usage.run_points(at(0.45, 0.4, NOW, None, None), at(0.05, 0.4, NOW, None, None)) == (5, 0)
+    before = usage.Own(usage.Spent(30, RESETS), usage.Spent(20, WEEK_RESETS))
+    after = usage.spend(before, start, end)
+    assert after == usage.Own(usage.Spent(48, new_resets), usage.Spent(23, WEEK_RESETS))
+
+
+def test_a_restarted_window_starts_at_zero():
+    own = usage.Own(usage.Spent(40, RESETS), usage.Spent(45, WEEK_RESETS))
+    assert own.at(RESETS - timedelta(seconds=1)) == (40, 45)
+    assert own.at(RESETS) == (0, 45)
+    assert own.at(WEEK_RESETS) == (0, 0)
+    # A run collected in the new window adds to zero, under the new window's reset time.
+    new_resets = RESETS + timedelta(hours=5)
+    start = at(0.02, 0.50, RESETS + timedelta(minutes=5), five_hour_resets=new_resets)
+    end = at(0.06, 0.52, RESETS + timedelta(minutes=40), five_hour_resets=new_resets)
+    assert usage.spend(own, start, end) == usage.Own(usage.Spent(4, new_resets), usage.Spent(47, WEEK_RESETS))
+    # No ledger is none spent, and points with no reset time count for no window.
+    assert usage.Own().at(NOW) == (0, 0) and usage.Spent(9, None).at(NOW) == 0
+
+
+def test_an_end_reading_without_a_reset_time_adds_to_the_current_window_only():
+    own = usage.Own(usage.Spent(10, RESETS), usage.Spent(0, None))
+    end = at(0.25, 0.42, NOW + timedelta(minutes=30), None, None)
+    after = usage.spend(own, at(0.20, 0.40, NOW, None, None), end)
+    assert after == usage.Own(usage.Spent(15, RESETS), usage.Spent(0, None))
+
+
+def test_the_ledger_is_stored_and_read_back(tmp_path):
+    path = tmp_path / "state" / "own-usage.json"
+    assert usage.load_own(path) == usage.Own()
+    own = usage.Own(usage.Spent(12, RESETS), usage.Spent(3, None))
+    usage.store_own(path, own)
+    assert usage.load_own(path) == own
+    assert usage.own_points(own, NOW) == {"own_w5": "12", "own_w7": "0"}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "",
+        "[]",
+        '{"five_hour": {"points": 3, "resets": null}}',
+        '{"five_hour": {"points": -1, "resets": null}, "seven_day": {"points": 0, "resets": null}}',
+        '{"five_hour": {"points": true, "resets": null}, "seven_day": {"points": 0, "resets": null}}',
+        '{"five_hour": {"points": 1, "resets": "2026-11-29T12:00:00"}, "seven_day": {"points": 0, "resets": null}}',
+    ],
+)
+def test_a_ledger_that_does_not_parse_is_unreadable(tmp_path, text):
+    path = tmp_path / "own-usage.json"
+    path.write_text(text)
+    with pytest.raises(usage.Unreadable):
+        usage.load_own(path)
+
+
 def test_a_stored_reading_from_before_the_weekly_reset_was_kept_is_read(tmp_path):
     path = tmp_path / "usage.json"
     path.write_text(json.dumps({"five_hour": 0.2, "seven_day": 0.3, "five_hour_resets": None, "at": NOW.isoformat()}))

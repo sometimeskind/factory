@@ -4,7 +4,6 @@
     "allow": [
       "Bash(kubectl get *)",
       "Bash(kubectl describe *)",
-      "Bash(kubectl logs *)",
       "Bash(kubectl top *)",
       "Bash(kubectl events *)",
       "Bash(gh pr view *)",

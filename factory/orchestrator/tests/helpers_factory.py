@@ -3,11 +3,22 @@ Issue and PR numbers and texts are made up."""
 
 import dataclasses
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
 
 from factory.orchestrator.config import Config, Repo, Seat, Stage, TokenSpec
 from factory.orchestrator.github import Issue, PullRequest
 
 HOMELAB = "sometimeskind/homelab"
+
+# A contract test between the program and homelab's own tree (its manifests, labels, image
+# workflows) runs where that tree is beside factory/, in homelab, and is skipped in
+# sometimeskind/factory, which holds the program only (homelab#3254).
+HOMELAB_TREE = Path(__file__).resolve().parents[3]
+homelab_tree_only = pytest.mark.skipif(
+    not (HOMELAB_TREE / "kubernetes").is_dir(), reason="reads homelab's tree, which this checkout doesn't hold"
+)
 MUSIC = "sometimeskind/music-pipeline"
 APP = "app/sometimeskind-pilot"
 # The App that opens handoff PRs (#3469).
@@ -64,6 +75,8 @@ def config(mode="write", **changes):
         usage_reading=timedelta(minutes=10),
         stages=STAGES,
         urgent_five_hour_share=0.85,
+        own_five_hour_share=0.5,
+        own_seven_day_share=0.5,
     )
     return dataclasses.replace(cfg, **changes)
 
@@ -88,8 +101,10 @@ def pr(number=12, *, repo=HOMELAB, state="open", is_draft=False, author="sometim
        head_sha=HEAD, conflicting=False, checks="green", approved_by=(), files=("docs/a-note.md",), files_complete=True, issues=(),
        merged_at=None, closed_at=None, merge_sha=None, verdict=None, conflict_unknown=False, files_moved=False,
        verdict_description=None, digest_only=False, title="", labels=(), failed_since=None, reverted_by=None, approval_withdrawn_by=(), head_unsettled=False,
-       patch_ids=(), patch_ids_unread=False):
-    """An open, ready PR with green checks that touches nothing special, unless told otherwise."""
+       patch_ids=(), patch_ids_unread=False, base_ref="trunk", patch_bases=None):
+    """An open, ready PR with green checks that touches nothing special, unless told otherwise.
+    Every patch ID was read against `base_ref` unless `patch_bases` says otherwise (#3541)."""
+    patch_bases = {sha: base_ref for sha in dict(patch_ids)} if patch_bases is None else patch_bases
     return PullRequest(
         repo=repo, number=number, state=state, is_draft=is_draft, author=author, from_fork=from_fork, head_ref=head_ref,
         head_sha=head_sha, conflicting=conflicting, checks=checks, approved_by=frozenset(approved_by), files=tuple(files),
@@ -98,6 +113,7 @@ def pr(number=12, *, repo=HOMELAB, state="open", is_draft=False, author="sometim
         digest_only=digest_only, title=title, labels=frozenset(labels), failed_since=failed_since, reverted_by=reverted_by,
         approval_withdrawn_by=frozenset(approval_withdrawn_by),
         head_unsettled=head_unsettled, patch_ids=tuple(dict(patch_ids).items()), patch_ids_unread=patch_ids_unread,
+        base_ref=base_ref, patch_bases=tuple(dict(patch_bases).items()),
     )
 
 
@@ -173,19 +189,30 @@ def work_item(issue_number=101, *, item_id="wrk00001", repo=HOMELAB, urgent=Fals
 
 
 class FakeBoard:
-    def __init__(self, pipeline=(), assessments=(), operator=(), refuse=(), refuse_heartbeat=False):
+    def __init__(self, pipeline=(), assessments=(), operator=(), refuse=(), refuse_heartbeat=False, items=None):
         self.pipeline, self.assessments, self.operator = list(pipeline), list(assessments), list(operator)
         self.refuse, self.refuse_heartbeat = set(refuse), refuse_heartbeat
         self.writes, self.operator_writes, self.closes, self.pauses, self.calls = [], [], [], [], []
+        # The leads recorded, as (item ID, lead).
+        self.leads = []
         self.closed_since, self.operator_reads, self.heartbeats = [], 0, 0
         # The `after` of each stage write that had one.
         self.afters = []
         # The items of the stage writes that were urgent (#3460).
         self.urgent_writes = []
+        # The items `get_item` answers, by ID, and the IDs it was asked for (#3746). An ID in
+        # `refuse` is refused.
+        self.items, self.item_reads = dict(items or {}), []
 
     async def list_pipeline_items(self, closed_since=None):
         self.closed_since.append(closed_since)
         return self.pipeline
+
+    async def get_item(self, item_id):
+        self.item_reads.append(item_id)
+        if item_id in self.refuse or item_id not in self.items:
+            raise RuntimeError(f"no item {item_id}")
+        return self.items[item_id]
 
     async def list_assessments(self, repo):
         return self.assessments
@@ -222,6 +249,13 @@ class FakeBoard:
         self.calls.append("pause")
         self.pauses.append(reason)
         return {"status": "paused"}
+
+    async def record_lead(self, item_id, lead):
+        if "lead" in self.refuse:
+            raise RuntimeError("the board refused the lead")
+        self.calls.append("record_lead")
+        self.leads.append((item_id, lead))
+        return {"status": "recorded"}
 
     async def close_for_fact(self, item_id, cause, *, superseded=True):
         self.closes.append((item_id, cause, superseded))

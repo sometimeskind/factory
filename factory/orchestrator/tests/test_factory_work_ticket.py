@@ -120,6 +120,33 @@ def test_the_ticket_s_next_run_starts_in_the_parked_directory_with_the_session_r
     assert ticket["pull_requests"] == [{"repo": WIDGETS, "number": 7}]
 
 
+def test_the_ticket_sums_its_runs_tokens_and_its_run_line_shows_the_totals(tmp_path, definition, capsys):
+    world = World(tmp_path, definition)
+    first = {"input_tokens": 40, "output_tokens": 9000, "cache_read_input_tokens": 700000, "cache_creation_input_tokens": 60000}
+    world.sudo.collected = {"result.json": READY, "harness.tail": harness_tail(usage=first)}
+    world.start(FIRST)
+    world.finish()
+    capsys.readouterr()
+    # The second run's end said nothing of its cache writes: it adds nothing to that sum.
+    second = {"input_tokens": 12, "output_tokens": 3000, "cache_read_input_tokens": 500000}
+    world.sudo.collected = {"result.json": READY, "harness.tail": harness_tail(usage=second)}
+    world.start(SECOND)
+    world.finish()
+    ticket = world.ticket()
+    assert (ticket["tokens_in"], ticket["tokens_out"], ticket["cache_read"], ticket["cache_write"]) == (52, 12000, 1200000, 60000)
+    assert ticket["cost_usd"] == 0.62
+    fields = run_line(capsys.readouterr().out)
+    assert (fields["tokens_in"], fields["cache_write"]) == ("12", "-")
+    totals = (fields["ticket_tokens_in"], fields["ticket_tokens_out"], fields["ticket_cache_read"], fields["ticket_cache_write"])
+    assert totals == ("52", "12000", "1200000", "60000")
+
+
+def test_a_ticket_from_before_the_token_split_starts_its_sums_at_its_next_run():
+    ticket = {"issue": {"repo": HOMELAB, "number": 41}, "pull_requests": [], "runs": 2, "points": 9, "cost_usd": 3.1}
+    after = tickets.ended(ticket, FIRST, "s-1", None, 1, 0.5, {"tokens_in": 7, "tokens_out": None, "cache_read": 30, "cache_write": 4})
+    assert (after["runs"], after["tokens_in"], after["tokens_out"], after["cache_read"], after["cache_write"]) == (3, 7, 0, 30, 4)
+
+
 def test_a_continuation_item_no_ticket_knows_is_an_ordinary_run(tmp_path, definition):
     world = World(tmp_path, definition)
     args, _ = world.start(FIRST, ON_PR)

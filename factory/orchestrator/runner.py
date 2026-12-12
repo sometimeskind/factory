@@ -2,7 +2,9 @@
 user `factory`, and its result is submitted by `core` once the agent has finished.
 
 What the dispatcher hands a runner is a `Run`; `SystemdRunner` is the one runner. It knows no
-harness: what only Claude Code understands is in `claude_code.py`, the one adapter.
+harness: what only Claude Code understands is in its adapters, `claude_code.py` (`claude -p`)
+and `claude_bg.py` (`claude --bg`, #3242); a stage names its own in `stage.toml` (`harness`),
+and the run's record keeps the one it started with, which its end is read by.
 
 **The start** (`start`, in the tick that claimed the item, as `core`):
 
@@ -19,8 +21,10 @@ harness: what only Claude Code understands is in `claude_code.py`, the one adapt
 3. Write the run's record, `~/.local/state/factory/runs/<run>.json`: the manifest (run, item,
    stage, seat, start, cap, session).
 4. Pack the kit (the manifest, the item, the harness's command line, the role, the system
-   prompt, the result check and its schema, and for a review run the text of the issues its
-   PR references, read here with `core`'s `gh`) and hand it on stdin to
+   prompt, the result check and its schema, for a review run the text of the issues its
+   PR references, read here with `core`'s `gh`, and for a deploy check why its release is
+   refused, from the merged PR as `gh` reads it, #3657; for an assess run the probes of its
+   issue's latest closed `work` item with its PR's merge time, #3680) and hand it on stdin to
    `sudo -n /usr/local/libexec/factory/factory-run start <run> <cap> <yes|no>`, the one
    command `core` may run as root without a password (`ucore/factory/factory-run.sh`). The
    wrapper checks every argument, unpacks the kit as `factory` into
@@ -54,6 +58,7 @@ harness's output, and then:
 | The harness hit the usage limit | Writes the `usage-limit` flag (the dispatcher's back-off); releases as `usage-limit` when there is no result. Believed once a day per item and four times a day in all (below); an end not believed is released as `usage-limit-repeat`, which counts |
 | A result file that checks | Creates its items, then closes or releases with the run's token |
 | A result file that does not check, or that the board refuses | Releases as `result-refused`, which the board counts like an expiry, and logs why |
+| A deploy check's release the role forbids (`release_refused`, #3657) | Releases as `result-refused` without submitting it, logged as `outcome=release-refused` |
 | No result file | Releases as `result-refused`: it counts the same, and the seat is free in this tick, not when the claim runs out |
 | The run's board token is gone (a reboot empties `/run/user`) | Releases as `stopped` |
 
@@ -89,12 +94,21 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol
 
-from . import claude_code, egress, git_read, result_check, ticket_caps, tickets
+from . import (
+    bg_end,
+    claude_bg,
+    claude_code,
+    egress,
+    git_read,
+    result_check,
+    ticket_caps,
+    tickets,
+)
 from . import usage as usage_module
 from .board import DispatcherBoard, RunBoard
-from .config import Config, Seat
+from .config import Config, Repo, Seat
 from .dispatcher import USAGE_LIMIT_FLAG
-from .github import DEPENDENCY_AUTHORS
+from .github import DEPENDENCY_AUTHORS, Merge
 from .secret import Secret
 from .tokens import GitHubToken
 
@@ -160,8 +174,14 @@ MODEL_BACKOFF_MAX = timedelta(days=8)
 ROLE_FILES = ("AGENTS.md", claude_code.ROLE_SETTINGS)
 # The stages whose kit has `issue-items.json` (the board's `my_issue_items`, an assess run's tool).
 READS_ISSUE_ITEMS = frozenset({"assess"})
+# An assess run's probes (#3680): what the kit carries for the launcher's probe step, which
+# factory-run.sh looks for by this name.
+PROBES_FILE = "probes.json"
 # How much of the board's refusal of a result the log keeps (_refusal).
 REFUSAL_CHARS = 1000
+# A deploy check is never released this long after its merge: the role's step 4 closes it,
+# as stuck when it is not live (#3657).
+RELEASE_UNTIL = timedelta(hours=24)
 
 
 class RunnerError(RuntimeError):
@@ -193,6 +213,9 @@ class Run:
     # For a dependency PR's deploy check: the repo's bumps merged before it whose own check
     # is still open (`pull_requests.alongside`, #3413), as `item.json`'s `alongside`.
     alongside: tuple[dict[str, Any], ...] = ()
+    # For a review after the operator answered the decision its head's escalate block wrote:
+    # that decision (`pull_requests.answered_decision`, #3746), as `item.json`'s `decision`.
+    decision: dict[str, Any] | None = None
 
 
 class Runner(Protocol):
@@ -251,6 +274,11 @@ PrBranch = Callable[[str, int], str | None]
 PrAuthor = Callable[[str, int], str | None]
 # A PR's changed lines (additions + deletions), or None when GitHub did not say.
 PrLines = Callable[[str, int], int | None]
+# A merged PR's merge time and paths (github.pr_merge), or None when GitHub did not say.
+PrMerge = Callable[[str, int], Merge | None]
+# Told of a review whose close the board took: its record (with the item it reviewed) and its
+# run line's fields (shadow.py queues the PR for the shadow arms, #3410).
+OnReview = Callable[[dict[str, Any], dict[str, Any]], None]
 # A parked ticket's issue is looked at this often: its directory goes when the issue closes.
 TICKET_CHECK = timedelta(hours=1)
 
@@ -293,6 +321,72 @@ def show_unit(run_id: str) -> UnitState:
         values.get("Result", ""),
         values.get("ExecMainStatus", ""),
     )
+
+
+def work_rows(close: dict[str, Any]) -> list[dict[str, Any]]:
+    """The close's done-when rows as the work item carries them (#3639): each item and how
+    it is verified, not where it stands. The run writes them once, in its close."""
+    return [{name: row[name] for name in ("item", "kind", "probe") if name in row} for row in close.get("done_when") or []]
+
+
+def latest_probes(issue_items: Any) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    """The probes of the issue's latest closed `work` item (#3680), each with its done-when
+    item, and that item's pull request (`{"repo", "number"}` from its close), or None. The
+    latest is the one closed last; an item with no probe row has none, and an older item's
+    are not taken instead."""
+    items = issue_items.get("items") if isinstance(issue_items, dict) else None
+    closed = [
+        (index, item) for index, item in enumerate(items if isinstance(items, list) else [])
+        if isinstance(item, dict) and item.get("kind") == "work" and item.get("open") is False
+    ]
+    if not closed:
+        return [], None
+
+    def when(entry: tuple[int, dict[str, Any]]) -> tuple[datetime, int]:
+        try:
+            at = datetime.fromisoformat(entry[1]["closed_at"])
+            at = at if at.tzinfo else at.replace(tzinfo=UTC)
+        except (KeyError, TypeError, ValueError):
+            at = datetime.min.replace(tzinfo=UTC)
+        return at, entry[0]
+
+    _, latest = max(closed, key=when)
+    rows = (latest.get("fields") or {}).get("done_when") or []
+    probes = [
+        {"item": row.get("item"), "probe": row["probe"]}
+        for row in rows if isinstance(row, dict) and row.get("kind") == "probe" and isinstance(row.get("probe"), dict)
+    ]
+    pr = (latest.get("result") or {}).get("pr")
+    if not (isinstance(pr, dict) and isinstance(pr.get("repo"), str) and type(pr.get("number")) is int):
+        pr = None
+    return probes, None if pr is None else {"repo": pr["repo"], "number": pr["number"]}
+
+
+def page_key(item: dict[str, Any]) -> str | None:
+    """The page's key on an alert-born item (#3700): the alert group's `alert:<hash>`, which
+    the Alertmanager hook wrote; None on any other item."""
+    key = item.get("key")
+    alert = (item.get("fields") or {}).get("alert")
+    return key if isinstance(alert, dict) and isinstance(key, str) else None
+
+
+def keyed_on_page(creates: list[dict[str, Any]], page: str | None) -> list[dict[str, Any]]:
+    """The result's creates with a key on each operator item an alert-born run wrote with
+    neither ticket nor key (#3700). The board needs one or the other, and the item has no
+    issue. The page's own key won't do: the board keeps one open item per key, and the item
+    the run holds is open under it, so the create would answer with that item. So the n-th
+    such item is `<page>:operator` (then `-2`, …): a later run on the same page that writes
+    it again gets the open one back."""
+    if page is None:
+        return creates
+    out, n = [], 0
+    for entry in creates:
+        item = entry.get("item") or {}
+        if item.get("ticket") is None and entry.get("key") in (None, page):
+            n += 1
+            entry = {**entry, "key": f"{page}:operator" + (f"-{n}" if n > 1 else "")}
+        out.append(entry)
+    return out
 
 
 def _line(**fields: object) -> None:
@@ -353,6 +447,39 @@ def _wanted(data: dict[str, Any]) -> str:
     return ",".join(f"{want['capability']}:{want['effect']}" for want in wants)
 
 
+def release_refused(fields: dict[str, Any], merge: Merge | None, repo: Repo | None, now: datetime) -> list[str]:
+    """Why a deploy check's run may not release (#3657), as the role's step 4 says, each line
+    saying what to do instead; empty when it may. Worked out at the run's start, so the run's
+    own check (`check/release.json`) and the one before the submit agree.
+
+    - Every changed path of the PR that deploys (under the repo's `deploy_paths`) is under a
+      `hand_applied` prefix whose module the item names: the operator's apply made it live.
+    - The merge is RELEASE_UNTIL old or more.
+
+    Nothing is refused when GitHub did not answer (`merge` is None), and the first rule
+    holds only when the read has every path: a path past the first 100 may be the cluster's,
+    which is still released for."""
+    if merge is None:
+        return []
+    refused = []
+    modules = fields.get("hand_applied")
+    named = set(modules) if isinstance(modules, list) else set()
+    if repo is not None and named and merge.files_complete:
+        prefixes = tuple(prefix for prefix, module in repo.hand_applied if module in named)
+        deploying = [path for path in merge.files if repo.deploy_paths and path.startswith(repo.deploy_paths)]
+        if prefixes and deploying and all(path.startswith(prefixes) for path in deploying):
+            refused.append(
+                f"every changed path that deploys is under the hand_applied module(s) {', '.join(sorted(named))},"
+                " live by the operator's apply: close it healthy or unhealthy on what home sees of it, never release (role step 4)"
+            )
+    if now - merge.merged_at >= RELEASE_UNTIL:
+        refused.append(
+            f"the merge ({merge.merged_at.isoformat(timespec='minutes')}) is 24 hours or more before this run started:"
+            " close it, as stuck with a decision item when it is not live, never release (role step 4)"
+        )
+    return refused
+
+
 def prompt(manifest: dict[str, Any]) -> str:
     """The agent's prompt: the run's contract, the same for every harness. The role's own
     instructions are its system prompt."""
@@ -368,7 +495,33 @@ def prompt(manifest: dict[str, Any]) -> str:
             f" This session ran before, as {manifest['resumes']}, in this same directory: this is a new"
             " run with a new item. kit/ was replaced and result.json is gone, so read kit/item.json"
             " again before anything else."
-            if manifest.get("resumes")
+            if manifest.get("resumes") and manifest.get("resume", True)
+            else ""
+        )
+        + (
+            # A ticket whose last run named no session (#3242: a `--bg` run that hit its cap).
+            f" An earlier run of this ticket, {manifest['resumes']}, worked in this same directory:"
+            " its clones and branches are as it left them, but its conversation is not yours. This"
+            " is a new run with a new item; read kit/item.json first."
+            if manifest.get("resumes") and not manifest.get("resume", True)
+            else ""
+        )
+        + (
+            f" This is a shadow run (the {manifest['shadow']} arm, #3410): a second review of the"
+            " same PR, kept only to compare reviewers. Write nothing to GitHub: no `gh pr comment`,"
+            " no review and no status, whatever your role says about the comment. Write comment.md as"
+            " your role says and do not post it; your result's `comment` is 1, since none was"
+            " posted. Check result.json, and stop."
+            if manifest.get("shadow")
+            else ""
+        )
+        + (
+            # #3410: in agy a command that is neither allowed nor denied falls through to Ask,
+            # and Ask ends the turn at once, so the run must not reach for one.
+            " Read files with read_file. The only other commands you may"
+            " run are the ones your role names: any other command ends your run at once, with"
+            " nothing reviewed."
+            if manifest.get("harness") == "agy"
             else ""
         )
     )
@@ -400,15 +553,21 @@ def kit(
     issue_items: dict[str, Any] | None = None,
     mcp: dict[str, Any] | None = None,
     critical_namespaces: list[str] | None = None,
+    refused: list[str] | None = None,
+    probes: dict[str, Any] | None = None,
 ) -> bytes:
     """The files a run starts from, as a tar for the wrapper's stdin. They are unpacked into
     the run's `kit/`, which the unit mounts read-only, so the agent can't change its own
     role, settings or check. `issues` is for a stage that reads the issue's text (review):
     its `issues/` directory is there even when it is empty, so "no issue" is not a guess.
     `issue_items` is for an assess run: the board's `my_issue_items` as `issue-items.json`.
-    `mcp` is the run's `--mcp-config`, as `mcp.json` (a stage with Grafana). Every kit has the
-    egress hooks' script and the critical namespaces they read (none: every read counts as
-    critical)."""
+    `mcp` is the run's `--mcp-config`, as `mcp.json` (a stage with Grafana). `refused` is for
+    a deploy check: why its release is refused (`release_refused`), as `check/release.json`,
+    which its result check reads. `probes` is for an assess run whose issue's latest closed
+    `work` item carries probes (#3680): as `probes.json`, which the launcher's probe step
+    (`role/probes.py`) runs before the model starts, writing `probe-results.json` beside it.
+    Every kit has the egress hooks' script and the critical namespaces they read (none:
+    every read counts as critical)."""
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w") as archive:
         _add(archive, "manifest.json", json.dumps(manifest, indent=1).encode())
@@ -431,13 +590,20 @@ def kit(
         # A run's only way to git: the roles allow this script and deny `git` (#3229).
         _add(archive, "check/git_read.py", Path(git_read.__file__).read_bytes())
         _add(archive, "check/result.schema.json", schema.read_bytes())
+        if refused is not None:
+            _add(archive, f"check/{result_check.RELEASE_FILE}", json.dumps({"refused": refused}, indent=1).encode())
         # The role's hooks: what the run read, and what it may write out (#3275).
         _add(archive, "check/egress.py", Path(egress.__file__).read_bytes())
         _add(archive, f"check/{egress.CONFIG}", json.dumps({"critical_namespaces": critical_namespaces or []}).encode())
+        if agent.get("harness") == claude_bg.NAME:
+            # The launcher's summary of a background session's end (#3242).
+            _add(archive, "check/bg_end.py", Path(bg_end.__file__).read_bytes())
         if mcp is not None:
             _add(archive, "mcp.json", json.dumps(mcp, indent=1).encode())
         if issue_items is not None:
             _add(archive, "issue-items.json", json.dumps(issue_items, indent=1).encode())
+        if probes is not None:
+            _add(archive, PROBES_FILE, json.dumps(probes, indent=1).encode())
         if issues is not None:
             _add_dir(archive, "issues")
             for name in sorted(issues):
@@ -503,12 +669,16 @@ class SystemdRunner:
         pr_branch: PrBranch = lambda repo, number: None,
         pr_author: PrAuthor = lambda repo, number: None,
         pr_lines: PrLines = lambda repo, number: None,
+        pr_merge: PrMerge = lambda repo, number: None,
         usage_probe: usage_module.Probe | None = None,
+        on_review: OnReview | None = None,
         grafana_counts: Path = GRAFANA_COUNTS,
         grafana_policy: Path = GRAFANA_POLICY,
     ) -> None:
         self._grafana_counts = grafana_counts
         self._grafana_policy = grafana_policy
+        # Told of every review the board took the close of (shadow.py, #3410).
+        self._on_review = on_review
         # How the usage windows are read when a run is collected. None reads nothing.
         self._usage_probe = usage_probe
         self._issue_files = issue_files
@@ -516,6 +686,7 @@ class SystemdRunner:
         self._pr_branch = pr_branch
         self._pr_author = pr_author
         self._pr_lines = pr_lines
+        self._pr_merge = pr_merge
         self._cfg = cfg
         self._state_dir = state_dir
         self._records = state_dir / "runs"
@@ -526,12 +697,15 @@ class SystemdRunner:
         self._sudo = sudo
         self._show = show
         self._harness = harness
+        # By the name a stage's `harness` and a run's record give: `harness` is the `claude -p`
+        # one (the tests pass another), `claude-bg` the background session (#3242).
+        self._harnesses = {claude_code.NAME: harness, claude_bg.NAME: claude_bg}
         self._sha = sha
         # The runs `finish` removed in this tick (a tick is one process): `release_lost`
         # leaves their claims alone, as a capped run's is listed until it expires.
         self._removed: set[str] = set()
 
-    def _critical_namespaces(self) -> list[str]:
+    def critical_namespaces(self) -> list[str]:
         """The Grafana gate's critical namespaces, from its installed policy. None found is an
         empty list, under which the hooks count every read as critical."""
         try:
@@ -548,12 +722,37 @@ class SystemdRunner:
         except (OSError, ValueError, KeyError, TypeError):
             return "-"
 
+    def _stage_harness(self, stage: str) -> Any:
+        return self._harnesses[self._cfg.stages[stage].harness]
+
+    def _record_harness(self, record: dict[str, Any]) -> Any:
+        """The harness a run started with: its end is that harness's to read, whatever its
+        stage names now. A record from before #3242 names `claude`."""
+        return self._harnesses.get(record.get("harness") or claude_code.NAME, self._harness)
+
+    def _role_problem(self, stage: str, role: Path) -> None:
+        """Refuse a role its stage's harness can't run (#3242: `--bg` needs the role to keep its
+        edits in its clones). At the start only: a role changed since does not hold up a
+        collect."""
+        harness = self._stage_harness(stage)
+        check = getattr(harness, "role_problem", None)
+        if check is None:
+            return
+        try:
+            settings = json.loads((role / harness.ROLE_SETTINGS).read_text())
+        except (OSError, ValueError) as exc:
+            raise RunnerError(f"the {stage} role's {harness.ROLE_SETTINGS} can't be read: {exc}") from None
+        problem = check(settings)
+        if problem:
+            raise RunnerError(f"the {stage} role can't run on {harness.NAME}: {problem}")
+
     def _paths(self, stage: str) -> tuple[Path, Path]:
         """The stage's role directory (factory/roles/<stage>: one role per stage until
         stage.toml names one) and its result schema."""
         role = self._definition / "roles" / stage
         schema = self._definition / "results" / f"{stage}.json"
-        missing = [str(path) for path in [*(role / name for name in ROLE_FILES), schema] if not path.is_file()]
+        needed = ("AGENTS.md", self._stage_harness(stage).ROLE_SETTINGS)
+        missing = [str(path) for path in [*(role / name for name in needed), schema] if not path.is_file()]
         if missing:
             raise RunnerError(f"the {stage} stage has no {', '.join(missing)}")
         return role, schema
@@ -563,6 +762,7 @@ class SystemdRunner:
         if not RUN_ID.fullmatch(run.run_id) or not run.run_id.startswith(f"{stage}-"):
             raise RunnerError(f"{run.run_id} is not a run ID of the {stage} stage")
         role, schema = self._paths(stage)
+        self._role_problem(stage, role)
         async with self._open_board(run.run_token) as board:
             item = await board.my_item()
             # An assess run reads what was done about its issue, and never sees the board.
@@ -574,7 +774,9 @@ class SystemdRunner:
             # The reconciler supersedes the ticket's items and asks the operator; one listed
             # before it did is released, as a failed start, and goes no further.
             raise RunnerError(f"the ticket on {ticket['issue']['repo']}#{ticket['issue']['number']} is at its cap")
-        if ticket is not None and ticket.get("home") and ticket.get("session_id"):
+        # A ticket with a parked directory starts there: with its session, or with a new one
+        # when its last run named none (#3242).
+        if ticket is not None and ticket.get("home"):
             try:
                 await self._start_in(run, item, issue_items, role, schema, ticket)
                 return
@@ -590,7 +792,16 @@ class SystemdRunner:
         """Start the run: in its ticket's parked directory with the ticket's session when
         the ticket has one, else in a directory of its own with a new session."""
         stage = run.item["kind"]
+        harness = self._stage_harness(stage)
         home = ticket.get("home") if ticket else None
+        resume = bool(home and ticket and ticket.get("session_id"))
+        if resume:
+            session_id = ticket["session_id"]
+        elif getattr(harness, "SESSION_FROM_END", False):
+            # Claude Code picks it, and the end names it.
+            session_id = None
+        else:
+            session_id = str(uuid.uuid4())
         run_dir = f"{FACTORY_RUNS}/{home or run.run_id}"
         role_model = own = _role_model(role)
         if self._dependency_pr(run.item):
@@ -599,7 +810,8 @@ class SystemdRunner:
             own = self._cfg.stages[stage].dependency_model
         elif self._small_pr(run.item):
             # A code review of a small PR (#3429): the small model stands in for the role's,
-            # the fallback included. Fable stays for the reviews where depth pays.
+            # the fallback included. The review stage sets none since #3701: its role's own
+            # model is the one its small model was.
             own = self._cfg.stages[stage].small_model
         fallback = self._cfg.stages[stage].fallback_model
         swapped = fallback is not None and fallback != own and own in self.models_backing_off(datetime.now(UTC))
@@ -612,8 +824,8 @@ class SystemdRunner:
             "seat_type": run.seat.type,
             "started_at": datetime.now(UTC).isoformat(timespec="seconds"),
             "cap_minutes": run.cap_minutes,
-            "session_id": ticket["session_id"] if home else str(uuid.uuid4()),
-            "harness": self._harness.NAME,
+            "session_id": session_id,
+            "harness": harness.NAME,
             "definition": self._sha,
             "clone": [] if run.github_token is None else list(run.github_token.repositories),
             "kubectl": self._cfg.stages[stage].kubectl,
@@ -625,6 +837,8 @@ class SystemdRunner:
         }
         if home:
             manifest["resumes"] = home
+            # Whether the session goes on, or a new one starts in the parked directory.
+            manifest["resume"] = resume
         grafana = self._cfg.stages[stage].grafana
         manifest["grafana"] = grafana
         job = claude_code.AgentJob(
@@ -632,12 +846,16 @@ class SystemdRunner:
             role_dir=f"{run_dir}/kit/role",
             system_prompt_file=f"{run_dir}/kit/system-prompt.md",
             prompt=prompt(manifest),
-            session_id=manifest["session_id"],
-            resume=bool(home),
+            session_id=session_id or "",
+            resume=resume,
             model=None if model == role_model else model,
             mcp_config=f"{run_dir}/kit/mcp.json" if grafana else None,
         )
-        agent = {"harness": self._harness.NAME, "argv": self._harness.argv(job)}
+        try:
+            agent = {"harness": harness.NAME, "argv": harness.argv(job)}
+        except ValueError as exc:
+            # A ticket's session that is not one (claude_bg.SESSION_ID): the start begins again.
+            raise RunnerError(str(exc)) from None
         # Read as `core`, with the App's token: the run's own token can't read issues. From the
         # item as the dispatcher listed it, not the board's fresh answer: the same fields.
         issues = await asyncio.to_thread(self._issue_files, run.item)
@@ -645,9 +863,18 @@ class SystemdRunner:
             # The bumps not judged yet whose change is live in this one's window: the run
             # names them beside its own PR (#3413). The board's item is left as it answered.
             item = {**item, "alongside": list(run.alongside)}
+        if stage == "review" and run.decision is not None:
+            # The operator's answer the review follows (#3746): what the earlier review asked,
+            # and what was picked. The board's item is left as it answered.
+            item = {**item, "decision": run.decision}
+        # A deploy check's releases the role forbids, read as `core` (#3657): in the kit for
+        # the run's own check, and in the record for the check before the submit.
+        refused = await asyncio.to_thread(self._release_refused, item) if stage == "deploy-check" else None
+        # The probes of the issue's latest closed work item, run before the model (#3680).
+        probes = await asyncio.to_thread(self._probes, issue_items) if issue_items is not None else None
         packed = kit(
             manifest, item, agent, role, schema, issues, issue_items,
-            GRAFANA_MCP if grafana else None, self._critical_namespaces(),
+            GRAFANA_MCP if grafana else None, self.critical_namespaces(), refused, probes,
         )
         secrets = self._secrets / run.run_id
         github = secrets / "github-token"
@@ -659,7 +886,13 @@ class SystemdRunner:
             start = {} if run.usage is None else {"usage_start": usage_module.as_json(run.usage)}
             # The ticket's issue, so the run's end knows whose it is.
             whose = {} if ticket is None else {"ticket": ticket["issue"]}
-            _write_whole(self._records / f"{run.run_id}.json", manifest | start | whose)
+            # The item a review read, for its shadow runs (#3410): they start from it once the
+            # review is closed, and the board item is closed by then.
+            reviewed = {"item": item} if self._cfg.stages[stage].shadows else {}
+            release = {} if refused is None else {"release_refused": refused}
+            # An alert-born item's key, for the keys of the operator items it writes (#3700).
+            page = {} if page_key(item) is None else {"page_key": page_key(item)}
+            _write_whole(self._records / f"{run.run_id}.json", manifest | start | whose | reviewed | release | page)
             has_token = "yes" if run.github_token is not None else "no"
             parked = [home] if home else []
             await asyncio.to_thread(self._sudo, ["start", run.run_id, str(run.cap_minutes), has_token, *parked], packed)
@@ -670,6 +903,31 @@ class SystemdRunner:
         finally:
             # PID 1 has read it by the time the start returns (Type=exec).
             github.unlink(missing_ok=True)
+
+    def _release_refused(self, item: dict[str, Any]) -> list[str]:
+        """Why this deploy check's run may not release (`release_refused`), from the PR as
+        GitHub has it now and the repo's `hand_applied` in the config."""
+        fields = item.get("fields") or {}
+        name, number = fields.get("repo"), fields.get("number")
+        if not isinstance(name, str) or type(number) is not int:
+            return []
+        repo = next((repo for repo in self._cfg.repos if repo.name == name), None)
+        return release_refused(fields, self._pr_merge(name, number), repo, datetime.now(UTC))
+
+    def _probes(self, issue_items: Any) -> dict[str, Any] | None:
+        """`probes.json` for an assess run (#3680): the probes of the issue's latest closed
+        `work` item, its pull request and that pull request's merge time, read as `core`
+        (None when GitHub did not say, or it is not merged: the probe step then runs no Loki
+        probe). None, and no file, when that item has no probe."""
+        probes, pr = latest_probes(issue_items)
+        if not probes:
+            return None
+        try:
+            merge = self._pr_merge(pr["repo"], pr["number"]) if pr is not None else None
+        except (OSError, subprocess.SubprocessError):
+            merge = None
+        merged_at = merge.merged_at.isoformat(timespec="seconds") if merge is not None else None
+        return {"pr": pr, "merged_at": merged_at, "probes": probes}
 
     def _dependency_pr(self, item: dict[str, Any]) -> bool:
         """Whether the item is a review of a Renovate or Dependabot PR, in a stage that names a
@@ -769,8 +1027,10 @@ class SystemdRunner:
         points (#3240): `w5_start`, `w5_end`, `w7_start`, `w7_end`. The tick's probe answers
         once (`usage.once`): two runs collected in one tick have the same end, and a start
         in this tick the same reading. The operator's sessions move the windows too: the
-        difference is the run's only when nothing else ran."""
+        difference is the run's only when nothing else ran. With both readings the run's
+        points go to the factory's own ledger (#3753, `usage.spend`), which `own-share` reads."""
         said: dict[str, str] = {}
+        start: usage_module.Reading | None = None
         try:
             start = usage_module.from_json(record["usage_start"])
             said |= {f"{name}_start": value for name, value in usage_module.points(start).items()}
@@ -787,7 +1047,24 @@ class SystemdRunner:
                 # The result is submitted already: a reading that can't be kept never leaves
                 # the run unhandled, to be submitted again.
                 _line(event="error", error=json.dumps(f"runner: usage.json not written: {str(exc)[:120]}"))
+            if start is not None:
+                said |= self._spent(start, end)
         return said
+
+    def _spent(self, start: usage_module.Reading, end: usage_module.Reading) -> dict[str, str]:
+        """Add a run's points to the factory's own ledger, and say on the run line where the
+        ledger stands after it. A ledger that can't be read is not written over, since that
+        would lift the gate; that one, and one that can't be written, is an `event=error`
+        line and never leaves the run unhandled."""
+        path = self._state_dir / usage_module.OWN_FILE
+        try:
+            own = usage_module.spend(usage_module.load_own(path), start, end)
+            usage_module.store_own(path, own)
+        except (OSError, usage_module.Unreadable) as exc:
+            said = "can't be read" if isinstance(exc, usage_module.Unreadable) else str(exc)[:120]
+            _line(event="error", error=json.dumps(f"runner: {usage_module.OWN_FILE} not written: {said}"))
+            return {}
+        return usage_module.own_points(own, end.at)
 
     async def sweep(self, now: datetime) -> None:
         """Remove the parked directory of every ticket whose issue is closed (the operator,
@@ -839,6 +1116,11 @@ class SystemdRunner:
                     continue
                 if "handled" not in record:
                     fields = await self._handle(record, state, board)
+                    if self._on_review is not None and record["stage"] == "review" and fields.get("outcome") == "closed":
+                        try:
+                            self._on_review(record, fields)
+                        except Exception as exc:  # noqa: BLE001 - a shadow is never in the way of a result
+                            _line(event="error", error=json.dumps(f"runner {run_id}: not queued for shadows: {type(exc).__name__}: {str(exc)[:200]}"))
                     fields |= await self._windows(record)
                     fields |= self._ticket_after(record, fields)
                     try:
@@ -887,8 +1169,20 @@ class SystemdRunner:
             cost = float(fields["cost_usd"])
         except (KeyError, ValueError):
             cost = None
+        counts: dict[str, int | None] = {}
+        for name in claude_code.TOKENS:
+            try:
+                counts[name] = int(fields[name])
+            except (KeyError, ValueError):
+                counts[name] = None
         after = tickets.ended(
-            ticket, record.get("resumes") or record["run_id"], record["session_id"], self._its_own(issue, record.pop("closed_with", None)), tickets.window_points(fields), cost
+            ticket,
+            record.get("resumes") or record["run_id"],
+            record["session_id"],
+            self._its_own(issue, record.pop("closed_with", None)),
+            tickets.window_points(fields),
+            cost,
+            counts,
         )
         tickets.keep(self._tickets, after)
         return {
@@ -896,6 +1190,7 @@ class SystemdRunner:
             "ticket_runs": str(after["runs"]),
             "ticket_points": str(after["points"]),
             "ticket_cost_usd": f"{after['cost_usd']:.2f}",
+            **{f"ticket_{name}": str(after[name]) for name in claude_code.TOKENS},
         }
 
     def _token(self, run_id: str) -> Secret | None:
@@ -971,9 +1266,22 @@ class SystemdRunner:
             _write_whole(self._state_dir / USAGE_LIMIT_FLAG, {"item_id": item_id})
         return True
 
+    async def _session_from(self, harness: Any, record: dict[str, Any], fields: dict[str, Any]) -> None:
+        """Read the session a capped run's harness named, if it named one. Best effort: a
+        collect that fails leaves the session the run started with."""
+        try:
+            files = _collected(await asyncio.to_thread(self._sudo, ["collect", record["run_id"]], None))
+        except Exception as exc:  # noqa: BLE001 - the cap is the outcome either way
+            _line(event="error", error=json.dumps(f"run {record['run_id']}: its session not read at the cap: {type(exc).__name__}"))
+            return
+        session = harness.ending(files.get("harness.tail", b"")).session_id
+        if session:
+            record["session_id"] = fields["session"] = session
+
     async def _handle(self, record: dict[str, Any], state: UnitState, board: DispatcherBoard) -> dict[str, Any]:
         run_id, item_id = record["run_id"], record["item_id"]
-        fields: dict[str, Any] = {"session": record.get("session_id", "-"), "unit": state.result or state.active}
+        harness = self._record_harness(record)
+        fields: dict[str, Any] = {"session": record.get("session_id") or "-", "unit": state.result or state.active}
         # The unit's state first: systemd's, which nothing the run left can change.
         if state.gone:
             fields["outcome"] = "stopped"
@@ -982,6 +1290,9 @@ class SystemdRunner:
         if state.result == "timeout":
             # The stage's cap: an expiry the board counts, as it counts a crash.
             fields["outcome"], fields["released"] = "cap", "no"
+            if getattr(harness, "SESSION_FROM_END", False):
+                # The session the launcher named before the kill, for the ticket's next run.
+                await self._session_from(harness, record, fields)
             return fields
         try:
             files = _collected(await asyncio.to_thread(self._sudo, ["collect", run_id], None))
@@ -991,10 +1302,16 @@ class SystemdRunner:
             fields["outcome"] = "collect-refused"
             fields["released"] = await self._release(board, item_id, REFUSED)
             return fields
-        end = self._harness.ending(files.get("harness.tail", b""))
+        end = harness.ending(files.get("harness.tail", b""))
+        if getattr(harness, "SESSION_FROM_END", False) and end.session_id:
+            record["session_id"] = fields["session"] = end.session_id
         fields["harness"] = _word(end.outcome + (f":{end.detail}" if end.detail else ""))
         if end.cost_usd is not None:
             fields["cost_usd"] = f"{end.cost_usd:.2f}"
+        # The token split (#3692): `-` when the harness did not say.
+        for name in claude_code.TOKENS:
+            count = getattr(end, name)
+            fields[name] = "-" if count is None else str(count)
         fields["model"] = record.get("model") or "-"
         if self._cfg.stages[record["stage"]].grafana:
             # calls/gated/refused through the Grafana gate, or `-` when the run made none.
@@ -1026,7 +1343,15 @@ class SystemdRunner:
             fields["outcome"] = "invalid"
             fields["released"] = await self._release(board, item_id, REFUSED)
             return fields
-        record_files = {name.removeprefix(f"{egress.RECORD_DIR}/"): data for name, data in files.items() if name in EGRESS_COLLECTED}
+        # A release the role forbids (#3657), as the run's own check told it at the start. A
+        # record from before has no refusals.
+        refusals = result_check.refused_release(data, record.get("release_refused") or [])
+        if refusals:
+            _line(event="error", error=json.dumps(f"run {run_id}: result refused here: {'; '.join(refusals)[:300]}"))
+            fields["outcome"] = "release-refused"
+            fields["released"] = await self._release(board, item_id, REFUSED)
+            return fields
+        record_files ={name.removeprefix(f"{egress.RECORD_DIR}/"): data for name, data in files.items() if name in EGRESS_COLLECTED}
         fields["egress"] = "full" if egress.FULL in record_files else "ok"
         why = egress.check_result(files["result.json"], record_files)
         if why is not None:
@@ -1047,7 +1372,7 @@ class SystemdRunner:
             return fields
         created: list[str] = []
         try:
-            fields["outcome"] = await self._submit(run_id, data, created, schema)
+            fields["outcome"] = await self._submit(run_id, data, created, schema, record.get("page_key"))
             fields["released"] = "no"
             wanted = _wanted(data)
             if wanted:
@@ -1064,10 +1389,14 @@ class SystemdRunner:
             fields["created"] = ",".join(created)
         return fields
 
-    async def _submit(self, run_id: str, data: dict[str, Any], created: list[str], schema: dict[str, Any]) -> str:
+    async def _submit(
+        self, run_id: str, data: dict[str, Any], created: list[str], schema: dict[str, Any], page: str | None = None
+    ) -> str:
         """Write the result's work item, create its items, then close or release, with the
         run's token. A close that names a created item (a stuck deploy-check's decision, an
-        assess close's `items`) gets its ID, and a close with a `work` item gets that one's."""
+        assess close's `items`) gets its ID, and a close with a `work` item gets that one's.
+        The work item takes the close's done-when rows (`work_rows`). On an alert-born item
+        (`page`, its key), an item with no ticket gets a key from the page's (`keyed_on_page`)."""
         token = self._token(run_id)
         if token is None:
             raise RunnerError("the run's board token is gone (a reboot empties /run/user)")
@@ -1077,13 +1406,13 @@ class SystemdRunner:
             if "work" in data and close is not None:
                 # First: when the board refuses it (a fourth fix forward), or another run's
                 # work item is open already, nothing was written for the operator yet.
-                answer = await board.write_work_item(data["work"])
+                answer = await board.write_work_item({**data["work"], "done_when": work_rows(close)})
                 made = str((answer.get("item") or {}).get("id"))
                 if answer.get("note"):
                     raise RunnerError(f"work item {made} is open for the issue already, and is not this run's")
                 created.append(made)
                 close["work"] = made
-            for entry in data.get("create", []):
+            for entry in keyed_on_page(data.get("create", []), page):
                 answer = await board.create_item(entry["item"], entry.get("key"))
                 made = str((answer.get("item") or {}).get("id"))
                 created.append(made)

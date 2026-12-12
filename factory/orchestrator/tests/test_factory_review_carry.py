@@ -73,6 +73,24 @@ def test_nothing_else_carries(change, items):
     assert verdicts.carried(items, rebased(**change)) is None
 
 
+@pytest.mark.parametrize(
+    "bases",
+    [{HEAD: "trunk", NEW_HEAD: "release"}, {HEAD: "release", NEW_HEAD: "trunk"}, {NEW_HEAD: "release"}],
+    ids=["reviewed-head", "head", "reviewed-head-unknown"],
+)
+def test_a_pass_does_not_carry_after_the_prs_base_changed(bases):
+    # #3541: an ID read against another base than the PR's now names another diff.
+    retargeted = rebased(base_ref="release", patch_bases=bases)
+    assert verdicts.carried([passed_before()], retargeted) is None
+    assert ("review", ("ready-and-green",)) in kinds([retargeted], [passed_before()])
+    assert merge_block(rebased(base_ref="release", patch_bases=bases, verdict="success"), [passed_before()], "", MERGING) == "no-review-record"
+
+
+def test_a_pass_carries_on_the_base_it_was_read_on():
+    found = verdicts.carried([passed_before()], rebased(base_ref="release", patch_bases={HEAD: "release", NEW_HEAD: "release"}))
+    assert found is not None and found[verdicts.CARRIED_FROM] == HEAD
+
+
 @pytest.mark.parametrize("author", ["app/renovate", "app/dependabot"])
 def test_a_dependency_prs_pass_carries_too(author):
     # The bots rebase every open PR after a merge to trunk (#3520's second PR).

@@ -243,6 +243,49 @@ def test_sync_merges_the_default_branch_and_leaves_a_conflict_to_resolve(run_dir
     assert len(git(clone, "log", "-1", "--format=%P").split()) == 2
 
 
+def merge_with_a_conflict(run_dir, capsys, trunk_change):
+    """The run's branch changes a.txt, trunk changes a.txt too and makes `trunk_change` to
+    work/plan.md, and `sync` stops at the conflict in a.txt with trunk's change staged."""
+    clone, seed = run_dir / "repos" / "widgets", run_dir.parent / "seed"
+    assert call(run_dir, ["start"]) == 0
+    (clone / "a.txt").write_text("ours\n")
+    (run_dir / "message.txt").write_text("ours\n")
+    assert call(run_dir, ["add", "a.txt"]) == 0 and call(run_dir, ["commit", "--file", str(run_dir / "message.txt")]) == 0
+    (seed / "a.txt").write_text("theirs\n")
+    trunk_change(seed / "work" / "plan.md")
+    git(seed, "add", "-A")
+    git(seed, "commit", "-q", "-m", "theirs")
+    git(seed, "push", "-q", str(run_dir.parent / "remote.git"), "trunk")
+    capsys.readouterr()
+    assert call(run_dir, ["sync"]) == 0 and capsys.readouterr().out.startswith("conflict with origin/trunk in: a.txt")
+    return clone
+
+
+@pytest.mark.parametrize(
+    "trunk_change",
+    [lambda path: path.unlink(), lambda path: path.write_text("trunk's\n")],
+    ids=["deleted", "modified"],
+)
+def test_trunk_s_own_change_to_a_withheld_path_stays_staged_through_a_merge(run_dir, capsys, trunk_change):
+    clone = merge_with_a_conflict(run_dir, capsys, trunk_change)
+    (clone / "a.txt").write_text("both\n")
+    assert call(run_dir, ["add", "a.txt"]) == 0, capsys.readouterr().err
+    (run_dir / "message.txt").write_text("merge trunk\n")
+    assert call(run_dir, ["commit", "--file", str(run_dir / "message.txt")]) == 0
+    # The merge commit has work/plan.md as trunk has it: nothing of trunk's is reverted.
+    assert git(clone, "diff", "--name-only", "origin/trunk", "HEAD", "--", "work") == ""
+    assert call(run_dir, ["push"]) == 0
+
+
+def test_a_run_s_own_edit_to_a_withheld_path_is_refused_during_a_merge(run_dir, capsys):
+    clone = merge_with_a_conflict(run_dir, capsys, lambda path: path.write_text("trunk's\n"))
+    (clone / "a.txt").write_text("both\n")
+    (clone / "work" / "plan.md").write_text("the run's\n")
+    assert call(run_dir, ["add", "."]) == 2 and "work/plan.md" in capsys.readouterr().err
+    assert git(clone, "show", ":work/plan.md") != "the run's"
+    assert "a.txt" in git(clone, "diff", "--staged", "--name-only").split()
+
+
 @pytest.mark.parametrize("argv", [[], ["fetch"], ["push", "origin", "trunk"], ["push", "--force"], ["start", "trunk"], ["commit", "-m", "x"], ["diff", "--output=x"], ["status", "-c", "x=y"]])
 def test_no_other_command_and_no_option_reaches_git(run_dir, capsys, argv):
     assert call(run_dir, argv) == 2 and capsys.readouterr().err.startswith("refused: usage")

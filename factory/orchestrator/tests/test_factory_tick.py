@@ -37,12 +37,24 @@ from factory.orchestrator.secret import Secret
 class FakeGitHub:
     rest_calls = rest_unchanged = graphql_calls = graphql_cost = 0
 
-    def __init__(self, issues, prs=(), fail=False, refuse_status=False):
+    def __init__(self, issues, prs=(), fail=False, refuse_status=False, runs=None, refuse_rerun=False):
         self._issues, self._prs, self._fail, self.repos = issues, list(prs), fail, []
         self.refuse_status, self.statuses, self.forgotten = refuse_status, [], []
         self.requested = []
         # The PRs each read was asked to watch the reviews of, by repo.
         self.awaiting = {}
+        # The failed workflow runs by head, as (run ID, workflow name); the heads asked about
+        # and the runs re-run (#3416).
+        self.runs, self.refuse_rerun, self.asked, self.reran = runs or {}, refuse_rerun, [], []
+
+    def failed_runs(self, repo, sha):
+        self.asked.append((repo, sha))
+        return self.runs.get(sha, [])
+
+    def rerun_failed_jobs(self, repo, run_id):
+        if self.refuse_rerun:
+            raise GitHubError("gh: HTTP 403")
+        self.reran.append((repo, run_id))
 
     def verdict(self, repo, sha):
         return None
@@ -179,6 +191,38 @@ def test_a_closed_reviews_verdict_is_written_to_github_and_counted(tmp_path, cap
     assert "does what its issue asks" not in out
 
 
+def escalated_review():
+    """A review closed on the head as an `escalate` block that wrote the decision `dec00001`."""
+    item = reviewed_item("block")
+    item["result"] |= {"block": "escalate", "decision": "dec00001"}
+    return item
+
+
+ANSWERED = {"id": "dec00001", "kind": "decision", "open": False, "resolution": "answered", "result": {"option": "As built"}}
+
+
+def test_an_answered_escalate_decision_is_read_and_the_head_reviewed_again(tmp_path, capsys):
+    # #3746: the decision is no longer among the operator's open items, so the pass reads it.
+    board = FakeBoard(pipeline=[escalated_review()], items={"dec00001": ANSWERED})
+    status, _ = run("write", board, tmp_path, issues=[], prs=[pr()])
+    assert status == 0 and board.item_reads == ["dec00001"]
+    assert [write[0] for write in board.writes] == [{"kind": "review", "repo": HOMELAB, "number": 12, "head_sha": HEAD}]
+    assert f"kind=review pr={HOMELAB}#12 head={'a' * 12} why=decision-answered\n" in capsys.readouterr().out
+
+
+def test_a_decision_still_open_is_not_read(tmp_path):
+    board = FakeBoard(pipeline=[escalated_review()], operator=[{**ANSWERED, "open": True}], items={"dec00001": ANSWERED})
+    status, _ = run("write", board, tmp_path, issues=[], prs=[pr()])
+    assert status == 0 and board.item_reads == [] and board.writes == []
+
+
+def test_a_decision_that_can_t_be_read_fails_the_pass_and_writes_no_review(tmp_path, capsys):
+    board = FakeBoard(pipeline=[escalated_review()], refuse={"dec00001"}, items={"dec00001": ANSWERED})
+    status, _ = run("write", board, tmp_path, issues=[], prs=[pr()])
+    assert status == 1 and board.writes == [] and board.heartbeats == 0
+    assert "decision dec00001" in capsys.readouterr().out
+
+
 def test_a_queued_review_is_written_as_pending(tmp_path, capsys):
     board = FakeBoard(pipeline=[pr_item("review")])
     status, github = run("write", board, tmp_path, issues=[], prs=[pr()])
@@ -238,6 +282,56 @@ def test_a_verdict_the_factory_wrote_trips_nothing(tmp_path):
     board = FakeBoard(pipeline=[reviewed_item("pass")])
     status, github = run("write", board, tmp_path, issues=[], prs=[pr(verdict="success")])
     assert status == 0 and board.pauses == [] and github.statuses == []
+
+
+def tick_with(github, board, tmp_path, mode="write"):
+    return asyncio.run(tick(config(mode), github, board, NOW, tmp_path / "seen.json"))
+
+
+def test_a_failed_check_is_run_again_once_a_head_logged_and_counted(tmp_path, capsys):
+    github = FakeGitHub([], [pr(checks="failed")], runs={HEAD: [(901, "Validate")]})
+    assert tick_with(github, FakeBoard(), tmp_path) == 0
+    assert github.reran == [(HOMELAB, 901)]
+    out = capsys.readouterr().out
+    assert f"event=action does=write kind=rerun pr={HOMELAB}#12 head={'a' * 12} why=failed-check\n" in out
+    assert f'event=rerun pr={HOMELAB}#12 head={"a" * 12} run=901 workflow="Validate"\n' in out
+    assert "reruns=1 " in out
+    # The next pass asks nothing again for the same head, whatever its checks say.
+    assert tick_with(github, FakeBoard(), tmp_path) == 0
+    assert github.asked == [(HOMELAB, HEAD)] and github.reran == [(HOMELAB, 901)]
+    assert "reruns=0 " in capsys.readouterr().out
+
+
+def test_a_head_with_no_failed_run_is_logged_as_such(tmp_path, capsys):
+    github = FakeGitHub([], [pr(checks="failed")])
+    assert tick_with(github, FakeBoard(), tmp_path) == 0
+    assert f"event=rerun pr={HOMELAB}#12 head={'a' * 12} run=none\n" in capsys.readouterr().out
+
+
+def test_a_refused_rerun_fails_the_pass_once(tmp_path, capsys):
+    github = FakeGitHub([], [pr(checks="failed")], runs={HEAD: [(901, "Validate")]}, refuse_rerun=True)
+    board = FakeBoard()
+    assert tick_with(github, board, tmp_path) == 1 and board.heartbeats == 0
+    assert "HTTP 403" in capsys.readouterr().out
+    # Not asked again: once a head, whatever GitHub answered.
+    assert tick_with(github, board, tmp_path) == 0 and github.asked == [(HOMELAB, HEAD)]
+
+
+def test_log_only_runs_nothing_again(tmp_path, capsys):
+    github = FakeGitHub([], [pr(checks="failed")], runs={HEAD: [(901, "Validate")]})
+    assert tick_with(github, FakeBoard(), tmp_path, mode="log-only") == 0
+    assert github.asked == [] and github.reran == []
+    assert "does=would-write kind=rerun" in capsys.readouterr().out
+
+
+def test_the_factorys_continuation_waits_for_the_rerun_of_its_head(tmp_path):
+    loop = pr(checks="failed", author="app/sometimeskind-pilot", head_ref="fix/loop-101")
+    github = FakeGitHub([], [loop], runs={HEAD: [(901, "Validate")]})
+    board = FakeBoard()
+    assert tick_with(github, board, tmp_path) == 0 and board.writes == [] and github.reran == [(HOMELAB, 901)]
+    # The run failed again on the same head: now the continuation is written.
+    assert tick_with(github, board, tmp_path) == 0
+    assert [(write[0]["kind"], write[0]["cause"]) for write in board.writes] == [("work", "failed-check")]
 
 
 def test_a_satellites_pr_is_decided_too(tmp_path, capsys):
@@ -733,6 +827,40 @@ def test_a_bumps_deploy_check_starts_with_the_earlier_bumps_whose_check_is_open(
     assert run.alongside == ({"repo": HOMELAB, "number": 11, "merge_sha": f"{11:040d}"},)
 
 
+def test_a_review_after_an_answered_decision_starts_with_the_decision(tmp_path, capsys):
+    # #3746: the reconciler wrote the review in an earlier pass; the start reads the decision
+    # again with the reconciler's get_item and hands it to the runner.
+    queued = {**pr_item("review", item_id="rev00008"), "urgent": False}
+    queue, runner = FakeQueue([queued]), FakeRunner()
+    starter = Starter(runner, tmp_path / "state" / "starts.json", fake_mint([]))
+    board = FakeBoard(pipeline=[escalated_review(), queued], items={"dec00001": ANSWERED})
+    cfg = config("write", dispatcher_mode="run")
+    status = asyncio.run(tick(cfg, FakeGitHub([], [pr()]), board, NOW, tmp_path / "seen.json", dispatcher_board=queue, starter=starter))
+    assert status == 0 and board.item_reads == ["dec00001"]
+    (run,) = runner.runs
+    assert run.item["id"] == "rev00008" and run.decision == {"id": "dec00001", "resolution": "answered", "result": {"option": "As built"}}
+
+
+def test_a_start_whose_decision_can_t_be_read_is_released(tmp_path, capsys):
+    queued = {**pr_item("review", item_id="rev00008"), "urgent": False}
+    queue, runner = FakeQueue([queued]), FakeRunner()
+    starter = Starter(runner, tmp_path / "state" / "starts.json", fake_mint([]))
+    board = FakeBoard(pipeline=[escalated_review(), queued])
+    cfg = config("write", dispatcher_mode="run")
+    status = asyncio.run(tick(cfg, FakeGitHub([], [pr()]), board, NOW, tmp_path / "seen.json", dispatcher_board=queue, starter=starter))
+    assert status == 1 and runner.runs == [] and queue.releases == [("rev00008", "start-failed")]
+    assert "outcome=decision-failed" in capsys.readouterr().out
+
+
+def test_any_other_start_reads_no_decision(tmp_path):
+    queue, runner = FakeQueue([queued_assess()]), FakeRunner()
+    starter = Starter(runner, tmp_path / "state" / "starts.json", fake_mint([]))
+    board = FakeBoard()
+    assert dispatched(board, queue, tmp_path, starter=starter, mode="run") == 0
+    (run,) = runner.runs
+    assert run.decision is None and board.item_reads == []
+
+
 # --- the usage windows: a reading before every real start (#3240) ---
 
 
@@ -1018,6 +1146,47 @@ def test_a_usage_limit_collected_in_the_tick_holds_that_tick_s_start(tmp_path, c
     status, _ = run_mode(tmp_path, queue, runner=runner)
     assert status == 0 and queue.claims == [] and runner.runs == []
     assert "gate=usage-backoff" in capsys.readouterr().out
+
+
+class SpendingRunner(FakeRunner):
+    """A runner whose finish collects a run that brings the factory's own points to `own`."""
+
+    def __init__(self, ledger, own):
+        super().__init__()
+        self.ledger, self.own = ledger, own
+
+    async def finish(self, board):
+        usage.store_own(self.ledger, self.own)
+        return await super().finish(board)
+
+
+def test_the_factory_s_own_points_collected_in_the_tick_hold_that_tick_s_start(tmp_path, capsys):
+    # #3753: the gates were read before the collect; the ledger is read again after it, and
+    # the line says the own points per window.
+    own = usage.Own(usage.Spent(55, NOW + timedelta(hours=1)), usage.Spent(20, NOW + timedelta(days=2)))
+    runner = SpendingRunner(tmp_path / "state" / usage.OWN_FILE, own)
+    queue = FakeQueue([queued_assess()])
+    status, _ = run_mode(tmp_path, queue, runner=runner)
+    (line,) = dispatch_lines(capsys.readouterr().out)
+    assert status == 0 and queue.claims == [] and runner.runs == []
+    assert "does=none gate=own-share item=ass00001" in line and "own_w5=55 own_w7=20" in line
+
+
+def test_an_urgent_item_starts_past_the_factory_s_own_five_hour_share(tmp_path, capsys):
+    own = usage.Own(usage.Spent(70, NOW + timedelta(hours=1)), usage.Spent(20, NOW + timedelta(days=2)))
+    queue = FakeQueue([{**queued_assess(), "urgent": True}])
+    status, runner = run_mode(tmp_path, queue, runner=SpendingRunner(tmp_path / "state" / usage.OWN_FILE, own))
+    (run,) = runner.runs
+    assert status == 0 and run.seat == Seat("vienna", "urgent")
+
+
+def test_a_ledger_that_can_t_be_read_after_the_collect_holds_the_start(tmp_path, capsys):
+    (tmp_path / "state").mkdir()
+    (tmp_path / "state" / usage.OWN_FILE).write_text("{")
+    queue = FakeQueue([queued_assess()])
+    status, runner = run_mode(tmp_path, queue)
+    assert status == 0 and queue.claims == [] and runner.runs == []
+    assert "gate=own-share" in capsys.readouterr().out
 
 
 def test_a_back_off_flag_that_can_t_be_read_after_the_collect_holds_the_start(tmp_path, capsys, monkeypatch):

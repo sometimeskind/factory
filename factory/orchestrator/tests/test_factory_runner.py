@@ -17,7 +17,7 @@ from pathlib import Path
 import pytest
 from helpers_factory import HOMELAB, STAGES, config
 
-from factory.orchestrator import dispatcher, usage
+from factory.orchestrator import agy, dispatcher, github, usage
 from factory.orchestrator import runner as runner_module
 from factory.orchestrator.config import Seat
 from factory.orchestrator.runner import (
@@ -116,8 +116,9 @@ class FakeRunBoard:
     """A run's tools as the board answers them; `refuse` names a tool that raises, with
     `said` as the board's message when it is given."""
 
-    def __init__(self, log, item=ITEM, refuse=None, work_note=None, said=None):
+    def __init__(self, log, item=ITEM, refuse=None, work_note=None, said=None, issue_items=None):
         self.log, self.item, self.refuse, self.work_note, self.said = log, item, refuse, work_note, said
+        self.issue_items = issue_items
 
     async def __aenter__(self):
         return self
@@ -136,12 +137,19 @@ class FakeRunBoard:
 
     async def create_item(self, item, key):
         self._call("create_item", item["kind"], key)
+        # factory-board's rules for a run's operator item (`server.py`, `_new_item`; the
+        # unique index `items_open_key`): a ticket or a key, and one open item per key over
+        # the whole board, so a create under the held item's key answers with that item.
+        if item.get("ticket") is None and key is None:
+            raise RuntimeError("Error calling tool 'create_item': an item needs a ticket or a key")
+        if key is not None and key == self.item.get("key"):
+            return {"status": "exists", "item": {"id": self.item["id"]}}
         made = sum(1 for call in self.log if call[0] == "create_item")
         return {"status": "created", "item": {"id": f"dec0000{made}"}}
 
     async def my_issue_items(self):
         self._call("my_issue_items")
-        return ISSUE_ITEMS
+        return ISSUE_ITEMS if self.issue_items is None else self.issue_items
 
     async def write_work_item(self, work):
         self._call("write_work_item", work)
@@ -197,7 +205,7 @@ def definition(tmp_path):
     return root
 
 
-def make(tmp_path, definition, *, sudo=None, state=EXITED, show=None, board_log=None, refuse=None, item=ITEM, issue_files=None, usage_probe=None, **changes):
+def make(tmp_path, definition, *, sudo=None, state=EXITED, show=None, board_log=None, refuse=None, item=ITEM, issue_files=None, usage_probe=None, pr_merge=None, **changes):
     log = [] if board_log is None else board_log
     cfg = config(stages={**STAGES, "deploy-check": dataclasses.replace(STAGES["deploy-check"], kubectl=True)}, **changes)
     runner = SystemdRunner(
@@ -211,6 +219,7 @@ def make(tmp_path, definition, *, sudo=None, state=EXITED, show=None, board_log=
         sha="abc1234",
         usage_probe=usage_probe,
         **({} if issue_files is None else {"issue_files": issue_files}),
+        **({} if pr_merge is None else {"pr_merge": pr_merge}),
     )
     return runner, log
 
@@ -424,6 +433,17 @@ def test_a_close_is_submitted_with_the_run_s_token_then_cleaned_up(tmp_path, def
     assert (fields["outcome"], fields["item"], fields["seat"], fields["harness"], fields["cost_usd"]) == ("closed", "dck00001", "nairobi", "finished", "0.31")
 
 
+def test_the_run_line_carries_the_token_split_and_a_dash_for_a_count_not_said(tmp_path, definition, capsys):
+    usage = {"input_tokens": 120, "output_tokens": 3400, "cache_read_input_tokens": 98000}
+    tail = harness_tail(usage=usage)
+    status, *_ = finished(tmp_path, definition, {"result.json": HEALTHY, "harness.tail": tail})
+    assert status == 0
+    fields = run_line(capsys.readouterr().out)
+    assert (fields["tokens_in"], fields["tokens_out"], fields["cache_read"], fields["cache_write"]) == ("120", "3400", "98000", "-")
+    # Not a ticket's run: no ticket totals.
+    assert "ticket_tokens_in" not in fields
+
+
 def test_the_run_line_carries_the_windows_before_the_start_and_at_the_end(tmp_path, definition, capsys):
     at = datetime(2026, 11, 26, 12, 0, tzinfo=UTC)
     asked = []
@@ -444,6 +464,46 @@ def test_the_run_line_carries_the_windows_before_the_start_and_at_the_end(tmp_pa
     assert (fields["w5_start"], fields["w5_end"], fields["w7_start"], fields["w7_end"]) == ("33", "36", "30", "31")
     # The end's reading is stored: it is what a closed gate rests on for the next minutes.
     assert len(asked) == 1 and usage.load(tmp_path / "state" / "usage.json").five_hour == 0.36
+
+
+FIVE_HOUR_RESETS = datetime(2099, 1, 1, 12, 0, tzinfo=UTC)
+WEEK_RESETS = datetime(2099, 1, 5, 0, 0, tzinfo=UTC)
+
+
+def run_with_windows(tmp_path, definition):
+    """A run started at 33 and 30 points and collected at 36 and 31, in windows that reset
+    long after the test."""
+    sudo = FakeSudo({"result.json": HEALTHY, "harness.tail": harness_tail()})
+
+    def probe(now):
+        return usage.Reading(0.36, 0.31, FIVE_HOUR_RESETS, now, WEEK_RESETS)
+
+    runner, _ = make(tmp_path, definition, sudo=sudo, usage_probe=probe)
+    start = usage.Reading(0.33, 0.3, FIVE_HOUR_RESETS, datetime(2026, 11, 26, 12, 0, tzinfo=UTC), WEEK_RESETS)
+    asyncio.run(runner.start(dataclasses.replace(a_run(), usage=start)))
+    return runner
+
+
+def test_a_collected_run_adds_its_points_to_the_factory_s_own_ledger(tmp_path, definition, capsys):
+    # #3753: the run's deltas, in the windows of the end reading, for the own-share gate.
+    path = tmp_path / "state" / "own-usage.json"
+    usage.store_own(path, usage.Own(usage.Spent(10, FIVE_HOUR_RESETS), usage.Spent(20, WEEK_RESETS)))
+    runner = run_with_windows(tmp_path, definition)
+    assert asyncio.run(runner.finish(FakeDispatcher())) == 0
+    assert usage.load_own(path) == usage.Own(usage.Spent(13, FIVE_HOUR_RESETS), usage.Spent(21, WEEK_RESETS))
+    fields = run_line(capsys.readouterr().out)
+    assert (fields["own_w5"], fields["own_w7"]) == ("13", "21")
+
+
+def test_a_ledger_that_can_t_be_read_is_not_written_over_and_the_run_is_handled(tmp_path, definition, capsys):
+    path = tmp_path / "state" / "own-usage.json"
+    path.parent.mkdir(parents=True)
+    path.write_text("{")
+    runner = run_with_windows(tmp_path, definition)
+    assert asyncio.run(runner.finish(FakeDispatcher())) == 0
+    out = capsys.readouterr().out
+    assert path.read_text() == "{" and "own-usage.json not written" in out and runner.records() == []
+    assert run_line(out)["w5_end"] == "36" and "own_w5" not in run_line(out)
 
 
 def test_a_reading_that_can_t_be_stored_never_leaves_the_run_unhandled(tmp_path, definition, capsys, monkeypatch):
@@ -483,6 +543,93 @@ def test_a_release_in_the_result_is_the_run_s_own(tmp_path, definition, capsys):
     _, _, _, log, queue = finished(tmp_path, definition, {"result.json": release})
     assert log[1:] == [("release_my_item", "not-live", "2026-11-26T12:30:00+00:00")] and queue.releases == []
     assert run_line(capsys.readouterr().out)["outcome"] == "released:not-live"
+
+
+# --- a deploy check's release the runner refuses (#3657) ---
+
+# homelab as factory.toml has it: two of its hand-applied modules beside the cluster's paths.
+HAND_APPLIED_HOMELAB = dataclasses.replace(
+    config().repos[0],
+    deploy_paths=("kubernetes/", "talos/", "backblaze/", "hetzner/"),
+    hand_applied=(("backblaze/", "backblaze"), ("hetzner/", "hetzner")),
+)
+NOT_LIVE = {"release": {"reason": "not-live", "not_before": "2026-11-26T12:30:00+00:00"}}
+
+
+def hand_applied_item(*modules):
+    """The deploy check the reconciler writes after a hand-applied change's apply items."""
+    return {**ITEM, "fields": {**ITEM["fields"], "hand_applied": list(modules)}}
+
+
+def merge_read(hours, *files, complete=True):
+    """GitHub's answer for the PR: merged `hours` before now, changing `files`."""
+    merged_at = datetime.now(UTC) - timedelta(hours=hours)
+    return lambda repo, number: github.Merge(merged_at, tuple(files), complete)
+
+
+def release_checked(tmp_path, definition, merge, *, item=ITEM, result=NOT_LIVE):
+    """Start a deploy check with `merge` as the PR's read, then finish it with `result`.
+    Returns the finish's status, the kit's refusals, the board's calls and the releases."""
+    sudo = FakeSudo({"result.json": result, "harness.tail": harness_tail()})
+    runner, log = make(tmp_path, definition, sudo=sudo, item=item, pr_merge=merge, repos=(HAND_APPLIED_HOMELAB, *config().repos[1:]))
+    asyncio.run(runner.start(dataclasses.replace(a_run(), item=item)))
+    refused = json.loads(untar(sudo.calls[0][1])["check/release.json"])["refused"]
+    queue = FakeDispatcher()
+    status = asyncio.run(runner.finish(queue))
+    return status, refused, log, queue
+
+
+def test_a_hand_applied_change_s_release_is_refused_and_never_submitted(tmp_path, definition, capsys):
+    # #3657: the six Renovate bumps under backblaze/, hetzner/ and tailscale/ released not-live
+    # at every claim after the operator's apply, against the role's step 4.
+    merge = merge_read(2, "backblaze/main.tf", "backblaze/.terraform.lock.hcl", "backblaze/README.md")
+    status, refused, log, queue = release_checked(tmp_path, definition, merge, item=hand_applied_item("backblaze"))
+    assert len(refused) == 1 and "backblaze" in refused[0] and "step 4" in refused[0]
+    assert status == 0 and log == [("my_item",)] and queue.releases == [("dck00001", "result-refused")]
+    out = capsys.readouterr().out
+    assert run_line(out)["outcome"] == "release-refused" and "/release: refused" in out
+
+
+def test_a_hand_applied_change_s_close_is_still_submitted(tmp_path, definition):
+    merge = merge_read(2, "hetzner/main.tf")
+    status, refused, log, queue = release_checked(tmp_path, definition, merge, item=hand_applied_item("hetzner"), result=HEALTHY)
+    assert refused and status == 0 and log[1:] == [("close_my_item", HEALTHY["close"])] and queue.releases == []
+
+
+@pytest.mark.parametrize(
+    "merge",
+    [
+        merge_read(2, "backblaze/main.tf", "kubernetes/apps/backblaze-exporter/deployment.yaml"),
+        merge_read(2, "backblaze/main.tf", complete=False),
+        lambda repo, number: None,
+    ],
+    ids=["mixed", "over-100-files", "github-did-not-answer"],
+)
+def test_a_change_with_a_cluster_part_or_unknown_paths_may_still_be_released(tmp_path, definition, capsys, merge):
+    # The cluster part is live only once the cluster shows it: that is still released for.
+    status, refused, log, queue = release_checked(tmp_path, definition, merge, item=hand_applied_item("backblaze"))
+    assert refused == [] and status == 0 and queue.releases == []
+    assert log[1:] == [("release_my_item", "not-live", "2026-11-26T12:30:00+00:00")]
+    assert run_line(capsys.readouterr().out)["outcome"] == "released:not-live"
+
+
+@pytest.mark.parametrize(("hours", "released"), [(23, True), (25, False)], ids=["under-24h", "over-24h"])
+def test_a_release_a_day_after_the_merge_is_refused(tmp_path, definition, capsys, hours, released):
+    status, refused, log, queue = release_checked(tmp_path, definition, merge_read(hours, "kubernetes/apps/x/deployment.yaml"))
+    assert status == 0 and bool(refused) is not released
+    if released:
+        assert log[1:] == [("release_my_item", "not-live", "2026-11-26T12:30:00+00:00")] and queue.releases == []
+    else:
+        assert "24 hours" in refused[0] and "stuck" in refused[0]
+        assert log == [("my_item",)] and queue.releases == [("dck00001", "result-refused")]
+        assert run_line(capsys.readouterr().out)["outcome"] == "release-refused"
+
+
+def test_only_a_deploy_check_s_kit_has_the_release_refusals(tmp_path, definition):
+    _, sudo, _ = started(tmp_path / "check", definition)
+    assert json.loads(untar(sudo.calls[0][1])["check/release.json"]) == {"refused": []}
+    sudo, _, _ = assess(tmp_path / "assess", definition)
+    assert "check/release.json" not in untar(sudo.calls[0][1])
 
 
 def test_a_result_that_does_not_check_is_not_submitted_and_the_claim_is_released(tmp_path, definition, capsys):
@@ -556,12 +703,45 @@ def refused_error(out, run_id):
     return error
 
 
-def test_a_refused_review_close_logs_the_review_result_s_errors(tmp_path, definition, capsys):
+def review_role(definition):
+    """A fixture role for review, beside the deploy-check one."""
     role = definition / "roles" / "review"
     role.mkdir()
     (role / "AGENTS.md").write_text("You review a pull request.\n")
     (role / "settings.json").write_text(json.dumps({"model": "sonnet", "permissions": {"deny": ["WebFetch"]}}))
     shutil.copy(RESULTS / "review.json", definition / "results" / "review.json")
+
+
+ANSWERED = {"id": "dec00001", "summary": "Which of two readings?", "options": ["As built", "As the issue words it"],
+            "resolution": "answered", "result": {"option": "As built"}}
+
+
+def test_a_review_after_an_answered_decision_gets_the_decision_in_its_item(tmp_path, definition):
+    # #3746: the decision the head's escalate block wrote, as the tick read it at the start.
+    review_role(definition)
+    sudo = FakeSudo()
+    runner = SystemdRunner(
+        config(), state_dir=tmp_path / "state", runtime_dir=tmp_path / "runtime", definition_dir=definition,
+        open_board=lambda token: FakeRunBoard([], REVIEW_ITEM), sudo=sudo, show=lambda run_id: RUNNING, sha="abc1234",
+    )
+    run = Run(REVIEW_ITEM, REVIEW_RUN, Secret(RUN_TOKEN), Seat("dublin", "normal"), None, 40, decision=ANSWERED)
+    asyncio.run(runner.start(run))
+    assert json.loads(untar(sudo.calls[0][1])["item.json"]) == {**REVIEW_ITEM, "decision": ANSWERED}
+
+
+def test_any_other_review_s_item_is_as_the_board_answered(tmp_path, definition):
+    review_role(definition)
+    sudo = FakeSudo()
+    runner = SystemdRunner(
+        config(), state_dir=tmp_path / "state", runtime_dir=tmp_path / "runtime", definition_dir=definition,
+        open_board=lambda token: FakeRunBoard([], REVIEW_ITEM), sudo=sudo, show=lambda run_id: RUNNING, sha="abc1234",
+    )
+    asyncio.run(runner.start(Run(REVIEW_ITEM, REVIEW_RUN, Secret(RUN_TOKEN), Seat("dublin", "normal"), None, 40)))
+    assert json.loads(untar(sudo.calls[0][1])["item.json"]) == REVIEW_ITEM
+
+
+def test_a_refused_review_close_logs_the_review_result_s_errors(tmp_path, definition, capsys):
+    review_role(definition)
     log = []
     runner = SystemdRunner(
         config(),
@@ -807,7 +987,7 @@ def test_the_kit_has_mode_600_files_so_factory_s_umask_keeps_them_private(tmp_pa
 # --- an assess run: the board's two tools, reached through the runner ---
 
 
-def assess(tmp_path, definition, collected=None, *, work_note=None, refuse=None):
+def assess(tmp_path, definition, collected=None, *, work_note=None, refuse=None, issue_items=None, pr_merge=None, item=ASSESS_ITEM):
     """Start an assess run and, with `collected`, finish it."""
     role = definition / "roles" / "assess"
     role.mkdir()
@@ -820,12 +1000,13 @@ def assess(tmp_path, definition, collected=None, *, work_note=None, refuse=None)
         state_dir=tmp_path / "state",
         runtime_dir=tmp_path / "runtime",
         definition_dir=definition,
-        open_board=lambda token: FakeRunBoard(log, ASSESS_ITEM, refuse, work_note),
+        open_board=lambda token: FakeRunBoard(log, item, refuse, work_note, issue_items=issue_items),
         sudo=sudo,
         show=lambda run_id: EXITED,
         sha="abc1234",
+        **({} if pr_merge is None else {"pr_merge": pr_merge}),
     )
-    asyncio.run(runner.start(Run(ASSESS_ITEM, ASSESS_RUN, Secret(RUN_TOKEN), Seat("lisbon", "normal"), None, 40)))
+    asyncio.run(runner.start(Run(item, ASSESS_RUN, Secret(RUN_TOKEN), Seat("lisbon", "normal"), None, 40)))
     queue = FakeDispatcher()
     if collected is not None:
         asyncio.run(runner.finish(queue))
@@ -840,12 +1021,96 @@ def test_an_assess_run_s_kit_has_the_items_about_its_issue_and_no_other_stage_s_
     assert log == [("my_item",)] and "issue-items.json" not in untar(other.calls[0][1])
 
 
+# --- an assess run's probes (#3680) ---
+
+PROBE = {"source": "prometheus", "query": "up", "expect": {"type": "compare", "op": "==", "value": 1}}
+LOKI_PROBE = {"source": "loki", "query": '{namespace="widgets"}', "reason": "the widgets' errors", "expect": {"type": "none"}}
+
+
+def work_item(item_id, closed_at, rows, pr=None, is_open=False):
+    item = {"id": item_id, "kind": "work", "open": is_open, "fields": {"kind": "work", "repo": HOMELAB, "done_when": rows}}
+    if not is_open:
+        item |= {"closed_at": closed_at, "result": {"outcome": "ready", **({"pr": pr} if pr else {})}}
+    return item
+
+
+def issue_items(*items):
+    return {"subject": f"issue {HOMELAB}#3001", "items": [{"id": "dec00009", "kind": "decision", "open": False}, *items], "more": False}
+
+
+def test_an_assess_run_s_kit_has_the_probes_of_the_latest_closed_work_item_with_its_merge(tmp_path, definition):
+    older = work_item("wrk00001", "2026-12-01T10:00:00+00:00", [{"item": "1", "kind": "probe", "probe": LOKI_PROBE}], {"repo": HOMELAB, "number": 70})
+    latest = work_item("wrk00002", "2026-12-08T10:00:00+00:00", [
+        {"item": "1", "kind": "ci", "probe": None},
+        {"item": "2", "kind": "probe", "probe": PROBE},
+        {"item": "3", "kind": "probe", "probe": LOKI_PROBE},
+        {"item": "4", "kind": "operator"},
+    ], {"repo": HOMELAB, "number": 71})
+    still_open = work_item("wrk00003", None, [{"item": "9", "kind": "probe", "probe": PROBE}], is_open=True)
+    asked = []
+
+    def merge(repo, number):
+        asked.append((repo, number))
+        return github.Merge(datetime(2026, 12, 8, 9, 30, tzinfo=UTC), ("factory/x.py",), True)
+
+    # Listed out of closing order: the one closed last is taken.
+    sudo, _, _ = assess(tmp_path, definition, issue_items=issue_items(latest, older, still_open), pr_merge=merge)
+    kit = untar(sudo.calls[0][1])
+    assert json.loads(kit["probes.json"]) == {
+        "pr": {"repo": HOMELAB, "number": 71},
+        "merged_at": "2026-12-08T09:30:00+00:00",
+        "probes": [{"item": "2", "probe": PROBE}, {"item": "3", "probe": LOKI_PROBE}],
+    }
+    assert asked == [(HOMELAB, 71)]
+    # The launcher's step writes the results; the kit never carries them.
+    assert "probe-results.json" not in kit
+
+
+@pytest.mark.parametrize(
+    "items",
+    [
+        (),
+        # The latest closed work item has no probe row: an older item's are not taken.
+        (work_item("wrk00001", "2026-12-01T10:00:00+00:00", [{"item": "1", "kind": "probe", "probe": PROBE}]),
+         work_item("wrk00002", "2026-12-08T10:00:00+00:00", [{"item": "1", "kind": "ci", "probe": None}])),
+        # An open work item is not a closed one.
+        (work_item("wrk00003", None, [{"item": "1", "kind": "probe", "probe": PROBE}], is_open=True),),
+    ],
+    ids=["no-work-item", "latest-has-no-probe", "only-open"],
+)
+def test_an_assess_run_without_probes_gets_no_probes_file(tmp_path, definition, items):
+    sudo, _, _ = assess(tmp_path, definition, issue_items=issue_items(*items), pr_merge=lambda repo, number: pytest.fail("no read"))
+    assert "probes.json" not in untar(sudo.calls[0][1])
+
+
+@pytest.mark.parametrize("pr", [None, {"repo": HOMELAB, "number": 71}], ids=["no-pr", "not-merged"])
+def test_a_merge_time_github_does_not_give_is_none_and_the_probes_still_go(tmp_path, definition, pr):
+    latest = work_item("wrk00002", "2026-12-08T10:00:00+00:00", [{"item": "2", "kind": "probe", "probe": PROBE}], pr)
+    sudo, _, _ = assess(tmp_path, definition, issue_items=issue_items(latest), pr_merge=lambda repo, number: None)
+    probes = json.loads(untar(sudo.calls[0][1])["probes.json"])
+    assert probes == {"pr": pr, "merged_at": None, "probes": [{"item": "2", "probe": PROBE}]}
+
+
 def test_the_work_item_is_written_first_and_the_close_names_it(tmp_path, definition, capsys):
     result = {"close": {**ASSESS_CLOSE, "outcome": "work"}, "work": WORK}
     _, log, queue = assess(tmp_path, definition, {"result.json": result})
-    assert log[2:] == [("write_work_item", WORK), ("close_my_item", {**result["close"], "work": "wrk00001"})]
+    # The work item takes the close's done-when rows, without where each stands.
+    rows = [{"item": "1"}]
+    assert log[2:] == [("write_work_item", {**WORK, "done_when": rows}), ("close_my_item", {**result["close"], "work": "wrk00001"})]
     fields = run_line(capsys.readouterr().out)
     assert (fields["outcome"], fields["created"]) == ("closed", "wrk00001") and queue.releases == []
+
+
+def test_the_work_item_carries_each_done_when_item_s_kind_and_probe(tmp_path, definition):
+    probe = {"source": "prometheus", "query": "up", "expect": {"type": "compare", "op": "==", "value": 1}}
+    done_when = [
+        {"item": "1", "kind": "probe", "probe": probe, "state": "unmet", "evidence": "the PR"},
+        {"item": "2", "kind": "ci", "probe": None, "state": "unmet", "evidence": "the PR"},
+    ]
+    result = {"close": {**ASSESS_CLOSE, "done_when": done_when, "outcome": "work"}, "work": WORK}
+    _, log, _ = assess(tmp_path, definition, {"result.json": result})
+    rows = [{"item": "1", "kind": "probe", "probe": probe}, {"item": "2", "kind": "ci", "probe": None}]
+    assert log[2] == ("write_work_item", {**WORK, "done_when": rows})
 
 
 def test_an_assess_close_lists_every_item_created_for_it(tmp_path, definition, capsys):
@@ -858,6 +1123,49 @@ def test_an_assess_close_lists_every_item_created_for_it(tmp_path, definition, c
         ("close_my_item", {**result["close"], "items": ["dec00001", "dec00002"]}),
     ]
     assert run_line(capsys.readouterr().out)["created"] == "dec00001,dec00002"
+
+
+# An alert-born item (#3700): the Alertmanager hook's key, no issue.
+PAGE = "alert:ca2ed1b4e034fa33"
+ALERT_ITEM = {
+    "id": "ass00001",
+    "kind": "assess",
+    "urgent": True,
+    "key": PAGE,
+    "subject": "alert ca2ed1b4e034fa33",
+    "fields": {"kind": "assess", "issue": None, "pr": None, "note": None,
+               "alert": {"group_key": "{}:{}", "labels": {"alertname": "WallTabletChargerPlugUnavailable", "severity": "warning"}}},
+}
+# What the run writes for the operator on a page: no issue to name.
+PAGE_DECISION = {**DECISION, "ticket": None}
+
+
+def test_an_alert_born_run_s_operator_items_get_a_key_from_the_page_s(tmp_path, definition):
+    # No ticket and no key was refused by the board twice a page (`nbndphjs`, `cpjskxmh`).
+    # The page's own key is the held item's, open while the run holds it, so not that one.
+    creates = [{"item": PAGE_DECISION, "as": "items"}, {"item": PAGE_DECISION, "key": PAGE, "as": "items"}]
+    result = {"close": {**ASSESS_CLOSE, "outcome": "operator"}, "create": creates}
+    _, log, queue = assess(tmp_path, definition, {"result.json": result}, item=ALERT_ITEM)
+    assert log[2:] == [
+        ("create_item", "decision", f"{PAGE}:operator"),
+        ("create_item", "decision", f"{PAGE}:operator-2"),
+        ("close_my_item", {**result["close"], "items": ["dec00001", "dec00002"]}),
+    ]
+    assert queue.releases == []
+
+
+def test_an_alert_born_run_keeps_a_ticket_or_a_key_it_gave(tmp_path, definition):
+    creates = [{"item": DECISION, "as": "items"}, {"item": PAGE_DECISION, "key": "finding:plug", "as": "items"}]
+    result = {"close": {**ASSESS_CLOSE, "outcome": "operator"}, "create": creates}
+    _, log, _ = assess(tmp_path, definition, {"result.json": result}, item=ALERT_ITEM)
+    assert log[2:4] == [("create_item", "decision", None), ("create_item", "decision", "finding:plug")]
+
+
+def test_an_issue_s_run_gets_no_key_from_a_page(tmp_path, definition):
+    keyed = {**ASSESS_ITEM, "key": "some-key"}
+    result = {"close": {**ASSESS_CLOSE, "outcome": "operator"}, "create": [{"item": DECISION, "as": "items"}]}
+    _, log, _ = assess(tmp_path, definition, {"result.json": result}, item=keyed)
+    assert log[2] == ("create_item", "decision", None)
 
 
 def test_another_run_s_open_work_item_ends_the_run_before_anything_is_created(tmp_path, definition, capsys):
@@ -960,3 +1268,25 @@ def test_a_release_the_board_refuses_is_logged_and_the_claim_counted_as_held(tmp
     assert held == [a_claim()] and "event=error" in out and "release wrk00001" in out
     fields = run_line(out)
     assert (fields["run"], fields["outcome"], fields["released"]) == (LOST_RUN, "start-lost", "no")
+
+
+def test_an_agy_runner_requires_the_roles_agy_settings_and_kit_packs_it(tmp_path, definition):
+    role = definition / "roles" / "deploy-check"
+    runner = SystemdRunner(
+        config(stages=STAGES),
+        state_dir=tmp_path / "state",
+        runtime_dir=tmp_path / "runtime",
+        definition_dir=definition,
+        open_board=lambda token: FakeRunBoard([], ITEM),
+        sudo=FakeSudo(),
+        show=lambda run_id: EXITED,
+        harness=agy,
+    )
+    with pytest.raises(RunnerError, match="agy-settings.json"):
+        runner._paths("deploy-check")
+    raw = json.dumps({"permissions": {"allow": [], "deny": ["mcp(*)"]}}).encode()
+    (role / agy.ROLE_SETTINGS).write_bytes(raw)
+    got_role, schema = runner._paths("deploy-check")
+    assert got_role == role
+    packed = runner_module.kit({"run_id": RUN_ID}, ITEM, {"harness": "agy", "argv": ["agy", "-p", "hi"]}, got_role, schema)
+    assert untar(packed)[f"role/{agy.ROLE_SETTINGS}"] == raw

@@ -1,5 +1,6 @@
 """The reconciler's PR rules, one test per rule, against fixture PRs and board items."""
 
+import asyncio
 import dataclasses
 from datetime import timedelta
 
@@ -13,6 +14,7 @@ from helpers_factory import (
     MUSIC,
     NEW_HEAD,
     NOW,
+    FakeBoard,
     assess_item,
     config,
     merged,
@@ -25,7 +27,13 @@ from helpers_factory import (
 )
 
 from factory.orchestrator.config import Repo
-from factory.orchestrator.pull_requests import decide, merge_block, request_reviews
+from factory.orchestrator.pull_requests import (
+    answered_decision,
+    decide,
+    decisions_to_read,
+    merge_block,
+    request_reviews,
+)
 from factory.orchestrator.reconciler import RECONCILER
 
 CFG = config()
@@ -238,6 +246,148 @@ def test_a_review_a_run_holds_is_never_closed():
         assert what([now], [held]) == []
     assert what([pr(state="closed", closed_at=NOW, author="someone-else")], [held]) == []
     assert kinds([merged()], [held]) == ["deploy-check"]
+
+
+# --- review: an answered escalate decision (#3746) ---
+
+DECISION = "dec00001"
+
+
+def escalated(head_sha=HEAD, decision=DECISION):
+    """The review the board closed on the head: an `escalate` block that wrote `decision`."""
+    item = pr_item("review", item_id="rev00007", is_open=False, head_sha=head_sha)
+    item["result"] = {"verdict": "block", "block": "escalate", "summary": "Which of two readings?", "comment": 4242, "decision": decision}
+    return item
+
+
+def decision(resolution="answered", item_id=DECISION):
+    """The decision as `get_item` answers it: closed with `resolution`, or open (None)."""
+    item = {"id": item_id, "kind": "decision", "assignee": "operator", "held_by": "human:tom", "open": resolution is None,
+            "fields": {"kind": "decision", "summary": "Which of two readings?", "options": ["As built", "As the issue words it"]}}
+    if resolution is not None:
+        item |= {"closed_at": NOW.isoformat(), "resolution": resolution, "result": {"option": "As built"}}
+    return item
+
+
+def answering(prs, items, answered, cfg=CFG):
+    return [(a.kind, a.number, a.why) for a in decide(list(prs), list(items), OWNERS, cfg, answered=answered)]
+
+
+def test_an_answered_escalate_decision_has_the_same_head_reviewed_again():
+    actions = decide([pr()], [escalated()], OWNERS, CFG, answered={DECISION: decision()})
+    assert [(a.kind, a.why, a.head) for a in actions] == [("review", ("decision-answered",), HEAD)]
+    assert actions[0].item == {"kind": "review", "repo": HOMELAB, "number": 12, "head_sha": HEAD}
+
+
+def test_a_decision_still_open_gets_no_review():
+    assert answering([pr()], [escalated()], {}) == []
+    assert answering([pr()], [escalated()], {DECISION: decision(None)}) == []
+
+
+@pytest.mark.parametrize("resolution", ["rejected", "replied", "superseded", "done"])
+def test_a_decision_closed_without_an_answer_gets_no_review(resolution):
+    assert answering([pr()], [escalated()], {DECISION: decision(resolution)}) == []
+
+
+def test_a_moved_head_gets_the_ordinary_review_only():
+    moved = pr(head_sha=NEW_HEAD)
+    assert answering([moved], [escalated()], {DECISION: decision()}) == [("review", 12, ("ready-and-green",))]
+
+
+def test_the_answered_review_is_written_once_while_its_item_is_open():
+    again = pr_item("review", item_id="rev00008")
+    assert answering([pr()], [escalated(), again], {DECISION: decision()}) == []
+    held = pr_item("review", item_id="rev00008", held_by=RUN)
+    assert answering([pr()], [escalated(), held], {DECISION: decision()}) == []
+
+
+def test_the_review_that_closed_after_the_answer_settles_the_head():
+    after = reviewed_item("pass", item_id="rev00008", closed_at=NOW - timedelta(minutes=5))
+    assert answering([pr()], [escalated(), after], {DECISION: decision()}) == []
+
+
+def test_another_answered_decision_is_not_this_heads():
+    assert answering([pr()], [escalated()], {"dec00002": decision(item_id="dec00002")}) == []
+
+
+def test_a_fixable_block_is_not_reviewed_again_on_a_decision():
+    blocked = escalated()
+    blocked["result"]["block"] = "fixable"
+    assert answering([pr()], [blocked], {DECISION: decision()}) == []
+
+
+@pytest.mark.parametrize(
+    "now",
+    [pr(checks="failed"), pr(checks="pending"), pr(is_draft=True), pr(conflicting=True), pr(approved_by=["sometimeskind"])],
+    ids=["failed", "pending", "draft", "conflict", "approved"],
+)
+def test_an_answered_decision_waits_for_a_head_a_review_could_run_on(now):
+    assert "review" not in [kind for kind, _, _ in answering([now], [escalated()], {DECISION: decision()})]
+
+
+def test_the_decisions_to_read_are_the_closed_ones_on_heads_waiting_for_them():
+    waiting = [escalated()]
+    assert decisions_to_read([pr()], waiting, [], CFG) == [DECISION]
+    # Still in the operator's open items: not answered yet, so not read.
+    assert decisions_to_read([pr()], waiting, [decision(None)], CFG) == []
+    # A head that moved, a review open on the head, a head no review could run on: none.
+    assert decisions_to_read([pr(head_sha=NEW_HEAD)], waiting, [], CFG) == []
+    assert decisions_to_read([pr()], [*waiting, pr_item("review", item_id="rev00008")], [], CFG) == []
+    assert decisions_to_read([pr(checks="pending")], waiting, [], CFG) == []
+    assert decisions_to_read([pr(approved_by=["sometimeskind"])], waiting, [], CFG) == []
+    assert decisions_to_read([merged()], waiting, [], CFG) == []
+
+
+# --- the answered decision in the review run's kit (#3746) ---
+
+
+def queued_review(head_sha=HEAD):
+    """The review item the dispatcher starts, as list_claimable lists it."""
+    return {**pr_item("review", item_id="rev00008", head_sha=head_sha), "urgent": False}
+
+
+def kit_decision(items, item, decisions):
+    board = FakeBoard(items=decisions)
+    return asyncio.run(answered_decision(board, items, item)), board.item_reads
+
+
+def test_a_review_after_an_answer_gets_the_decision_as_the_operator_answered_it():
+    found, reads = kit_decision([escalated(), queued_review()], queued_review(), {DECISION: decision()})
+    assert reads == [DECISION]
+    assert found == {
+        "id": DECISION,
+        "summary": "Which of two readings?",
+        "options": ["As built", "As the issue words it"],
+        "resolution": "answered",
+        "closed_at": NOW.isoformat(),
+        "result": {"option": "As built"},
+    }
+
+
+def test_the_decisions_replies_come_with_it():
+    replied = {**decision(), "replies": [{"by": "human:tom", "text": "Keep the default."}]}
+    found, _ = kit_decision([escalated()], queued_review(), {DECISION: replied})
+    assert found["replies"] == [{"by": "human:tom", "text": "Keep the default."}]
+
+
+def test_a_review_with_no_escalate_block_on_its_head_reads_nothing():
+    assert kit_decision([], queued_review(), {DECISION: decision()}) == (None, [])
+    # The escalate block was on another head: this review is the new head's own.
+    assert kit_decision([escalated()], queued_review(NEW_HEAD), {DECISION: decision()}) == (None, [])
+    blocked = escalated()
+    blocked["result"]["block"] = "fixable"
+    assert kit_decision([blocked], queued_review(), {DECISION: decision()}) == (None, [])
+
+
+@pytest.mark.parametrize("resolution", [None, "rejected", "replied"])
+def test_a_decision_not_answered_is_not_in_the_kit(resolution):
+    found, reads = kit_decision([escalated()], queued_review(), {DECISION: decision(resolution)})
+    assert found is None and reads == [DECISION]
+
+
+def test_a_decision_that_can_t_be_read_is_an_error():
+    with pytest.raises(RuntimeError, match=DECISION):
+        kit_decision([escalated()], queued_review(), {})
 
 
 # --- work: the continuation item ---
@@ -931,8 +1081,34 @@ def test_a_major_or_held_bump_merges_only_on_the_operators_approval(bump):
     assert merge_block(found, [passes()], "", MERGING) == "not-approved"
     approved = dataclasses.replace(found, approved_by=frozenset({"sometimeskind"}))
     assert merge_block(approved, [passes()], "", MERGING) is None
-    # The approval is not a review: a major still needs its review's pass.
-    assert merge_block(approved, [], "", MERGING) == "no-review-record"
+    # On a bot's PR the approval of the head is its record where no review closed there (#3737).
+    assert merge_block(approved, [], "", MERGING) is None
+
+
+@pytest.mark.parametrize(
+    "bump",
+    [
+        {"author": "app/renovate", "labels": ("update:patch",)},
+        {"author": "app/renovate", "labels": ("update:major",)},
+        {"author": "app/dependabot", "title": "Bump made-up from 1.2.3 to 2.0.0"},
+    ],
+)
+def test_the_operators_approval_of_a_bots_head_is_its_record_without_a_review(bump):
+    # #3737: a bot PR the operator approved before any review merges on the approval.
+    approved = passed(**{"files": DIGESTS, "approved_by": ["sometimeskind"], **bump})
+    assert merge_block(approved, [], "", MERGING) is None
+    assert merge_block(approved, [], OWNERS[HOMELAB], MERGING) is None
+    # Without it, or with someone else's, there is no record.
+    for others in ((), ("someone-else",)):
+        assert merge_block(dataclasses.replace(approved, approved_by=frozenset(others)), [], "", MERGING) == "no-review-record"
+    # Every other condition still holds.
+    for change, why in (({"conflicting": True}, "conflict"), ({"checks": "pending"}, "checks-pending"), ({"verdict": None}, "no-verdict")):
+        assert merge_block(dataclasses.replace(approved, **change), [], "", MERGING) == why
+
+
+def test_the_operators_approval_is_no_record_on_a_trusted_authors_pr():
+    # Only a bot's PR merges on the approval alone: anyone else's still needs its review.
+    assert merge_block(passed(approved_by=["sometimeskind"]), [], "", MERGING) == "no-review-record"
 
 
 @pytest.mark.parametrize("path", ["talos/variables.tf", "hetzner/variables.tf", "helm/cilium-values.yaml"])

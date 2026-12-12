@@ -88,6 +88,50 @@ class Repo:
 # The Terraform root modules the board's terraform-apply item takes.
 TERRAFORM_MODULES = frozenset({"talos", "backblaze", "desec", "cloudflare", "tailscale", "hetzner", "uptimerobot"})
 
+# The satellite chain's registry: ghcr.io and the owner the images are under. The revision
+# label is read with ghcr's anonymous pull token (chain.py), so no other registry is taken.
+CHAIN_REGISTRY = re.compile(r"ghcr\.io/[a-z0-9][a-z0-9-]{0,38}")
+# An image's name under the registry's owner, as a repository name in it may be.
+IMAGE_NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,127}")
+# How long the chain may wait for a digest PR, at most: a day, as a deploy check's release.
+DIGEST_WAIT_MAX_HOURS = 24
+
+
+@dataclass(frozen=True)
+class ChainImage:
+    """One image of ours the cluster pins by digest, and the merge that builds it (#3477)."""
+
+    # Its name under the registry: `<registry>/<name>`.
+    name: str
+    # The repo whose merge builds it: a satellite, or a repo with deploy_paths (homelab,
+    # for an image built from its own `docker/`).
+    repo: str
+    # The Actions workflow, by its name, whose run on the merge commit builds and pushes it.
+    workflow: str
+    # In a repo with deploy_paths only: the path prefix whose change builds the image. A
+    # satellite's every merge runs its workflow.
+    path: str | None = None
+
+
+@dataclass(frozen=True)
+class Chain:
+    """The satellite chain (#3477): a merge that builds one of these images goes live through
+    Renovate's digest PR in the issue repo, the one that pins a digest whose revision label is
+    the merge or a later commit. That PR's deploy check is the real one."""
+
+    registry: str = "ghcr.io/sometimeskind"
+    images: tuple[ChainImage, ...] = ()
+    # Images of ours the chain leaves out: a merge that builds only one of them keeps the
+    # deploy check it had before the chain.
+    outside: tuple[str, ...] = ()
+    # A merge whose image built and that no digest PR carries after this long gets a
+    # `decision` item: the build pushed nothing, or Renovate has not run.
+    digest_wait: timedelta = timedelta(hours=3)
+
+    def of(self, repo: str) -> tuple[ChainImage, ...]:
+        """The images a merge in this repo may build."""
+        return tuple(image for image in self.images if image.repo == repo)
+
 
 @dataclass(frozen=True)
 class Seat:
@@ -130,6 +174,27 @@ class Stage:
     # `dependency_model`. None: every other review starts on the role's model.
     small_model: str | None = None
     small_lines: int | None = None
+    # The review stage only (#3410): the shadow arms, `[[shadows]]` in stage.toml. Each closed
+    # review is reviewed again by every arm, in shadow (shadow.py): no claim, no verdict,
+    # nothing written to the PR. Empty: no shadow run.
+    shadows: tuple["ShadowArm", ...] = ()
+    # How the stage's Claude runs start (#3242): "claude" is `claude -p` (claude_code.py),
+    # "claude-bg" a background session, `claude --bg` (claude_bg.py). A harness module's NAME.
+    harness: str = "claude"
+
+
+@dataclass(frozen=True)
+class ShadowArm:
+    """One shadow reviewer (#3410): a harness and a model, beside the review stage's own."""
+
+    # Lower-case letters: the arm's directory under each PR's results, and its log lines.
+    name: str
+    # A harness module's NAME: SHADOW_HARNESSES.
+    harness: str
+    model: str
+    # The Grafana gate as the arm's one MCP server, as the review stage has it. Never for agy
+    # (AGENTS.md, "Exception (#3410)").
+    grafana: bool = False
 
 
 @dataclass(frozen=True)
@@ -188,6 +253,14 @@ class Config:
     # `five_hour_share` (#3453); the weekly share holds it as any other. None: an urgent item
     # is held at `five_hour_share` like any other.
     urgent_five_hour_share: float | None = None
+    # No run starts while the factory's own runs have used this share of the current 5-hour
+    # window, or that share of the current week, whatever the operator's sessions used
+    # (#3753, `own-share`). An urgent item is held by the weekly one only. None: that half of
+    # the gate is off.
+    own_five_hour_share: float | None = None
+    own_seven_day_share: float | None = None
+    # The satellite chain's table (#3477). Empty: every merge's deploy check is as before.
+    chain: Chain = Chain()
 
     @property
     def issue_repo(self) -> str:
@@ -228,6 +301,36 @@ def _token(where: str, table: dict) -> TokenSpec:
 
 # A model ID as the harness takes it on its command line: never an option.
 MODEL = re.compile(r"claude-[a-z0-9]+(?:-[a-z0-9]+){0,6}")
+# A shadow arm's harness and the shape of the model it takes (#3410): Claude Code's model IDs,
+# and agy's, which carry the effort in the name (gemini-4-neon-high).
+# A stage's harness (#3242), by the NAME of its module.
+RUN_HARNESSES = ("claude", "claude-bg")
+SHADOW_HARNESSES = {"claude": MODEL, "agy": re.compile(r"gemini-[a-z0-9]+(?:-[a-z0-9]+){0,6}")}
+SHADOW_NAME = re.compile(r"[a-z]{1,20}")
+
+
+def _shadows(where: str, entries: object) -> tuple[ShadowArm, ...]:
+    if type(entries) is not list or not entries:
+        raise ConfigError(f"[[{where} shadows]] must be a list of tables, with one arm at least")
+    arms = []
+    for entry in entries:
+        if type(entry) is not dict:
+            raise ConfigError(f"[[{where} shadows]] must be tables")
+        _take(entry, f"{where} shadows", {"name": str, "harness": str, "model": str, "grafana": bool}, optional=frozenset({"grafana"}))
+        name, harness = entry["name"], entry["harness"]
+        if not SHADOW_NAME.fullmatch(name) or name == "review":
+            raise ConfigError(f"[[{where} shadows]] {name!r} is not an arm's name: lower-case letters, and not review")
+        if harness not in SHADOW_HARNESSES:
+            raise ConfigError(f"[[{where} shadows]] {name}: harness is one of {', '.join(SHADOW_HARNESSES)}, not {harness!r}")
+        if not SHADOW_HARNESSES[harness].fullmatch(entry["model"]):
+            raise ConfigError(f"[[{where} shadows]] {name}: {entry['model']!r} is not a model ID of {harness}")
+        if harness == "agy" and entry.get("grafana", False):
+            raise ConfigError(f"[[{where} shadows]] {name}: an agy run gets no Grafana (AGENTS.md, Exception (#3410))")
+        arms.append(ShadowArm(name, harness, entry["model"], entry.get("grafana", False)))
+    names = [arm.name for arm in arms]
+    if len(set(names)) != len(names):
+        raise ConfigError(f"[[{where} shadows]] names an arm twice")
+    return tuple(arms)
 
 
 def _stage(name: str, table: dict) -> Stage:
@@ -239,12 +342,19 @@ def _stage(name: str, table: dict) -> Stage:
         where,
         {
             "cap_minutes": int, "seats": list, "token": dict, "kubectl": bool, "fallback_model": str, "grafana": bool,
-            "dependency_model": str, "small_model": str, "small_lines": int,
+            "dependency_model": str, "small_model": str, "small_lines": int, "shadows": list, "harness": str,
         },
         optional=frozenset({
-            "token", "kubectl", "fallback_model", "grafana", "dependency_model", "small_model", "small_lines",
+            "token", "kubectl", "fallback_model", "grafana", "dependency_model", "small_model", "small_lines", "shadows",
+            "harness",
         }),
     )
+    if table.get("harness", "claude") not in RUN_HARNESSES:
+        raise ConfigError(f"[{where}] harness is one of {', '.join(RUN_HARNESSES)}, not {table['harness']!r}")
+    if "shadows" in table and name != "review":
+        raise ConfigError(f"[{where}] shadows are the review stage's: no other stage's run is shadowed")
+    if "shadows" in table and "token" not in table:
+        raise ConfigError(f"[{where}] a shadow run reads the PR with a read-only copy of the stage's token: the stage needs one")
     for key in ("fallback_model", "dependency_model", "small_model"):
         if key in table and not MODEL.fullmatch(table[key]):
             raise ConfigError(f"[{where}] {key} {table[key]!r} is not a model ID: claude-<name>")
@@ -278,13 +388,59 @@ def _stage(name: str, table: dict) -> Stage:
     return Stage(
         name, table["cap_minutes"], tuple(seats), token, table.get("kubectl", False), table.get("fallback_model"),
         table.get("grafana", False), table.get("dependency_model"), table.get("small_model"),
-        table.get("small_lines"),
+        table.get("small_lines"), _shadows(where, table["shadows"]) if "shadows" in table else (),
+        table.get("harness", "claude"),
     )
+
+
+def _chain(table: dict, repos: list[Repo]) -> Chain:
+    """[chain] and its [[chain.images]]: each image named once, in the table or outside it,
+    built by a listed repo that deploys through another (a satellite) or by one with
+    deploy_paths under a path prefix none of those cover (homelab's `docker/<image>/`)."""
+    _take(table, "chain", {"registry": str, "digest_wait_hours": int, "outside": list, "images": list})
+    if not CHAIN_REGISTRY.fullmatch(table["registry"]):
+        raise ConfigError("[chain] registry is ghcr.io/<owner>: the revision label is read with ghcr's anonymous token")
+    if not 1 <= table["digest_wait_hours"] <= DIGEST_WAIT_MAX_HOURS:
+        raise ConfigError(f"[chain] digest_wait_hours must be 1 to {DIGEST_WAIT_MAX_HOURS}")
+    by_name = {repo.name: repo for repo in repos}
+    seen: set[str] = set()
+
+    def name(value: object, where: str) -> str:
+        if not isinstance(value, str) or not IMAGE_NAME.fullmatch(value):
+            raise ConfigError(f"[{where}] {value!r} is not an image's name")
+        if value in seen:
+            raise ConfigError(f"[{where}] names the image {value} twice")
+        seen.add(value)
+        return value
+
+    outside = tuple(name(value, "chain outside") for value in table["outside"])
+    images = []
+    for entry in table["images"]:
+        if type(entry) is not dict:
+            raise ConfigError("[[chain.images]] must be tables")
+        _take(entry, "chain.images", {"name": str, "repo": str, "workflow": str, "path": str}, optional=frozenset({"path"}))
+        image = name(entry["name"], "chain.images")
+        repo = by_name.get(entry["repo"])
+        if repo is None:
+            raise ConfigError(f"[[chain.images]] {image} is built in {entry['repo']}, which is not listed")
+        if not entry["workflow"].strip():
+            raise ConfigError(f"[[chain.images]] {image} names no workflow")
+        path = entry.get("path")
+        if repo.deploys_through is not None:
+            if path is not None:
+                raise ConfigError(f"[[chain.images]] {image}: every merge in {repo.name} runs its workflow, so it takes no path")
+        elif not repo.deploy_paths:
+            raise ConfigError(f"[[chain.images]] {image}: {repo.name} neither deploys through another repo nor has deploy_paths")
+        elif path is None or not path.endswith("/") or path.startswith(repo.deploy_paths):
+            # Under a deploy path a merge deploys itself: it needs no chain.
+            raise ConfigError(f"[[chain.images]] {image} needs a path: a prefix ending in /, under none of {repo.name}'s deploy_paths")
+        images.append(ChainImage(image, repo.name, entry["workflow"], path))
+    return Chain(table["registry"], tuple(images), outside, timedelta(hours=table["digest_wait_hours"]))
 
 
 def parse(data: dict, stages: dict[str, dict]) -> Config:
     """`data` is factory.toml, `stages` each stage.toml by its directory's name."""
-    unknown = sorted(set(data) - {"board", "github", "reconciler", "dispatcher", "merge"})
+    unknown = sorted(set(data) - {"board", "github", "reconciler", "dispatcher", "merge", "chain"})
     if unknown:
         raise ConfigError(f"unknown section(s): {', '.join(unknown)}")
     board = _take(data.get("board", {}), "board", {"url": str, "reconciler_token": str, "dispatcher_token": str})
@@ -325,10 +481,12 @@ def parse(data: dict, stages: dict[str, dict]) -> Config:
             "five_hour_share": float,
             "seven_day_share": float,
             "urgent_five_hour_share": float,
+            "own_five_hour_share": float,
+            "own_seven_day_share": float,
             "usage_reading_minutes": int,
             "pilot_seats": dict,
         },
-        optional=frozenset({"urgent_five_hour_share"}),
+        optional=frozenset({"urgent_five_hour_share", "own_five_hour_share", "own_seven_day_share"}),
     )
     if disp["mode"] not in DISPATCHER_MODES:
         raise ConfigError(f"[dispatcher] mode must be one of: {', '.join(DISPATCHER_MODES)}")
@@ -408,6 +566,9 @@ def parse(data: dict, stages: dict[str, dict]) -> Config:
     urgent_share = disp.get("urgent_five_hour_share")
     if urgent_share is not None and not disp["five_hour_share"] <= urgent_share <= 1:
         raise ConfigError("[dispatcher] urgent_five_hour_share is a share of the window, from five_hour_share to 1.0")
+    for share in ("own_five_hour_share", "own_seven_day_share"):
+        if share in disp and not 0 < disp[share] <= 1:
+            raise ConfigError(f"[dispatcher] {share} is a share of the window, above 0 and at most 1.0")
     if disp["usage_reading_minutes"] < 1:
         raise ConfigError("[dispatcher] usage_reading_minutes must be at least 1")
     return Config(
@@ -444,6 +605,9 @@ def parse(data: dict, stages: dict[str, dict]) -> Config:
         merge_mode=merge["mode"],
         approve_every_pr=merge.get("approve_every_pr", False),
         urgent_five_hour_share=urgent_share,
+        own_five_hour_share=disp.get("own_five_hour_share"),
+        own_seven_day_share=disp.get("own_seven_day_share"),
+        chain=_chain(data.get("chain", {}), repos),
     )
 
 

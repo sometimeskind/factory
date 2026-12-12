@@ -161,13 +161,24 @@ def test_a_call_that_leaves_the_token_alive_lists_nothing_first():
 class ReconcilerCalls(McpBoard):
     """The reconciler's client with its MCP call replaced: it records each call."""
 
-    def __init__(self):
+    def __init__(self, answer=None):
         super().__init__("https://board.invalid/mcp", TokenCache("op://v/i/f", None, read=lambda ref: "t"))
-        self.calls = []
+        self.calls, self.answer = [], answer
 
     async def _call(self, tool, arguments):
         self.calls.append((tool, arguments))
-        return {"status": "created"}
+        return {"status": "created"} if self.answer is None else self.answer
+
+
+ANSWERED = {"id": "dec00001", "kind": "decision", "open": False, "resolution": "answered", "result": {"option": "As built"}}
+
+
+@pytest.mark.parametrize("answer", [{"item": ANSWERED}, ANSWERED], ids=["wrapped", "bare"])
+def test_get_item_reads_one_item_by_its_id(answer):
+    # #3746: the decision a review run wrote, which list_pipeline_items leaves out once closed.
+    board = ReconcilerCalls(answer)
+    assert asyncio.run(board.get_item("dec00001")) == ANSWERED
+    assert board.calls == [("get_item", {"item_id": "dec00001"})]
 
 
 def test_a_stage_item_is_sent_urgent_only_when_it_is():

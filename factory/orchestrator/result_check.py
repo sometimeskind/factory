@@ -22,7 +22,8 @@ export JSON Schema; `factory/results/<stage>.json` holds that export, refreshed 
 `factory/results/refresh.py` (see its docstring), so nothing here imports the board.
 JSON Schema carries the shape only: the models' cross-field rules (a `stuck` close needs
 `decision`, a revision is a full SHA, options differ) are checked by the board alone, and a
-result it refuses ends the run.
+result it refuses ends the run. One is checked here too, as its refusals cost runs (#3781): a
+done-when row of kind `probe` carries its `probe`, whatever the outcome (`done_when_rules`).
 
 The file is standard library only and stands alone: the runner copies it into each run's kit
 as `kit/check/result_check.py`, and the agent runs
@@ -31,6 +32,12 @@ as `kit/check/result_check.py`, and the agent runs
 
 before it finishes. It prints `ok`, or one problem a line and exits 1. The runner runs the
 same check again before it submits anything: the agent's own check is a help, not a guard.
+
+A deploy check's kit also has `check/release.json` beside the schema, `{"refused": [...]}`:
+why the runner refuses this run's release, worked out at the start (runner.py's
+`release_refused`, #3657), each line saying what to do instead. The check reports a release
+as one problem per line there, and the runner refuses it again from its record. A kit
+without the file refuses no release.
 """
 
 import json
@@ -43,6 +50,8 @@ from typing import Any
 
 # A result file larger than this is refused unread.
 MAX_BYTES = 256 * 1024
+# The runner's refusals of the run's release, beside the schema file in the kit (#3657).
+RELEASE_FILE = "release.json"
 MAX_CREATES = 5
 # A placeholder for an ID the runner fills in after the create, so the close can be checked
 # before the item exists. It has the shape of the board's ItemRef.
@@ -215,6 +224,20 @@ def _aware(text: Any) -> bool:
         return False
 
 
+def done_when_rules(close: Any) -> list[str]:
+    """The board's rule on a close's done-when rows that JSON Schema can't carry (#3781): a
+    row of kind `probe` has a `probe`, for every outcome, or the runner has nothing to run.
+    A row whose probe isn't written has no kind."""
+    rows = close.get("done_when") if isinstance(close, dict) else None
+    if not isinstance(rows, list):
+        return []
+    return [
+        f"/close/done_when/{index}/probe: a row of kind probe carries its probe"
+        for index, row in enumerate(rows)
+        if isinstance(row, dict) and row.get("kind") == "probe" and row.get("probe") is None
+    ]
+
+
 def check(data: Any, schema: dict[str, Any]) -> list[str]:
     """The problems with a result file's content under a stage's schema file: empty when
     the runner may submit it."""
@@ -278,6 +301,7 @@ def check(data: Any, schema: dict[str, Any]) -> list[str]:
             problems += [f"/close/{name}: filled from `work` or create's `as`; leave it out" for name in clash]
             close = {**close, **filled}
         problems += validate(close, schema["close"], schema["close"], "/close")
+        problems += done_when_rules(close)
     else:
         release = data["release"]
         releases = schema.get("releases") or {}
@@ -293,6 +317,26 @@ def check(data: Any, schema: dict[str, Any]) -> list[str]:
         if "not_before" in release and not _aware(release["not_before"]):
             problems.append("/release/not_before: an ISO time with its UTC offset, e.g. 2026-01-31T08:00:00+00:00")
     return problems
+
+
+def refused_release(data: Any, refused: list[str]) -> list[str]:
+    """The problems of a release the runner refuses (#3657): one for each of `refused`, the
+    runner's reasons, when the result is a release; none for a close."""
+    if not isinstance(data, dict) or "release" not in data:
+        return []
+    return [f"/release: refused: {why}" for why in refused]
+
+
+def load_refused(path: Path) -> list[str]:
+    """The refusals in a kit's `release.json`; none when there is no such file."""
+    try:
+        data = json.loads(path.read_text())
+    except FileNotFoundError:
+        return []
+    refused = data.get("refused") if isinstance(data, dict) else None
+    if not isinstance(refused, list) or not all(isinstance(why, str) for why in refused):
+        raise SchemaError(f"{path}: not the runner's release refusals")
+    return refused
 
 
 def read(path: Path) -> tuple[Any, list[str]]:
@@ -314,9 +358,10 @@ def main(argv: list[str]) -> int:
         print("usage: result_check.py <schema file> <result file>", file=sys.stderr)
         return 2
     schema = load_schema(Path(argv[0]))
+    refused = load_refused(Path(argv[0]).parent / RELEASE_FILE)
     data, problems = read(Path(argv[1]))
     if not problems:
-        problems = check(data, schema)
+        problems = check(data, schema) + refused_release(data, refused)
     for problem in problems:
         print(problem)
     if problems:

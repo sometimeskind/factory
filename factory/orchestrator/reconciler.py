@@ -14,10 +14,14 @@ The rules (work/3001-backlog-loop.md, "The loop"):
 - An open issue is assessed when it was never assessed (`new`), or when its staleness hash
   differs from the one its last assessment ran under (`changed`, or `reopened` when it was
   reopened after that assessment).
-- A closed issue is assessed once (`closed-elsewhere`) unless assess closed it itself. Only
+- A closed issue gets no item: assess's own rule gives it the outcome `none` (#3750). Only
   issues closed within the lookback window are looked at. An unclaimed assess item on an
-  issue closed before the window is closed as superseded (`closed-past-lookback`): nothing
-  could claim it any more, so an issue that waited longer is not assessed (#3238).
+  issue closed inside the window is closed as superseded (`closed`), whoever wrote it (the
+  board's `operator-items-closed`, `deploy-checks-closed` or `dated` wakes, an older pass's
+  `closed-elsewhere`), unless it is urgent: an unhealthy deploy check's wake keeps its run,
+  since a fault on the issue's merge still needs an issue filed for its cause. One on an
+  issue closed before the window is closed as superseded (`closed-past-lookback`), urgent or
+  not: nothing could claim it any more (#3238).
 - An assess item a run holds is left alone: after its close the hash decides.
 - An open issue the operator holds (`operator_holds`: an open operator item that holds it,
   an open PR of a trusted author that references it, an open sub-issue) gets no `new`, `changed` or `reopened`
@@ -56,8 +60,9 @@ from .config import Config
 from .github import Issue, PullRequest
 from .hashing import input_hash
 
-# Assess's outcome when it closes the issue itself ("Stages: contracts and credentials").
-CLOSED_BY_ASSESS = "close"
+# Why an unclaimed, non-urgent assess item on a closed issue is superseded: its run could only
+# close `none` (#3750).
+CLOSED = "closed"
 # The reasons the reconciler writes for an open issue, as against the board's own wakes.
 OWN_REASONS = frozenset({"new", "changed", "reopened"})
 # Why an unclaimed assess item of those reasons is superseded while the operator holds the issue.
@@ -76,11 +81,15 @@ RECONCILER = "process:reconciler"
 class Action:
     # A write: "assess", "review", "work" (a continuation), "merge", "deploy-check",
     # "pr-approve", "session" (a dependency bump an interactive session merges, under its
-    # `item_key`), "assess-pr" (an assess item on a dependency PR red for a day) or
+    # `item_key`), "block-decision" (the operator's `decision` on a dependency PR's blocked
+    # head, under its `item_key`, #3458), "assess-pr" (an assess item on a dependency PR red
+    # for a day, or answered Fix first on its block) or
     # "hold-nudge" (an urgent item: a repo's bumps held for a week, under its `item_key`). A close: "supersede" (the fact went away) or "done" (it came about: a
     # pr-approve, pr-merge or merge item).
     # "verdict": a commit status on a PR's head, written to GitHub by verdicts.py, not here.
     # "tripwire": a verdict nothing on the board accounts for: the pause and an urgent decision.
+    # "lead": a page soon after a factory merge in its namespace (selfstop.py): the merge is
+    # recorded on the page's item (`item_id`) as a lead (`item`); nothing is paused (#3697).
     # "decision": an item for the operator, logged only in build step 3.
     kind: str
     repo: str
@@ -102,6 +111,9 @@ class Action:
     # A deploy-check's operator items, as (key, item): written first, and the deploy-check
     # waits on them (`after`). The terraform-apply items of a hand-applied change (#3312).
     after_items: tuple[tuple[str, dict[str, Any]], ...] = field(default=(), compare=False)
+    # A deploy-check's open operator items it waits on too, by ID: nothing is written for
+    # them. A merged session bump's own `session` item (#3738).
+    after_ids: tuple[str, ...] = field(default=(), compare=False)
     # A PR's review, merge or deploy-check item written urgent: the PR references an issue
     # with an open urgent item, or came from an urgent `work` item (#3460).
     urgent: bool = False
@@ -140,26 +152,19 @@ def _time(text: str | None) -> datetime | None:
     return None if text is None else datetime.fromisoformat(text)
 
 
-def _reason(issue: Issue, last: dict[str, Any] | None, current: str, cfg: Config, now: datetime) -> str | None:
+def _reason(issue: Issue, last: dict[str, Any] | None, current: str) -> str | None:
+    # A closed issue gets none: assess's own rule gives it the outcome `none` (#3750).
+    if not issue.is_open:
+        return None
     # An item closed without a run (superseded, rejected) has no hash and is no assessment.
     assessed = last is not None and last.get("input_hash") is not None
-    if assessed and last["input_hash"] == current:
+    if not assessed:
+        return "new"
+    if last["input_hash"] == current:
         return None
-    closed_item = _time(last.get("closed_at")) if assessed else None
-    if issue.is_open:
-        if not assessed:
-            return "new"
-        reopened = issue.reopened_at is not None and closed_item is not None and issue.reopened_at > closed_item
-        return "reopened" if reopened else "changed"
-    if issue.closed_at is None or issue.closed_at < now - cfg.closed_lookback:
-        return None
-    by_assess = (
-        assessed
-        and (last.get("result") or {}).get("outcome") == CLOSED_BY_ASSESS
-        and closed_item is not None
-        and closed_item >= issue.closed_at
-    )
-    return None if by_assess else "closed-elsewhere"
+    closed_item = _time(last.get("closed_at"))
+    reopened = issue.reopened_at is not None and closed_item is not None and issue.reopened_at > closed_item
+    return "reopened" if reopened else "changed"
 
 
 def _assessed_from(last: dict[str, Any] | None) -> datetime | None:
@@ -237,6 +242,12 @@ def decide(
         if item is not None and _past_lookback(issue, cfg, now):
             actions.append(Action("supersede", issue.repo, issue.number, (PAST_LOOKBACK,), item_id=item["id"]))
             continue
+        if not issue.is_open:
+            # Its run could only close `none`; an urgent item (an unhealthy deploy check's
+            # wake) is kept, since a fault on the issue's merge still needs its cause filed.
+            if item is not None and not item.get("urgent"):
+                actions.append(Action("supersede", issue.repo, issue.number, (CLOSED,), item_id=item["id"]))
+            continue
         last = last_closed[issue.repo].get(issue.number)
         has = set(item.get("reasons") or []) if item is not None else set()
         woken = _sub_issue_closed(issue, last) and SUB_ISSUE_CLOSED not in has
@@ -246,7 +257,7 @@ def decide(
             if not woken and item is not None and has and has <= OWN_REASONS and not item.get("urgent"):
                 actions.append(Action("supersede", issue.repo, issue.number, (HELD,), item_id=item["id"]))
         else:
-            reason = _reason(issue, last, issue_hash(issue, cfg.parked_label), cfg, now)
+            reason = _reason(issue, last, issue_hash(issue, cfg.parked_label))
             if reason is not None and reason not in has:
                 why.append(reason)
         if woken:
@@ -349,7 +360,7 @@ async def apply(actions: list[Action], board: Board, *, write: bool) -> tuple[in
             elif action.kind in ("review", "work", "merge", "deploy-check"):
                 # The items it waits on first; a refused one leaves both for the next pass,
                 # where the board answers an apply item that is already open by its key.
-                after = []
+                after = list(action.after_ids)
                 for key, item in action.after_items:
                     after.append((await board.write_operator_item(item, key=key))["item"]["id"])
                 await board.write_stage_item(
@@ -362,7 +373,7 @@ async def apply(actions: list[Action], board: Board, *, write: bool) -> tuple[in
                 )
             elif action.kind == "pr-approve":
                 await board.write_operator_item(action.item)
-            elif action.kind == "session":
+            elif action.kind in ("session", "block-decision"):
                 await board.write_operator_item(action.item, key=action.item_key)
             elif action.kind == "hold-nudge":
                 # Urgent, and holding nothing: the issue's fix stays the agents' to make.
@@ -374,8 +385,12 @@ async def apply(actions: list[Action], board: Board, *, write: bool) -> tuple[in
             elif action.kind == "tripwire":
                 # The pause first: it is kept when it already stands, and a refused item
                 # then still leaves the factory paused. The next tick writes the item.
-                await board.pause(f"tripwire: {action.item['summary']}"[:500])
+                await board.pause(f"{action.kind}: {action.item['summary']}"[:500])
                 await board.write_operator_item(action.item, key=action.item_key, urgent=True)
+            elif action.kind == "lead":
+                # A page's item that closed meanwhile is left as it is: the board says so and
+                # changes nothing, and the next pass decides nothing for it.
+                await board.record_lead(action.item_id, action.item)
             elif action.kind in ("supersede", "done"):
                 await board.close_for_fact(action.item_id, action.why[0], superseded=action.kind == "supersede")
             else:

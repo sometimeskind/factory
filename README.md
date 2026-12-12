@@ -16,8 +16,9 @@ use elsewhere.
 
 ## History
 
-This repo starts at homelab `e13ef02dfc02bf5e6fc78768366e97cba8f7eef2` (homelab#3254). The earlier history of `factory/`
-is in the homelab repo, which is private.
+`factory/` moved here from the homelab repo (homelab#3254). It was last imported from
+homelab `d9a0e4a09dd8c77501e333dbc9c929eb311bc5de`, and its history up to that commit is in the homelab repo, which is
+private.
 
 ## What stays in the homelab repo
 
