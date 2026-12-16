@@ -12,8 +12,8 @@ phase 0 tested (work doc, "Build step 4: phase 0 results"):
 - `--setting-sources ''`: none of factory's own or a clone's CLAUDE.md, skills or settings.
 - `--plugin-dir <role>`: the role's `skills/`, named `<role>:<skill>`.
 - `--settings <role>/settings.json`: the role's allowlist, denies and model.
-- `--append-system-prompt-file`: the role's AGENTS.md (and later its stage's notes), which
-  the runner puts into one file.
+- `--append-system-prompt-file`: the role's AGENTS.md and the run's limits (`runner.limits`,
+  and later its stage's notes), which the runner puts into one file.
 - `--permission-mode dontAsk`: read-only commands inside the working directory run, anything
   else needs an allow rule; the run directory is the working directory, so its clones are in
   reach and nothing outside is.

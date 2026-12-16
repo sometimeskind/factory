@@ -147,10 +147,42 @@ def test_a_ticket_from_before_the_token_split_starts_its_sums_at_its_next_run():
     assert (after["runs"], after["tokens_in"], after["tokens_out"], after["cache_read"], after["cache_write"]) == (3, 7, 0, 30, 4)
 
 
+def limits(kit):
+    """The run's limits at the end of its system prompt (#3859)."""
+    return kit["system-prompt.md"].decode().split("\n\n## This run's limits\n", 1)[1]
+
+
+def test_a_work_run_is_told_its_ticket_s_cap_and_a_resumed_one_what_the_ticket_used(tmp_path, definition):
+    # #3859: the first run's ticket has used nothing; the next one, resumed, is told the
+    # ticket's count from its earlier runs, not zero.
+    world = World(tmp_path, definition)
+    _, kit = world.start(FIRST)
+    manifest = json.loads(kit["manifest.json"])
+    assert (manifest["cap_minutes"], manifest["ticket_points_cap"], manifest["ticket_points_used"]) == (180, 30, 0)
+    assert "\n- Time cap: 180 minutes." in limits(kit)
+    assert "\n- Ticket points cap: 30 points" in limits(kit) and "\n- Ticket points used: 0," in limits(kit)
+    world.finish()
+    # What the first run's windows added to the ticket.
+    tickets.keep(world.state_dir / tickets.DIR, world.ticket() | {"points": 12})
+    _, kit = world.start(SECOND)
+    assert f"ran before, as {FIRST}" in json.loads(kit["agent.json"])["argv"][-1]
+    manifest = json.loads(kit["manifest.json"])
+    assert (manifest["ticket_points_cap"], manifest["ticket_points_used"]) == (30, 12)
+    assert "\n- Ticket points used: 12," in limits(kit)
+    world.finish()
+    # After the operator let it go on at 12 points, what counts toward the cap is since then.
+    tickets.keep(world.state_dir / tickets.DIR, world.ticket() | {"points": 40, "allowed_from": 12})
+    _, kit = world.start(THIRD)
+    assert json.loads(kit["manifest.json"])["ticket_points_used"] == 28
+    assert "\n- Ticket points used: 28," in limits(kit)
+
+
 def test_a_continuation_item_no_ticket_knows_is_an_ordinary_run(tmp_path, definition):
     world = World(tmp_path, definition)
-    args, _ = world.start(FIRST, ON_PR)
+    args, kit = world.start(FIRST, ON_PR)
     assert args == ["start", FIRST, "180", "yes"]
+    # No ticket, so no ticket cap: the run is told its time cap only.
+    assert "\n- Time cap: 180 minutes." in limits(kit) and "Ticket points" not in limits(kit)
     assert world.finish() == 0 and world.sudo.commands() == ["start", "collect", "remove"]
     assert tickets.every(world.state_dir / tickets.DIR) == []
 
