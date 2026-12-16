@@ -150,8 +150,8 @@ query($owner: String!, $name: String!, $number: Int!) {
 }
 """
 
-# A dependency PR is one by these authors (work/3001-backlog-loop.md, "Dependency and bot
-# PRs"): only theirs have their diff read for the digest-only rule (verdicts.mechanical).
+# A dependency PR is one by these authors (docs/README.md, the Dependency PRs row): only
+# theirs have their diff read for the digest-only rule (verdicts.mechanical).
 RENOVATE, DEPENDABOT = "app/renovate", "app/dependabot"
 DEPENDENCY_AUTHORS = frozenset({RENOVATE, DEPENDABOT})
 # How each bot is asked to rebase its PR (`ask_rebase`, #3539): Renovate's rebase box

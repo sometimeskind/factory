@@ -7,8 +7,7 @@ and the runner in `runner.py`.
 
 `decide` is pure: the board's queue, its last two claims, its running claims, the issues'
 current hashes and the gates in, a `Decision` out. `read_gates` reads the gates from pilot.
-The rules (work/3001-backlog-loop.md, "Triggers and concurrency" and "Build step 4 as
-planned"):
+The rules (docs/how-it-works.md, "The loop"; docs/README.md, "The factory's tick"):
 
 - The queue is the board's (`list_claimable`), already in order: anything urgent, then
   review, deploy-check, assess, work; the oldest first within a rank.

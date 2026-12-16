@@ -1,8 +1,8 @@
 """The verdict writer: a closed `review` item becomes the commit status `pipeline/review`.
 
-A review run holds no right to write a status (work/3001-backlog-loop.md, "The verdict is a
-required check"): it closes its item with `verdict` and `summary`, and the orchestrator, as
-whoever pilot's `gh` is (`core`: the App), writes the status in the tick after the close.
+A review run holds no right to write a status (docs/notes/verdict-written-by-the-tick.md):
+it closes its item with `verdict` and `summary`, and the orchestrator, as whoever pilot's
+`gh` is (`core`: the App), writes the status in the tick after the close.
 
 `decide` is pure, like the reconciler's other sides: PRs and the board's pipeline items in,
 actions out. A `verdict` action is decided for an open PR when a `review` item closed with a

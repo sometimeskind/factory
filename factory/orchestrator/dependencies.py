@@ -1,5 +1,5 @@
-"""A dependency PR's update type, and what that asks of the operator (#3001, "Dependency and
-bot PRs" in work/3001-backlog-loop.md).
+"""A dependency PR's update type, and what that asks of the operator (homelab#3001; the
+Dependency PRs row of docs/README.md).
 
 Decided from facts only, never from the PR's body:
 

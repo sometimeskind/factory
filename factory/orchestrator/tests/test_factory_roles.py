@@ -9,9 +9,8 @@ from factory.orchestrator import agy, claude_bg, config, runner
 
 DEFINITION = config.DEFAULT_PATH.parent
 ROLES = sorted(path.name for path in (DEFINITION / "roles").iterdir() if path.is_dir())
-# No stage writes into another session or starts one (work doc, "Stages: contracts and
-# credentials"); an allow rule can't restrict agent types, so a stage without subagents
-# denies the tool.
+# No stage writes into another session or starts one (homelab#3001); an allow rule can't
+# restrict agent types, so a stage without subagents denies the tool.
 ALWAYS_DENIED = {"ListAgents", "SendMessage", "Bash(herdr *)"}
 # The Grafana gate's two tools (#3275): an MCP tool is allowed by its bare name.
 GRAFANA_TOOLS = {"mcp__grafana__grafana_search", "mcp__grafana__grafana_execute"}
