@@ -12,7 +12,7 @@ use elsewhere.
 | Path | Holds |
 |------|-------|
 | `factory/` | The program, laid out as it was in the homelab repo: [`factory/README.md`](factory/README.md) |
-| `docs/` | How it runs on the dev box: [`docs/README.md`](docs/README.md) |
+| `docs/` | How it works: [`docs/how-it-works.md`](docs/how-it-works.md); how it runs on the dev box: [`docs/README.md`](docs/README.md) |
 
 ## History
 

@@ -1,0 +1,117 @@
+# How the factory works
+
+The factory's design as it is now, for a reader new to it. The details live where they are
+kept true, and this page links them:
+- [`docs/README.md`](README.md): the tick, the factory user, the runner and Grafana in a run;
+- [`factory/README.md`](../factory/README.md): the factory definition, file by file;
+- each role's `AGENTS.md`: what a stage's run may do;
+- [factory-board's README](https://github.com/sometimeskind/factory-board/blob/main/README.md):
+  the board's items, kinds, verbs, claims, and the wakes it writes itself.
+
+The design was worked out in homelab#3001's work doc, which only the operator can read. This
+page carries what of it is still true (homelab#3899).
+
+## Terms
+
+| Term | Meaning |
+|---|---|
+| The factory | The whole system: the board, the orchestrator, the runner, the stages and the tool gateway (`sometimeskind/factory-gateway`, the board's `process:gateway` caller) |
+| The board | The to-do service: an MCP server over Postgres (`sometimeskind/factory-board`). Its table of items is at once the operator's to-do list and the stages' job queue |
+| Item | One row on the board: one thing someone has to do. Its assignee is `operator`, a stage or `merge`; its subject is an issue, a PR, an alert or a finding |
+| The orchestrator | The deterministic part: the reconciler, the dispatcher and the merge script, run once a minute in the tick (`factory/orchestrator/`) |
+| Reconciler | Reads GitHub and writes the items that follow from it. It keeps nothing between ticks: every tick reads again and writes only what is missing, so a lost, repeated or late tick changes nothing (`reconciler.py`) |
+| Dispatcher | Claims the next claimable stage item for a free seat and starts its run (`dispatcher.py`). No run starts on a schedule, only because an item is claimable |
+| Stage | `assess`, `work`, `review` or `deploy-check`: a queue of items, its seats, its time cap, its run's GitHub token and the role its runs start with (`factory/stages/<stage>/stage.toml`). The `retro`, `health` and `digest` stages are planned (homelab#3001 build step 7) and have no `stage.toml` |
+| Role | What a stage's run is: `AGENTS.md`, `settings.json` and its scripts (`factory/roles/<stage>/`) |
+| Seat | A place at a stage, a capital city's name and a type, `normal` or `urgent`; it shows only on a claim |
+| Claim | A run's hold on one item, until a time. It carries the run's token, which dies when the item closes |
+| Run | One unattended session started for one item. Its ID is `<stage>-<UTC time>-<6 hex>`, used once ever, and every commit a `work` run makes carries the trailer `Factory-Run: <run id>` (`__main__.py`, `roles/work/git_work.py`) |
+| The verdict | The commit status `pipeline/review` on a PR's head, written from a closed `review` item (`verdicts.py`) |
+| Quiet period | The ten minutes (`quiet_period_minutes`) after the reconciler first saw an issue change before its `assess` item can be claimed. A later change merges into the open item, which keeps the earlier time, so a run of edits is assessed once |
+| Bot PR | A PR by Renovate or Dependabot (a dependency PR) |
+
+## The loop
+
+```
+assess ─→ work ─→ review ─→ merge ─→ deploy-check ─→ assess ─→ …
+   ├─→ items for the operator ── the last one closed ──→ assess
+   ├─→ a dated assess item ── the date reached ──→ assess
+   └─→ close the issue, with evidence for each done-when item
+```
+
+**Assess** is the hub, the one stage on an issue. It reads the issue, its PRs and the live
+system, and closes its item with one outcome: `work` (it writes the issue's `work` item, for
+one PR or a few in one repo), `operator` (items for the operator: a decision, a manual step,
+a session to plan large work), `wait` (the board writes the next `assess` item for the date),
+`close` (with evidence per done-when item), `plan` or `none`. A failed done-when item after a
+merge is the `work` outcome again: fixes go forward, with no special case. Every open issue
+without the `parked` label is assessed. A closed issue gets no item, and an unclaimed `assess`
+item on one is superseded unless it is urgent (`reconciler.py`, homelab#3750).
+
+**What wakes assess.** The reconciler writes an `assess` item for a new issue, a changed one
+and a reopened one. The board writes one itself when the operator's last holding item on the
+issue closes, when the last open deploy check that names it closes, on a `wait`'s date, and
+for a paging alert (factory-board's README, "What the board does by itself").
+
+**The staleness hash** (`input_hash`, `hashing.py`) covers the issue's title, body, open state,
+the `parked` label, its sub-issues and the blob SHAs of its work docs on the default branch.
+Items, PRs and comments are left out: each has its own trigger. The dispatcher stamps the hash
+on an `assess` item when it claims it, a `work` item carries it, and a `work` item whose issue
+changed since is closed as superseded at its claim. A running `work` run is not stopped when
+its issue changes; only the next claim compares.
+
+**Work, review, merge, deploy check** act on PRs. A PR's state has one home per fact:
+
+| PR state | Where the fact lives |
+|---|---|
+| In work | A claimed `work` item, and the run's branch |
+| Awaiting review | An open `review` item on the head |
+| Review passed or blocked | The verdict on the head SHA, so a new push voids it |
+| Waiting on the operator | An open `pr-approve`, `pr-merge` or `decision` item on the PR |
+| Ready to merge | An open `merge` item, once per head |
+| Merged, not live | Merged on GitHub; an open `deploy-check` item waits until the cluster runs it |
+| Done | Read from the cluster by the deploy check, never stored |
+
+There is no soak state: alerts watch all the time, assess checks the done-when, and a long
+observation is a dated `assess` item, not a PR state.
+
+## Rules that hold across the stages
+
+- **A head is green** when every status and check run on it (the first 50) concluded success,
+  neutral or skipped, `pipeline/review` left out. A head with no check at all reads `none`
+  and gets no review and no merge item (`github.py`, `pull_requests.py`).
+- **The merge reads no cluster state.** Its conditions are the PR's own facts; the deploy
+  check and the self-stop's match cover the cluster (`merge.py`). It merges with the tick's
+  own App token, not a narrowed one, pinned to the item's head (`--match-head-commit`).
+  Nothing updates a branch after its review: a PR behind its base merges as it is when GitHub
+  reports no conflict and its head is green. Two PRs that pass alone and break together are
+  caught by the deploy check and assess, and fixed forward.
+- **Nothing reverts mechanically.** An unhealthy change gets an urgent `assess` item, and the
+  factory's own PR carries the revert or the fix (`roles/assess/AGENTS.md`).
+- **Why the verdict is required.** A `work` run's token has `contents: write`, which is all
+  GitHub needs to merge; without the required check a run could merge its own PR outside the
+  code-owned paths.
+- **A bot PR closed unmerged** gets no item, and its open `pr-approve`, `pr-merge` or block
+  decision is superseded: closing the PR is how the operator declines a version
+  (`pull_requests.py`).
+- **A satellite merge's deploy check** is written closed as `deploys-through-homelab`, and
+  that record wakes assess on the issues it references before the image is live. The chain
+  through Renovate's digest PR has its reads (`chain.py`) and no decisions yet (homelab#3477).
+- **The reconciler logs the decisions it can't write yet.** A PR closed unmerged, an untrusted
+  author's issue, and the continuation, fixable and orphan limits come out as `would-write`
+  lines only (`__main__.py`); the block decision on a bot PR, the tripwire's, `pr-approve`,
+  `pr-merge`, `terraform-apply` and the ticket cap are written.
+- **No run starts a subagent** or writes into another session: every role's settings deny
+  `Agent`, `Task`, `ListAgents`, `SendMessage` and `herdr`.
+- **A run's GitHub token lasts an hour** and isn't renewed, while a `work` run may take 180
+  minutes (`tokens.py`; homelab#3482).
+- **After two `assess` claims in a row**, an ordinary `assess` item gives way to the oldest
+  ordinary `work` item if one waits (`dispatcher.py`).
+- **An urgent item never stops a running run.** It takes its stage's urgent seat, and every
+  gate but the usage shares holds it as it holds any other item.
+- **The reconciler runs through a pause and an infra window.** Only the dispatcher's starts
+  and the merge script stop.
+- **When the board can't take a run's result**, the runner tries again each tick until the
+  claim runs out, which then counts as an expiry (`runner.py`).
+- **Every tick line and run record carry the program's short SHA** (`sha=`, from
+  `FACTORY_SHA`, which the tick wrapper sets).
