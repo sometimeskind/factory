@@ -4,7 +4,7 @@
 closed within the item lookback) and each repo's CODEOWNERS in, actions out. A close comes
 before the write that replaces it.
 
-The rules (work/3001-backlog-loop.md, "Triggers and concurrency", "Stages"):
+The rules (docs/how-it-works.md, "Rules that hold across the stages"; docs/README.md):
 
 - A PR from a fork, or by anyone else who is not a trusted author or a dependency bot, gets a
   `decision` item when it is ready and nothing else while open; decisions are only logged in

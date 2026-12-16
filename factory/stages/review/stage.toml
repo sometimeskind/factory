@@ -1,4 +1,4 @@
-# The review stage (#3001, work/3001-backlog-loop.md "Stages: contracts and credentials").
+# The review stage (homelab#3001; factory/README.md).
 # Read by factory/orchestrator/config.py, which refuses a key it does not know. The stage is
 # started only while factory.toml's [dispatcher] switched_on lists it. The role that does the
 # work is factory/roles/review/.
