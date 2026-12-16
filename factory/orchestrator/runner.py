@@ -558,8 +558,10 @@ def limits(manifest: dict[str, Any]) -> str:
     points_cap, used = manifest.get("ticket_points_cap"), manifest.get("ticket_points_used")
     if type(points_cap) is int and type(used) is int:
         lines += [
-            f"- Ticket points cap: {points_cap} points of the 5-hour usage window, for all of this ticket's runs."
-            " Once they are used, no run of the ticket starts until the operator lets it go on.",
+            (
+                f"- Ticket points cap: {points_cap} points of the 5-hour usage window, for all of this ticket's runs."
+                " Once they are used, no run of the ticket starts until the operator lets it go on."
+            ),
             f"- Ticket points used: {used}, by this ticket's earlier runs. This run's own are added when it ends.",
         ]
     return "\n".join(lines) + "\n"
