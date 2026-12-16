@@ -23,6 +23,7 @@ from helpers_factory import (
     reviewed_item,
 )
 
+from factory.orchestrator import dependencies
 from factory.orchestrator.dependencies import holds
 from factory.orchestrator.pull_requests import alongside, decide
 from factory.orchestrator.reconciler import RECONCILER, Action, apply
@@ -542,6 +543,68 @@ def test_a_merged_bump_with_an_open_assess_item_holds_the_repo_until_the_issue_i
 def test_a_revised_intent_after_the_hold_keeps_it():
     revised = held_issue(body=HOLD_BODY + "\nIntent revised 2026-12-02: Only the pin.\n")
     assert holds([revised], TRUSTED) == {HOMELAB: (3300,)}
+
+
+# A fix in flight for an open bump (#3458): the issue assess filed for it (Fix first on its
+# block) holds that bump's reviews and block decisions while it is open.
+
+FIX_BODY = "What the block names.\n\nFiled by the factory's assess stage for sometimeskind/homelab#12.\n"
+FIXING = frozenset({(HOMELAB, 12)})
+
+
+def test_an_open_issue_filed_for_an_open_bump_is_its_fix_in_flight():
+    revised = held_issue(3401, body=FIX_BODY + "\nIntent revised 2026-12-14: Take 1.3 instead.\n")
+    assert dependencies.fixing([held_issue(3400, body=FIX_BODY), revised], TRUSTED) == {(HOMELAB, 12): (3400, 3401)}
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"is_open": False},
+        {"author": "a-stranger"},
+        {"body": "Quoted: Filed by the factory's assess stage for sometimeskind/homelab#12.\n"},
+        {"body": FIX_BODY + "Filed by the factory's assess stage for sometimeskind/homelab#13.\n"},
+        {"body": HOLD_BODY},
+    ],
+    ids=["closed", "untrusted", "not-a-whole-line", "two-lines", "merged-bumps-hold"],
+)
+def test_a_closed_untrusted_or_other_issue_is_no_fix_in_flight(change):
+    assert dependencies.fixing([held_issue(3400, **{"body": FIX_BODY, **change})], TRUSTED) == {}
+
+
+def test_a_bump_whose_fix_is_in_flight_gets_no_review_and_leaves_the_turn_to_the_next():
+    # The bot moved #12 to a new head while its fix's issue is open: no review of it, and #13
+    # starts instead.
+    found = decide([bump(12, head_sha=NEW_HEAD), bump(13)], [], OWNERS, CFG, fixing=FIXING)
+    assert [(action.kind, action.number) for action in found] == [("review", 13)]
+
+
+def test_a_bump_whose_fix_is_in_flight_gets_no_block_decision():
+    # A review that blocked a new head before the issue was filed: no second decision.
+    block = reviewed_item("block", 12, item_id="rev00012", head_sha=NEW_HEAD)
+    assert decide([bump(12, head_sha=NEW_HEAD, verdict="failure")], [block], OWNERS, CFG, fixing=FIXING) == []
+
+
+def test_an_open_fix_first_assess_item_holds_the_bumps_reviews_until_the_issue_is_filed():
+    written = {
+        "id": "ass00012", "kind": "assess", "subject": f"pr {HOMELAB}#12", "open": True, "held_by": None,
+        "fields": {"kind": "assess", "issue": None, "pr": {"repo": HOMELAB, "number": 12}, "note": f"Blocked {HEAD[:12]} fix first"},
+    }
+    old = block_decision(is_open=False, option="Fix first: made up")
+    found = decide([bump(12, head_sha=NEW_HEAD), bump(13)], [reviewed_item("block", 12, item_id="rev00012"), old, written], OWNERS, CFG)
+    assert [(action.kind, action.number) for action in found] == [("review", 13)]
+
+
+def test_once_the_fixs_issue_closes_the_bump_is_reviewed_again():
+    assert what([bump(12, head_sha=NEW_HEAD)]) == [("review", 12, ("dependency",))]
+    closed = dependencies.fixing([held_issue(3400, body=FIX_BODY, is_open=False)], TRUSTED)
+    assert decide([bump(12, head_sha=NEW_HEAD)], [], OWNERS, CFG, fixing=frozenset(closed)) == actions([bump(12, head_sha=NEW_HEAD)])
+
+
+def test_the_operators_approval_still_lets_a_bump_whose_fix_is_in_flight_merge():
+    approved = approved_bump(12, head_sha=NEW_HEAD)
+    found = decide([approved], [], OWNERS, CFG, fixing=FIXING)
+    assert [(action.kind, action.number) for action in found] == [("merge", 12)]
 
 
 
