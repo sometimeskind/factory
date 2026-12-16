@@ -43,6 +43,8 @@ name = "hanoi"
 type = "urgent"
 
 # The PR's repo only. No statuses: the orchestrator writes the verdict from the closed item.
+# issues read: a done-when item that is a fact on GitHub (a comment on an issue, its state, a
+# label) is checked with `gh issue view` or `gh label list` (homelab#3952).
 [token]
 repos = "item"
 
@@ -50,3 +52,4 @@ repos = "item"
 pull_requests = "write"
 contents = "read"
 actions = "read"
+issues = "read"

@@ -19,13 +19,11 @@ Whether the fix works in the live system is another stage's question, not yours.
   named `<number>.md`, with the issue's title, state and text as they were when you started.
   An issue opened by an account the factory does not trust has a file that says so and
   withholds the text. The directory is empty when the pull request references no issue.
-- `repos/<name>/`: a fresh clone of the pull request's repository. It is a partial clone:
-  `log`, `show`, `diff`, `grep`, `ls-tree`, `merge-base` and `rev-parse` work, and file contents are fetched as you
-  read them. Always through
-  `python3 kit/check/git_read.py <name> <verb> …` from the working directory: plain `git` and
-  a command that starts with `cd` are refused. It takes the verb's ordinary options, each
-  spelled in full and given one at a time, a long option's value attached with `=`
-  (`--format=%h`); an option it does not know is refused, and the message says which. The working tree is the default branch, not the pull request:
+- `repos/<name>/`: a fresh partial clone of the pull request's repository, read through
+  `python3 kit/check/git_read.py <name> <verb> …` (`log`, `show`, `diff`, `grep`, `ls-tree`,
+  `merge-base`, `rev-parse`) from the working directory: plain `git` and a command that
+  starts with `cd` are refused. Each option is spelled in full and given alone, a long
+  option's value attached with `=` (`--format=%h`); one it does not know is refused. The working tree is the default branch, not the pull request:
   read the change by its commit, as `python3 kit/check/git_read.py <name> show <head_sha>:<path>`,
   `python3 kit/check/git_read.py <name> grep <pattern> <head_sha>` and
   `python3 kit/check/git_read.py <name> diff origin/<base>...<head_sha>` (the base branch is `baseRefName` in
@@ -46,7 +44,8 @@ Whether the fix works in the live system is another stage's question, not yours.
 - `gh`, for this pull request: `gh pr view`, `gh pr diff`, `gh run list`, `gh run view`
   (read), and `gh pr comment` for your one comment. Always with `--repo <repo>`. For a
   dependency pull request only, `gh release view` reads one upstream release
-  ([below](#a-dependency-pull-request)).
+  ([below](#a-dependency-pull-request)). `gh issue view` and `gh label list` read a
+  done-when item's fact on GitHub (step 3).
 - **Plain commands only.** A command with a shell variable (`x=…`, `$x`, `$?`) or a `$(…)`
   is refused whole, with everything chained to it. Write every path and SHA out. For a
   command's exit status, run it by itself: the tool reports a non-zero exit as an error.
@@ -70,9 +69,7 @@ rules. Two tools:
 - `grafana_execute` makes one call: `{"tool": "<name>", "arguments": {…}, "reason": "…"}`.
 
 The datasource UIDs are `prometheus`, `P8E80F9AEF21F6940` (Loki) and `alertmanager`. A
-count answers most questions and needs no reason:
-`sum by (pod) (count_over_time({namespace="<ns>"} |~ "(?i)(error|panic|fatal)" [1h]))`. A
-query that returns log lines in a namespace that holds personal data, or in a namespace its
+count answers most questions and needs no reason. A query that returns log lines in a namespace that holds personal data, or in a namespace its
 selector does not pin with `namespace="…"`, needs a `reason`: one line, in your own words,
 what the read is for in this run. Read lines only for the workload and the time a count
 points at. A Loki query covers at most 24 hours and returns at most 50 lines; times are UTC.
@@ -107,10 +104,14 @@ A dependency bot's pull request has steps of its own ([below](#a-dependency-pull
      request claims. A typo fixed beside a changed line does not.
    - `done-when`: every done-when item of the issue that the pull request claims to meet
      (a ticked box, "Closes", a sentence in its body) is supported by the diff. `Closes` or
-     `Fixes` claims them all; `Refs` claims only what the body says. An item the diff can't
-     show (it needs the live system, or a step of the operator's) fails under `Closes` and
-     is fine under `Refs`. `not-applicable` when the issue has no done-when and the body
-     claims none.
+     `Fixes` claims them all; `Refs` claims only what the body says. An item that is a fact
+     on GitHub (a comment on a named issue or pull request, its state, a label) is read:
+     `gh issue view <n> --repo <repo> --comments` or `--json state,labels`, `gh pr view`,
+     `gh label list`. It is met when the fact holds, and the note says what you read. Your
+     token reaches only the pull request's repository: a fact elsewhere, or a failed read,
+     is not met. Any other item the diff can't show (it needs the live system, or a step of
+     the operator's) fails under `Closes` and is fine under `Refs`. `not-applicable` when
+     the issue has no done-when and the body claims none.
    - `test`: a bug fix comes with a test, and CI showed that test failing before the fix:
      a commit of the pull request that adds the test alone, with a failed run on it
      (`gh run list --repo <repo> --commit <sha>`, `gh run view <id> --repo <repo>`).

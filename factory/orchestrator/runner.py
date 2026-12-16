@@ -918,7 +918,8 @@ class SystemdRunner:
         except ValueError as exc:
             # A ticket's session that is not one (claude_bg.SESSION_ID): the start begins again.
             raise RunnerError(str(exc)) from None
-        # Read as `core`, with the App's token: the run's own token can't read issues. From the
+        # Read as `core`, with the App's token: the run's own token reads issues in its PR's repo
+        # at most (the review's, for a done-when fact, homelab#3952), never another's. From the
         # item as the dispatcher listed it, not the board's fresh answer: the same fields.
         issues = await asyncio.to_thread(self._issue_files, run.item)
         if stage == "deploy-check" and run.alongside:

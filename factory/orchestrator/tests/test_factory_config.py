@@ -218,7 +218,8 @@ def test_the_committed_stages_tokens_are_the_designs():
     assert dict(stages["work"].token.permissions) == {
         "contents": "write", "pull_requests": "write", "actions": "read", "checks": "read", "statuses": "read",
     }
-    assert dict(stages["review"].token.permissions) == {"pull_requests": "write", "contents": "read", "actions": "read"}
+    # issues read: a done-when item that is a fact on GitHub is read, not taken on trust (homelab#3952).
+    assert dict(stages["review"].token.permissions) == {"pull_requests": "write", "contents": "read", "actions": "read", "issues": "read"}
     assert set(stages["deploy-check"].token.permissions.values()) == {"read"}
     for stage in stages.values():
         assert "workflows" not in stage.token.permissions and stage.token.permissions.get("statuses") != "write"
