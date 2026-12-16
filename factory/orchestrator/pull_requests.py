@@ -119,6 +119,8 @@ The rules (work/3001-backlog-loop.md, "Triggers and concurrency", "Stages"):
   of the pass: a closed one wakes assess for an issue no open deploy-check names yet. A
   merge under one of the repo's `hand_applied` prefixes first gets one `terraform-apply`
   item per module for the operator, and its deploy-check waits on them (`after`, #3312).
+  One under a `cluster_applied` prefix (talos/, helm/) gets the same item and wait, but the
+  check does not name the module: the run still looks for the change (#3857).
   A Markdown file under a prefix does not count (#3389). A merged bump whose `session` item
   is open waits on that item too, by its ID (`after`, #3738). A dependency PR's deploy check
   names the repo's bumps merged before it whose own check is still open (`alongside`,
@@ -135,8 +137,8 @@ The rules (work/3001-backlog-loop.md, "Triggers and concurrency", "Stages"):
 - An item a run holds is never closed here.
 
 The verdict of a closed `review` item, and the mechanical ones, are written by verdicts.py.
-Not built yet: a `pr-merge` item for a PR in a repo the factory may not merge, the
-`review-block` continuation and the satellite chain.
+Not built yet: a `pr-merge` item for a PR in a repo the factory may not merge, and the
+satellite chain's decisions (chain.py has its reads only, #3477).
 """
 
 import json
@@ -618,11 +620,14 @@ def _ticket(pr: PullRequest, cfg: Config) -> list[dict[str, Any]]:
 
 
 def _apply_items(
-    pr: PullRequest, hand_applied: tuple[tuple[str, str], ...], cfg: Config
+    pr: PullRequest, applied: tuple[tuple[str, str], ...], cfg: Config
 ) -> tuple[tuple[str, dict[str, Any]], ...]:
-    """The operator's terraform-apply items for a merged PR's hand-applied modules, as
-    (key, item), by module. Their Done is the deploy fact: nothing at home shows the
-    change, so the deploy-check waits on them (#3312). The key, `apply:<repo>:<pr>:<module>`
+    """The operator's terraform-apply items for the modules a merged PR touches, as (key,
+    item), by module; `applied` is the repo's `hand_applied` and `cluster_applied` (prefix,
+    module) pairs. The deploy-check waits on them: for a hand-applied module their Done is
+    the deploy fact, since nothing at home shows the change (#3312); for talos/ and helm/
+    the run starts once the apply is done, and still looks for the change on the cluster
+    (#3857). The key, `apply:<repo>:<pr>:<module>`
     (the tripwire keys' spelling: the board's keys take no `#` or `/`), keeps one open per PR
     and module; the ticket is the first issue the PR references, if any. Only the files the
     read has count: a PR past 100 changed files (`files_complete` false) gets no item for a
@@ -631,7 +636,7 @@ def _apply_items(
     Markdown has nothing to apply there (#3389). Every other file counts, since a module can
     read any file through `templatefile` or `file`."""
     touched: dict[str, list[str]] = {}
-    for prefix, module in hand_applied:
+    for prefix, module in applied:
         if any(path.startswith(prefix) and not path.endswith(".md") for path in pr.files):
             touched.setdefault(module, []).append(prefix)
     tickets = _ticket(pr, cfg)
@@ -798,6 +803,13 @@ def _may_start(pr: PullRequest, items: list[dict[str, Any]], cfg: Config, repo: 
     )
 
 
+def _fixing(pr: PullRequest, items: list[dict[str, Any]], fixing: frozenset[tuple[str, int]]) -> bool:
+    """The open dependency PR's fix is in flight (#3458): an open issue was filed for it
+    (`dependencies.fixing`), or an `assess` item on it is still open (a block's Fix first, or
+    the red-CI clock's, before assess files the issue)."""
+    return (pr.repo, pr.number) in fixing or _open(items, "assess") is not None
+
+
 def _starts(
     prs: list[PullRequest],
     by_pr: dict[tuple[str, int], list[dict[str, Any]]],
@@ -805,6 +817,7 @@ def _starts(
     held: frozenset[str] = frozenset(),
     waits: dict[tuple[str, int], list[dict[str, Any]]] | None = None,
     now: datetime | None = None,
+    fixing: frozenset[tuple[str, int]] = frozenset(),
 ) -> set[tuple[str, int]]:
     """The dependency PR each repo may start now, as (repo, number): the oldest that may start,
     and only in a repo where no dependency PR is in flight (#3001, "One at a time": a bump's
@@ -813,7 +826,8 @@ def _starts(
     on the operator (`waits`, by PR) is not in flight (#3413), nor an open one whose
     pr-approve item has waited as long and that the operator has not approved (#3536).
     Nothing starts in a `held` repo: an unhealthy bump's issue is open there
-    (`dependencies.holds`)."""
+    (`dependencies.holds`). A PR whose fix is in flight (`_fixing`, #3458) does not start,
+    and leaves the turn to the next, unless the operator approved its head."""
     repos = {repo.name: repo for repo in cfg.repos}
     waits = waits or {}
     starts = set()
@@ -824,7 +838,12 @@ def _starts(
             for pr in bots
         ):
             continue
-        waiting = [pr for pr in bots if _may_start(pr, by_pr.get((pr.repo, pr.number), []), cfg, repos[name])]
+        waiting = [
+            pr
+            for pr in bots
+            if _may_start(pr, by_pr.get((pr.repo, pr.number), []), cfg, repos[name])
+            and (cfg.operator in pr.approved_by or not _fixing(pr, by_pr.get((pr.repo, pr.number), []), fixing))
+        ]
         if waiting:
             starts.add((name, min(pr.number for pr in waiting)))
     return starts
@@ -928,6 +947,7 @@ def _bot_writes(
     known_keys: frozenset[str],
     now: datetime | None = None,
     urgent: bool = False,
+    fixing: bool = False,
     rebased: Mapping[tuple[str, int], str] | None = None,
 ) -> list[Action]:
     """The items for a ready dependency PR (#3001, "Dependency and bot PRs"): a `session` item
@@ -940,7 +960,8 @@ def _bot_writes(
     blocked gets a `decision` first (`_block_question`, #3458) and its pr-approve item only
     once the operator answers Merge anyway, and an `assess` item on the PR once they answer
     Fix first (`_fix_first`); and its `merge` item when `merge_block` lets it, once it is in
-    flight or may start."""
+    flight or may start. `fixing`: its fix is in flight (`_fixing`, #3458), so no review and
+    no block decision is written for it."""
 
     def act(kind: str, why: str, **more: Any) -> Action:
         return Action(kind, pr.repo, pr.number, (why,), subject="pr", head=pr.head_sha, **more)
@@ -970,7 +991,7 @@ def _bot_writes(
     # decision closed in flight (#3458), so its merge item follows.
     going = start or _in_flight(pr, items, operator=cfg.operator)
     # The operator's approval of the head is its verdict (#3737): no review run asks again.
-    if start and not verdicts.dependency_digests(pr) and not approved and review is None:
+    if start and not verdicts.dependency_digests(pr) and not approved and review is None and not fixing:
         actions.append(act("review", "dependency", item={"kind": "review", **stage}, urgent=urgent))
     rejected = any(
         item["kind"] == "pr-approve" and item.get("resolution") == "rejected" and item["fields"]["head_sha"] == pr.head_sha
@@ -986,7 +1007,8 @@ def _bot_writes(
         actions.append(act("assess-pr", "fix-first", item=_fix_first(pr, blocked)))
     asks = going and pr.checks == "green" and not approved and approve is None and not rejected
     if asks and blocked is not None and answer != MERGE_ANYWAY:
-        if decision is None and _block_key(pr) not in known_keys:
+        # None while the fix is in flight: a head the bot moved meanwhile has the same fault.
+        if decision is None and _block_key(pr) not in known_keys and not fixing:
             question = _block_question(pr, blocked, cfg)
             actions.append(act("block-decision", "review-block", item=question, item_key=_block_key(pr)))
     elif asks:
@@ -1013,14 +1035,16 @@ def _decide_open(
     urgent: bool = False,
     rerunning: frozenset[str] = frozenset(),
     answered: dict[str, dict[str, Any]] | None = None,
+    fixing: frozenset[tuple[str, int]] = frozenset(),
     rebased: Mapping[tuple[str, int], str] | None = None,
 ) -> list[Action]:
     """`start`: this is the dependency PR its repo may start now (`_starts`). `known_keys`:
     the keys of the board's items, open or closed within the lookback. `urgent`: its review
     and merge items are written urgent (`_urgent`). `rerunning`: the heads this pass runs
     again (`reruns`), whose failed check gets no continuation yet. `answered`: the decisions
-    this pass read (`read_decisions`), by ID. `rebased`: the base SHA each dependency PR was
-    last asked to rebase at (`asked_rebases`)."""
+    this pass read (`read_decisions`), by ID. `fixing`: the PRs whose fix's issue is open
+    (`dependencies.fixing`, #3458). `rebased`: the base SHA each dependency PR was last asked
+    to rebase at (`asked_rebases`)."""
     answered = answered or {}
 
     def act(kind: str, why: str, **more: Any) -> Action:
@@ -1101,7 +1125,7 @@ def _decide_open(
     if bot:
         return actions + _bot_writes(
             pr, items, cfg, owners, review=review, approve=approve, merge=merge, block=block, start=start, known_keys=known_keys, now=now,
-            urgent=urgent, rebased=rebased,
+            urgent=urgent, fixing=_fixing(pr, items, fixing), rebased=rebased,
         )
 
     stage = {"repo": pr.repo, "number": pr.number, "head_sha": pr.head_sha}
@@ -1202,9 +1226,13 @@ def _decide_done(
     elif pr.files_complete and not any(path.startswith(repo.deploy_paths) for path in pr.files):
         actions.append(act("deploy-check", "nothing-to-deploy", item=item, closed_as="nothing-to-deploy", urgent=urgent))
     else:
-        applies = _apply_items(pr, repo.hand_applied, cfg)
-        if applies:
-            item["hand_applied"] = [apply["module"] for _, apply in applies]
+        applies = _apply_items(pr, repo.hand_applied + repo.cluster_applied, cfg)
+        # Only the modules nothing at home shows are named: the run judges health alone for
+        # those, and still looks for a cluster_applied module's change (#3857).
+        hand = {module for _, module in repo.hand_applied}
+        named = [apply["module"] for _, apply in applies if apply["module"] in hand]
+        if named:
+            item["hand_applied"] = named
         sessions = tuple(str(wait["id"]) for wait in waits if wait.get("kind") == SESSION and wait.get("id"))
         not_before = pr.merged_at + cfg.deploy_check_delay
         actions.append(
@@ -1224,6 +1252,7 @@ def decide(
     operator_items: list[dict[str, Any]] | None = None,
     rerunning: frozenset[str] = frozenset(),
     answered: dict[str, dict[str, Any]] | None = None,
+    fixing: frozenset[tuple[str, int]] = frozenset(),
     rebased: Mapping[tuple[str, int], str] | None = None,
 ) -> list[Action]:
     """`now` runs the red-CI clock of dependency PRs (its assess item and the bot's rebase)
@@ -1234,10 +1263,12 @@ def decide(
     (`list_operator_items`), where the board's own decision on a deploy check is when the
     pipeline's list leaves it out, and an urgent one makes a PR on its issue urgent.
     `rerunning`: the heads this pass runs again (`reruns`, #3416). `answered`: the decisions
-    of escalate blocks this pass read (`decisions_to_read`, `read_decisions`), by ID (#3746)."""
+    of escalate blocks this pass read (`decisions_to_read`, `read_decisions`), by ID (#3746).
+    `fixing`: the open dependency PRs whose fix's issue is open (`dependencies.fixing`, #3458):
+    no review and no block decision while it is."""
     by_pr = _by_pr(pipeline_items, [repo.name for repo in cfg.repos])
     waits = _operator_waits(pipeline_items, operator_items or [], repos=[repo.name for repo in cfg.repos])
-    starts = _starts(prs, by_pr, cfg, held, waits, now)
+    starts = _starts(prs, by_pr, cfg, held, waits, now, fixing)
     known_keys = frozenset(item["key"] for item in pipeline_items if item.get("key"))
     urgent_issues = _urgent_issues(pipeline_items, operator_items or [])
     urgent_work = [item for item in pipeline_items if item.get("kind") == "work" and item.get("urgent") is True]
@@ -1251,7 +1282,7 @@ def decide(
             start = (pr.repo, pr.number) in starts
             actions += _decide_open(
                 pr, items, cfg, owners.get(pr.repo, ""), start=start, known_keys=known_keys, now=now, urgent=urgent, rerunning=rerunning,
-                answered=answered, rebased=rebased,
+                answered=answered, fixing=fixing, rebased=rebased,
             )
         else:
             actions += _decide_done(pr, items, cfg, urgent=urgent, waits=waits.get((pr.repo, pr.number), ()))

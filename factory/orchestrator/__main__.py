@@ -70,7 +70,7 @@ from .github import (
     pr_lines,
     pr_merge,
 )
-from .reconciler import Action, apply, decide, decide_orphans, issue_hash
+from .reconciler import Action, apply, decide, decide_orphans, issue_hash, revised_from
 from .runner import START_FAILED, Run, Runner, SystemdRunner, show_unit, sudo_wrapper
 from .shadow import IDLE_GATES, ShadowRunner
 
@@ -261,12 +261,14 @@ async def dispatch(
     merges: Callable[[bool], Awaitable[int]] | None = None,
     alongside: dict[str, list[dict]] | None = None,
     decisions: Callable[[dict], Awaitable[dict | None]] | None = None,
+    revised: dict[tuple[str, int], str] | None = None,
 ) -> int:
     """The dispatcher's part of a tick: submit the results of the runs that ended, decide and
     log, and in `run` mode start the run. Then the merge script (`merges`, called with the
     pause this read showed): only here is the pause known, and never after a failed pass.
     `alongside` is the pass's `pull_requests.alongside`, for a deploy check's start;
-    `decisions` reads the answered decision a review's start follows (#3746).
+    `decisions` reads the answered decision a review's start follows (#3746); `revised` is
+    each issue's hash before an assess run's own revision (`reconciler.revised_from`, #3843).
     Returns the exit status: 1 when the board could not be read, a start failed, a run could
     not be finished or a merge failed."""
 
@@ -317,7 +319,9 @@ async def dispatch(
                 running = await starter.runner.release_lost(board, running, now)
 
             def decided(gates: dispatcher.Gates) -> dispatcher.Decision:
-                return dispatcher.decide(listing["items"], listing["last_claims"], running, hashes, gates, cfg, paused=paused)
+                return dispatcher.decide(
+                    listing["items"], listing["last_claims"], running, hashes, gates, cfg, paused=paused, revised=revised
+                )
 
             decision = decided(gates)
             if run_mode and decision.does == "start" and starter is not None and starter.usage_path is not None:
@@ -454,6 +458,8 @@ async def tick(
     operator_items = await board.list_operator_items()
     actions += decide(issues, items, assessments, cfg, now, cut=cut, prs=prs, operator_items=operator_items)
     held = frozenset(dependencies.holds(issues, cfg.trusted_authors))
+    # The open bumps whose fix's issue is open get no new review or block decision (#3458).
+    fixing = frozenset(dependencies.fixing(issues, cfg.trusted_authors))
     # The failed heads run again in this pass (#3416), decided first: the factory's own PR
     # gets no failed-check continuation while its head is run again.
     reruns_path = seen_path.with_name(pull_requests.RERUNS_FILE)
@@ -469,7 +475,7 @@ async def tick(
     rebased = pull_requests.asked_rebases(rebases_path)
     actions += pull_requests.decide(
         prs, items, owners, cfg, now=now, held=held, operator_items=operator_items, rerunning=rerunning, answered=answered,
-        rebased=rebased,
+        fixing=fixing, rebased=rebased,
     )
     actions += pull_requests.hold_nudges(issues, items, cfg, now)
     if cfg.orphan_sweep:
@@ -561,6 +567,11 @@ async def tick(
     status = 1 if errors else 0
     if cfg.dispatcher_mode != "off":
         hashes = {(issue.repo, issue.number): issue_hash(issue, cfg.parked_label) for issue in issues}
+        revised = {
+            (issue.repo, issue.number): before
+            for issue in issues
+            if (before := revised_from(issue, cfg.parked_label)) is not None
+        }
 
         async def merges(paused: bool) -> int:
             return await _merge(cfg, github, board, items, owners, actions, seen_path.with_name("logged-merges.json"), paused=paused)
@@ -581,6 +592,7 @@ async def tick(
             merges=merges,
             alongside=pull_requests.alongside(prs, items, cfg),
             decisions=decisions,
+            revised=revised,
         )
     return status
 

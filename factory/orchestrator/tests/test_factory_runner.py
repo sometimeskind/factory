@@ -246,7 +246,7 @@ def test_a_start_hands_the_wrapper_the_run_the_cap_and_the_kit_on_stdin(tmp_path
     assert log == [("my_item",)]
     kit = untar(stdin)
     assert json.loads(kit["item.json"]) == ITEM
-    assert kit["system-prompt.md"] == b"You check that a merged change is live and healthy.\n"
+    assert kit["system-prompt.md"].startswith(b"You check that a merged change is live and healthy.\n\n## This run's limits\n")
     assert {"role/settings.json", "role/skills/look/SKILL.md", "check/result_check.py", "check/git_read.py", "check/result.schema.json"} <= set(kit)
     manifest = json.loads(kit["manifest.json"])
     assert {k: manifest[k] for k in ("run_id", "item_id", "stage", "seat", "seat_type", "cap_minutes", "kubectl", "clone", "definition")} == {
@@ -257,6 +257,33 @@ def test_a_start_hands_the_wrapper_the_run_the_cap_and_the_kit_on_stdin(tmp_path
     assert agent["harness"] == "claude" and agent["argv"][0] == "claude"
     run_dir = f"/var/home/factory/runs/{RUN_ID}"
     assert f"{run_dir}/kit/role" in agent["argv"] and manifest["session_id"] in agent["argv"]
+
+
+def test_the_system_prompt_ends_with_the_run_s_start_and_time_cap_as_the_manifest_has_them(tmp_path, definition):
+    # #3859: a run is told the limits it works under, from the manifest the launcher reads.
+    _, sudo, _ = started(tmp_path, definition)
+    kit = untar(sudo.calls[0][1])
+    manifest = json.loads(kit["manifest.json"])
+    role, block = kit["system-prompt.md"].decode().split("\n\n## This run's limits\n", 1)
+    assert role == "You check that a merged change is live and healthy."
+    assert manifest["cap_minutes"] == 30
+    stops = (datetime.fromisoformat(manifest["started_at"]) + timedelta(minutes=30)).isoformat(timespec="seconds")
+    assert f"\n- Started: {manifest['started_at']}\n" in block
+    assert f"\n- Time cap: 30 minutes. The run is stopped at {stops} at the earliest" in block
+    assert "`date -u`" in block and "Ticket points" not in block
+
+
+def test_the_limits_need_a_start_and_a_cap_and_follow_the_role_after_one_blank_line():
+    assert runner_module.limits({"run_id": RUN_ID}) == ""
+    assert runner_module.limits({"started_at": "not a time", "cap_minutes": 30}) == ""
+    assert runner_module.system_prompt(b"Role.\n", {"run_id": RUN_ID}) == b"Role.\n"
+    manifest = {"started_at": "2026-12-16T04:00:00+00:00", "cap_minutes": 180, "ticket_points_cap": 30, "ticket_points_used": 12}
+    text = runner_module.system_prompt(b"Role.", manifest).decode()
+    assert text.startswith("Role.\n\n## This run's limits\n\n") and text.endswith("\n")
+    assert "\n- Started: 2026-12-16T04:00:00+00:00\n" in text
+    assert "\n- Time cap: 180 minutes. The run is stopped at 2026-12-16T07:00:00+00:00 at the earliest" in text
+    assert "\n- Ticket points cap: 30 points of the 5-hour usage window" in text
+    assert "\n- Ticket points used: 12, by this ticket's earlier runs." in text
 
 
 def test_a_deploy_check_gets_the_bumps_it_names_beside_its_own_in_its_item(tmp_path, definition):

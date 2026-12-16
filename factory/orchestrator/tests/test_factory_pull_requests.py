@@ -790,6 +790,47 @@ def test_a_merge_under_no_hand_applied_prefix_waits_on_nothing():
     assert action.after_items == () and "hand_applied" not in action.item
 
 
+# talos/ and helm/: only the operator applies them, but the cluster shows the change (#3857).
+APPLIED = config(repos=(
+    Repo(HOMELAB, issues=True, work_docs="work", deploy_paths=("kubernetes/", "helm/", "talos/", "hetzner/"),
+         hand_applied=(("hetzner/", "hetzner"),), cluster_applied=(("helm/", "talos"), ("talos/", "talos"))),
+    Repo(MUSIC, deploys_through=HOMELAB),
+))
+
+
+def test_a_talos_merge_gets_one_apply_item_and_a_deploy_check_after_it_that_still_looks():
+    files = ("talos/cluster.tf", "helm/made-up/values.yaml", "kubernetes/made-up/app.yaml")
+    action = one([merged(files=files, issues=(101,))], cfg=APPLIED)
+    assert (action.kind, action.why, action.closed_as) == ("deploy-check", ("merged",), None)
+    assert action.not_before is not None
+    ((key, apply),) = action.after_items
+    assert key == "apply:homelab:12:talos"
+    assert apply["kind"] == "terraform-apply" and apply["module"] == "talos"
+    assert apply["pr"] == {"repo": HOMELAB, "number": 12} and apply["ticket"] == {"repo": HOMELAB, "number": 101}
+    assert "helm/" in apply["expected_plan"] and "talos/" in apply["expected_plan"]
+    # The cluster shows the change, so the run still looks for it: the module is not named.
+    assert "hand_applied" not in action.item
+
+
+def test_a_helm_merge_waits_on_the_talos_apply():
+    action = one([merged(files=("helm/made-up/values.yaml",))], cfg=APPLIED)
+    assert [key for key, _ in action.after_items] == ["apply:homelab:12:talos"]
+    assert "hand_applied" not in action.item
+
+
+def test_talos_beside_a_hand_applied_module_gets_an_apply_item_a_module_and_waits_on_all():
+    action = one([merged(files=("talos/cluster.tf", "hetzner/main.tf"))], cfg=APPLIED)
+    assert [key for key, _ in action.after_items] == ["apply:homelab:12:hetzner", "apply:homelab:12:talos"]
+    # Only the module nothing at home shows is named: the run still looks for talos's change.
+    assert action.item["hand_applied"] == ["hetzner"]
+
+
+def test_a_merge_that_changes_only_markdown_under_talos_and_helm_gets_no_apply_item():
+    action = one([merged(files=("talos/README.md", "helm/made-up/NOTES.md"))], cfg=APPLIED)
+    assert (action.kind, action.why, action.closed_as) == ("deploy-check", ("merged",), None)
+    assert action.after_items == () and "hand_applied" not in action.item
+
+
 def test_a_deploy_check_is_written_once_per_merged_pr():
     for item in (
         pr_item("deploy-check", merge_sha=MERGE, issues=[]),

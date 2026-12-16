@@ -1,17 +1,18 @@
 """The assess run's issue script (factory/roles/assess/issue.py): its five writes, each to
 the place the run's own item names, against a fake gh."""
 
+import dataclasses
 import importlib.util
 import json
 import re
 from pathlib import Path
 
 import pytest
-from helpers_factory import homelab_tree_only
+from helpers_factory import APP, homelab_tree_only
 
 from factory.orchestrator.dependencies import HOLD_LIFTED, holds
 from factory.orchestrator.github import Issue
-from factory.orchestrator.reconciler import issue_hash
+from factory.orchestrator.reconciler import issue_hash, revised_from
 
 SCRIPT = Path(__file__).resolve().parents[2] / "roles" / "assess" / "issue.py"
 spec = importlib.util.spec_from_file_location("assess_issue", SCRIPT)
@@ -50,10 +51,14 @@ class Gh:
             return f"https://github.com/{HOMELAB}/issues/3300\n"
         if args[:2] == ["pr", "view"]:
             return json.dumps(self.pr)
+        if args[0] == "api" and "--method" not in args:
+            # A filed issue's ID, as `gh api repos/<repo>/issues/<n> --jq .id` prints it.
+            return "987654321\n"
         return ""
 
     def writes(self):
-        return [args for args in self.calls if args[:2] not in (["issue", "view"], ["pr", "view"])]
+        reads = [args for args in self.calls if args[:2] in (["issue", "view"], ["pr", "view"]) or (args[0] == "api" and "--method" not in args)]
+        return [args for args in self.calls if args not in reads]
 
 
 def run(tmp_path, argv, item=ON_ISSUE, gh=None, **files):
@@ -70,9 +75,24 @@ def run(tmp_path, argv, item=ON_ISSUE, gh=None, **files):
 def test_revise_adds_the_dated_line_to_the_end_of_the_item_s_issue(tmp_path, capsys):
     status, gh = run(tmp_path, ["revise", "--file", "revised.txt"], revised_txt="Only the weekly run is in scope.\n")
     assert status == 0 and capsys.readouterr().out == f"revised {HOMELAB}#3001\n"
+    # After the body as it was, its trailing newline kept (#3843).
     assert gh.writes() == [
-        ["issue", "edit", "3001", "--repo", HOMELAB, "--body", "The intent.\n\nIntent revised 2026-11-28: Only the weekly run is in scope.\n"]
+        ["issue", "edit", "3001", "--repo", HOMELAB, "--body", "The intent.\n\n\nIntent revised 2026-11-28: Only the weekly run is in scope.\n"]
     ]
+
+
+@pytest.mark.parametrize("body", ["The intent.\n", "The intent.", "The intent.\r\n\r\n", "The intent.  \n"])
+def test_the_reconciler_takes_the_revise_line_off_to_the_body_it_was_claimed_on(tmp_path, body):
+    """#3843: the run's own line is no change. Whatever the body ended with, the reconciler's
+    `revised_from` gets back the hash of the issue as it was before the line."""
+    status, gh = run(tmp_path, ["revise", "--file", "revised.txt"], gh=Gh(body=body), revised_txt="Only the weekly run.")
+    (edit,) = gh.writes()
+    before = Issue(
+        repo=HOMELAB, number=3001, title="A title", body=body, is_open=True, author="sometimeskind", labels=frozenset(),
+        sub_issues=(), work_docs=(), closed_at=None, reopened_at=None,
+    )
+    after = dataclasses.replace(before, body=edit[-1], editor=APP)
+    assert status == 0 and revised_from(after, "parked") == issue_hash(before, "parked") != issue_hash(after, "parked")
 
 
 def test_revise_writes_nothing_twice(tmp_path, capsys):
@@ -252,6 +272,83 @@ def test_file_is_for_a_pull_request_s_item_only(tmp_path, capsys):
     assert status == 1 and gh.calls == [] and "not an assess item about a pull request" in capsys.readouterr().err
 
 
+# A parent's chunk filed as its sub-issue (#3481).
+
+SUB_ISSUE = ["file", "--parent", "3001", "--title-file", "title.txt", "--file", "issue.md"]
+LINK = ["api", "--method", "POST", f"repos/{HOMELAB}/issues/3001/sub_issues", "-F", "sub_issue_id=987654321"]
+
+
+def test_file_with_parent_files_the_chunk_in_the_parent_s_repo_and_links_it(tmp_path, capsys):
+    status, gh = run(tmp_path, SUB_ISSUE, title_txt="Matrix: working rooms\n", issue_md="Chunk 2 of #3001.\n\n## Intent\n\nRooms.\n")
+    assert status == 0 and capsys.readouterr().out == "issue 3300\n"
+    (create, link) = gh.writes()
+    assert create[:7] == ["issue", "create", "--repo", HOMELAB, "--title", "Matrix: working rooms", "--body"]
+    assert create[7] == (
+        "Chunk 2 of #3001.\n\n## Intent\n\nRooms.\n\n"
+        f"Filed by the factory's assess stage for {HOMELAB}#3001, as a chunk of its Order list.\n"
+    )
+    assert link == LINK
+    # The parent is checked open before anything is filed, and the link takes the new issue's ID.
+    assert gh.calls.index(["issue", "view", "3001", "--repo", HOMELAB, "--json", "body,state"]) < gh.calls.index(create)
+    assert ["api", f"repos/{HOMELAB}/issues/3300", "--jq", ".id"] in gh.calls
+
+
+def test_file_with_parent_names_the_filed_issue_when_the_link_is_refused(tmp_path, capsys):
+    """The App's token may not be allowed the link: the issue is filed by then, so the run is
+    told which one, and that it is unlinked, and nothing is filed again."""
+    fake = Gh()
+
+    def gh(args):
+        if args[:2] == ["api", "--method"]:
+            fake.calls.append(args)
+            raise issue.Refused("gh api --method failed: HTTP 403: Resource not accessible by integration")
+        return fake(args)
+
+    status, _ = run(tmp_path, SUB_ISSUE, gh=gh, title_txt="A chunk", issue_md="Chunk 2 of #3001.\n")
+    out, err = capsys.readouterr()
+    assert status == 1 and out == "issue 3300\n"
+    assert err.startswith(f"refused: {HOMELAB}#3300 is filed, and its link to {HOMELAB}#3001 was refused: gh api --method failed")
+    assert [args[:2] for args in fake.writes()] == [["issue", "create"], ["api", "--method"]]
+
+
+def test_file_with_parent_links_nothing_when_gh_prints_no_id(tmp_path, capsys):
+    fake = Gh()
+
+    def gh(args):
+        return "\n" if args[0] == "api" else fake(args)
+
+    status, _ = run(tmp_path, SUB_ISSUE, gh=gh, title_txt="A chunk", issue_md="Chunk 2 of #3001.\n")
+    out, err = capsys.readouterr()
+    assert status == 1 and out == "issue 3300\n" and "gh printed no ID" in err
+    assert [args[:2] for args in fake.calls if args[:2] != ["issue", "view"]] == [["issue", "create"]]
+
+
+@pytest.mark.parametrize(
+    "argv,item",
+    [
+        (["file", "--parent", "3002", "--title-file", "title.txt", "--file", "issue.md"], ON_ISSUE),
+        (["file", "--parent", "0", "--title-file", "title.txt", "--file", "issue.md"], ON_ISSUE),
+        (["file", "--parent", "24", "--title-file", "title.txt", "--file", "issue.md"], ON_PR),
+        (SUB_ISSUE, ON_PAGE),
+    ],
+    ids=["another-issue", "zero", "pull-request-item", "page-item"],
+)
+def test_file_with_parent_takes_the_item_s_own_issue_alone(tmp_path, capsys, argv, item):
+    status, gh = run(tmp_path, argv, item=item, title_txt="A chunk", issue_md="Text.")
+    assert status == 1 and gh.calls == [] and capsys.readouterr().err.startswith("refused: ")
+
+
+def test_file_with_parent_files_nothing_under_a_closed_parent(tmp_path, capsys):
+    status, gh = run(tmp_path, SUB_ISSUE, gh=Gh(state="CLOSED"), title_txt="A chunk", issue_md="Text.")
+    assert status == 1 and gh.writes() == [] and "is not open" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("files", [{"title_txt": "A chunk", "issue_md": "Filed by the factory's assess stage for a/b#1"}, {"title_txt": "two\nlines", "issue_md": "Text."}])
+def test_file_with_parent_refuses_the_script_s_own_line_and_a_title_of_two_lines(tmp_path, capsys, files):
+    status, gh = run(tmp_path, SUB_ISSUE, **files)
+    assert status == 1 and gh.writes() == [] and capsys.readouterr().err.startswith("refused: ")
+
+
 def test_the_script_takes_no_issue_number_and_no_other_command():
     for argv in (["close", "--file", "comment.md", "--issue", "1"], ["reopen", "--file", "comment.md"], ["comment", "3001"], ["close", "3001"]):
         with pytest.raises(SystemExit):
@@ -276,6 +373,7 @@ def test_no_text_with_one_of_the_unit_s_credentials_is_posted(tmp_path, capsys, 
         (["comment", "--file", "comment.md"], ON_ISSUE, {"comment_md": leaks}),
         (["revise", "--file", "revised.txt"], ON_ISSUE, {"revised_txt": leaks}),
         (["file", "--title-file", "title.txt", "--file", "issue.md"], ON_PR, {"title_txt": "A title", "issue_md": leaks}),
+        (SUB_ISSUE, ON_ISSUE, {"title_txt": "A title", "issue_md": leaks}),
     ):
         status, gh = run(tmp_path, argv, item=item, **files)
         assert status == 1 and gh.writes() == [] and "holds one of this run's credentials" in capsys.readouterr().err

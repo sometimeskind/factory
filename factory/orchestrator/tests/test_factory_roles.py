@@ -176,6 +176,16 @@ def test_work_changes_its_clone_and_pushes_through_its_script_alone():
     assert cfg.stages["work"].kubectl is True
 
 
+def test_work_s_giving_up_names_where_the_run_reads_its_caps():
+    """#3859: the role that tells a run to give up near its cap names the block the runner
+    appends to its system prompt (`runner.limits`), and the command that gives the time now,
+    which the role allows."""
+    text = (DEFINITION / "roles" / "work" / "AGENTS.md").read_text()
+    giving_up = text.split("\n## Giving up\n", 1)[1].split("\n## ", 1)[0]
+    assert f'"{runner.LIMITS_HEADING.removeprefix("## ")}"' in giving_up and "`date -u`" in giving_up
+    assert "Bash(date *)" in settings("work")["permissions"]["allow"]
+
+
 @pytest.mark.parametrize("role", ROLES)
 def test_a_role_says_how_a_run_names_what_it_did_not_have(role):
     """Roles start with few tools; `wanted` in the close is how the operator learns which
@@ -310,6 +320,20 @@ def test_assess_asks_before_it_closes_an_issue_as_not_planned():
     assert "`not_planned`" in close and "never close it as completed instead" in close
     schema = json.loads((DEFINITION / "results" / "assess.json").read_text())
     assert "not_planned" in schema["close"]["properties"]
+
+
+def test_assess_goes_on_to_decide_after_revising_the_intent():
+    """homelab#3843: the run that writes the operator's answer into the issue goes on to
+    decide in the same run. The reconciler takes its `Intent revised` line as no change, so
+    neither a second assessment nor a stale `work` item follows."""
+    text = (DEFINITION / "roles" / "assess" / "AGENTS.md").read_text()
+    steps = text.split("## Steps", 1)[1].split("\n## ", 1)[0]
+    step = " ".join(steps.split("5. **Take the operator's answers in.**", 1)[1].split("\n6. ", 1)[0].split())
+    assert "python3 kit/role/issue.py revise --file revised.txt" in step
+    assert "the reconciler takes it as no change (#3843)" in step
+    assert "So go on with step 6 in the same run" in step and "Revise once a run" in step
+    for gone in ("stop there", "will be assessed again", "Never write a `work` item", "stale at once"):
+        assert gone not in step
 
 
 def test_assess_tracks_a_fault_that_has_cleared():

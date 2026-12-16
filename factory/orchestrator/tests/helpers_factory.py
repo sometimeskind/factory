@@ -89,11 +89,11 @@ def merging(mode="write", **changes):
 
 
 def issue(number=101, *, is_open=True, author="sometimeskind", labels=(), body="body", closed_at=None, reopened_at=None, work_docs=(), sub_issues=(),
-          created_at=None, closed_sub_issues=()):
+          created_at=None, closed_sub_issues=(), editor=""):
     return Issue(
         repo=HOMELAB, number=number, title=f"issue {number}", body=body, is_open=is_open, author=author,
         labels=frozenset(labels), sub_issues=tuple(sub_issues), work_docs=tuple(work_docs), closed_at=closed_at, reopened_at=reopened_at,
-        created_at=created_at, closed_sub_issues=tuple(closed_sub_issues),
+        created_at=created_at, closed_sub_issues=tuple(closed_sub_issues), editor=editor,
     )
 
 

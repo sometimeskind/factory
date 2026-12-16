@@ -14,6 +14,11 @@ The rules (work/3001-backlog-loop.md, "The loop"):
 - An open issue is assessed when it was never assessed (`new`), or when its staleness hash
   differs from the one its last assessment ran under (`changed`, or `reopened` when it was
   reopened after that assessment).
+- An assess run's own revision is no change (#3843): when the body's last edit is the
+  factory's App's (`FACTORY_APP`) and only appended one `Intent revised` line (the assess
+  role's `issue.py revise`), the hash the issue had without that line (`revised_from`)
+  counts as its current one. Any other edit, or one by anyone else, still differs. The
+  dispatcher takes a `work` item written after the revision the same way.
 - A closed issue gets no item: assess's own rule gives it the outcome `none` (#3750). Only
   issues closed within the lookback window are looked at. An unclaimed assess item on an
   issue closed inside the window is closed as superseded (`closed`), whoever wrote it (the
@@ -51,7 +56,8 @@ author that references it, no open sub-issue, no action decided in this pass) is
 the next one is a `decision` item instead: assess keeps leaving the issue with nothing open.
 """
 
-from dataclasses import dataclass, field
+import re
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any
 
@@ -75,6 +81,12 @@ SUB_ISSUE_CLOSED = "sub-issue-closed"
 PAST_LOOKBACK = "closed-past-lookback"
 # The identity that holds the pr-approve items the reconciler writes.
 RECONCILER = "process:reconciler"
+# The App whose installation tokens the factory's runs hold (tokens.py), spelled as
+# `Issue.editor` spells it: an assess run's `Intent revised` line is its edit (#3843).
+FACTORY_APP = "app/sometimeskind-pilot"
+# The line `issue.py revise` appends to the body as it was: a blank line, the dated line, a
+# newline. Its text is one line with no control character, which the script checks.
+_REVISED = re.compile(r"(?:\r?\n){2}Intent revised [0-9]{4}-[0-9]{2}-[0-9]{2}: [^\r\n]*(?:\r?\n)?\Z")
 
 
 @dataclass(frozen=True)
@@ -139,6 +151,27 @@ def issue_hash(issue: Issue, parked_label: str) -> str:
     )
 
 
+def revised_from(issue: Issue, parked_label: str) -> str | None:
+    """The issue's hash before an assess run's own revision (#3843): the hash of the issue
+    without the last line of its body, when the body's last edit is `FACTORY_APP`'s and that
+    line is an `Intent revised` line appended as `issue.py revise` does. None otherwise: an
+    edit by anyone else, or a body that ends otherwise. The editor is the body's last one, so
+    a line someone else appended before the App's own stays in, and the hash differs."""
+    if issue.editor != FACTORY_APP:
+        return None
+    found = _REVISED.search(issue.body)
+    if found is None:
+        return None
+    return issue_hash(replace(issue, body=issue.body[: found.start()]), parked_label)
+
+
+def assessed_as(issue: Issue, known: str | None, parked_label: str) -> bool:
+    """Whether `known`, the hash an assessment ran under or a `work` item carries, is the
+    issue's as it stands: its current hash, or the one it had before an assess run's own
+    revision (`revised_from`)."""
+    return known is not None and known in (issue_hash(issue, parked_label), revised_from(issue, parked_label))
+
+
 def _by_issue(items: list[dict[str, Any]], repo: str, *, want_open: bool) -> dict[int, dict[str, Any]]:
     """Assess items of the repo by issue number. `list_pipeline_items` returns every stage's.
     An assess item on a PR (factory-board#18: `issue` null, `pr` set) is on no issue: it is
@@ -155,7 +188,7 @@ def _time(text: str | None) -> datetime | None:
     return None if text is None else datetime.fromisoformat(text)
 
 
-def _reason(issue: Issue, last: dict[str, Any] | None, current: str) -> str | None:
+def _reason(issue: Issue, last: dict[str, Any] | None, parked_label: str) -> str | None:
     # A closed issue gets none: assess's own rule gives it the outcome `none` (#3750).
     if not issue.is_open:
         return None
@@ -163,7 +196,8 @@ def _reason(issue: Issue, last: dict[str, Any] | None, current: str) -> str | No
     assessed = last is not None and last.get("input_hash") is not None
     if not assessed:
         return "new"
-    if last["input_hash"] == current:
+    # The run's own `Intent revised` line is no change (#3843).
+    if assessed_as(issue, last["input_hash"], parked_label):
         return None
     closed_item = _time(last.get("closed_at"))
     reopened = issue.reopened_at is not None and closed_item is not None and issue.reopened_at > closed_item
@@ -260,7 +294,7 @@ def decide(
             if not woken and item is not None and has and has <= OWN_REASONS and not item.get("urgent"):
                 actions.append(Action("supersede", issue.repo, issue.number, (HELD,), item_id=item["id"]))
         else:
-            reason = _reason(issue, last, issue_hash(issue, cfg.parked_label))
+            reason = _reason(issue, last, cfg.parked_label)
             if reason is not None and reason not in has:
                 why.append(reason)
         if woken:
@@ -321,7 +355,7 @@ def decide_orphans(
         if cfg.parked_label in issue.labels or issue.author not in cfg.trusted_authors:
             continue
         last = _by_issue(assessments, issue.repo, want_open=False).get(issue.number)
-        if last is None or last.get("input_hash") != issue_hash(issue, cfg.parked_label):
+        if last is None or not assessed_as(issue, last.get("input_hash"), cfg.parked_label):
             continue
         # Its closed assessments, the newest first: how many in a row did only the sweep wake?
         closed = sorted(

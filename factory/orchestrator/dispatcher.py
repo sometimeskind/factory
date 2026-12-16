@@ -14,7 +14,10 @@ planned"):
   review, deploy-check, assess, work; the oldest first within a rank.
 - An item is skipped, and the next one considered, when it can't be claimed as it is:
   - `stale`: a `work` item assessed under a hash that is no longer its issue's. A real
-    claim closes it as superseded.
+    claim closes it as superseded. The hash the issue had before an assess run's own
+    `Intent revised` line (`revised`, reconciler.revised_from, #3843) is still its own: the
+    board stamps the item with the hash its assessment was claimed under, from before the
+    line, and the claim carries that hash, which the board compares with the item's.
   - `no-hash`: an `assess` item on an issue, or a `work` item that carries a hash, whose
     issue the reconciler did not read in this pass, so there is no current hash to claim
     it with. An `assess` item on a PR (factory-board#18: `pr` set, `issue` null) carries no
@@ -27,7 +30,7 @@ planned"):
   answer without `paused` (a board from before the flag) is not paused.
 - Switched on: only an item of a stage that `[dispatcher] switched_on` lists is
   considered, and `off` counts the items passed over for it. Stages are switched on one at
-  a time, least dangerous first; trunk lists none yet. While no listed item's stage is
+  a time, least dangerous first; trunk lists all four. While no listed item's stage is
   switched on, the decision is still made on the whole queue, by every rule below, and a
   start becomes `gate=stage-off` with the item and the seat it would have taken: so the
   dry run keeps showing what the order and the seats would do. A gate below that is closed
@@ -274,10 +277,15 @@ def _issue(item: dict[str, Any]) -> tuple[str, int] | None:
 
 
 def _claimable(
-    queue: list[dict[str, Any]], hashes: dict[tuple[str, int], str], cfg: Config
+    queue: list[dict[str, Any]],
+    hashes: dict[tuple[str, int], str],
+    cfg: Config,
+    revised: dict[tuple[str, int], str] | None = None,
 ) -> tuple[list[tuple[dict[str, Any], str | None]], list[tuple[str, str]]]:
     """The queue's items a claim could be made on, each with the hash the claim carries,
-    and the ones passed over with the reason."""
+    and the ones passed over with the reason. `revised` is each issue's hash before an
+    assess run's own revision, for an issue whose body ends with one (#3843)."""
+    revised = revised or {}
     kept, skipped = [], []
     for item in queue:
         kind, issue = item["kind"], _issue(item)
@@ -289,8 +297,11 @@ def _claimable(
             skipped.append((item["id"], "no-stage"))
         elif carries and current is None:
             skipped.append((item["id"], "no-hash"))
-        elif kind == "work" and carries and item["input_hash"] != current:
+        elif kind == "work" and carries and item["input_hash"] not in (current, revised.get(issue)):
             skipped.append((item["id"], "stale"))
+        elif kind == "work" and carries:
+            # Its own hash: the current one, or the one before the run's own revision.
+            kept.append((item, item["input_hash"]))
         else:
             kept.append((item, current if carries else None))
     return kept, skipped
@@ -348,6 +359,7 @@ def decide(
     cfg: Config,
     *,
     paused: bool = False,
+    revised: dict[tuple[str, int], str] | None = None,
 ) -> Decision:
     counts: dict[str, Any] = {
         "queue": len(queue),
@@ -355,7 +367,7 @@ def decide(
         "unreadable": gates.unreadable,
         "paused": paused,
     }
-    candidates, skipped = _claimable(queue, hashes, cfg)
+    candidates, skipped = _claimable(queue, hashes, cfg, revised)
     if not candidates:
         return Decision("none", "empty", None, **counts, skipped=tuple(skipped))
     if paused:

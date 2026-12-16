@@ -10,7 +10,13 @@ import pytest
 from helpers_factory import HEAD, HOMELAB, MERGE, MUSIC, NEW_HEAD, NOW, config
 
 from factory.orchestrator import github
-from factory.orchestrator.github import CACHE_VERSION, GitHub, GitHubError, body_refs
+from factory.orchestrator.github import (
+    CACHE_VERSION,
+    QUERY,
+    GitHub,
+    GitHubError,
+    body_refs,
+)
 
 FIXTURE = (Path(__file__).parent / "fixtures" / "issues.graphql.json").read_text()
 REPO, SATELLITE = config().repos
@@ -1755,6 +1761,20 @@ def test_an_issues_creation_time_is_read(tmp_path):
     gh = FakeGh(answer(lambda found: found["open"]["nodes"][0].update({"createdAt": "2026-11-20T08:00:00Z"})))
     read = GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW, **KW)
     assert read.issues[0].created_at == datetime(2026, 11, 20, 8, tzinfo=UTC)
+
+
+def test_who_edited_an_issues_body_last_is_read_as_its_author_is(tmp_path):
+    """#3843: an assess run's own `Intent revised` line is the App's edit, spelled app/<login>."""
+    nodes = {"Bot": {"__typename": "Bot", "login": "sometimeskind-pilot"}, "User": {"__typename": "User", "login": "sometimeskind"}}
+
+    def edited_by(editor):
+        return answer(lambda found: found["open"]["nodes"][0].update({"editor": editor}))
+
+    for typename, expected in (("Bot", "app/sometimeskind-pilot"), ("User", "sometimeskind"), (None, "")):
+        gh = FakeGh(edited_by(nodes.get(typename)))
+        read = GitHub(tmp_path / f"cache-{typename}.json", gh).read(REPO, now=NOW, **KW)
+        assert read.issues[0].editor == expected
+    assert "editor { __typename login }" in QUERY
 
 
 class SlowGh:
