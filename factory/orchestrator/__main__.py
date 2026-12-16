@@ -458,6 +458,8 @@ async def tick(
     operator_items = await board.list_operator_items()
     actions += decide(issues, items, assessments, cfg, now, cut=cut, prs=prs, operator_items=operator_items)
     held = frozenset(dependencies.holds(issues, cfg.trusted_authors))
+    # The open bumps whose fix's issue is open get no new review or block decision (#3458).
+    fixing = frozenset(dependencies.fixing(issues, cfg.trusted_authors))
     # The failed heads run again in this pass (#3416), decided first: the factory's own PR
     # gets no failed-check continuation while its head is run again.
     reruns_path = seen_path.with_name(pull_requests.RERUNS_FILE)
@@ -469,7 +471,8 @@ async def tick(
     # the writes, as a failed write does.
     answered, read_errors = await pull_requests.read_decisions(board, pull_requests.decisions_to_read(prs, items, operator_items, cfg))
     actions += pull_requests.decide(
-        prs, items, owners, cfg, now=now, held=held, operator_items=operator_items, rerunning=rerunning, answered=answered
+        prs, items, owners, cfg, now=now, held=held, operator_items=operator_items, rerunning=rerunning, answered=answered,
+        fixing=fixing,
     )
     actions += pull_requests.hold_nudges(issues, items, cfg, now)
     if cfg.orphan_sweep:

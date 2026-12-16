@@ -542,6 +542,18 @@ def test_the_operators_decision_on_a_waiting_deploy_check_lets_the_next_bump_sta
     assert [(write[0]["kind"], write[0]["number"]) for write in board.writes] == [("review", 12)]
 
 
+def test_an_open_issue_filed_for_a_bump_holds_its_review(tmp_path):
+    # #3458: the tick reads the open issues and passes the bumps whose fix is in flight on.
+    bump = pr(12, author="app/renovate", head_ref="renovate/made-up-12", labels=("update:patch",), files=("kubernetes/made-up/x.yaml",))
+    filed = issue(3400, body="What broke.\n\nFiled by the factory's assess stage for sometimeskind/homelab#12.\n")
+    board = FakeBoard()
+    run("write", board, tmp_path, issues=[filed], prs=[bump])
+    assert [write[0]["kind"] for write in board.writes if write[0]["kind"] == "review"] == []
+    plain = FakeBoard()
+    run("write", plain, tmp_path, issues=[], prs=[bump])
+    assert [(write[0]["kind"], write[0]["number"]) for write in plain.writes] == [("review", 12)]
+
+
 def test_the_sweep_leaves_an_issue_whose_pr_got_an_action_in_this_pass(tmp_path):
     board = orphan_board()
     run("write", board, tmp_path, issues=[issue(101)], prs=[merged(issues=(101,))], orphan_sweep=True)
