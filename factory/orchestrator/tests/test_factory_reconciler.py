@@ -174,17 +174,57 @@ def test_an_unclaimed_item_of_the_reconcilers_reasons_is_superseded_as_held():
     assert (action.kind, action.number, action.why, action.item_id) == ("supersede", 101, ("held",), "item0001")
 
 
-def test_the_boards_own_wakes_are_left_alone_on_a_held_issue():
-    for reasons in (["dated"], ["deploy-checks-closed"], ["operator-items-closed"], ["changed", "dated"]):
+def test_a_wake_written_before_the_cover_is_superseded_as_held():
+    # #3910: the operator closes the last holding item, the board wakes assess, and a new
+    # holding item or a PR covers the issue before a run claims the wake.
+    covers = {"operator item": {"operator": [operator_item()]}, "trusted PR": {"prs": [pr(issues=(101,))]}}
+    for reasons in (
+        ["operator-items-closed"], ["deploy-checks-closed"], ["operator-items-closed", "deploy-checks-closed"],
+        ["operator-items-closed", "new"], ["changed", "operator-items-closed"],
+    ):
+        for cover, held_by in covers.items():
+            waiting = assess_item(reasons=reasons)
+            (action,) = held_decide([issue()], [waiting], [assessed(issue())], **held_by)
+            assert (action.kind, action.number, action.why, action.item_id) == ("supersede", 101, ("held",), "item0001"), (reasons, cover)
+
+
+def test_the_boards_other_wakes_are_left_alone_on_a_held_issue():
+    for reasons in (
+        ["dated"], ["changed", "dated"], ["operator-items-closed", "dated"], ["orphaned"], ["closed-elsewhere"],
+        ["sub-issue-closed"], ["operator-items-closed", "sub-issue-closed"],
+    ):
         waiting = assess_item(reasons=reasons)
         assert held_decide([issue()], [waiting], [assessed(issue())], operator=[operator_item()]) == [], reasons
+        assert held_decide([issue()], [waiting], [assessed(issue())], prs=[pr(issues=(101,))]) == [], reasons
 
 
 def test_an_urgent_or_running_item_on_a_held_issue_is_left_alone():
-    urgent = dict(assess_item(reasons=["changed"]), urgent=True)
-    running = assess_item(reasons=["changed"], held_by="run:assess-1")
-    for item in (urgent, running):
-        assert held_decide([issue(body="new")], [item], [assessed(issue(body="old"))], operator=[operator_item()]) == []
+    # An unhealthy deploy check's wake is urgent: a fault on the merge still needs its cause filed.
+    for reasons in (["changed"], ["deploy-checks-closed"], ["operator-items-closed"]):
+        urgent = dict(assess_item(reasons=reasons), urgent=True)
+        running = assess_item(reasons=reasons, held_by="run:assess-1")
+        for item in (urgent, running):
+            assert held_decide([issue(body="new")], [item], [assessed(issue(body="old"))], operator=[operator_item()]) == [], reasons
+            assert held_decide([issue(body="new")], [item], [assessed(issue(body="old"))], prs=[pr(issues=(101,))]) == [], reasons
+
+
+def test_a_wake_on_an_issue_nothing_holds_is_kept():
+    for reasons in (["operator-items-closed"], ["deploy-checks-closed"]):
+        waiting = assess_item(reasons=reasons)
+        assert held_decide([issue()], [waiting], [assessed(issue())], operator=[operator_item(holds=False)]) == [], reasons
+        assert held_decide([issue()], [waiting], [assessed(issue())], prs=[pr(issues=(101,), author="someone-else")]) == [], reasons
+
+
+def test_once_a_pr_cover_merges_the_sweep_wakes_the_issue_whose_wake_was_superseded():
+    # A PR cover's merge may wake nothing (outside deploy_paths, the issue unchanged): the
+    # issue is then assessed under its current hash with nothing open, so the sweep takes it.
+    waiting = assess_item(reasons=["operator-items-closed"])
+    (action,) = held_decide([issue()], [waiting], [assessed(issue())], prs=[pr(issues=(101,))])
+    assert action.why == ("held",)
+    assert why(sweep([issue()], prs=[merged(issues=(101,))], assessments=[assessed(issue())])) == [("assess", 101, ("orphaned",))]
+    # Had the board listed the superseded item as the issue's last, it has no hash: `new`.
+    superseded = assess_item(is_open=False)
+    assert why(held_decide([issue()], assessments=[superseded], prs=[merged(issues=(101,))])) == [("assess", 101, ("new",))]
 
 
 def test_a_closed_issue_a_pr_still_references_gets_nothing():
