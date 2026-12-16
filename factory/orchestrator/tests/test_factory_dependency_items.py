@@ -582,6 +582,7 @@ def test_a_bump_whose_fix_is_in_flight_gets_no_review_and_leaves_the_turn_to_the
 def test_a_bump_whose_fix_is_in_flight_gets_no_block_decision():
     # A review that blocked a new head before the issue was filed: no second decision.
     block = reviewed_item("block", 12, item_id="rev00012", head_sha=NEW_HEAD)
+    assert [action.kind for action in actions([bump(12, head_sha=NEW_HEAD, verdict="failure")], [block])] == ["block-decision"]
     assert decide([bump(12, head_sha=NEW_HEAD, verdict="failure")], [block], OWNERS, CFG, fixing=FIXING) == []
 
 

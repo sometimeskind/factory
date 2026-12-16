@@ -768,6 +768,13 @@ def _may_start(pr: PullRequest, items: list[dict[str, Any]], cfg: Config, repo: 
     )
 
 
+def _fixing(pr: PullRequest, items: list[dict[str, Any]], fixing: frozenset[tuple[str, int]]) -> bool:
+    """The open dependency PR's fix is in flight (#3458): an open issue was filed for it
+    (`dependencies.fixing`), or an `assess` item on it is still open (a block's Fix first, or
+    the red-CI clock's, before assess files the issue)."""
+    return (pr.repo, pr.number) in fixing or _open(items, "assess") is not None
+
+
 def _starts(
     prs: list[PullRequest],
     by_pr: dict[tuple[str, int], list[dict[str, Any]]],
@@ -775,6 +782,7 @@ def _starts(
     held: frozenset[str] = frozenset(),
     waits: dict[tuple[str, int], list[dict[str, Any]]] | None = None,
     now: datetime | None = None,
+    fixing: frozenset[tuple[str, int]] = frozenset(),
 ) -> set[tuple[str, int]]:
     """The dependency PR each repo may start now, as (repo, number): the oldest that may start,
     and only in a repo where no dependency PR is in flight (#3001, "One at a time": a bump's
@@ -783,7 +791,8 @@ def _starts(
     on the operator (`waits`, by PR) is not in flight (#3413), nor an open one whose
     pr-approve item has waited as long and that the operator has not approved (#3536).
     Nothing starts in a `held` repo: an unhealthy bump's issue is open there
-    (`dependencies.holds`)."""
+    (`dependencies.holds`). A PR whose fix is in flight (`_fixing`, #3458) does not start,
+    and leaves the turn to the next, unless the operator approved its head."""
     repos = {repo.name: repo for repo in cfg.repos}
     waits = waits or {}
     starts = set()
@@ -794,7 +803,12 @@ def _starts(
             for pr in bots
         ):
             continue
-        waiting = [pr for pr in bots if _may_start(pr, by_pr.get((pr.repo, pr.number), []), cfg, repos[name])]
+        waiting = [
+            pr
+            for pr in bots
+            if _may_start(pr, by_pr.get((pr.repo, pr.number), []), cfg, repos[name])
+            and (cfg.operator in pr.approved_by or not _fixing(pr, by_pr.get((pr.repo, pr.number), []), fixing))
+        ]
         if waiting:
             starts.add((name, min(pr.number for pr in waiting)))
     return starts
@@ -898,6 +912,7 @@ def _bot_writes(
     known_keys: frozenset[str],
     now: datetime | None = None,
     urgent: bool = False,
+    fixing: bool = False,
 ) -> list[Action]:
     """The items for a ready dependency PR (#3001, "Dependency and bot PRs"): a `session` item
     once for a bump an interactive session merges; else nothing while it conflicts (the bot
@@ -908,7 +923,8 @@ def _bot_writes(
     blocked gets a `decision` first (`_block_question`, #3458) and its pr-approve item only
     once the operator answers Merge anyway, and an `assess` item on the PR once they answer
     Fix first (`_fix_first`); and its `merge` item when `merge_block` lets it, once it is in
-    flight or may start."""
+    flight or may start. `fixing`: its fix is in flight (`_fixing`, #3458), so no review and
+    no block decision is written for it."""
 
     def act(kind: str, why: str, **more: Any) -> Action:
         return Action(kind, pr.repo, pr.number, (why,), subject="pr", head=pr.head_sha, **more)
@@ -935,7 +951,7 @@ def _bot_writes(
     going = start or _in_flight(pr, items, operator=cfg.operator)
     actions = []
     # The operator's approval of the head is its verdict (#3737): no review run asks again.
-    if start and not verdicts.dependency_digests(pr) and not approved and review is None:
+    if start and not verdicts.dependency_digests(pr) and not approved and review is None and not fixing:
         actions.append(act("review", "dependency", item={"kind": "review", **stage}, urgent=urgent))
     rejected = any(
         item["kind"] == "pr-approve" and item.get("resolution") == "rejected" and item["fields"]["head_sha"] == pr.head_sha
@@ -951,7 +967,8 @@ def _bot_writes(
         actions.append(act("assess-pr", "fix-first", item=_fix_first(pr, blocked)))
     asks = going and pr.checks == "green" and not approved and approve is None and not rejected
     if asks and blocked is not None and answer != MERGE_ANYWAY:
-        if decision is None and _block_key(pr) not in known_keys:
+        # None while the fix is in flight: a head the bot moved meanwhile has the same fault.
+        if decision is None and _block_key(pr) not in known_keys and not fixing:
             question = _block_question(pr, blocked, cfg)
             actions.append(act("block-decision", "review-block", item=question, item_key=_block_key(pr)))
     elif asks:
@@ -978,12 +995,14 @@ def _decide_open(
     urgent: bool = False,
     rerunning: frozenset[str] = frozenset(),
     answered: dict[str, dict[str, Any]] | None = None,
+    fixing: frozenset[tuple[str, int]] = frozenset(),
 ) -> list[Action]:
     """`start`: this is the dependency PR its repo may start now (`_starts`). `known_keys`:
     the keys of the board's items, open or closed within the lookback. `urgent`: its review
     and merge items are written urgent (`_urgent`). `rerunning`: the heads this pass runs
     again (`reruns`), whose failed check gets no continuation yet. `answered`: the decisions
-    this pass read (`read_decisions`), by ID."""
+    this pass read (`read_decisions`), by ID. `fixing`: the PRs whose fix's issue is open
+    (`dependencies.fixing`, #3458)."""
     answered = answered or {}
 
     def act(kind: str, why: str, **more: Any) -> Action:
@@ -1064,7 +1083,7 @@ def _decide_open(
     if bot:
         return actions + _bot_writes(
             pr, items, cfg, owners, review=review, approve=approve, merge=merge, block=block, start=start, known_keys=known_keys, now=now,
-            urgent=urgent,
+            urgent=urgent, fixing=_fixing(pr, items, fixing),
         )
 
     stage = {"repo": pr.repo, "number": pr.number, "head_sha": pr.head_sha}
@@ -1187,6 +1206,7 @@ def decide(
     operator_items: list[dict[str, Any]] | None = None,
     rerunning: frozenset[str] = frozenset(),
     answered: dict[str, dict[str, Any]] | None = None,
+    fixing: frozenset[tuple[str, int]] = frozenset(),
 ) -> list[Action]:
     """`now` runs the red-CI clock of dependency PRs and the operator wait of a merged bump's
     deploy check (`OPERATOR_WAIT`); without it both are off. `held`: the repos where no
@@ -1194,10 +1214,12 @@ def decide(
     (`list_operator_items`), where the board's own decision on a deploy check is when the
     pipeline's list leaves it out, and an urgent one makes a PR on its issue urgent.
     `rerunning`: the heads this pass runs again (`reruns`, #3416). `answered`: the decisions
-    of escalate blocks this pass read (`decisions_to_read`, `read_decisions`), by ID (#3746)."""
+    of escalate blocks this pass read (`decisions_to_read`, `read_decisions`), by ID (#3746).
+    `fixing`: the open dependency PRs whose fix's issue is open (`dependencies.fixing`, #3458):
+    no review and no block decision while it is."""
     by_pr = _by_pr(pipeline_items, [repo.name for repo in cfg.repos])
     waits = _operator_waits(pipeline_items, operator_items or [], repos=[repo.name for repo in cfg.repos])
-    starts = _starts(prs, by_pr, cfg, held, waits, now)
+    starts = _starts(prs, by_pr, cfg, held, waits, now, fixing)
     known_keys = frozenset(item["key"] for item in pipeline_items if item.get("key"))
     urgent_issues = _urgent_issues(pipeline_items, operator_items or [])
     urgent_work = [item for item in pipeline_items if item.get("kind") == "work" and item.get("urgent") is True]
@@ -1211,7 +1233,7 @@ def decide(
             start = (pr.repo, pr.number) in starts
             actions += _decide_open(
                 pr, items, cfg, owners.get(pr.repo, ""), start=start, known_keys=known_keys, now=now, urgent=urgent, rerunning=rerunning,
-                answered=answered,
+                answered=answered, fixing=fixing,
             )
         else:
             actions += _decide_done(pr, items, cfg, urgent=urgent, waits=waits.get((pr.repo, pr.number), ()))

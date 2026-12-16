@@ -137,6 +137,32 @@ def holding(issues: list[Issue], trusted_authors: frozenset[str]) -> list[tuple[
     return found
 
 
+# An open bump's fix in flight (#3458): the issue assess filed for a dependency PR that was still
+# open (a block answered Fix first, or red CI) ends with issue.py's plain line naming the PR.
+# Read, as the hold's sentence, only as one whole line: issue.py refuses any run's text that
+# holds its opening.
+_FILED_FOR = re.compile(
+    r"^Filed by the factory's assess stage for (?P<repo>[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100})#(?P<number>[0-9]+)\.$",
+    re.MULTILINE,
+)
+
+
+def fixing(issues: list[Issue], trusted_authors: frozenset[str]) -> dict[tuple[str, int], tuple[int, ...]]:
+    """The open PRs whose fix is in flight, as (repo, number), each with the issues filed for
+    it: open, by a trusted author, with issue.py's plain line naming the PR as one whole
+    line. While one is open the PR gets no new review or block decision
+    (`pull_requests._bot_writes`): the factory's own PR ships the bump with its fix."""
+    found: dict[tuple[str, int], set[int]] = {}
+    for issue in issues:
+        if not issue.is_open or issue.author not in trusted_authors:
+            continue
+        lines = list(_FILED_FOR.finditer(issue.body or ""))
+        # One line, and the script's: two mean text that was not.
+        if len(lines) == 1:
+            found.setdefault((lines[0]["repo"], int(lines[0]["number"])), set()).add(issue.number)
+    return {pr: tuple(sorted(numbers)) for pr, numbers in sorted(found.items())}
+
+
 def holds(issues: list[Issue], trusted_authors: frozenset[str]) -> dict[str, tuple[int, ...]]:
     """The repos whose bumps are held, each with the issues that hold it (`holding`)."""
     found: dict[str, set[int]] = {}

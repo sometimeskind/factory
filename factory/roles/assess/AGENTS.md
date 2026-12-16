@@ -338,7 +338,9 @@ needs, as below, for the version the pull request is at now, with a done-when th
 that version and what the fix changes. Nothing is pushed to the bot's branch; the bot closes
 its pull request once the update is on the default branch. A fix that would change
 `.github/workflows/` is `operator` with one `decision` item instead. If the pull request is
-closed or merged, file nothing and say so.
+closed or merged, file nothing and say so. While the issue you file is open, the bump gets
+no new review or decision (`dependencies.fixing` reads the plain line `issue.py file` ends
+the issue with), so close it only when the fix is merged or not wanted.
 
 **Merged: a deploy check found the change unhealthy, and it references no issue.** Read the
 pull request and the deploy check's result in `issue-items.json`, look at the cluster, and
