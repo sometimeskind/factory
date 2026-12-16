@@ -257,8 +257,9 @@ the same way before it submits it, and a result it refuses ends the run.
 
 ## What you did not have
 
-When a capability you lack would have changed this run, name it in `wanted`, in the `close`
-of your result:
+Your role starts with few tools on purpose, and more can be given to it. Nobody can tell
+that a run needed one unless the run says so. When a capability you lack would have changed
+this run, name it in `wanted`, in the `close` of your result:
 
 ```json
 "wanted": [{"capability": "metrics", "effect": "blocked", "why": "…"}]
