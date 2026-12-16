@@ -22,6 +22,7 @@
       "Bash(python3 kit/role/issue.py close --not-planned --file comment.md)",
       "Bash(python3 kit/role/issue.py comment --file comment.md)",
       "Bash(python3 kit/role/issue.py file --title-file title.txt --file issue.md)",
+      "Bash(python3 kit/role/issue.py file --parent * --title-file title.txt --file issue.md)",
       "Bash(python3 kit/role/issue.py severity P0)",
       "Bash(python3 kit/role/issue.py severity P1)",
       "Bash(python3 kit/role/issue.py severity P2)",

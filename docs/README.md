@@ -67,7 +67,9 @@ whose merge woke nothing), and an operator item's close is a wake of its own. Th
 own wakes are written as before (it holds back a healthy deploy check's on an issue an open
 operator item holds, [the board](https://github.com/sometimeskind/homelab/blob/d9a0e4a09dd8c77501e333dbc9c929eb311bc5de/docs/pilot/README.md#the-board)); the reconciler decides on its next pass, since only it reads the PR and sub-issue half of the cover. An open parent whose sub-issue closed (as completed or as not planned)
 after its last assessment began gets an assess item with the reason `sub-issue-closed`
-(#3480), held or not, so assess can file its next sub-issues or close it: the read asks for
+(#3480), held or not, so assess can file its next sub-issues (the `Order` list in its body,
+with `issue.py file --parent`, the assess role's "A parent with an Order list", #3481) or
+close it: the read asks for
 each sub-issue's state and close time in the same query, and "began" is the assessment's
 newest claim (its close when the board lists none), so no state is kept for it. A parent
 never assessed gets `new`; a closed, parked or untrusted one gets nothing. A closed issue
