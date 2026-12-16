@@ -302,6 +302,49 @@ def test_a_multiedit_is_checked_and_an_unreadable_file_call_is_refused(run_dir):
         assert hook(run_dir, "check", {"tool_name": tool, "tool_input": tool_input}).returncode == 2, tool
 
 
+def file_call(run_dir, tool, tool_input):
+    return hook(run_dir, "check", {"hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": tool_input})
+
+
+def test_a_repos_file_is_checked_on_what_the_write_adds(run_dir):
+    # A file of the clone already holds a run the run read in a critical namespace (#3833).
+    read_logs(run_dir, "kubectl logs -n paperless deploy/consumer")
+    doc = run_dir / "repos" / "homelab" / "README.md"
+    doc.write_text(f"# Notes\n\n{LINE}\n\nThe first section.\nThe second section.\n")
+    # An Edit elsewhere in the file keeps the run and adds nothing read.
+    edit = {"file_path": str(doc), "old_string": "The first section.", "new_string": "The first section, revised."}
+    assert file_call(run_dir, "Edit", edit).returncode == 0
+    edits = [{"old_string": "The first section.", "new_string": "The first part."},
+             {"old_string": "The second section.", "new_string": "The second part."}]
+    assert file_call(run_dir, "MultiEdit", {"file_path": str(doc), "edits": edits}).returncode == 0
+    # So does a Write of the whole file with one line changed.
+    whole = doc.read_text().replace("The second section.", "The second section, revised.")
+    assert write(run_dir, "repos/homelab/README.md", whole).returncode == 0
+    # The same run added to another file of the clone, or as a new file, is refused.
+    other = run_dir / "repos" / "homelab" / "other.md"
+    other.write_text("Another file.\n")
+    added = {"file_path": str(other), "old_string": "Another file.\n", "new_string": f"Another file.\n{LINE}\n"}
+    refused = file_call(run_dir, "Edit", added)
+    assert refused.returncode == 2 and "repos/homelab/other.md" in refused.stderr
+    assert write(run_dir, "repos/homelab/other.md", f"Another file.\n{LINE}\n").returncode == 2
+    assert write(run_dir, "repos/homelab/new.md", f"{LINE}\n").returncode == 2
+    # And a run the write completes from pieces already in the file is one it adds.
+    pieces = run_dir / "repos" / "homelab" / "pieces.md"
+    pieces.write_text("The consumer failed to read the uploaded scan\n")
+    completed = {"file_path": str(pieces), "old_string": "scan\n", "new_string": "scan from the inbox folder\n"}
+    assert file_call(run_dir, "Edit", completed).returncode == 2
+
+
+def test_prose_is_still_checked_whole(run_dir):
+    read_logs(run_dir, "kubectl logs -n paperless deploy/consumer")
+    body = run_dir / "body.md"
+    body.write_text(f"{COPY}\n\nThe first section.\n")
+    # The run was in the file before the write: a prose file goes out whole, so it is refused.
+    edit = {"file_path": str(body), "old_string": "The first section.", "new_string": "The first part."}
+    assert file_call(run_dir, "Edit", edit).returncode == 2
+    assert write(run_dir, "body.md", f"{COPY}\n\nThe first part.\n").returncode == 2
+
+
 def test_a_file_outside_the_run_is_prose(run_dir, tmp_path_factory):
     outside = tmp_path_factory.mktemp("elsewhere") / "x.txt"
     assert write(run_dir, str(outside), "Mail for someone@prins.id was deferred.").returncode == 2
