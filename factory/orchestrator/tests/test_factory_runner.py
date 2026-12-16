@@ -445,6 +445,29 @@ def test_what_a_run_wanted_is_on_its_run_line_without_the_why(tmp_path, definiti
     assert runner_module._wanted(HEALTHY) == "" and runner_module._wanted({"release": {"reason": "not-live"}}) == ""
 
 
+def test_what_cost_a_run_is_on_its_run_line_without_where_or_why(tmp_path, definition, capsys):
+    """homelab#3907: `friction=<kind>:<cost>,…`, words off the board's lists only. `where`
+    and `why` are free text and the line is unquoted, so they stay on the board."""
+    friction = [
+        {"kind": "flaky", "where": "the ci workflow, its test job", "cost": "minutes", "why": "one test passed on a second push"},
+        {"kind": "misleading", "where": "docs/how-it-works.md, the runner section", "cost": "wrong-turn", "why": "it named a path that moved"},
+    ]
+    result = {"close": HEALTHY["close"] | {"friction": friction}}
+    status, _, _, log, _ = finished(tmp_path, definition, {"result.json": result, "harness.tail": harness_tail()})
+    assert status == 0 and log[1:] == [("close_my_item", result["close"])]
+    out = capsys.readouterr().out
+    assert run_line(out)["friction"] == "flaky:minutes,misleading:wrong-turn"
+    assert not [said for said in ("its test job", "how-it-works.md", "second push", "path that moved") if said in out]
+
+
+def test_a_close_with_no_friction_has_no_friction_on_its_run_line(tmp_path, definition, capsys):
+    status, _, _, _, _ = finished(tmp_path, definition, {"result.json": HEALTHY, "harness.tail": harness_tail()})
+    assert status == 0 and "friction" not in run_line(capsys.readouterr().out)
+    empty = {"close": HEALTHY["close"] | {"friction": []}}
+    assert runner_module._friction(HEALTHY) == "" and runner_module._friction(empty) == ""
+    assert runner_module._friction({"release": {"reason": "not-live"}}) == ""
+
+
 def test_a_running_unit_is_left_alone(tmp_path, definition):
     status, runner, sudo, log, _ = finished(tmp_path, definition, {}, state=RUNNING)
     assert status == 0 and sudo.commands() == ["start"] and log == [("my_item",)] and len(runner.records()) == 1

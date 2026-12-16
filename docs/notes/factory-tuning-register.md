@@ -18,7 +18,7 @@ by hand from the records named here. `wanted` has a report of its own already (#
 
 | Record | Where | Holds |
 |---|---|---|
-| Run line | `event=run` in `journalctl --user -u factory-tick` on pilot | One a run: `stage`, `outcome` (`closed`, `released:<reason>`, `cap`, `stopped`, `no-result`, `invalid`, `refused`, `usage-limit`, …), `harness`, `cost_usd`, `w5_start`, `w5_end`, `w7_start`, `w7_end`, and `wanted` (`<capability>:<effect>,…`, when the result named any) |
+| Run line | `event=run` in `journalctl --user -u factory-tick` on pilot | One a run: `stage`, `outcome` (`closed`, `released:<reason>`, `cap`, `stopped`, `no-result`, `invalid`, `refused`, `usage-limit`, …), `harness`, `cost_usd`, `w5_start`, `w5_end`, `w7_start`, `w7_end`, `wanted` (`<capability>:<effect>,…`, when the result named any), and `friction` (`<kind>:<cost>,…`, when the result named any; its `where` and `why` stay on the board, homelab#3907) |
 | Dispatch line | `event=dispatch`, same journal | One a tick: what was started, or the `gate` that stopped it (`memory`, `start-limit`, `deploy-check-start-limit`, `usage-share`, `paused`, …) |
 | Probe line | `event=usage-probe`, same journal | The two windows in points, and the probe's cost |
 | Item result | The board, an item's `result` (`list_pipeline_items`, `my_issue_items`) | A stage's close: review's verdict and four checks, assess's outcome, rubric and done-when rows, a deploy check's outcome, a work run's outcome |
