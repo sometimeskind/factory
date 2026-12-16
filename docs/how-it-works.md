@@ -45,7 +45,8 @@ one PR or a few in one repo), `operator` (items for the operator: a decision, a 
 a session to plan large work), `wait` (the board writes the next `assess` item for the date),
 `close` (with evidence per done-when item), `plan` or `none`. A failed done-when item after a
 merge is the `work` outcome again: fixes go forward, with no special case. Every open issue
-without the `parked` label is assessed; a closed issue gets no assess run (homelab#3750).
+without the `parked` label is assessed. A closed issue gets no item, and an unclaimed `assess`
+item on one is superseded unless it is urgent (`reconciler.py`, homelab#3750).
 
 **What wakes assess.** The reconciler writes an `assess` item for a new issue, a changed one
 and a reopened one. The board writes one itself when the operator's last holding item on the
