@@ -6,7 +6,16 @@ import os
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from helpers_factory import APP, HOMELAB, MUSIC, NOW, STAGES, config, issue, pr_assess_item
+from helpers_factory import (
+    APP,
+    HOMELAB,
+    MUSIC,
+    NOW,
+    STAGES,
+    config,
+    issue,
+    pr_assess_item,
+)
 
 from factory.orchestrator.config import Seat, Stage
 from factory.orchestrator.dispatcher import (
