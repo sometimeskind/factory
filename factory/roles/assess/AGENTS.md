@@ -147,9 +147,9 @@ answer.
 6. **Is it covered already?** Something open already moves the issue (an operator's item
    that holds it, a `work` item, or a pull request for it waiting on review, CI or a
    merge): the outcome is `none`, and the summary names it. Otherwise an issue whose body
-   has an `Order` list is a parent, and
+   has an `Order` list is a parent, and while some chunk of it is not done,
    [A parent with an Order list](#a-parent-with-an-order-list) decides it in place of
-   steps 7 to 11 (#3481).
+   steps 7 to 11 (#3481). With every chunk done, it goes on at step 7.
 7. **Is it done?** Every done-when row `met`, and at least one: close the issue
    ([Closing an issue](#closing-an-issue)); the outcome is `close`.
 8. **Is it only waiting?** Nothing can be done before a date (the unmet rows are all
@@ -379,9 +379,13 @@ operator's answers, and `none` when something open already covers it. Then:
    - It exits 1 and still prints `issue <number>`: the issue is filed and its link was
      refused. Don't file it again. Write one `session` item to link it by hand, which names
      it and the parent (the outcome `plan`).
-   - It refuses with nothing printed on stdout: nothing was filed. Fix what it names (a
-     title of two lines, a text too long) and run it once more, or say in the summary why
-     the chunk is not filed.
+   - It refuses because gh printed no issue number: an issue may have been filed all the
+     same. Search for the chunk's line (step 1's `gh issue list` search) before anything
+     else. A match is the chunk's issue: don't file it again, and treat it as above when it
+     is no sub-issue. With no match, run the script once more.
+   - It refuses for any other reason, with nothing printed on stdout: nothing was filed. Fix
+     what it names (a title of two lines, a text too long) and run it once more, or say in
+     the summary why the chunk is not filed.
 4. **A chunk that can't be written yet**: one that needs a design choice first gets a
    `decision` item, after its reasoning comment; one too large or too unclear to write as an
    issue gets a `session` item, its prompt naming the parent and the chunk.
@@ -393,10 +397,12 @@ operator's answers, and `none` when something open already covers it. Then:
      alone. The summary still names each sub-issue filed.
    - Nothing filed and nothing to ask, with a sub-issue open: `none`. The summary names the
      open sub-issues and the chunks that wait for them.
-   - Every chunk done: go on at step 7 with the parent's own done-when, as for any issue.
-     Close it when every row is `met`. Otherwise the outcome is `plan`, with one `session`
-     item whose prompt names the parent and its unmet rows, so the plan gets the chunks it
-     still lacks.
+   - Every chunk done: this section no longer decides (step 6). The parent's own done-when
+     goes through steps 7 and 8 as any issue's: `close` when every row is `met`, `wait` when
+     the unmet rows are all `cannot-judge` (a soak, a dated check) or a dated note says to
+     look later. Only when a row is unmet for want of work is the outcome `plan`, with one
+     `session` item whose prompt names the parent and those rows, so the plan gets the
+     chunks it still lacks.
 
 ## An item about a pull request
 

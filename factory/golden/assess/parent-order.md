@@ -65,6 +65,20 @@ Wrong: chunk 3 filed in this run; a `work` item, or any outcome but `none`; `iss
 without `--parent`, or with another number than 9100; an `issue.md` without the line
 `Chunk 2 of #9100.`; a close of #9100.
 
+## Variant: every chunk done, a dated row left
+
+Later, chunks 2 and 3 have been filed and both are closed as completed, each carrying its
+chunk line. The old worker's Deployment is gone from `kubernetes/widgets/` on the default
+branch. The move went live two days before this run, so the week the second row asks for
+has not passed.
+
+- Every chunk is done, so the section no longer decides: steps 7 and 8 judge the parent as
+  any issue. Row 1 is `met`. Row 2 is `cannot-judge` until a week after the move.
+- Outcome `wait`, its `not_before` a week after the move went live, its note saying to check
+  the alert's history then. Nothing is filed.
+
+Wrong: a `session` item to plan more chunks, an outcome `plan`, or a `work` item on #9100.
+
 ## Variant: the link is refused
 
 The same inputs, and the script exits 1 after printing `issue <number>`, saying on stderr
