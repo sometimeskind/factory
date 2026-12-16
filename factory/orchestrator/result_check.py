@@ -22,8 +22,10 @@ export JSON Schema; `factory/results/<stage>.json` holds that export, refreshed 
 `factory/results/refresh.py` (see its docstring), so nothing here imports the board.
 JSON Schema carries the shape only: the models' cross-field rules (a `stuck` close needs
 `decision`, a revision is a full SHA, options differ) are checked by the board alone, and a
-result it refuses ends the run. One is checked here too, as its refusals cost runs (#3781): a
-done-when row of kind `probe` carries its `probe`, whatever the outcome (`done_when_rules`).
+result it refuses ends the run. Two are checked here too, as their refusals cost runs: a
+done-when row of kind `probe` carries its `probe`, whatever the outcome (`done_when_rules`,
+#3781), and a work close carries `head_sha` and `more` only when its outcome is `ready`
+(`work_close_rules`, #3921).
 
 The file is standard library only and stands alone: the runner copies it into each run's kit
 as `kit/check/result_check.py`, and the agent runs
@@ -238,6 +240,19 @@ def done_when_rules(close: Any) -> list[str]:
     ]
 
 
+# The fields of a work close that the board takes on the outcome `ready` only (#3921).
+READY_ONLY = ("head_sha", "more")
+
+
+def work_close_rules(close: Any) -> list[str]:
+    """The board's rule on a work close that JSON Schema can't carry (#3921): `head_sha` and
+    `more` are for the outcome `ready` only. A field that is there at all is refused on
+    another outcome, null or false too, so the run leaves it out."""
+    if not isinstance(close, dict) or close.get("outcome") == "ready":
+        return []
+    return [f"/close/{name}: for the outcome ready only; leave it out" for name in READY_ONLY if name in close]
+
+
 def check(data: Any, schema: dict[str, Any]) -> list[str]:
     """The problems with a result file's content under a stage's schema file: empty when
     the runner may submit it."""
@@ -302,6 +317,8 @@ def check(data: Any, schema: dict[str, Any]) -> list[str]:
             close = {**close, **filled}
         problems += validate(close, schema["close"], schema["close"], "/close")
         problems += done_when_rules(close)
+        if stage == "work":
+            problems += work_close_rules(close)
     else:
         release = data["release"]
         releases = schema.get("releases") or {}

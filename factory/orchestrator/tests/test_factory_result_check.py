@@ -352,6 +352,41 @@ def test_an_assess_run_writes_no_item_with_a_command_and_does_not_release():
     assert any("/close/items: filled from" in p for p in result_check.check(listed, schema("assess")))
 
 
+# --- the work stage's result ---
+
+
+def work_close(outcome, **fields):
+    return {"close": {"outcome": outcome, "summary": "Why.", "pr": {"repo": "sometimeskind/factory", "number": 7}, **fields}}
+
+
+def test_a_ready_work_close_carries_head_sha_and_more():
+    assert result_check.check(work_close("ready", head_sha="a" * 40, more=True), schema("work")) == []
+    assert result_check.check(work_close("ready", head_sha="a" * 40), schema("work")) == []
+
+
+@pytest.mark.parametrize("outcome", ["fork", "gave-up"])
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("head_sha", "a" * 40), ("head_sha", None), ("more", True), ("more", False)],
+    ids=["head-sha", "null-head-sha", "more", "more-false"],
+)
+def test_head_sha_or_more_on_a_work_close_that_is_not_ready_is_refused(outcome, field, value):
+    """homelab#3921: the board refuses `head_sha` and `more` on a work close whose outcome
+    isn't `ready`, so the run's own check does too, naming the field, while the run can
+    still fix it."""
+    problems = result_check.check(work_close(outcome, **{field: value}), schema("work"))
+    assert f"/close/{field}: for the outcome ready only; leave it out" in problems
+    # Without them the same close checks.
+    assert result_check.check(work_close(outcome), schema("work")) == []
+
+
+def test_the_work_roles_result_section_keeps_head_sha_and_more_to_ready():
+    """homelab#3921: the role says so where it shows the shapes."""
+    text = (RESULTS.parent / "roles" / "work" / "AGENTS.md").read_text()
+    section = " ".join(text.split("\n## The result\n", 1)[1].split())
+    assert "`head_sha` and `more` belong to `ready` only" in section
+
+
 def test_a_helm_chart_live_by_chart_and_a_dependency_block_as_operator_check():
     # homelab#3394 and #3395: the shapes factory-board#33 added pass the run's own check.
     by_chart = {"close": {**HEALTHY["close"], "live": {"by": "chart", "on": "loki", "value": "21.6.4"}}}

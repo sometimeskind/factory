@@ -261,6 +261,9 @@ says, and stop. One of these shapes:
   False, or left out, when this pull request is the issue's last: the assess stage then
   checks the issue's done-when. It is false on the third pull request, whatever is left:
   say what is left in the summary.
+- `head_sha` and `more` belong to `ready` only: a `gave-up` or `fork` close leaves both out,
+  even as `null` or `false`, or the result check refuses it (the board refuses either one
+  set on those outcomes, and the run is lost).
 - `gave-up` and `fork` may carry `pr` too, when a pull request exists.
 - `note`: optional, one line of at most 300 characters, for the next runs of this stage on
   any issue: a trap in this repository's CI or tooling that cost you time and is not
