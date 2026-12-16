@@ -447,6 +447,16 @@ def _wanted(data: dict[str, Any]) -> str:
     return ",".join(f"{want['capability']}:{want['effect']}" for want in wants)
 
 
+def _friction(data: dict[str, Any]) -> str:
+    """What a run's close says cost it (`friction`, on every stage's result, homelab#3907),
+    for its `event=run` line: `<kind>:<cost>` each, like `_wanted`. Both are words off the
+    board's lists; `where` and `why` are free text and the line is unquoted, so they stay on
+    the board, in the item's result."""
+    close = data.get("close")
+    costs = close.get("friction", []) if isinstance(close, dict) else []
+    return ",".join(f"{cost['kind']}:{cost['cost']}" for cost in costs)
+
+
 def release_refused(fields: dict[str, Any], merge: Merge | None, repo: Repo | None, now: datetime) -> list[str]:
     """Why a deploy check's run may not release (#3657), as the role's step 4 says, each line
     saying what to do instead; empty when it may. Worked out at the run's start, so the run's
@@ -1429,6 +1439,9 @@ class SystemdRunner:
             wanted = _wanted(data)
             if wanted:
                 fields["wanted"] = wanted
+            friction = _friction(data)
+            if friction:
+                fields["friction"] = friction
             # What a ticket remembers of the close: the pull request it named.
             record["closed_with"] = data.get("close")
         except Exception as exc:  # noqa: BLE001 - the board's refusal is the record

@@ -109,6 +109,13 @@ digest, an item) is the weekly report's (#3259).
 cd ~/src/factory && ~/.local/share/factory/venv/bin/python -m factory.orchestrator wanted
 ```
 
+**What cost the runs** (homelab#3579). Every stage's result may also name `friction`, what in
+the code or the tooling cost the run (`kind` `slow`, `misleading`, `flaky`, `toil` or
+`bug-seen`; `where`, a pointer; `cost` `minutes` or `wrong-turn`; and a `why`), described
+in each role beside `wanted`. The run line carries `friction=<kind>:<cost>,…` (homelab#3907),
+words off the board's lists only: `where` and `why` are free text and the line is unquoted,
+so they stay on the board, in the item's `result`. Nothing reads it into a report yet.
+
 ## The factory user
 
 The factory's stage runs (#3001, build step 4) execute as the Unix user `factory`, never as
