@@ -93,8 +93,7 @@ merge = true
 approve_every_pr = true
 
 # The tool gateway (homelab#3241): it holds a cluster write credential, so every PR waits on
-# the operator's approval of its head, as factory-board's do. Its image joins [chain] once
-# homelab pins it (#3241 step 5).
+# the operator's approval of its head, as factory-board's do. Its image is in [chain].
 [[github.repos]]
 name = "sometimeskind/factory-gateway"
 deploys_through = "sometimeskind/homelab"
@@ -162,6 +161,13 @@ workflow = "CI"
 [[chain.images]]
 name = "meals-mcp"
 repo = "sometimeskind/meals-mcp"
+workflow = "CI"
+
+# The tool gateway (homelab#3241): homelab pins it in kubernetes/factory-gateway/, and
+# Renovate bumps it in a PR of its own, outside the image digests group.
+[[chain.images]]
+name = "factory-gateway"
+repo = "sometimeskind/factory-gateway"
 workflow = "CI"
 
 # Built from homelab's own docker/<image>/ by .github/workflows/<image>.yml. A homelab PR
