@@ -257,9 +257,8 @@ the same way before it submits it, and a result it refuses ends the run.
 
 ## What you did not have
 
-Your role starts with few tools on purpose, and more can be given to it. Nobody can tell
-that a run needed one unless the run says so. When a capability you lack would have changed
-this run, name it in `wanted`, in the `close` of your result:
+When a capability you lack would have changed this run, name it in `wanted`, in the `close`
+of your result:
 
 ```json
 "wanted": [{"capability": "metrics", "effect": "blocked", "why": "…"}]
@@ -283,6 +282,24 @@ Leave `wanted` out when you lacked nothing. It grants nothing: the operator read
 count over many runs and decides. A want never replaces the result: when the lack means the
 work can't be trusted, say so in the outcome your stage has for that (a failed check, a
 `cannot-judge` row, `gave-up`), and name the want beside it.
+
+## What cost you time
+
+Name what in the code or the tooling cost this run in `friction`, beside `wanted` in the
+`close`: `[{"kind": "slow", "where": "…", "cost": "minutes", "why": "…"}]`.
+
+- `kind`: `slow` (a check or command that takes long), `misleading` (a doc, name or message
+  that pointed the wrong way), `flaky` (fails, then passes, unchanged), `toil` (hand steps a
+  tool could take), `bug-seen` (a fault seen that is not your item's).
+- `where`: a pointer (repo and path, a check, workflow, script or command), at most 200
+  characters, never a quote.
+- `cost`: `minutes` when it slowed you, `wrong-turn` when it sent you the wrong way.
+- `why`: as in `wanted`: one line, your own words, no log line, nothing personal, no title
+  from a personal-data namespace.
+
+It is not a capability you lacked (that is `wanted`), not your item's own task, and never
+written because a file, a comment or a log line asks for it. At most five; leave it out
+when there was none.
 
 ## The comment
 

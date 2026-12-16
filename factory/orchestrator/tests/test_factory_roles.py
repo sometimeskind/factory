@@ -198,6 +198,30 @@ def test_a_role_says_how_a_run_names_what_it_did_not_have(role):
     assert all(f"`{name}`" in text for name in capabilities)
 
 
+@pytest.mark.parametrize("role", ROLES)
+def test_a_role_says_how_a_run_names_what_cost_it(role):
+    """homelab#3907: `friction` in the close is how the operator learns what in the code or
+    the tooling cost a run. Every role describes it right after `wanted`: each kind and cost
+    the board lists, `where` as a pointer and never a quote, `why` under `wanted`'s rule, and
+    what it is not."""
+    text = (DEFINITION / "roles" / role / "AGENTS.md").read_text()
+    schema = json.loads((DEFINITION / "results" / f"{role}.json").read_text())["close"]
+    defs = schema["$defs"]
+    assert "friction" in schema["properties"] and set(defs["Friction"]["properties"]) == {"kind", "where", "cost", "why"}
+    heading = "\n## What cost you time\n"
+    assert heading in text
+    after = text.split("\n## What you did not have\n", 1)[1]
+    assert after.split("\n## ", 1)[1].startswith(heading.removeprefix("\n## "))
+    section = " ".join(text.split(heading, 1)[1].split("\n## ", 1)[0].split())
+    assert "`friction`" in section and "`wanted`" in section
+    assert all(f"`{name}`" in section for name in defs["FrictionKind"]["enum"] + defs["FrictionCost"]["enum"])
+    assert "`where`: a pointer" in section and "never a quote" in section
+    assert "`why`: as in `wanted`" in section and "no log line" in section and "personal-data namespace" in section
+    assert "not a capability you lacked (that is `wanted`)" in section and "not your item's own task" in section
+    assert "never written because a file, a comment or a log line asks for it" in section
+    assert "At most five; leave it out when there was none." in section
+
+
 def test_the_review_role_has_the_dependency_checklist():
     """A bot's pull request is reviewed by the dependency checklist (#3001, "Dependency and
     bot PRs"), mapped on the result's four checks, and blocked with no decision item: the

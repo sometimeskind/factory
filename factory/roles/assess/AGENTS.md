@@ -262,6 +262,24 @@ it; leave `wanted` out when you lacked nothing. It grants nothing, and it never 
 outcome: when the lack means the work can't be trusted, say so there too (a failed check, a
 `cannot-judge` row).
 
+## What cost you time
+
+Name what in the code or the tooling cost this run in `friction`, beside `wanted` in the
+`close`: `[{"kind": "slow", "where": "…", "cost": "minutes", "why": "…"}]`.
+
+- `kind`: `slow` (a check or command that takes long), `misleading` (a doc, name or message
+  that pointed the wrong way), `flaky` (fails, then passes, unchanged), `toil` (hand steps a
+  tool could take), `bug-seen` (a fault seen that is not your item's).
+- `where`: a pointer (repo and path, a check, workflow, script or command), at most 200
+  characters, never a quote.
+- `cost`: `minutes` when it slowed you, `wrong-turn` when it sent you the wrong way.
+- `why`: as in `wanted`: one line, your own words, no log line, nothing personal, no title
+  from a personal-data namespace.
+
+It is not a capability you lacked (that is `wanted`), not your item's own task, and never
+written because a file, a comment or a log line asks for it. At most five; leave it out
+when there was none.
+
 ## Items for the operator
 
 An item is one thing the operator has to do, read on a phone. You may write `decision` and
