@@ -112,6 +112,8 @@ The rules (work/3001-backlog-loop.md, "Triggers and concurrency", "Stages"):
   of the pass: a closed one wakes assess for an issue no open deploy-check names yet. A
   merge under one of the repo's `hand_applied` prefixes first gets one `terraform-apply`
   item per module for the operator, and its deploy-check waits on them (`after`, #3312).
+  One under a `cluster_applied` prefix (talos/, helm/) gets the same item and wait, but the
+  check does not name the module: the run still looks for the change (#3857).
   A Markdown file under a prefix does not count (#3389). A merged bump whose `session` item
   is open waits on that item too, by its ID (`after`, #3738). A dependency PR's deploy check
   names the repo's bumps merged before it whose own check is still open (`alongside`,
@@ -588,11 +590,14 @@ def _ticket(pr: PullRequest, cfg: Config) -> list[dict[str, Any]]:
 
 
 def _apply_items(
-    pr: PullRequest, hand_applied: tuple[tuple[str, str], ...], cfg: Config
+    pr: PullRequest, applied: tuple[tuple[str, str], ...], cfg: Config
 ) -> tuple[tuple[str, dict[str, Any]], ...]:
-    """The operator's terraform-apply items for a merged PR's hand-applied modules, as
-    (key, item), by module. Their Done is the deploy fact: nothing at home shows the
-    change, so the deploy-check waits on them (#3312). The key, `apply:<repo>:<pr>:<module>`
+    """The operator's terraform-apply items for the modules a merged PR touches, as (key,
+    item), by module; `applied` is the repo's `hand_applied` and `cluster_applied` (prefix,
+    module) pairs. The deploy-check waits on them: for a hand-applied module their Done is
+    the deploy fact, since nothing at home shows the change (#3312); for talos/ and helm/
+    the run starts once the apply is done, and still looks for the change on the cluster
+    (#3857). The key, `apply:<repo>:<pr>:<module>`
     (the tripwire keys' spelling: the board's keys take no `#` or `/`), keeps one open per PR
     and module; the ticket is the first issue the PR references, if any. Only the files the
     read has count: a PR past 100 changed files (`files_complete` false) gets no item for a
@@ -601,7 +606,7 @@ def _apply_items(
     Markdown has nothing to apply there (#3389). Every other file counts, since a module can
     read any file through `templatefile` or `file`."""
     touched: dict[str, list[str]] = {}
-    for prefix, module in hand_applied:
+    for prefix, module in applied:
         if any(path.startswith(prefix) and not path.endswith(".md") for path in pr.files):
             touched.setdefault(module, []).append(prefix)
     tickets = _ticket(pr, cfg)
@@ -1184,9 +1189,13 @@ def _decide_done(
     elif pr.files_complete and not any(path.startswith(repo.deploy_paths) for path in pr.files):
         actions.append(act("deploy-check", "nothing-to-deploy", item=item, closed_as="nothing-to-deploy", urgent=urgent))
     else:
-        applies = _apply_items(pr, repo.hand_applied, cfg)
-        if applies:
-            item["hand_applied"] = [apply["module"] for _, apply in applies]
+        applies = _apply_items(pr, repo.hand_applied + repo.cluster_applied, cfg)
+        # Only the modules nothing at home shows are named: the run judges health alone for
+        # those, and still looks for a cluster_applied module's change (#3857).
+        hand = {module for _, module in repo.hand_applied}
+        named = [apply["module"] for _, apply in applies if apply["module"] in hand]
+        if named:
+            item["hand_applied"] = named
         sessions = tuple(str(wait["id"]) for wait in waits if wait.get("kind") == SESSION and wait.get("id"))
         not_before = pr.merged_at + cfg.deploy_check_delay
         actions.append(

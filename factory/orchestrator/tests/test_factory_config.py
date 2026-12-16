@@ -78,6 +78,31 @@ def test_a_wrong_hand_applied_table_is_refused(hand_applied, says):
         parse(data)
 
 
+def test_the_committed_definition_has_talos_and_helm_wait_on_the_talos_apply():
+    # Only the operator applies talos/ and helm/ (Talos's inline manifests), and the cluster
+    # shows what they change: their deploy check waits on the apply and still looks (#3857).
+    homelab, *satellites = config.load().repos
+    assert dict(homelab.cluster_applied) == {"helm/": "talos", "talos/": "talos"}
+    assert all(repo.cluster_applied == () for repo in satellites)
+
+
+@pytest.mark.parametrize(
+    ("cluster_applied", "says"),
+    [
+        ({"talos/": "talos-cluster"}, "module"),
+        ({"terraform/": "talos"}, "deploy_paths"),
+        (["talos/"], "table"),
+        ({"hetzner/": "talos"}, "hand_applied"),
+        ({"talos/": "hetzner"}, "hand_applied"),
+    ],
+)
+def test_a_wrong_cluster_applied_table_is_refused(cluster_applied, says):
+    data = copy.deepcopy(raw())
+    data["github"]["repos"][0]["cluster_applied"] = cluster_applied
+    with pytest.raises(config.ConfigError, match=says):
+        parse(data)
+
+
 def test_the_committed_definition_names_homelab_s_session_paths():
     # The dependency-upgrades skill's types B to E: talos/ and helm/ (an infra window) and
     # every hand-applied module (the workstation, or a window).

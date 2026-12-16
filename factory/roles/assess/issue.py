@@ -28,6 +28,13 @@ five things and nothing else, each to the one place the run's own item names.
         (#3001): the reconciler reads it, and the label `hold-lifted` lifts it. For an
         alert-born item (a page, #3700) the same, with the alert's name and the page's key
         as where it came from.
+    python3 kit/role/issue.py file --parent <number> --title-file title.txt --file issue.md
+        For an issue's item whose issue is a parent with an Order list (#3481): open a chunk's
+        issue in the parent's repository and link it as the parent's sub-issue. `<number>` is
+        the item's own issue, and no other is taken. Prints `issue <number>`. When GitHub
+        refuses the link, the issue stays filed, unlinked: the script prints `issue <number>`
+        all the same, says on stderr that the link was refused and exits 1. The issue's last
+        line names the parent, so the link can be made by hand.
     python3 kit/role/issue.py severity <P0|P1|P2|P3>
         Set the item's issue's severity (#3711): add that label and remove any other of the
         four, so the issue carries exactly one. Prints `severity <level> <repo>#<n>, was ...`
@@ -89,6 +96,15 @@ _REFUSED = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 
 class Refused(Exception):
     """What the script will not do, said in a line."""
+
+
+class Unlinked(Refused):
+    """A sub-issue was filed and its link to the parent refused: `said` is what the script
+    prints all the same, so the run knows the issue it filed."""
+
+    def __init__(self, said: str, why: str):
+        super().__init__(why)
+        self.said = said
 
 
 def _credentials() -> list[str]:
@@ -328,6 +344,39 @@ def _page(item: dict) -> str | None:
     return f"the page {name} ({key})"
 
 
+def _link(repo: str, parent: int, child: int, gh) -> None:
+    """Link `child` as a sub-issue of `parent`, both in `repo`: the REST endpoint takes the
+    child's ID, not its number."""
+    child_id = gh(["api", f"repos/{repo}/issues/{child}", "--jq", ".id"]).strip()
+    if not re.fullmatch(r"[1-9][0-9]{0,19}", child_id):
+        raise Refused(f"gh printed no ID for {repo}#{child}")
+    gh(["api", "--method", "POST", f"repos/{repo}/issues/{parent}/sub_issues", "-F", f"sub_issue_id={child_id}"])
+
+
+def file_sub_issue(item: dict, parent: int, title_path: Path, path: Path, gh) -> str:
+    """File a chunk of the item's issue's Order list as its sub-issue (#3481)."""
+    repo, number = _subject(item, "issue")
+    if parent != number:
+        raise Refused(f"--parent {parent} is not this item's issue ({repo}#{number})")
+    title = _one_line(title_path, TITLE_MAX, "the title")
+    body = _text(path, BODY_MAX, "the issue's text")
+    _no_credential(f"{title}\n{body}", "the issue", _credentials())
+    _no_source(f"{title}\n{body}", "the issue")
+    _open_issue(repo, number, gh)
+    # Written by the script, so the sub-issue always names its parent, linked or not.
+    with_source = f"{body.rstrip()}\n\n{SOURCE}{repo}#{number}, as a chunk of its Order list.\n"
+    url = gh(["issue", "create", "--repo", repo, "--title", title, "--body", with_source]).strip()
+    found = re.search(r"/issues/([0-9]+)$", url)
+    if not found:
+        raise Refused("gh printed no issue number: whether an issue was filed is not known")
+    child = int(found.group(1))
+    try:
+        _link(repo, number, child, gh)
+    except Refused as exc:
+        raise Unlinked(f"issue {child}", f"{repo}#{child} is filed, and its link to {repo}#{number} was refused: {exc}") from exc
+    return f"issue {child}"
+
+
 def file(item: dict, title_path: Path, path: Path, gh) -> str:
     page = _page(item)
     repo, number = _subject(item, "pr") if page is None else ("", 0)
@@ -359,6 +408,7 @@ def main(argv: list[str], gh=_gh, item_path: Path = ITEM, today: str | None = No
         command.add_argument("--file", type=Path, required=True)
         if name == "file":
             command.add_argument("--title-file", type=Path, required=True)
+            command.add_argument("--parent", type=int)
         if name == "close":
             command.add_argument("--not-planned", action="store_true")
     commands.add_parser("severity").add_argument("level", choices=SEVERITIES)
@@ -375,9 +425,13 @@ def main(argv: list[str], gh=_gh, item_path: Path = ITEM, today: str | None = No
             said = close(item, args.file, gh)
         elif args.command == "comment":
             said = comment(item, args.file, gh, _run_id(item_path.parent / MANIFEST))
+        elif args.parent is not None:
+            said = file_sub_issue(item, args.parent, args.title_file, args.file, gh)
         else:
             said = file(item, args.title_file, args.file, gh)
     except Refused as exc:
+        if isinstance(exc, Unlinked):
+            print(exc.said)
         print(f"refused: {exc}", file=sys.stderr)
         return 1
     print(said)

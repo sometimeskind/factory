@@ -83,6 +83,11 @@ class Repo:
     # whose code authenticates or runs the factory (factory-board), so the gate does not
     # rest on a file in that repo (homelab#3254).
     approve_every_pr: bool = False
+    # Path prefixes, each with its Terraform root module, whose change only the operator
+    # applies and the cluster then shows (talos/, helm/). A merged PR that touches one gets a
+    # terraform-apply item per module, as `hand_applied` does, and its deploy-check waits on
+    # them, but does not name them: the run still looks for the change (#3857).
+    cluster_applied: tuple[tuple[str, str], ...] = ()
 
 
 # The Terraform root modules the board's terraform-apply item takes.
@@ -515,7 +520,10 @@ def parse(data: dict, stages: dict[str, dict]) -> Config:
 
     repos = []
     for entry in github["repos"]:
-        keys = {"name", "issues", "work_docs", "deploy_paths", "deploys_through", "merge", "hand_applied", "session_paths", "approve_every_pr"}
+        keys = {
+            "name", "issues", "work_docs", "deploy_paths", "deploys_through", "merge", "hand_applied", "session_paths",
+            "approve_every_pr", "cluster_applied",
+        }
         extra = sorted(set(entry) - keys)
         if extra or "name" not in entry:
             raise ConfigError(f"[[github.repos]] needs name and has unknown key(s): {extra}")
@@ -525,14 +533,22 @@ def parse(data: dict, stages: dict[str, dict]) -> Config:
             if type(entry.get(flag, False)) is not bool:
                 raise ConfigError(f"[[github.repos]] {entry['name']} {flag} must be a bool")
         deploy_paths = tuple(entry.get("deploy_paths", ()))
-        hand_applied = entry.get("hand_applied", {})
-        if not isinstance(hand_applied, dict):
-            raise ConfigError(f"[[github.repos]] {entry['name']} hand_applied must be a table of prefix = module")
-        for prefix, module in hand_applied.items():
-            if module not in TERRAFORM_MODULES:
-                raise ConfigError(f"[[github.repos]] {entry['name']} hand_applied names {module!r}, not a module")
-            if not prefix.startswith(deploy_paths) or not deploy_paths:
-                raise ConfigError(f"[[github.repos]] {entry['name']} hand_applied {prefix!r} is under none of its deploy_paths")
+        tables = {}
+        for key in ("hand_applied", "cluster_applied"):
+            table = entry.get(key, {})
+            if not isinstance(table, dict):
+                raise ConfigError(f"[[github.repos]] {entry['name']} {key} must be a table of prefix = module")
+            for prefix, module in table.items():
+                if module not in TERRAFORM_MODULES:
+                    raise ConfigError(f"[[github.repos]] {entry['name']} {key} names {module!r}, not a module")
+                if not prefix.startswith(deploy_paths) or not deploy_paths:
+                    raise ConfigError(f"[[github.repos]] {entry['name']} {key} {prefix!r} is under none of its deploy_paths")
+            tables[key] = table
+        hand_applied, cluster_applied = tables["hand_applied"], tables["cluster_applied"]
+        # A module the cluster shows is never one nothing at home shows: the deploy check
+        # names only the latter, so one prefix or module in both would be read two ways.
+        if set(hand_applied) & set(cluster_applied) or set(hand_applied.values()) & set(cluster_applied.values()):
+            raise ConfigError(f"[[github.repos]] {entry['name']} cluster_applied names a prefix or module that hand_applied has")
         session_paths = entry.get("session_paths", [])
         if not isinstance(session_paths, list) or not all(isinstance(path, str) and path for path in session_paths):
             raise ConfigError(f"[[github.repos]] {entry['name']} session_paths must be a list of path prefixes")
@@ -550,6 +566,7 @@ def parse(data: dict, stages: dict[str, dict]) -> Config:
                 tuple(sorted(hand_applied.items())),
                 tuple(session_paths),
                 entry.get("approve_every_pr", False),
+                tuple(sorted(cluster_applied.items())),
             )
         )
     if len({repo.name for repo in repos}) != len(repos):
