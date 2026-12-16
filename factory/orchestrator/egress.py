@@ -14,8 +14,9 @@ at the evidence, never quote it), and this module is its check, in three places:
   write, and a command line that runs `gh` or `git_work.py` (its inline text, and every
   file it sends with `--body-file`, `--file`, …), are refused when they hold an eight-word
   run the run read, or an email address, an IBAN or a share key. Code under `repos/` is
-  checked only against the critical reads, and not for shapes: code holds addresses, and a
-  run may fix a log message in the code it read. What it can't read (an unknown file tool,
+  checked only against the critical reads, only on the runs the write adds (not those the
+  file held before it, #3833), and not for shapes: code holds addresses, and a run may fix
+  a log message in the code it read. What it can't read (an unknown file tool,
   an open quote, stdin, a command substitution on a writing line) it refuses.
 - `check_result`, from the runner, as `core`, on the collected `result.json` and record,
   so a result is checked by something the run can't change.
@@ -345,6 +346,15 @@ def _after(path: Path, tool: str, tool_input: dict[str, Any]) -> str | None:
     return text
 
 
+def _before(path: Path) -> str:
+    """The file as it is before the call: empty when there is none, or it can't be read as
+    text, so that all of the file after the write counts as added."""
+    try:
+        return path.read_text()
+    except (OSError, UnicodeDecodeError):
+        return ""
+
+
 def _writes(command: str) -> bool:
     """Whether the line may write out: it names the commit script, or gh in anything but a
     known read. What this can't read counts as a write."""
@@ -467,6 +477,10 @@ def check(event: dict[str, Any], run_dir: Path) -> str | None:
         if text is None:
             return f"{name}: this {tool} can't be read, so it is refused"
         code = name.startswith("repos/")
+        if code:
+            # Code is checked on what the write adds (#3833): text the clone already holds came
+            # from GitHub or from a write that passed, and keeping it sends nothing new.
+            critical = critical - shingles(_before(path))
         why = verdict(text, critical, other, prose=not code)
         return None if why is None else f"{name} can't be written: {why}"
     if tool == "Bash":
