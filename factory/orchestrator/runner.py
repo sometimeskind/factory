@@ -527,6 +527,51 @@ def prompt(manifest: dict[str, Any]) -> str:
     )
 
 
+# The heading of the run's limits in its system prompt (#3859); a role that refers to its cap
+# names it.
+LIMITS_HEADING = "## This run's limits"
+
+
+def limits(manifest: dict[str, Any]) -> str:
+    """The limits the run works under, as plain facts for the end of its system prompt
+    (#3859): when it started (UTC) and its time cap, and for a `work` run of a ticket the
+    ticket's points cap and the points its earlier runs used toward it (`ticket_points_cap`,
+    `ticket_points_used`). Read from the manifest, so the two can't disagree. A fact the
+    manifest does not hold is left out, and with no start and cap there is no block ("")."""
+    started, cap = manifest.get("started_at"), manifest.get("cap_minutes")
+    try:
+        at = datetime.fromisoformat(started) if isinstance(started, str) else None
+    except ValueError:
+        at = None
+    if at is None or type(cap) is not int:
+        return ""
+    # The unit's cap counts from the end of its setup, a little after the manifest's start.
+    stops = (at + timedelta(minutes=cap)).isoformat(timespec="seconds")
+    lines = [
+        LIMITS_HEADING,
+        "",
+        "Written by the runner when it started this run. `date -u` gives the time now.",
+        "",
+        f"- Started: {started}",
+        f"- Time cap: {cap} minutes. The run is stopped at {stops} at the earliest, and a run stopped at its cap submits no result.",
+    ]
+    points_cap, used = manifest.get("ticket_points_cap"), manifest.get("ticket_points_used")
+    if type(points_cap) is int and type(used) is int:
+        lines += [
+            f"- Ticket points cap: {points_cap} points of the 5-hour usage window, for all of this ticket's runs."
+            " Once they are used, no run of the ticket starts until the operator lets it go on.",
+            f"- Ticket points used: {used}, by this ticket's earlier runs. This run's own are added when it ends.",
+        ]
+    return "\n".join(lines) + "\n"
+
+
+def system_prompt(role_text: bytes, manifest: dict[str, Any]) -> bytes:
+    """The role's AGENTS.md with the run's limits (`limits`) after it; the stage's notes join
+    it here once they exist (phase B)."""
+    block = limits(manifest)
+    return role_text if not block else role_text.rstrip(b"\n") + b"\n\n" + block.encode()
+
+
 def _add(archive: tarfile.TarFile, name: str, data: bytes) -> None:
     info = tarfile.TarInfo(name)
     info.size, info.mode = len(data), 0o600
@@ -573,8 +618,8 @@ def kit(
         _add(archive, "manifest.json", json.dumps(manifest, indent=1).encode())
         _add(archive, "item.json", json.dumps(item, indent=1).encode())
         _add(archive, "agent.json", json.dumps(agent, indent=1).encode())
-        # The role's AGENTS.md; the stage's notes join it here once they exist (phase B).
-        _add(archive, "system-prompt.md", (role / "AGENTS.md").read_bytes())
+        # The role's AGENTS.md and the run's limits (#3859), for every harness and every stage.
+        _add(archive, "system-prompt.md", system_prompt((role / "AGENTS.md").read_bytes(), manifest))
         _add_dir(archive, "role")
         for path in sorted(role.rglob("*")):
             name = f"role/{path.relative_to(role)}"
@@ -839,6 +884,11 @@ class SystemdRunner:
             manifest["resumes"] = home
             # Whether the session goes on, or a new one starts in the parked directory.
             manifest["resume"] = resume
+        if ticket is not None:
+            # The ticket's cap and what its runs used toward it, for the run's limits (#3859):
+            # the ticket's own count, so a resumed run is told its earlier runs' points.
+            manifest["ticket_points_cap"] = self._cfg.ticket_points
+            manifest["ticket_points_used"] = ticket_caps.used(ticket)
         grafana = self._cfg.stages[stage].grafana
         manifest["grafana"] = grafana
         job = claude_code.AgentJob(
