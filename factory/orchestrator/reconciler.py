@@ -30,11 +30,15 @@ The rules (docs/how-it-works.md, "The loop"):
 - An assess item a run holds is left alone: after its close the hash decides.
 - An open issue the operator holds (`operator_holds`: an open operator item that holds it,
   an open PR of a trusted author that references it, an open sub-issue) gets no `new`, `changed` or `reopened`
-  item, and an unclaimed item with only those reasons is superseded as `held` (#3499): the
-  run could only say the issue is covered. Once nothing holds it, its hash still differs
-  from its last assessment, so the next pass writes the item with its usual reason. The
-  board's own wakes (`dated`, `deploy-checks-closed`, `operator-items-closed`, …) are
-  left alone.
+  item (#3499). An unclaimed, non-urgent item whose reasons are drawn from those and the
+  board's `operator-items-closed` and `deploy-checks-closed` wakes (`HELD_REASONS`) is
+  superseded as `held`, whoever wrote it (#3910): the run could only say the issue is
+  covered, and a wake the board wrote before the cover appeared is no different. Once
+  nothing holds it, its hash still differs from its last assessment, so the next pass
+  writes the item with its usual reason; an issue assessed under its current hash is the
+  orphaned sweep's, and an operator item's close wakes it again. Kept: an urgent item (an
+  unhealthy deploy check's wake, a page), and any item with a `dated`, `sub-issue-closed`,
+  `orphaned` or `closed-elsewhere` reason.
 - An open parent whose sub-issue closed (as completed or as not planned) after its last
   assessment began is assessed again (`sub-issue-closed`, #3480), whether or not the
   operator holds it: an open sibling holds it from the reasons above, not from this one, so
@@ -71,7 +75,10 @@ from .hashing import input_hash
 CLOSED = "closed"
 # The reasons the reconciler writes for an open issue, as against the board's own wakes.
 OWN_REASONS = frozenset({"new", "changed", "reopened"})
-# Why an unclaimed assess item of those reasons is superseded while the operator holds the issue.
+# The reasons an unclaimed, non-urgent assess item may have and still be superseded while the
+# operator holds the issue: its own, and the board's wakes a cover can arrive after (#3910).
+HELD_REASONS = OWN_REASONS | {"operator-items-closed", "deploy-checks-closed"}
+# Why such an item is superseded while the operator holds the issue.
 HELD = "held"
 # Why an open parent is assessed again: a sub-issue closed since its last assessment began
 # (#3480). The board must know the reason, or it refuses the write.
@@ -291,7 +298,7 @@ def decide(
         why: list[str] = []
         if issue.is_open and (issue.repo, issue.number) in holding:
             # A sub-issue's wake merges into the open item instead.
-            if not woken and item is not None and has and has <= OWN_REASONS and not item.get("urgent"):
+            if not woken and item is not None and has and has <= HELD_REASONS and not item.get("urgent"):
                 actions.append(Action("supersede", issue.repo, issue.number, (HELD,), item_id=item["id"]))
         else:
             reason = _reason(issue, last, cfg.parked_label)

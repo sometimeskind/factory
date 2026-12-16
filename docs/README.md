@@ -52,13 +52,20 @@ operator's items, which every pass now reads) and `pull_requests.py` (a PR); wha
 `dispatcher.py`. Both are tested rule by rule in
 `factory/orchestrator/tests/`. An open issue the operator holds (an open operator item
 that holds it, an open PR that references it by a trusted author and not from a fork, an
-open sub-issue) gets no `new`, `changed` or `reopened` assess item, and an unclaimed one
-with only those reasons is superseded as `held` (#3499): its run could only conclude that
-the issue is covered. The orphaned sweep uses the same test, so a stranger's PR (two of the
+open sub-issue) gets no `new`, `changed` or `reopened` assess item (#3499). An unclaimed,
+non-urgent one whose reasons are drawn from those and the board's `operator-items-closed`
+and `deploy-checks-closed` wakes is superseded as `held`, whoever wrote it (#3910): its run
+could only conclude that the issue is covered, and a wake the board wrote before the cover
+appeared (the operator closes the last holding item, then a session writes the next one or
+opens a PR) is no different. An urgent item (an unhealthy deploy check's wake, a page) is
+kept, and so is any item with a `dated`, `sub-issue-closed`, `orphaned` or
+`closed-elsewhere` reason. The orphaned sweep uses the same test, so a stranger's PR (two of the
 factory's repos are public) covers an issue for neither. Once nothing holds
-it, the next pass writes the item with its usual reason. The board's own wakes are written
-as before, but for a healthy deploy check's, which the board holds back on an issue an open
-operator item holds ([the board](https://github.com/sometimeskind/homelab/blob/d9a0e4a09dd8c77501e333dbc9c929eb311bc5de/docs/pilot/README.md#the-board)): a held issue gets no assess run from either. An open parent whose sub-issue closed (as completed or as not planned)
+it, the next pass writes the item with its usual reason; an issue assessed under its
+current hash has nothing open then, so the orphaned sweep assesses it again (a PR cover
+whose merge woke nothing), and an operator item's close is a wake of its own. The board's
+own wakes are written as before (it holds back a healthy deploy check's on an issue an open
+operator item holds, [the board](https://github.com/sometimeskind/homelab/blob/d9a0e4a09dd8c77501e333dbc9c929eb311bc5de/docs/pilot/README.md#the-board)); the reconciler decides on its next pass, since only it reads the PR and sub-issue half of the cover. An open parent whose sub-issue closed (as completed or as not planned)
 after its last assessment began gets an assess item with the reason `sub-issue-closed`
 (#3480), held or not, so assess can file its next sub-issues or close it: the read asks for
 each sub-issue's state and close time in the same query, and "began" is the assessment's
