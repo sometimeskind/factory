@@ -1540,6 +1540,111 @@ def test_a_green_head_or_a_failure_without_a_time_has_no_failed_since(tmp_path):
     assert open_pr(tmp_path / "b", **checks(check("FAILURE"))).failed_since is None
 
 
+# --- the base: has it moved since the head's failing checks began (#3539)? ---
+
+BASE_TIP = {"baseRef": {"target": {"oid": MERGE, "committedDate": "2026-11-24T11:00:00Z"}}}
+
+
+def began(at, conclusion="FAILURE", completed=None):
+    return {**check(conclusion), "startedAt": at, "completedAt": completed or at}
+
+
+def test_a_base_committed_after_every_failing_check_began_has_moved(tmp_path):
+    late_status = {**status("FAILURE"), "createdAt": "2026-11-24T10:30:00Z"}
+    # A check that passed after the base moved says nothing about the failing ones.
+    passed_late = began("2026-11-24T11:30:00Z", conclusion="SUCCESS")
+    found = open_pr(tmp_path, **BASE_TIP, **checks(began("2026-11-24T09:00:00Z", completed="2026-11-24T11:30:00Z"), late_status, passed_late))
+    assert found.base_sha == MERGE and found.base_moved
+
+
+@pytest.mark.parametrize(
+    "contexts",
+    [
+        [began("2026-11-24T09:00:00Z"), began("2026-11-24T11:30:00Z")],
+        [{**status("FAILURE"), "createdAt": "2026-11-24T11:30:00Z"}],
+        [check("FAILURE")],
+        [began("2026-11-24T09:00:00Z", conclusion="SUCCESS")],
+    ],
+    ids=["a-failing-check-began-after-it", "a-failing-status-written-after-it", "no-time", "nothing-fails"],
+)
+def test_a_base_a_failing_check_may_have_seen_has_not_moved(tmp_path, contexts):
+    found = open_pr(tmp_path, **BASE_TIP, **checks(*contexts))
+    assert found.base_sha == MERGE and not found.base_moved
+
+
+def test_a_check_run_without_its_start_is_dated_by_its_completion(tmp_path):
+    early = {**check("FAILURE"), "completedAt": "2026-11-24T10:00:00Z"}
+    late = {**check("FAILURE"), "completedAt": "2026-11-24T11:30:00Z"}
+    assert open_pr(tmp_path / "a", **BASE_TIP, **checks(early)).base_moved
+    assert not open_pr(tmp_path / "b", **BASE_TIP, **checks(late)).base_moved
+
+
+def test_a_pr_without_its_base_has_none_and_no_move(tmp_path):
+    found = open_pr(tmp_path, baseRef=None, **checks(began("2026-11-24T09:00:00Z")))
+    assert found.base_sha is None and not found.base_moved
+
+
+# --- the bots' rebase: the write (#3539) ---
+
+
+class RebaseGh:
+    """Answers a PR's read with its body, and takes an edit or a comment."""
+
+    def __init__(self, body="", fail=None):
+        self.calls, self.body, self.fail = [], body, fail
+
+    def __call__(self, args):
+        self.calls.append(args)
+        if self.fail:
+            return subprocess.CompletedProcess(args, 1, "", self.fail)
+        return subprocess.CompletedProcess(args, 0, json.dumps({} if "-X" in args else {"body": self.body}), "")
+
+
+RENOVATE_BODY = (
+    "This PR contains the following updates: made-up 1.2.3 to 1.2.4.\n\n---\n\n"
+    " - [ ] <!-- rebase-check -->If you want to rebase/retry this PR, check this box\n\n---\n"
+)
+
+
+def test_renovates_rebase_box_is_ticked_in_the_body_as_github_has_it_now(tmp_path):
+    gh = RebaseGh(RENOVATE_BODY)
+    github = GitHub(tmp_path / "cache.json", gh)
+    assert github.ask_rebase(HOMELAB, 12, "app/renovate") is True
+    ticked = RENOVATE_BODY.replace("[ ] <!-- rebase-check -->", "[x] <!-- rebase-check -->")
+    assert ticked != RENOVATE_BODY
+    assert gh.calls == [
+        ["api", f"repos/{HOMELAB}/pulls/12"],
+        ["api", "-X", "PATCH", f"repos/{HOMELAB}/pulls/12", "-f", f"body={ticked}"],
+    ]
+    assert github.rest_calls == 2
+
+
+def test_a_box_already_ticked_is_left_and_a_body_without_one_says_so(tmp_path):
+    gh = RebaseGh(RENOVATE_BODY.replace("[ ]", "[x]"))
+    assert GitHub(tmp_path / "a.json", gh).ask_rebase(HOMELAB, 12, "app/renovate") is True
+    assert len(gh.calls) == 1
+    gh = RebaseGh("A body without the box.")
+    assert GitHub(tmp_path / "b.json", gh).ask_rebase(HOMELAB, 12, "app/renovate") is False
+    assert len(gh.calls) == 1
+
+
+def test_dependabot_is_asked_with_its_command_as_a_comment(tmp_path):
+    gh = RebaseGh()
+    assert GitHub(tmp_path / "cache.json", gh).ask_rebase(HOMELAB, 12, "app/dependabot") is True
+    assert gh.calls == [["api", "-X", "POST", f"repos/{HOMELAB}/issues/12/comments", "-f", "body=@dependabot rebase"]]
+
+
+def test_a_refused_rebase_raises_and_no_other_author_is_asked(tmp_path):
+    with pytest.raises(GitHubError, match=f"{HOMELAB}#12 rebase comment: .*HTTP 403"):
+        GitHub(tmp_path / "a.json", RebaseGh(fail="gh: HTTP 403")).ask_rebase(HOMELAB, 12, "app/dependabot")
+    with pytest.raises(GitHubError, match=f"{HOMELAB}#12 body: .*HTTP 502"):
+        GitHub(tmp_path / "b.json", RebaseGh(fail="gh: HTTP 502")).ask_rebase(HOMELAB, 12, "app/renovate")
+    gh = RebaseGh()
+    with pytest.raises(GitHubError, match="no way to ask"):
+        GitHub(tmp_path / "c.json", gh).ask_rebase(HOMELAB, 12, "sometimeskind")
+    assert gh.calls == []
+
+
 # --- the revert rule: a dependency PR that puts back a version a revert took out (#3001) ---
 
 BUMP = changed(patch((image_line(OLD_DIGEST, tag="3.27.1"), image_line(NEW_DIGEST, tag="3.27.2"))))

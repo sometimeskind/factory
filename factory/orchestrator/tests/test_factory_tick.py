@@ -46,6 +46,12 @@ class FakeGitHub:
         # The failed workflow runs by head, as (run ID, workflow name); the heads asked about
         # and the runs re-run (#3416).
         self.runs, self.refuse_rerun, self.asked, self.reran = runs or {}, refuse_rerun, [], []
+        # The bots asked to rebase (#3539).
+        self.rebased = []
+
+    def ask_rebase(self, repo, number, author):
+        self.rebased.append((repo, number, author))
+        return True
 
     def failed_runs(self, repo, sha):
         self.asked.append((repo, sha))
@@ -263,6 +269,29 @@ def test_an_unmatched_success_pauses_the_factory_then_writes_an_urgent_decision(
     assert github.statuses == []
     out = capsys.readouterr().out
     assert f"event=action does=write kind=tripwire pr={HOMELAB}#12 head={'a' * 12} why=unmatched-verdict\n" in out
+
+
+RED_BUMP = pr(
+    author="app/renovate", head_ref="renovate/made-up", checks="failed", failed_since=NOW - timedelta(hours=25),
+    base_sha="d" * 40, base_moved=True,
+)
+
+
+def test_a_red_bump_whose_base_moved_is_asked_to_rebase_once_a_base_and_logged(tmp_path, capsys):
+    status, github = run("write", FakeBoard(), tmp_path, issues=[], prs=[RED_BUMP])
+    assert status == 0 and github.rebased == [(HOMELAB, 12, "app/renovate")]
+    out = capsys.readouterr().out
+    assert f"event=action does=write kind=bot-rebase pr={HOMELAB}#12 head={'a' * 12} why=base-moved\n" in out
+    assert "errors=0" in out
+    # The next tick knows it asked at this base.
+    status, github = run("write", FakeBoard(), tmp_path, issues=[], prs=[RED_BUMP])
+    assert status == 0 and github.rebased == []
+
+
+def test_log_only_asks_no_rebase(tmp_path, capsys):
+    status, github = run("log-only", FakeBoard(), tmp_path, issues=[], prs=[RED_BUMP])
+    assert status == 0 and github.rebased == [] and not (tmp_path / "bot-rebases.json").exists()
+    assert "does=would-write kind=bot-rebase" in capsys.readouterr().out
 
 
 def test_a_refused_tripwire_item_leaves_the_pause_and_fails_the_tick(tmp_path, capsys):

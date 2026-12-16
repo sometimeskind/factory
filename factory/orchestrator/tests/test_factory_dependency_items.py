@@ -5,6 +5,7 @@ The test config ignores Dependabot only, so these use Renovate."""
 
 import asyncio
 import dataclasses
+import json
 from datetime import timedelta
 
 import pytest
@@ -25,7 +26,13 @@ from helpers_factory import (
 
 from factory.orchestrator import dependencies
 from factory.orchestrator.dependencies import holds
-from factory.orchestrator.pull_requests import alongside, decide
+from factory.orchestrator.github import GitHubError
+from factory.orchestrator.pull_requests import (
+    alongside,
+    ask_rebases,
+    asked_rebases,
+    decide,
+)
 from factory.orchestrator.reconciler import RECONCILER, Action, apply
 
 CFG = dataclasses.replace(
@@ -479,6 +486,130 @@ def test_the_assess_item_on_a_pr_is_written_with_no_reasons():
     action = Action("assess-pr", HOMELAB, 12, ("red-ci",), subject="pr", head=HEAD, item=item)
     assert asyncio.run(apply([action], board, write=True)) == (1, [])
     assert board.writes == [(item, None, [], None)]
+
+
+# --- the rebase: a red bot PR whose base moved since its checks failed (#3539) ---
+
+BASE = "d" * 40
+NEW_BASE = "e" * 40
+# Dependabot's PRs are acted on here.
+BOTH_BOTS = dataclasses.replace(CFG, ignored_authors=frozenset())
+
+
+def red_bump(number=12, **kw):
+    """A Renovate bump red for a day whose base moved since its failing checks began."""
+    return bump(number, **{"checks": "failed", "failed_since": RED, "base_sha": BASE, "base_moved": True, **kw})
+
+
+def rebases(prs, rebased=None, items=(), cfg=CFG):
+    found = decide(list(prs), list(items), OWNERS, cfg, now=NOW, rebased=rebased)
+    return [action for action in found if action.kind == "bot-rebase"]
+
+
+def test_a_red_renovate_bump_whose_base_moved_is_asked_to_rebase_beside_its_assess_item():
+    found = decide([red_bump()], [], OWNERS, CFG, now=NOW)
+    assert [(action.kind, action.why) for action in found] == [("bot-rebase", ("base-moved",)), ("assess-pr", ("red-ci",))]
+    assert found[0].item == {"author": "app/renovate", "base_sha": BASE} and found[0].head == HEAD
+
+
+def test_a_red_dependabot_bump_whose_base_moved_is_asked_too():
+    (action,) = rebases([red_bump(author="app/dependabot", head_ref="dependabot/made-up-1.2.4")], cfg=BOTH_BOTS)
+    assert action.item == {"author": "app/dependabot", "base_sha": BASE}
+
+
+def test_the_rebase_does_not_wait_on_the_assess_item():
+    # The assess item was written for the head on an earlier pass: the rebase is still asked.
+    (assess,) = red_ci(decide([red_bump()], [], OWNERS, CFG, now=NOW))
+    written = {
+        "id": "ass00012", "kind": "assess", "subject": f"pr {HOMELAB}#12", "open": True,
+        "fields": {"kind": "assess", "issue": None, "pr": {"repo": HOMELAB, "number": 12}, "note": assess.item["note"]},
+    }
+    assert [action.kind for action in decide([red_bump()], [written], OWNERS, CFG, now=NOW)] == ["bot-rebase"]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"checks": "green", "failed_since": None},
+        {"conflicting": True},
+        {"conflict_unknown": True},
+        {"failed_since": NOW - timedelta(hours=23)},
+        {"base_moved": False},
+        {"base_sha": None},
+        {"is_draft": True},
+        {"author": "sometimeskind", "head_ref": "feat/101-a-change"},
+    ],
+    ids=["green", "conflicting", "conflict-unknown", "red-under-a-day", "base-not-moved", "no-base", "draft", "not-a-bot"],
+)
+def test_no_rebase_is_asked_for(change):
+    assert rebases([red_bump(**change)]) == []
+
+
+def test_the_rebase_clock_is_off_without_now():
+    assert [action for action in decide([red_bump()], [], OWNERS, CFG) if action.kind == "bot-rebase"] == []
+
+
+def test_a_rebase_is_asked_once_a_base_sha_and_again_when_the_base_moves_on():
+    asked = {(HOMELAB, 12): BASE}
+    assert rebases([red_bump()], rebased=asked) == []
+    (again,) = rebases([red_bump(base_sha=NEW_BASE)], rebased=asked)
+    assert again.item["base_sha"] == NEW_BASE
+    # Another PR's record is its own.
+    assert [action.number for action in rebases([red_bump(13)], rebased=asked)] == [13]
+
+
+class Rebaser:
+    """Takes each rebase asked for; answers by PR number: True, False (no box) or an error."""
+
+    def __init__(self, answers=None):
+        self.asked, self.answers = [], answers or {}
+
+    def ask_rebase(self, repo, number, author):
+        self.asked.append((repo, number, author))
+        answer = self.answers.get(number, True)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+
+OPEN = {(HOMELAB, 12), (HOMELAB, 13)}
+
+
+def test_each_rebase_is_asked_and_kept_at_its_base(tmp_path):
+    path = tmp_path / "bot-rebases.json"
+    prs = [red_bump(), red_bump(13, base_sha=NEW_BASE)]
+    github = Rebaser()
+    assert ask_rebases(decide(prs, [], OWNERS, CFG, now=NOW), github, path, OPEN, write=True) == (2, [])
+    assert github.asked == [(HOMELAB, 12, "app/renovate"), (HOMELAB, 13, "app/renovate")]
+    assert asked_rebases(path) == {(HOMELAB, 12): BASE, (HOMELAB, 13): NEW_BASE}
+    # The next pass, with the record, asks nothing more.
+    assert rebases(prs, rebased=asked_rebases(path)) == []
+
+
+def test_a_refused_rebase_or_a_body_without_a_box_is_an_error_kept_as_asked(tmp_path):
+    path = tmp_path / "bot-rebases.json"
+    github = Rebaser({12: GitHubError("gh: HTTP 403"), 13: False})
+    asked, errors = ask_rebases(decide([red_bump(), red_bump(13)], [], OWNERS, CFG, now=NOW), github, path, OPEN, write=True)
+    assert asked == 0 and len(errors) == 2
+    assert "HTTP 403" in errors[0] and "no rebase box" in errors[1]
+    assert asked_rebases(path) == {(HOMELAB, 12): BASE, (HOMELAB, 13): BASE}
+
+
+def test_nothing_is_asked_or_kept_without_write(tmp_path):
+    path = tmp_path / "bot-rebases.json"
+    github = Rebaser()
+    assert ask_rebases(decide([red_bump()], [], OWNERS, CFG, now=NOW), github, path, OPEN, write=False) == (0, [])
+    assert github.asked == [] and not path.exists()
+
+
+def test_the_record_keeps_open_prs_only_and_a_bad_one_is_none(tmp_path):
+    path = tmp_path / "bot-rebases.json"
+    path.write_text(json.dumps({f"{HOMELAB}#9": BASE, f"{HOMELAB}#12": NEW_BASE}))
+    assert asked_rebases(path) == {(HOMELAB, 9): BASE, (HOMELAB, 12): NEW_BASE}
+    ask_rebases(decide([red_bump()], [], OWNERS, CFG, now=NOW), Rebaser(), path, {(HOMELAB, 12)}, write=True)
+    assert asked_rebases(path) == {(HOMELAB, 12): BASE}
+    path.write_text("not json")
+    assert asked_rebases(path) == {}
 
 
 HOLD_BODY = (

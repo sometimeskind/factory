@@ -41,7 +41,14 @@ The rules (docs/how-it-works.md, "Rules that hold across the stages"; docs/READM
   operator's approval overrides a
   review's block. No continuation item: no stage owns the bot's branch. A head red for
   `RED_CI` (24 hours, from the earliest failure on it now) gets one `assess` item on the PR,
-  its note naming the head; a new head starts the clock again. **The hold**: no bump starts
+  its note naming the head; a new head starts the clock again. **The rebase** (#3539): such
+  a head, without a conflict (`CONFLICTING` or `UNKNOWN`), whose base moved since its
+  failing checks began (`PullRequest.base_moved`: a fix that landed since is in none of
+  them, and a bot rebases only on a conflict), gets a `bot-rebase` action once a base SHA:
+  `ask_rebases` ticks Renovate's rebase box or comments `@dependabot rebase`, and keeps the
+  base it asked at by PR in `REBASES_FILE` (`asked_rebases`, passed back as `rebased`). No
+  item and no run; the assess item and its clock are as before, and the rebase's new head
+  starts the clock again. **The hold**: no bump starts
   in a repo while the issue assess filed for an unhealthy bump there is open, unless it
   carries `hold-lifted` (`dependencies.holds`), nor while a merged bump's assess item is open.
   **The revert rule**: a PR that puts back a version a revert merged in the last 30 days took
@@ -136,7 +143,7 @@ satellite chain's decisions (chain.py has its reads only, #3477).
 
 import json
 import re
-from collections.abc import Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -159,6 +166,10 @@ SETTLED = ("done", "rejected")
 # A dependency PR whose head stays red this long gets an assess item on the PR (#3001,
 # "Dependency and bot PRs"): the clock is per head, so a rebase starts it again.
 RED_CI = timedelta(hours=24)
+# The action that asks a dependency bot to rebase its red PR onto a moved base (#3539), and
+# the state file beside the tick's others that keeps the base SHA each PR was asked at.
+BOT_REBASE = "bot-rebase"
+REBASES_FILE = "bot-rebases.json"
 # A repo's hold after an unhealthy bump: once its issue has been open this long, the operator
 # gets an urgent item about it (#3001, "Dependency and bot PRs").
 HOLD_NUDGE = timedelta(days=7)
@@ -271,14 +282,33 @@ def _red_ci_note(pr: PullRequest) -> str:
     return f"Red CI on {pr.head_sha[:12]} since {pr.failed_since:%Y-%m-%d %H:%M} UTC: read the failing checks."
 
 
+def _red_for_a_day(pr: PullRequest, now: datetime | None) -> bool:
+    """The head has been red for `RED_CI`, from the earliest failure on it now."""
+    return now is not None and pr.checks == "failed" and pr.failed_since is not None and now - pr.failed_since >= RED_CI
+
+
 def _red_ci(pr: PullRequest, items: list[dict[str, Any]], now: datetime | None) -> dict[str, Any] | None:
     """The assess item for a dependency PR whose head has been red for `RED_CI`, or None:
     once a head, open or closed."""
-    if now is None or pr.checks != "failed" or pr.failed_since is None or now - pr.failed_since < RED_CI:
+    if not _red_for_a_day(pr, now):
         return None
     if _assessed_head(items, pr.head_sha):
         return None
     return {"kind": "assess", "pr": {"repo": pr.repo, "number": pr.number}, "note": _red_ci_note(pr)}
+
+
+def _rebase(pr: PullRequest, now: datetime | None, rebased: Mapping[tuple[str, int], str]) -> bool:
+    """A ready dependency PR is asked to rebase (#3539): red for `RED_CI`, no conflict nor
+    one GitHub has not computed yet, its base moved since its failing checks began, and not
+    asked before at the base's tip now (`rebased`, the base SHA each PR was asked at)."""
+    return (
+        _red_for_a_day(pr, now)
+        and not pr.conflicting
+        and not pr.conflict_unknown
+        and pr.base_moved
+        and pr.base_sha is not None
+        and rebased.get((pr.repo, pr.number)) != pr.base_sha
+    )
 
 
 def _assessed_head(items: list[dict[str, Any]], head: str) -> bool:
@@ -918,11 +948,13 @@ def _bot_writes(
     now: datetime | None = None,
     urgent: bool = False,
     fixing: bool = False,
+    rebased: Mapping[tuple[str, int], str] | None = None,
 ) -> list[Action]:
     """The items for a ready dependency PR (#3001, "Dependency and bot PRs"): a `session` item
     once for a bump an interactive session merges; else nothing while it conflicts (the bot
     rebases it); a `decision` (logged only, as every decision today) and nothing else while
-    it puts back a version a recent revert took out and the operator hasn't approved it; a `review` item when it may start and is neither digest-only nor
+    it puts back a version a recent revert took out and the operator hasn't approved it; a
+    `bot-rebase` action when a red head's base moved (`_rebase`, #3539), beside the rest; a `review` item when it may start and is neither digest-only nor
     approved by the operator on its head (#3737); a `pr-approve`
     item when its head needs the operator (`_bot_approval`), except that a head the review
     blocked gets a `decision` first (`_block_question`, #3458) and its pr-approve item only
@@ -946,15 +978,18 @@ def _bot_writes(
         # It puts back a version a recent revert took out: the operator decides, and their
         # approval on GitHub is the answer that lets it go on.
         return [act("decision", "reverted-version", item={"revert": pr.reverted_by})]
+    actions = []
+    if _rebase(pr, now, rebased or {}):
+        # A write to GitHub, by `ask_rebases`: the base it asks at is kept, once a base SHA.
+        actions.append(act(BOT_REBASE, "base-moved", item={"author": pr.author, "base_sha": pr.base_sha}))
     red = _red_ci(pr, items, now)
     if red is not None:
-        return [act("assess-pr", "red-ci", item=red)]
+        return [*actions, act("assess-pr", "red-ci", item=red)]
     stage = {"repo": pr.repo, "number": pr.number, "head_sha": pr.head_sha}
     approved = cfg.operator in pr.approved_by
     # With the operator, as `_starts` asks: an approval of the head keeps a bump whose block
     # decision closed in flight (#3458), so its merge item follows.
     going = start or _in_flight(pr, items, operator=cfg.operator)
-    actions = []
     # The operator's approval of the head is its verdict (#3737): no review run asks again.
     if start and not verdicts.dependency_digests(pr) and not approved and review is None and not fixing:
         actions.append(act("review", "dependency", item={"kind": "review", **stage}, urgent=urgent))
@@ -1001,13 +1036,15 @@ def _decide_open(
     rerunning: frozenset[str] = frozenset(),
     answered: dict[str, dict[str, Any]] | None = None,
     fixing: frozenset[tuple[str, int]] = frozenset(),
+    rebased: Mapping[tuple[str, int], str] | None = None,
 ) -> list[Action]:
     """`start`: this is the dependency PR its repo may start now (`_starts`). `known_keys`:
     the keys of the board's items, open or closed within the lookback. `urgent`: its review
     and merge items are written urgent (`_urgent`). `rerunning`: the heads this pass runs
     again (`reruns`), whose failed check gets no continuation yet. `answered`: the decisions
     this pass read (`read_decisions`), by ID. `fixing`: the PRs whose fix's issue is open
-    (`dependencies.fixing`, #3458)."""
+    (`dependencies.fixing`, #3458). `rebased`: the base SHA each dependency PR was last asked
+    to rebase at (`asked_rebases`)."""
     answered = answered or {}
 
     def act(kind: str, why: str, **more: Any) -> Action:
@@ -1088,7 +1125,7 @@ def _decide_open(
     if bot:
         return actions + _bot_writes(
             pr, items, cfg, owners, review=review, approve=approve, merge=merge, block=block, start=start, known_keys=known_keys, now=now,
-            urgent=urgent, fixing=_fixing(pr, items, fixing),
+            urgent=urgent, fixing=_fixing(pr, items, fixing), rebased=rebased,
         )
 
     stage = {"repo": pr.repo, "number": pr.number, "head_sha": pr.head_sha}
@@ -1216,9 +1253,12 @@ def decide(
     rerunning: frozenset[str] = frozenset(),
     answered: dict[str, dict[str, Any]] | None = None,
     fixing: frozenset[tuple[str, int]] = frozenset(),
+    rebased: Mapping[tuple[str, int], str] | None = None,
 ) -> list[Action]:
-    """`now` runs the red-CI clock of dependency PRs and the operator wait of a merged bump's
-    deploy check (`OPERATOR_WAIT`); without it both are off. `held`: the repos where no
+    """`now` runs the red-CI clock of dependency PRs (its assess item and the bot's rebase)
+    and the operator wait of a merged bump's deploy check (`OPERATOR_WAIT`); without it both
+    are off. `rebased`: the base SHA each dependency PR was last asked to rebase at, by
+    (repo, number) (`asked_rebases`, #3539). `held`: the repos where no
     dependency PR starts (`dependencies.holds`). `operator_items`: the operator's open items
     (`list_operator_items`), where the board's own decision on a deploy check is when the
     pipeline's list leaves it out, and an urgent one makes a PR on its issue urgent.
@@ -1242,7 +1282,7 @@ def decide(
             start = (pr.repo, pr.number) in starts
             actions += _decide_open(
                 pr, items, cfg, owners.get(pr.repo, ""), start=start, known_keys=known_keys, now=now, urgent=urgent, rerunning=rerunning,
-                answered=answered, fixing=fixing,
+                answered=answered, fixing=fixing, rebased=rebased,
             )
         else:
             actions += _decide_done(pr, items, cfg, urgent=urgent, waits=waits.get((pr.repo, pr.number), ()))
@@ -1274,6 +1314,64 @@ def request_reviews(actions: list[Action], github: Reviewers, operator: str, *, 
             asked += 1
         except Exception as exc:  # noqa: BLE001 - GitHub's refusal is the message
             errors.append(f"{action.key}: review request: {str(exc)[:200]}")
+    return asked, errors
+
+
+class Rebaser(Protocol):
+    def ask_rebase(self, repo: str, number: int, author: str) -> bool: ...
+
+
+def asked_rebases(path: Path) -> dict[tuple[str, int], str]:
+    """The base SHA each dependency PR was last asked to rebase at (#3539), from the tick's
+    state file `REBASES_FILE`, `{"<repo>#<number>": "<base SHA>"}`. A file that is missing or
+    can't be read is none: a PR may then be asked once more at the same base, which a ticked
+    box answers by itself and Dependabot by rebasing again."""
+    try:
+        found = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    asked: dict[tuple[str, int], str] = {}
+    for key, sha in found.items() if isinstance(found, dict) else ():
+        repo, _, number = str(key).rpartition("#")
+        if repo and number.isdigit() and isinstance(sha, str):
+            asked[(repo, int(number))] = sha
+    return asked
+
+
+def ask_rebases(
+    actions: list[Action],
+    github: Rebaser,
+    path: Path,
+    open_prs: Collection[tuple[str, int]],
+    *,
+    write: bool,
+) -> tuple[int, list[str]]:
+    """Ask the bot of each PR this pass decided a `bot-rebase` for to rebase it (#3539):
+    `ask_rebase`, as the App. Returns how many were asked and the errors; one refused request
+    does not stop the rest. Each one tried is kept in `path` at the base SHA it was decided
+    at, refused or not, so a request GitHub refuses is not sent again every tick: the next
+    move of the base asks again. Renovate's body with no box to tick is an error once, for
+    the same reason. The file keeps only the PRs in `open_prs`. Nothing without `write`."""
+    asking = [action for action in actions if action.kind == BOT_REBASE]
+    if not write or not asking:
+        return 0, []
+    asked, errors = 0, []
+    record = {key: sha for key, sha in asked_rebases(path).items() if key in open_prs}
+    for action in asking:
+        assert action.item is not None
+        try:
+            if github.ask_rebase(action.repo, action.number, action.item["author"]):
+                asked += 1
+            else:
+                errors.append(f"{action.key}: rebase: the PR body has no rebase box to tick")
+        except Exception as exc:  # noqa: BLE001 - GitHub's refusal is the message
+            errors.append(f"{action.key}: rebase: {str(exc)[:200]}")
+        record[(action.repo, action.number)] = action.item["base_sha"]
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({f"{repo}#{number}": sha for (repo, number), sha in sorted(record.items())}))
+    except OSError as exc:
+        errors.append(f"rebases: {REBASES_FILE} not written: {str(exc)[:120]}")
     return asked, errors
 
 
