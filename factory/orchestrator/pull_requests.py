@@ -130,8 +130,8 @@ The rules (work/3001-backlog-loop.md, "Triggers and concurrency", "Stages"):
 - An item a run holds is never closed here.
 
 The verdict of a closed `review` item, and the mechanical ones, are written by verdicts.py.
-Not built yet: a `pr-merge` item for a PR in a repo the factory may not merge, the
-`review-block` continuation and the satellite chain.
+Not built yet: a `pr-merge` item for a PR in a repo the factory may not merge, and the
+satellite chain's decisions (chain.py has its reads only, #3477).
 """
 
 import json

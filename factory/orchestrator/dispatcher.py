@@ -30,7 +30,7 @@ planned"):
   answer without `paused` (a board from before the flag) is not paused.
 - Switched on: only an item of a stage that `[dispatcher] switched_on` lists is
   considered, and `off` counts the items passed over for it. Stages are switched on one at
-  a time, least dangerous first; trunk lists none yet. While no listed item's stage is
+  a time, least dangerous first; trunk lists all four. While no listed item's stage is
   switched on, the decision is still made on the whole queue, by every rule below, and a
   start becomes `gate=stage-off` with the item and the seat it would have taken: so the
   dry run keeps showing what the order and the seats would do. A gate below that is closed

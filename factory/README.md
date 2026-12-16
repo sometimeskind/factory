@@ -13,9 +13,9 @@ Everything that steers the factory (#3001), in one code-owned directory (`/facto
 | `golden/` | Golden-set data for the stages (#3107). `assess/severity-label.md` holds cases that CI replays through `assess/issue.py` (#3711); it was adapted from real issues, so it stays in homelab and is not published. `assess/duplicate-issue.md` is synthetic (#3643) and is published: `scripts/factory-import.py` publishes only the golden cases its `SYNTHETIC_GOLDEN` lists, today that one |
 
 How it runs on pilot (the timer, the token, the log, the modes) is in
-[`docs/pilot/README.md`](../docs/README.md), "The factory's tick", and how a run
-starts, where its files are and how to stop one in "The runner". The design is in the
-work doc `work/3001-backlog-loop.md` until the effort's wrap-up.
+[`docs/README.md`](../docs/README.md), "The factory's tick", and how a run
+starts, where its files are and how to stop one in "The runner". The design, its terms and
+the loop are in [`docs/how-it-works.md`](../docs/how-it-works.md).
 
 Tests: `pytest factory` (Validate runs them with every other `test_*.py`). They need nothing
 beyond the standard library: the board, `gh`, the wrapper, the unit's state and the harness
