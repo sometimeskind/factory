@@ -168,7 +168,10 @@ each option is one whole course that can be followed as it stands: never "and/or
 
 When you can't make the change work (CI fails for a reason you can't find, the cause is not
 where the issue says and you can't tell where it is, the cap is near), the outcome is
-`gave-up`. Push what is worth keeping, leave a comment on the pull request if there is one
+`gave-up`. The caps are in "This run's limits", at the end of these instructions: when the
+run started and its time cap, and the ticket's points cap and what its runs have used.
+`date -u` gives the time now. Push what is worth keeping, leave a comment on the pull
+request if there is one
 (`comment.md`, `gh pr comment <number> --repo <repo> --body-file comment.md`) with what you
 tried and what you saw, and say the reason in the summary. A wrong fix handed over as ready
 costs more than a run that says it could not.

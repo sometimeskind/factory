@@ -305,6 +305,9 @@ def test_a_neon_run_starts_with_a_read_only_token_no_mcp_and_a_shadow_prompt(tmp
     assert "mcp.json" not in kit and "board-token" not in json.dumps({k: str(v) for k, v in kit.items()})
     manifest, agent = json.loads(kit["manifest.json"]), json.loads(kit["agent.json"])
     assert (manifest["shadow"], manifest["kubectl"], manifest["grafana"], manifest["model"], manifest["stage"]) == ("neon", False, False, "gemini-4-neon-high", "review")
+    # A shadow run is told its limits too (#3859), from its own manifest.
+    prompt_text = kit["system-prompt.md"].decode()
+    assert f"\n- Started: {manifest['started_at']}\n" in prompt_text and "\n- Time cap: 40 minutes." in prompt_text
     assert agent["harness"] == "agy" and agent["argv"][:5] == ["agy", "--output-format", "stream-json", "--model", "gemini-4-neon-high"]
     assert "shadow run" in agent["argv"][-1] and "Write nothing to GitHub" in agent["argv"][-1]
     assert json.loads(kit["item.json"]) == ITEM and kit["issues/3410.md"] == b"# the issue\n"

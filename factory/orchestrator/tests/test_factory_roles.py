@@ -176,6 +176,16 @@ def test_work_changes_its_clone_and_pushes_through_its_script_alone():
     assert cfg.stages["work"].kubectl is True
 
 
+def test_work_s_giving_up_names_where_the_run_reads_its_caps():
+    """#3859: the role that tells a run to give up near its cap names the block the runner
+    appends to its system prompt (`runner.limits`), and the command that gives the time now,
+    which the role allows."""
+    text = (DEFINITION / "roles" / "work" / "AGENTS.md").read_text()
+    giving_up = text.split("\n## Giving up\n", 1)[1].split("\n## ", 1)[0]
+    assert f'"{runner.LIMITS_HEADING.removeprefix("## ")}"' in giving_up and "`date -u`" in giving_up
+    assert "Bash(date *)" in settings("work")["permissions"]["allow"]
+
+
 @pytest.mark.parametrize("role", ROLES)
 def test_a_role_says_how_a_run_names_what_it_did_not_have(role):
     """Roles start with few tools; `wanted` in the close is how the operator learns which
