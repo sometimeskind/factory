@@ -132,8 +132,11 @@ answer.
    option picked, a reply that narrows or widens it) and the issue's text doesn't say so
    yet, write the change as one line to `revised.txt` and run
    `python3 kit/role/issue.py revise --file revised.txt`, which adds an `Intent revised`
-   line to the body. The changed issue is assessed again by itself, so stop there: the
-   outcome is `none`, the summary says so, and this run writes no `work` item.
+   line to the end of the body. That line is the factory's own edit, and the reconciler
+   takes it as no change (#3843): no second assessment follows, and a `work` item this run
+   writes is not stale. So go on with step 6 in the same run, and judge what follows (and
+   the rows of step 3) by the issue as revised. Revise once a run: a second line, or any
+   other edit, is a change, and the issue is assessed again.
 
    A `decision` by `process:reconciler` saying a work ticket is past its cap is not about
    the intent: "Go on" lets the next `work` item be written as any other; "Stop" (or a

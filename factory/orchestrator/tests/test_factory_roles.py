@@ -322,6 +322,20 @@ def test_assess_asks_before_it_closes_an_issue_as_not_planned():
     assert "not_planned" in schema["close"]["properties"]
 
 
+def test_assess_goes_on_to_decide_after_revising_the_intent():
+    """homelab#3843: the run that writes the operator's answer into the issue goes on to
+    decide in the same run. The reconciler takes its `Intent revised` line as no change, so
+    neither a second assessment nor a stale `work` item follows."""
+    text = (DEFINITION / "roles" / "assess" / "AGENTS.md").read_text()
+    steps = text.split("## Steps", 1)[1].split("\n## ", 1)[0]
+    step = " ".join(steps.split("5. **Take the operator's answers in.**", 1)[1].split("\n6. ", 1)[0].split())
+    assert "python3 kit/role/issue.py revise --file revised.txt" in step
+    assert "the reconciler takes it as no change (#3843)" in step
+    assert "So go on with step 6 in the same run" in step and "Revise once a run" in step
+    for gone in ("stop there", "will be assessed again", "Never write a `work` item", "stale at once"):
+        assert gone not in step
+
+
 def test_assess_tracks_a_fault_that_has_cleared():
     """homelab#3415: a fault an unhealthy deploy check found, gone by the time assess looks,
     still gets an issue (or a named open one); `none` only when the check's evidence was

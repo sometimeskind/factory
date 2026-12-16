@@ -1,17 +1,18 @@
 """The assess run's issue script (factory/roles/assess/issue.py): its five writes, each to
 the place the run's own item names, against a fake gh."""
 
+import dataclasses
 import importlib.util
 import json
 import re
 from pathlib import Path
 
 import pytest
-from helpers_factory import homelab_tree_only
+from helpers_factory import APP, homelab_tree_only
 
 from factory.orchestrator.dependencies import HOLD_LIFTED, holds
 from factory.orchestrator.github import Issue
-from factory.orchestrator.reconciler import issue_hash
+from factory.orchestrator.reconciler import issue_hash, revised_from
 
 SCRIPT = Path(__file__).resolve().parents[2] / "roles" / "assess" / "issue.py"
 spec = importlib.util.spec_from_file_location("assess_issue", SCRIPT)
@@ -74,9 +75,24 @@ def run(tmp_path, argv, item=ON_ISSUE, gh=None, **files):
 def test_revise_adds_the_dated_line_to_the_end_of_the_item_s_issue(tmp_path, capsys):
     status, gh = run(tmp_path, ["revise", "--file", "revised.txt"], revised_txt="Only the weekly run is in scope.\n")
     assert status == 0 and capsys.readouterr().out == f"revised {HOMELAB}#3001\n"
+    # After the body as it was, its trailing newline kept (#3843).
     assert gh.writes() == [
-        ["issue", "edit", "3001", "--repo", HOMELAB, "--body", "The intent.\n\nIntent revised 2026-11-28: Only the weekly run is in scope.\n"]
+        ["issue", "edit", "3001", "--repo", HOMELAB, "--body", "The intent.\n\n\nIntent revised 2026-11-28: Only the weekly run is in scope.\n"]
     ]
+
+
+@pytest.mark.parametrize("body", ["The intent.\n", "The intent.", "The intent.\r\n\r\n", "The intent.  \n"])
+def test_the_reconciler_takes_the_revise_line_off_to_the_body_it_was_claimed_on(tmp_path, body):
+    """#3843: the run's own line is no change. Whatever the body ended with, the reconciler's
+    `revised_from` gets back the hash of the issue as it was before the line."""
+    status, gh = run(tmp_path, ["revise", "--file", "revised.txt"], gh=Gh(body=body), revised_txt="Only the weekly run.")
+    (edit,) = gh.writes()
+    before = Issue(
+        repo=HOMELAB, number=3001, title="A title", body=body, is_open=True, author="sometimeskind", labels=frozenset(),
+        sub_issues=(), work_docs=(), closed_at=None, reopened_at=None,
+    )
+    after = dataclasses.replace(before, body=edit[-1], editor=APP)
+    assert status == 0 and revised_from(after, "parked") == issue_hash(before, "parked") != issue_hash(after, "parked")
 
 
 def test_revise_writes_nothing_twice(tmp_path, capsys):

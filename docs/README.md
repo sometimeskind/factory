@@ -65,7 +65,15 @@ closed as superseded with the cause `closed`; an urgent one (an unhealthy deploy
 wake) keeps its run, since a fault on the issue's merge still needs its cause filed. A closed issue is read for `closed_lookback_hours` (48)
 after its close; an assess item still unclaimed on it after that, urgent or not, is closed as superseded
 with the cause `closed-past-lookback` (#3238), since the dispatcher can claim it only with
-a hash the reconciler no longer reads, and would skip it as `no-hash` for good. To try it by hand without touching
+a hash the reconciler no longer reads, and would skip it as `no-hash` for good. An assess
+run's own `Intent revised` line is no change (#3843): when the body's last editor is the App
+(`reconciler.FACTORY_APP`, read as the issue's `editor`) and the body ends with one such line
+as `issue.py revise` appends it, the hash of the issue without that line
+(`reconciler.revised_from`) counts as its current one. So the run that took an operator's
+answer in goes on to decide, no `changed` assess item follows, the orphaned sweep reads it
+as assessed, and the dispatcher claims a `work` item that run wrote (the board stamped it with
+the hash from before the line) with the item's own hash instead of skipping it as `stale`.
+Any other edit, a second line, or a line by anyone else still differs. To try it by hand without touching
 anything (it reads GitHub only and writes to the state directory):
 
 ```
