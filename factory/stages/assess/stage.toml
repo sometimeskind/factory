@@ -1,4 +1,4 @@
-# The assess stage (#3001, work/3001-backlog-loop.md "Stages: contracts and credentials").
+# The assess stage (homelab#3001; factory/README.md).
 # Read by factory/orchestrator/config.py, which refuses a key it does not know. The stage is
 # started only while factory.toml's [dispatcher] switched_on lists it. Phase B adds the role
 # that does the work here.

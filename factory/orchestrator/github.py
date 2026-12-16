@@ -148,8 +148,8 @@ query($owner: String!, $name: String!, $number: Int!) {
 }
 """
 
-# A dependency PR is one by these authors (work/3001-backlog-loop.md, "Dependency and bot
-# PRs"): only theirs have their diff read for the digest-only rule (verdicts.mechanical).
+# A dependency PR is one by these authors (docs/README.md, the Dependency PRs row): only
+# theirs have their diff read for the digest-only rule (verdicts.mechanical).
 DEPENDENCY_AUTHORS = frozenset({"app/renovate", "app/dependabot"})
 # An image digest pinned on a reference, the one value a digest-only line may change.
 _DIGEST = re.compile(r"@sha256:[0-9a-f]{64}")

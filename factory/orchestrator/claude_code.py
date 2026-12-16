@@ -7,7 +7,7 @@ with the same two functions, `argv` and `ending`, and its own name in the launch
 
 The session is `claude -p` in the foreground of the run's unit, so "the agent finished" is
 "the process exited", and the unit's exit status is the session's. The flags are the ones
-phase 0 tested (work doc, "Build step 4: phase 0 results"):
+phase 0 tested (homelab#3001; docs/README.md, "The runner"):
 
 - `--setting-sources ''`: none of factory's own or a clone's CLAUDE.md, skills or settings.
 - `--plugin-dir <role>`: the role's `skills/`, named `<role>:<skill>`.

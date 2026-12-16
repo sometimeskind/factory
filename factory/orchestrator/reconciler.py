@@ -5,7 +5,7 @@ The PR side is pull_requests.py; both return the `Action`s that `apply` carries 
 out. It keeps nothing between ticks, so a lost, repeated or late tick changes nothing: every
 tick re-reads the state and writes only what is missing.
 
-The rules (work/3001-backlog-loop.md, "The loop"):
+The rules (docs/how-it-works.md, "The loop"):
 
 - Only an issue opened by a trusted author is assessed. Anyone else's open issue is a
   `decision` item for the operator that withholds the title; in build step 3 that item is
