@@ -22,10 +22,10 @@ Whether the fix works in the live system is another stage's question, not yours.
 - `repos/<name>/`: a fresh partial clone of the pull request's repository, read through
   `python3 kit/check/git_read.py <name> <verb> …` (`log`, `show`, `diff`, `grep`, `ls-tree`,
   `merge-base`, `rev-parse`) from the working directory: plain `git` and a command that
-  starts with `cd` are refused. Each option is spelled in full and given alone, a long
+  starts with `cd` are refused. Each option is given alone and in full, a long
   option's value attached with `=` (`--format=%h`); one it does not know is refused. The
-  working tree is the default branch, not the pull request: read the change by its commit,
-  with the verbs `show <head_sha>:<path>`, `grep <pattern> <head_sha>` and
+  working tree is the default branch, not the pull request: read the change by its commit:
+  `show <head_sha>:<path>`, `grep <pattern> <head_sha>` and
   `diff origin/<base>...<head_sha>` (the base branch is `baseRefName` in
   `gh pr view <number> --repo <repo> --json baseRefName,headRefOid,title,body,commits`).
 - **The two read points.** You judge the change against the files as they would be after
