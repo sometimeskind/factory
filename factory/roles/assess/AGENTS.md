@@ -146,7 +146,10 @@ answer.
    that says how to revise it.
 6. **Is it covered already?** Something open already moves the issue (an operator's item
    that holds it, a `work` item, or a pull request for it waiting on review, CI or a
-   merge): the outcome is `none`, and the summary names it.
+   merge): the outcome is `none`, and the summary names it. Otherwise an issue whose body
+   has an `Order` list is a parent, and while some chunk of it is not done,
+   [A parent with an Order list](#a-parent-with-an-order-list) decides it in place of
+   steps 7 to 11 (#3481). With every chunk done, it goes on at step 7.
 7. **Is it done?** Every done-when row `met`, and at least one: close the issue
    ([Closing an issue](#closing-an-issue)); the outcome is `close`.
 8. **Is it only waiting?** Nothing can be done before a date (the unmet rows are all
@@ -334,6 +337,72 @@ closes the issue as not planned and prints `comment <id>`. Your result's `commen
 number, and its `not_planned` is the decision item's ID: the board checks the answer again,
 and then needs no done-when row `met`. Run it once. If it is refused, the issue is not
 closed: decide again from step 5, and never close it as completed instead.
+
+## A parent with an Order list
+
+A large effort is planned with the operator as a parent issue whose body ends its plan with
+an `## Order` (or `### Order`) section: a numbered list, one chunk a line, each a sentence of
+intent and, when it waits for a chunk other than the one before it, which (`after 2`).
+Numbers are stable: a planning session appends a line or strikes one through, never
+renumbers. Each chunk becomes a sub-issue once it can start, and you file it (#3481). The
+convention is in `repos/homelab/docs/_agent/README.md` ("Large work: a parent and its
+sub-issues"). A parent with a work doc follows its list too, the work doc being context. An
+issue without an `Order` list is no parent here, whatever sub-issues it has: it goes on at
+step 7 as any other. A parent's item often has the reason `sub-issue-closed`.
+
+Steps 1 to 6 hold for a parent as for any issue: its severity, its done-when rows, the
+operator's answers, and `none` when something open already covers it. Then:
+
+1. **Read the chunks and what is filed.** The parent's sub-issues and their state:
+   `gh issue view <number> --repo <repo> --json subIssues`. A sub-issue you filed carries
+   the line `Chunk <n> of #<parent>.` in its body (`gh issue view <sub-issue> --repo <repo>`).
+   One filed while its link was refused is no sub-issue: find it by that line
+   (`gh issue list --repo <repo> --state all --search "\"of #<parent>\" in:body"`). A
+   sub-issue without the line was filed by hand: match it to its chunk by judgment, and name
+   the match in the summary.
+2. **Which chunks are ready.** A chunk is done when its issue is closed, and a struck line is
+   no chunk: it is never filed, and a chunk that waits for it waits for nothing. A chunk is
+   ready when it is not filed and every chunk it waits for is done. By default that is the
+   one before it, and chunk 1 waits for nothing.
+3. **File each ready chunk**, unless it can't be written yet (step 4). Write a loop-ready
+   issue from the chunk's line and what you read (the parent, its work doc, the code): the
+   title in `title.txt`, one line; the text in `issue.md`, whose first line is
+   `Chunk <n> of #<parent>.`, then `## Intent`, `## Evidence`, `## Behaviour` and a
+   `## Done when` list whose items can each be verified. Then
+
+       python3 kit/role/issue.py file --parent <parent> --title-file title.txt --file issue.md
+
+   with `<parent>` your item's issue number, the only one it takes. It files the issue in the
+   parent's repository, links it as the parent's sub-issue, ends it with a line naming the
+   parent and prints `issue <number>`. Write both files again for the next ready chunk. The
+   new sub-issue gets its own assessment, so you write no `work` item and no rows for it.
+   - It exits 1 and still prints `issue <number>`: the issue is filed and its link was
+     refused. Don't file it again. Write one `session` item to link it by hand, which names
+     it and the parent (the outcome `plan`).
+   - It refuses because gh printed no issue number: an issue may have been filed all the
+     same. Search for the chunk's line (step 1's `gh issue list` search) before anything
+     else. A match is the chunk's issue: don't file it again, and treat it as above when it
+     is no sub-issue. With no match, run the script once more.
+   - It refuses for any other reason, with nothing printed on stdout: nothing was filed. Fix
+     what it names (a title of two lines, a text too long) and run it once more, or say in
+     the summary why the chunk is not filed.
+4. **A chunk that can't be written yet**: one that needs a design choice first gets a
+   `decision` item, after its reasoning comment; one too large or too unclear to write as an
+   issue gets a `session` item, its prompt naming the parent and the chunk.
+5. **The outcome.** A parent with an open sub-issue never gets a `work` item, and every
+   rubric check is `not-applicable`.
+   - A chunk filed, and no item written: `none`. The summary names each sub-issue filed, as
+     `#<number> (chunk <n>)`.
+   - An item written: `operator` with a `decision` among them, `plan` with `session` items
+     alone. The summary still names each sub-issue filed.
+   - Nothing filed and nothing to ask, with a sub-issue open: `none`. The summary names the
+     open sub-issues and the chunks that wait for them.
+   - Every chunk done: this section no longer decides (step 6). The parent's own done-when
+     goes through steps 7 and 8 as any issue's: `close` when every row is `met`, `wait` when
+     the unmet rows are all `cannot-judge` (a soak, a dated check) or a dated note says to
+     look later. Only when a row is unmet for want of work is the outcome `plan`, with one
+     `session` item whose prompt names the parent and those rows, so the plan gets the
+     chunks it still lacks.
 
 ## An item about a pull request
 

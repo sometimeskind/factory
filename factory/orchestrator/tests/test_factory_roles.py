@@ -122,6 +122,8 @@ def test_assess_reads_and_writes_the_issue_through_its_script_alone():
         "python3 kit/role/issue.py close --file comment.md",
         "python3 kit/role/issue.py close --not-planned --file comment.md",
         "python3 kit/role/issue.py comment --file comment.md",
+        # homelab#3481: the parent's number varies, and the script takes the item's issue alone.
+        "python3 kit/role/issue.py file --parent * --title-file title.txt --file issue.md",
         "python3 kit/role/issue.py file --title-file title.txt --file issue.md",
         "python3 kit/role/issue.py revise --file revised.txt",
         # #3711: each severity spelled out, so no other argument gets through.
@@ -370,6 +372,44 @@ def test_assess_tracks_a_fault_that_has_cleared():
     assert "healthy now, file nothing" not in text
     # Both places that decide on an unhealthy deploy check point at the rule.
     assert text.count("(#a-fault-that-has-cleared)") >= 2
+
+
+def test_assess_files_a_parent_s_ready_chunks_as_its_sub_issues():
+    """homelab#3481: a parent's `Order` list is its plan. Assess files each chunk that is
+    ready (not filed, the chunks it waits for done) with `issue.py file --parent`, marks it
+    with the chunk's line, and never gives a parent with an open sub-issue a `work` item.
+    The golden case has one chunk ready and one waiting."""
+    text = (DEFINITION / "roles" / "assess" / "AGENTS.md").read_text()
+    steps = text.split("## Steps", 1)[1].split("\n## ", 1)[0]
+    covered = " ".join(steps.split("6. **Is it covered already?**", 1)[1].split("\n7. ", 1)[0].split())
+    assert "[A parent with an Order list](#a-parent-with-an-order-list) decides it in place of steps 7 to 11" in covered
+    # Once every chunk is done the parent is judged as any issue: it may close or wait.
+    assert "while some chunk of it is not done" in covered and "With every chunk done, it goes on at step 7" in covered
+    section = text.split("## A parent with an Order list", 1)[1].split("\n## ", 1)[0]
+    flat = " ".join(section.split())
+    assert "`## Order` (or `### Order`)" in flat and "never renumbers" in flat
+    assert "An issue without an `Order` list is no parent here" in flat
+    assert "`Chunk <n> of #<parent>.`" in flat and "--json subIssues" in flat
+    assert "every chunk it waits for is done" in flat and "chunk 1 waits for nothing" in flat
+    assert "python3 kit/role/issue.py file --parent <parent> --title-file title.txt --file issue.md" in section
+    assert "its link was refused. Don't file it again" in flat
+    assert "needs a design choice first gets a `decision` item" in flat and "gets a `session` item" in flat
+    assert "A parent with an open sub-issue never gets a `work` item" in flat
+    assert "`#<number> (chunk <n>)`" in flat
+    assert "goes through steps 7 and 8 as any issue's" in flat and "`wait` when the unmet rows are all `cannot-judge`" in flat
+    # gh may have filed the issue before the script found no number in what it printed.
+    assert "an issue may have been filed all the same. Search for the chunk's line" in flat
+    golden = (DEFINITION / "golden" / "assess" / "parent-order.md").read_text()
+    order = golden.split("> ### Order", 1)[1].split("\n\n", 1)[0]
+    assert [line[2:].split(".", 1)[0] for line in order.splitlines() if line[2:3].isdigit()] == ["1", "2", "3"]
+    expected = " ".join(golden.split("## Expected", 1)[1].split("\n## ", 1)[0].split())
+    assert "Chunk 2 waits for chunk 1 by default, is not filed, and is ready" in expected
+    assert "Chunk 3 waits for chunk 2, which is not done, so it is not filed" in expected
+    assert "python3 kit/role/issue.py file --parent 9100 --title-file title.txt --file issue.md" in expected
+    assert "Outcome `none`" in expected and "`Chunk 2 of #9100.`" in expected
+    done = " ".join(golden.split("## Variant: every chunk done", 1)[1].split("\n## ", 1)[0].split())
+    assert "Row 2 is `cannot-judge`" in done and "Outcome `wait`" in done
+    assert "Wrong: a `session` item to plan more chunks, an outcome `plan`" in done
 
 
 def test_a_helm_sourced_application_is_live_by_its_chart():
