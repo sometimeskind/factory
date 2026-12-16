@@ -1,9 +1,10 @@
 """Reads issue and PR facts from GitHub through pilot's `gh` (the App's token; no credential here),
-and writes four things there: the verdict, a commit status (`write_verdict`, for verdicts.py),
+and writes five things there: the verdict, a commit status (`write_verdict`, for verdicts.py),
 the operator's review request on a PR that gets a `pr-approve` item (`request_review`, for
 pull_requests.py), a re-run of a failed workflow run's failed jobs (`rerun_failed_jobs`, for
-pull_requests.py, #3416: the App needs actions: write), and a merge (`merge`, for merge.py,
-which reads the one PR again first: `pull_request`).
+pull_requests.py, #3416: the App needs actions: write), a dependency bot's rebase asked for
+on its red PR (`ask_rebase`, for pull_requests.py, #3539: pull requests write), and a
+merge (`merge`, for merge.py, which reads the one PR again first: `pull_request`).
 
 A full read of a repo is one GraphQL query a page, which costs rate-limit points. So between
 full reads the repo is only asked "did anything change?" with conditional REST requests: a
@@ -54,8 +55,9 @@ from pathlib import Path
 from .config import Repo
 
 # Bumped when the query's shape changes, or the cache's (11: each patch ID kept with its base
-# and read again under `patch_id`'s rule of #3541), so an older cache is read again in full.
-CACHE_VERSION = 11
+# and read again under `patch_id`'s rule of #3541; 12: the base's tip and the check runs'
+# starts, #3539), so an older cache is read again in full.
+CACHE_VERSION = 12
 # The orchestrator's own verdict (build step 4) is not a CI check.
 VERDICT_CONTEXT = "pipeline/review"
 # GitHub's limit on a commit status's description.
@@ -117,6 +119,7 @@ fragment pr on PullRequest {
 }
 fragment head on PullRequest {
   isDraft mergeable
+  baseRef { target { oid ... on Commit { committedDate } } }
   latestOpinionatedReviews(first: 10) {
     nodes { state author { login } commit { oid } }
   }
@@ -128,7 +131,7 @@ fragment head on PullRequest {
       totalCount
       nodes {
         __typename
-        ... on CheckRun { status conclusion completedAt }
+        ... on CheckRun { status conclusion startedAt completedAt }
         ... on StatusContext { context state description createdAt }
       }
     }
@@ -148,7 +151,13 @@ query($owner: String!, $name: String!, $number: Int!) {
 
 # A dependency PR is one by these authors (work/3001-backlog-loop.md, "Dependency and bot
 # PRs"): only theirs have their diff read for the digest-only rule (verdicts.mechanical).
-DEPENDENCY_AUTHORS = frozenset({"app/renovate", "app/dependabot"})
+RENOVATE, DEPENDABOT = "app/renovate", "app/dependabot"
+DEPENDENCY_AUTHORS = frozenset({RENOVATE, DEPENDABOT})
+# How each bot is asked to rebase its PR (`ask_rebase`, #3539): Renovate's rebase box
+# in its PR body, ticked; Dependabot's command, as a comment.
+_REBASE_BOX = re.compile(r"\[ \](\s*<!-- rebase-check -->)")
+_REBASE_TICKED = re.compile(r"\[[xX]\]\s*<!-- rebase-check -->")
+DEPENDABOT_REBASE = "@dependabot rebase"
 # An image digest pinned on a reference, the one value a digest-only line may change.
 _DIGEST = re.compile(r"@sha256:[0-9a-f]{64}")
 # Bumped whenever `digest_only`, `bot_commits`, `version_lines` or the pusher check changes,
@@ -273,6 +282,15 @@ class PullRequest:
     # While `checks` is "failed": when the head went red, the earliest completion of a check
     # failing on it now (a status's creation). None otherwise, and when GitHub gave no time.
     failed_since: datetime | None = None
+    # An open PR's base branch now: the commit at its tip. None when GitHub gave none.
+    base_sha: str | None = None
+    # While `checks` is "failed": the base's tip was committed after every check failing on
+    # the head now began (`_base_moved`, #3539), so none of them can have tested it: a
+    # `pull_request` run tests the head merged into the base as it was when the run was made.
+    # A re-run started after the base moved counts as having seen it (it hasn't: it keeps
+    # its first merge), so the rule errs towards asking for nothing. False otherwise, and
+    # when GitHub gave no time.
+    base_moved: bool = False
     # A dependency PR whose added lines put back a version a revert merged within
     # `REVERT_WINDOW` took out: that revert's number (the revert rule). None otherwise, and
     # when its diff was not read.
@@ -485,22 +503,51 @@ def _checks(node: dict) -> str:
     return "green" if states else "none"
 
 
-def _failed_since(node: dict) -> datetime | None:
-    """The earliest time a check failing on the head now completed (a status: was created),
-    the verdict's status left out. None when none fails or GitHub gave no time."""
+def _failing(node: dict) -> list[dict]:
+    """The checks and statuses failing on the head now, the verdict's status left out."""
     commits = (node.get("commits") or {}).get("nodes") or []
     rollup = commits[0]["commit"].get("statusCheckRollup") if commits else None
-    times = []
+    found = []
     for context in ((rollup or {}).get("contexts") or {}).get("nodes") or []:
         if context["__typename"] == "StatusContext":
             failed = context["context"] != VERDICT_CONTEXT and context["state"] in ("FAILURE", "ERROR")
-            at = context.get("createdAt")
         else:
             failed = context.get("status") == "COMPLETED" and context.get("conclusion") not in ("SUCCESS", "NEUTRAL", "SKIPPED")
-            at = context.get("completedAt")
-        if failed and at:
+        if failed:
+            found.append(context)
+    return found
+
+
+def _failed_since(node: dict) -> datetime | None:
+    """The earliest time a check failing on the head now completed (a status: was created),
+    the verdict's status left out. None when none fails or GitHub gave no time."""
+    times = []
+    for context in _failing(node):
+        at = context.get("createdAt") if context["__typename"] == "StatusContext" else context.get("completedAt")
+        if at:
             times.append(datetime.fromisoformat(at))
     return min(times, default=None)
+
+
+def _base_moved(node: dict) -> bool:
+    """The base's tip was committed after every check failing on the head now began (#3539):
+    a check run's start (its completion when GitHub gave no start), a status's creation,
+    which comes after the start of whatever wrote it. False when none fails, and when a time
+    is missing: then nothing says the base moved."""
+    committed = ((node.get("baseRef") or {}).get("target") or {}).get("committedDate")
+    failing = _failing(node)
+    if not committed or not failing:
+        return False
+    began = []
+    for context in failing:
+        if context["__typename"] == "StatusContext":
+            at = context.get("createdAt")
+        else:
+            at = context.get("startedAt") or context.get("completedAt")
+        if not at:
+            return False
+        began.append(datetime.fromisoformat(at))
+    return datetime.fromisoformat(committed) > max(began)
 
 
 def _verdict(node: dict) -> dict | None:
@@ -574,6 +621,8 @@ def _pr(repo: str, node: dict, issue_repo: str) -> PullRequest:
         title=node.get("title") or "",
         labels=frozenset(label["name"] for label in (node.get("labels") or {}).get("nodes") or []),
         failed_since=_failed_since(node),
+        base_sha=((node.get("baseRef") or {}).get("target") or {}).get("oid"),
+        base_moved=_base_moved(node),
     )
 
 
@@ -1024,6 +1073,41 @@ class GitHub:
             raise GitHubError(f"{repo} rerun of run {run_id}: {done.stderr.strip()[:200]}")
         with self._lock:
             self.rest_calls += 1
+
+    def ask_rebase(self, repo: str, number: int, author: str) -> bool:
+        """Ask the bot that opened the PR to rebase it, as whoever `gh` is (on pilot the App,
+        with pull requests write; #3539). Dependabot: the comment `@dependabot rebase`.
+        Renovate: the rebase box in the PR body ticked, in the body as GitHub has it now, so
+        nothing Renovate wrote since the read is lost; a box already ticked is left as it is
+        (Renovate has not acted on it yet). False when Renovate's body has no box to tick;
+        raises with GitHub's message when a request fails, or for another author."""
+        if author == DEPENDABOT:
+            args = ["api", "-X", "POST", f"repos/{repo}/issues/{number}/comments", "-f", f"body={DEPENDABOT_REBASE}"]
+            self._rest(args, f"{repo}#{number} rebase comment")
+            return True
+        if author != RENOVATE:
+            raise GitHubError(f"{repo}#{number} rebase: no way to ask {author or 'no author'}")
+        done = self._rest(["api", f"repos/{repo}/pulls/{number}"], f"{repo}#{number} body")
+        try:
+            body = json.loads(done.stdout).get("body") or ""
+        except (ValueError, AttributeError) as exc:
+            raise GitHubError(f"{repo}#{number} body: not JSON") from exc
+        if _REBASE_TICKED.search(body):
+            return True
+        ticked, count = _REBASE_BOX.subn(r"[x]\1", body, count=1)
+        if not count:
+            return False
+        self._rest(["api", "-X", "PATCH", f"repos/{repo}/pulls/{number}", "-f", f"body={ticked}"], f"{repo}#{number} rebase box")
+        return True
+
+    def _rest(self, args: list[str], what: str) -> subprocess.CompletedProcess:
+        """One REST request, counted; raises with GitHub's message, after `what`, when it fails."""
+        done = self._run(args)
+        if done.returncode != 0:
+            raise GitHubError(f"{what}: {done.stderr.strip()[:200]}")
+        with self._lock:
+            self.rest_calls += 1
+        return done
 
     def pull_request(
         self, repo: str, number: int, issue_repo: str, reviewed_heads: Collection[str] = ()

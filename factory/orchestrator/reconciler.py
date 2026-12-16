@@ -87,6 +87,9 @@ class Action:
     # "hold-nudge" (an urgent item: a repo's bumps held for a week, under its `item_key`). A close: "supersede" (the fact went away) or "done" (it came about: a
     # pr-approve, pr-merge or merge item).
     # "verdict": a commit status on a PR's head, written to GitHub by verdicts.py, not here.
+    # "bot-rebase": a dependency bot asked to rebase its red PR onto a moved base (#3539),
+    # written to GitHub by pull_requests.ask_rebases, not here; its `item` has the PR's
+    # `author` and the `base_sha` it was decided at.
     # "tripwire": a verdict nothing on the board accounts for: the pause and an urgent decision.
     # "lead": a page soon after a factory merge in its namespace (selfstop.py): the merge is
     # recorded on the page's item (`item_id`) as a lead (`item`); nothing is paused (#3697).
@@ -394,7 +397,8 @@ async def apply(actions: list[Action], board: Board, *, write: bool) -> tuple[in
             elif action.kind in ("supersede", "done"):
                 await board.close_for_fact(action.item_id, action.why[0], superseded=action.kind == "supersede")
             else:
-                # A decision is only logged, and a verdict is verdicts.py's to write.
+                # A decision is only logged, a verdict is verdicts.py's to write, and a
+                # bot-rebase is pull_requests.ask_rebases'.
                 continue
             written += 1
         except Exception as exc:  # noqa: BLE001 - the board's refusal is the message

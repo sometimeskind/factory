@@ -464,8 +464,12 @@ async def tick(
     # an answered one has its head reviewed again (#3746). A failed read fails the pass, after
     # the writes, as a failed write does.
     answered, read_errors = await pull_requests.read_decisions(board, pull_requests.decisions_to_read(prs, items, operator_items, cfg))
+    # The base SHA each dependency PR was last asked to rebase at (#3539).
+    rebases_path = seen_path.with_name(pull_requests.REBASES_FILE)
+    rebased = pull_requests.asked_rebases(rebases_path)
     actions += pull_requests.decide(
-        prs, items, owners, cfg, now=now, held=held, operator_items=operator_items, rerunning=rerunning, answered=answered
+        prs, items, owners, cfg, now=now, held=held, operator_items=operator_items, rerunning=rerunning, answered=answered,
+        rebased=rebased,
     )
     actions += pull_requests.hold_nudges(issues, items, cfg, now)
     if cfg.orphan_sweep:
@@ -491,14 +495,18 @@ async def tick(
     capped, cap_errors = await ticket_caps.apply(caps, board, ticket_dir, _line, write=cfg.mode == "write")
     written += capped
     errors += cap_errors
-    # The verdicts and the review requests go to GitHub, not to the board: `gh` calls, so off
-    # the event loop.
+    # The verdicts, the review requests and the bots' rebases go to GitHub, not to the board:
+    # `gh` calls, so off the event loop.
     statuses, status_errors = await asyncio.to_thread(verdicts.apply, writes, github, write=cfg.mode == "write")
     requested, request_errors = await asyncio.to_thread(
         pull_requests.request_reviews, writes, github, cfg.operator, write=cfg.mode == "write"
     )
-    written += statuses + requested
-    errors += status_errors + request_errors
+    open_prs = {(pr.repo, pr.number) for pr in prs if pr.state == "open"}
+    rebases, rebase_errors = await asyncio.to_thread(
+        pull_requests.ask_rebases, writes, github, rebases_path, open_prs, write=cfg.mode == "write"
+    )
+    written += statuses + requested + rebases
+    errors += status_errors + request_errors + rebase_errors
     # The re-runs (#3416): the heads are recorded first, so a head is asked about once,
     # whatever GitHub answers. A record that can't be written fails the pass and runs nothing.
     rerun_done: list[pull_requests.Rerun] = []
