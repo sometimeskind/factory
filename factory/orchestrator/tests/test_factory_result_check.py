@@ -358,3 +358,36 @@ def test_a_helm_chart_live_by_chart_and_a_dependency_block_as_operator_check():
     assert result_check.check(by_chart, schema("deploy-check")) == []
     failed = [{"check": name, "outcome": "fail", "note": "why"} for name in CHECKS]
     assert result_check.check(review_close(verdict="block", block="operator", checks=failed), schema("review")) == []
+
+
+# --- friction, on every stage's close (homelab#3907) ---
+
+FRICTION = [
+    {"kind": "slow", "where": "the ci workflow's test job", "cost": "minutes", "why": "The suite took long to report."},
+    {"kind": "bug-seen", "where": "factory/orchestrator/runner.py, _line", "cost": "wrong-turn", "why": "Seen in passing, not this item's task."},
+]
+CLOSES = {
+    "assess": assess_close("none"),
+    "deploy-check": HEALTHY,
+    "review": review_close(),
+    "work": {"close": {"outcome": "gave-up", "summary": "CI failed in a step the change did not touch."}},
+}
+
+
+@pytest.mark.parametrize("stage", sorted(CLOSES))
+def test_a_close_that_carries_friction_checks_for_every_stage(stage):
+    result = copy.deepcopy(CLOSES[stage])
+    result["close"]["friction"] = copy.deepcopy(FRICTION)
+    assert result_check.check(result, schema(stage)) == []
+    for change, said in (
+        (lambda costs: costs[0].update(kind="annoying"), "/close/friction/0/kind: must be one of"),
+        (lambda costs: costs[1].update(cost="hours"), "/close/friction/1/cost: must be one of"),
+        (lambda costs: costs[0].pop("where"), "/close/friction/0/where: required"),
+        (lambda costs: costs[0].update(where="x" * 201), "/close/friction/0/where: at most 200 characters"),
+        (lambda costs: costs[1].update(why="two\nlines"), "/close/friction/1/why: control or format character U+000A"),
+        (lambda costs: costs.extend(copy.deepcopy(FRICTION) * 2), "/close/friction: at most 5 entries"),
+    ):
+        bad = copy.deepcopy(result)
+        change(bad["close"]["friction"])
+        problems = result_check.check(bad, schema(stage))
+        assert any(said in problem for problem in problems), problems
