@@ -54,8 +54,9 @@ from pathlib import Path
 from .config import Repo
 
 # Bumped when the query's shape changes, or the cache's (11: each patch ID kept with its base
-# and read again under `patch_id`'s rule of #3541), so an older cache is read again in full.
-CACHE_VERSION = 11
+# and read again under `patch_id`'s rule of #3541; 12: an issue's `editor`, #3843), so an older
+# cache is read again in full.
+CACHE_VERSION = 12
 # The orchestrator's own verdict (build step 4) is not a CI check.
 VERDICT_CONTEXT = "pipeline/review"
 # GitHub's limit on a commit status's description.
@@ -96,6 +97,7 @@ query($owner: String!, $name: String!, $since: DateTime!, $cursor: String, $tree
 fragment facts on Issue {
   number title body state closedAt createdAt
   author { __typename login }
+  editor { __typename login }
   labels(first: 30) { nodes { name } }
   subIssues(first: 100) { nodes { number state closedAt repository { nameWithOwner } } }
   timelineItems(itemTypes: [REOPENED_EVENT], last: 1) {
@@ -219,6 +221,9 @@ class Issue:
     # The sub-issues GitHub shows closed, as (`owner/repo#number`, when it closed): a close
     # after the parent's last assessment began wakes the parent (#3480). Not in the hash.
     closed_sub_issues: tuple[tuple[str, datetime], ...] = ()
+    # Who edited the body last, as `author` (GitHub's `editor`); "" when nobody has since it
+    # was opened. An assess run's own `Intent revised` line is the App's (#3843). Not in the hash.
+    editor: str = ""
 
 
 @dataclass(frozen=True)
@@ -442,6 +447,7 @@ def _issue(repo: str, node: dict, docs: list[dict]) -> Issue:
             for sub in node["subIssues"]["nodes"]
             if sub.get("state") == "CLOSED" and sub.get("closedAt")
         ),
+        editor=_login(node.get("editor")),
     )
 
 

@@ -190,10 +190,12 @@ from `issue-items.json` alone.
    changes what the issue asks (picked an option, narrowed or widened it in a reply) and
    the issue's text does not say so yet, write the change as one line to `revised.txt` and
    run `python3 kit/role/issue.py revise --file revised.txt`. It adds
-   `Intent revised <date>: <your line>` to the issue's body. The changed issue gets a new
-   assessment by itself, so stop there: the outcome is `none`, and the summary says the
-   intent was revised and the issue will be assessed again. Never write a `work` item in
-   the run that revised the issue: it would be stale at once.
+   `Intent revised <date>: <your line>` to the end of the issue's body. That line is the
+   factory's own edit, and the reconciler takes it as no change (#3843): it wakes no second
+   assessment, and a `work` item this run writes is not stale. So go on with step 6 in the
+   same run, and judge the steps that follow, and the done-when rows of step 3, by the
+   issue as revised. Revise once a run, with the one line: a second line, or any other
+   edit, is a change, and the issue is assessed again.
    A `decision` item written by `process:reconciler` whose summary says a work ticket is
    past its cap is not about the issue's intent: "Go on" means its next `work` item may be
    written as any other; "Stop" (or a rejection) means none is: the outcome is `operator`,

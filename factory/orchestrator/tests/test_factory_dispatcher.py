@@ -6,7 +6,7 @@ import os
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from helpers_factory import HOMELAB, MUSIC, NOW, STAGES, config, pr_assess_item
+from helpers_factory import APP, HOMELAB, MUSIC, NOW, STAGES, config, issue, pr_assess_item
 
 from factory.orchestrator.config import Seat, Stage
 from factory.orchestrator.dispatcher import (
@@ -16,6 +16,7 @@ from factory.orchestrator.dispatcher import (
     read_gates,
     record_start,
 )
+from factory.orchestrator.reconciler import issue_hash, revised_from
 from factory.orchestrator.usage import Reading
 
 CURRENT = "a" * 64
@@ -81,6 +82,42 @@ def test_a_work_item_under_an_old_hash_is_stale_and_the_next_item_is_considered(
     decision = run([stale, item("work", "wrk00002", number=102, on_issue=True, input_hash=CURRENT)])
     assert decision.item["id"] == "wrk00002" and decision.input_hash == CURRENT
     assert decision.skipped == (("wrk00001", "stale"),)
+
+
+# #3843: the assess run that took an operator's answer in appended its `Intent revised` line
+# and went on to write the `work` item. The board stamped that item with the hash the
+# assessment was claimed under, from before the line.
+BEFORE = issue(body="The intent.\n")
+LINE = "\n\nIntent revised 2026-12-15: Only the weekly run is in scope.\n"
+
+
+def after_line(editor=APP):
+    return dataclasses.replace(BEFORE, body=BEFORE.body + LINE, editor=editor)
+
+
+def revised_hashes(*issues):
+    """The tick's `revised`: each issue's hash before an assess run's own line."""
+    return {(one.repo, one.number): before for one in issues if (before := revised_from(one, "parked")) is not None}
+
+
+def test_a_work_item_written_after_its_assessments_own_revision_is_not_stale():
+    old, now = issue_hash(BEFORE, "parked"), after_line()
+    work = item("work", "wrk00001", on_issue=True, input_hash=old)
+    decision = decide([work], [], [], {(HOMELAB, 101): issue_hash(now, "parked")}, Gates(), config(), revised=revised_hashes(now))
+    # The claim carries the item's own hash, which the board compares with the item's.
+    assert (decision.does, decision.item["id"], decision.input_hash, decision.skipped) == ("start", "wrk00001", old, ())
+
+
+def test_a_work_item_from_before_someone_elses_edit_is_still_stale():
+    old, now = issue_hash(BEFORE, "parked"), after_line(editor="sometimeskind")
+    work = item("work", "wrk00001", on_issue=True, input_hash=old)
+    decision = decide([work], [], [], {(HOMELAB, 101): issue_hash(now, "parked")}, Gates(), config(), revised=revised_hashes(now))
+    assert (decision.does, decision.gate, decision.skipped) == ("none", "empty", (("wrk00001", "stale"),))
+
+
+def test_an_assess_item_on_a_revised_issue_is_claimed_with_its_current_hash():
+    decision = decide([item("assess", "ass00001")], [], [], HASHES, Gates(), config(), revised={(HOMELAB, 101): OLD})
+    assert decision.does == "start" and decision.input_hash == CURRENT
 
 
 def test_a_continuation_item_carries_no_hash_and_is_never_stale():

@@ -6,7 +6,8 @@ five things and nothing else, each to the one place the run's own item names.
 
     python3 kit/role/issue.py revise --file revised.txt
         Add `Intent revised <today, UTC>: <the file's one line>` to the end of the item's
-        issue body. For an answer of the operator's that changes what the issue asks.
+        issue body. For an answer of the operator's that changes what the issue asks. The
+        reconciler takes that line, the App's last edit, as no change (#3843).
     python3 kit/role/issue.py close --file comment.md
         Comment on the item's issue with the file, then close it as completed. Prints
         `comment <id>`: the `comment` of the run's result.
@@ -173,7 +174,10 @@ def revise(item: dict, path: Path, gh, today: str) -> str:
     line = f"Intent revised {today}: {text}"
     if line in body.splitlines():
         return f"unchanged {repo}#{number}"
-    gh(["issue", "edit", str(number), "--repo", repo, "--body", f"{body.rstrip()}\n\n{line}\n"])
+    # After the body as it was, trailing whitespace and all: the reconciler takes this one
+    # line off again and hashes what is left, which must be the body the run was claimed on
+    # (reconciler.revised_from, #3843).
+    gh(["issue", "edit", str(number), "--repo", repo, "--body", f"{body}\n\n{line}\n"])
     return f"revised {repo}#{number}"
 
 

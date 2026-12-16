@@ -2,9 +2,11 @@
 issues and a fake board."""
 
 import asyncio
+import dataclasses
 from datetime import timedelta
 
 from helpers_factory import (
+    APP,
     HEAD,
     HOMELAB,
     MERGE,
@@ -26,6 +28,7 @@ from factory.orchestrator.reconciler import (
     decide,
     decide_orphans,
     issue_hash,
+    revised_from,
 )
 
 CFG = config()
@@ -829,3 +832,82 @@ def test_assessments_on_a_pr_do_not_count_toward_an_issues_sweep_limit():
     for item in on_pr:
         item |= {"reasons": ["orphaned"], "input_hash": "h"}
     assert why(sweep([issue(101)], items=on_pr)) == [("assess", 101, ("orphaned",))]
+
+
+# --- an assess run's own revision (#3843) ---
+# The run that takes an operator's answer in appends one `Intent revised` line with
+# `issue.py revise`, as the App, and goes on to decide: its line wakes no `changed` item.
+
+BEFORE = "The intent.\n"
+LINE = "\n\nIntent revised 2026-12-15: Only the weekly run is in scope.\n"
+
+
+def revised(before, line=LINE, editor=APP):
+    """The issue after `issue.py revise` appended `line` to its body, edited last by `editor`."""
+    return dataclasses.replace(before, body=before.body + line, editor=editor)
+
+
+def test_the_factorys_appended_intent_revised_line_wakes_no_changed_item():
+    before = issue(body=BEFORE)
+    assert decide([revised(before)], [], [assessed(before)], CFG, NOW) == []
+
+
+def test_the_line_on_a_body_without_a_trailing_newline_or_with_crlf_wakes_nothing():
+    for body, line in (("The intent.", LINE), ("The intent.\r\n", LINE.replace("\n", "\r\n"))):
+        before = issue(body=body)
+        assert decide([revised(before, line)], [], [assessed(before)], CFG, NOW) == []
+
+
+def test_the_same_line_appended_by_someone_else_is_changed():
+    before = issue(body=BEFORE)
+    by_hand = revised(before, editor="sometimeskind")
+    assert why(decide([by_hand], [], [assessed(before)], CFG, NOW)) == [("assess", 101, ("changed",))]
+
+
+def test_an_edit_beyond_the_appended_line_is_changed():
+    before = issue(body=BEFORE)
+    widened = revised(issue(body="The intent, widened.\n"))
+    assert why(decide([widened], [], [assessed(before)], CFG, NOW)) == [("assess", 101, ("changed",))]
+    retitled = dataclasses.replace(revised(before), title="another title")
+    assert why(decide([retitled], [], [assessed(before)], CFG, NOW)) == [("assess", 101, ("changed",))]
+
+
+def test_a_line_someone_else_appended_before_the_factorys_is_changed():
+    before = issue(body=BEFORE)
+    by_hand = revised(before, "\n\nIntent revised 2026-12-14: Widened by hand.\n", editor="sometimeskind")
+    assert why(decide([revised(by_hand)], [], [assessed(before)], CFG, NOW)) == [("assess", 101, ("changed",))]
+
+
+def test_two_appended_lines_are_changed():
+    before = issue(body=BEFORE)
+    twice = revised(revised(before), "\n\nIntent revised 2026-12-15: And the daily run.\n")
+    assert why(decide([twice], [], [assessed(before)], CFG, NOW)) == [("assess", 101, ("changed",))]
+
+
+def test_the_app_editing_the_body_otherwise_is_changed():
+    before = issue(body=BEFORE)
+    rewritten = issue(body="The intent, rewritten.\n", editor=APP)
+    assert why(decide([rewritten], [], [assessed(before)], CFG, NOW)) == [("assess", 101, ("changed",))]
+    mid_body = revised(before, LINE + "More text.\n")
+    assert why(decide([mid_body], [], [assessed(before)], CFG, NOW)) == [("assess", 101, ("changed",))]
+
+
+def test_an_issue_assessed_after_its_revision_is_changed_by_the_next_edit():
+    now = revised(issue(body=BEFORE))
+    assert decide([now], [], [assessed(now)], CFG, NOW) == []
+    edited = dataclasses.replace(now, body=now.body + "A later edit.\n", editor="sometimeskind")
+    assert why(decide([edited], [], [assessed(now)], CFG, NOW)) == [("assess", 101, ("changed",))]
+
+
+def test_revised_from_is_the_hash_before_the_line():
+    before = issue(body=BEFORE)
+    assert revised_from(revised(before), "parked") == hash_of(before)
+    assert revised_from(before, "parked") is None
+    assert revised_from(revised(before, editor="sometimeskind"), "parked") is None
+
+
+def test_the_orphaned_sweep_reads_a_revised_issue_as_assessed():
+    before = issue(body=BEFORE)
+    assert why(sweep([revised(before)], assessments=[assessed(before)])) == [("assess", 101, ("orphaned",))]
+    by_hand = revised(before, editor="sometimeskind")
+    assert sweep([by_hand], assessments=[assessed(before)]) == []
