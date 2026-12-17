@@ -96,6 +96,7 @@ class DispatcherBoard(Protocol):
         self, item_id: str, run_id: str, cap_minutes: int, seat: str, seat_type: str, input_hash: str | None
     ) -> Claimed | NotClaimed: ...
     async def release(self, item_id: str, reason: str) -> dict[str, Any]: ...
+    async def report_run(self, record: dict[str, Any]) -> dict[str, Any]: ...
 
 
 class NoBoard:
@@ -256,6 +257,13 @@ class McpDispatcherBoard(_McpClient):
         release does not count as an expiry. `reason` is one of the board's: the
         dispatcher's is `start-failed`."""
         return await self._call("release", {"item_id": item_id, "reason": reason})
+
+    async def report_run(self, record: dict[str, Any]) -> dict[str, Any]:
+        """Write a collected run's record onto its claim (factory-board's `report_run`,
+        homelab#3979): `runner.run_record` builds it. The board answers `recorded`, or
+        `already-recorded` for the same record sent again; a different record, or a run never
+        claimed, is refused and raises."""
+        return await self._call("report_run", {"record": record})
 
 
 class _RunToken:

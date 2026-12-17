@@ -107,6 +107,16 @@ def test_a_release_sends_the_reason():
     assert board.calls == [("release", {"item_id": "ass00001", "reason": "start-failed"})]
 
 
+def test_a_run_s_record_is_sent_as_the_tool_s_one_argument():
+    # factory-board's `report_run(record: RunRecord)` (homelab#3979).
+    record = {"run": "work-20261126T120000Z-def456", "outcome": "closed", "minutes": 12, "cost_usd": 1.25}
+    board = Calls({"status": "recorded", "run": record["run"]}, RuntimeError("run x has a record already, and it differs"))
+    assert asyncio.run(board.report_run(record)) == {"status": "recorded", "run": record["run"]}
+    assert board.calls == [("report_run", {"record": record})]
+    with pytest.raises(RuntimeError, match="differs"):
+        asyncio.run(board.report_run(record))
+
+
 class DyingTokenClient:
     """The MCP client as it behaves against the board: a tool's answer is checked against
     the tool's output schema, and a session that has not listed the tools lists them after
