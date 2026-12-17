@@ -28,7 +28,7 @@ def parse(data=None, stages=None):
 def test_the_committed_definition_loads():
     cfg = config.load()
     assert [repo.name for repo in cfg.repos if repo.issues] == ["sometimeskind/homelab"]
-    assert len(cfg.repos) == 10
+    assert len(cfg.repos) == 11
     assert cfg.trusted_authors == {"sometimeskind", "app/sometimeskind-pilot", "app/sometimeskind-handoff"}
     assert cfg.quiet_period.total_seconds() == 600
 
@@ -490,9 +490,11 @@ def test_the_committed_definition_asks_approval_for_code_owned_prs_only():
 def test_the_committed_definition_asks_approval_for_every_factory_board_gateway_and_program_pr():
     # homelab#3254: the board's repo merges through the factory, never on its CODEOWNERS alone;
     # so does the tool gateway's (homelab#3241), which holds a cluster write credential, and
-    # the factory's own program, which the tick on pilot runs from its trunk.
+    # the working rooms' code (homelab#3997), which settles the operator's sessions' approvals,
+    # and the factory's own program, which the tick on pilot runs from its trunk.
     assert [repo.name for repo in config.load().repos if repo.approve_every_pr] == [
-        "sometimeskind/factory-board", "sometimeskind/factory-gateway", "sometimeskind/factory",
+        "sometimeskind/factory-board", "sometimeskind/factory-gateway", "sometimeskind/agent-matrix",
+        "sometimeskind/factory",
     ]
 
 
