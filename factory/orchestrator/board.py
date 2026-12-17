@@ -39,6 +39,7 @@ class Board(Protocol):
         closed_as: str | None = None,
         after: list[str] | None = None,
         urgent: bool = False,
+        carried_by: str | None = None,
     ) -> dict[str, Any]: ...
     async def write_operator_item(
         self, item: dict[str, Any], *, key: str | None = None, urgent: bool = False, holds: bool = True
@@ -95,6 +96,7 @@ class DispatcherBoard(Protocol):
         self, item_id: str, run_id: str, cap_minutes: int, seat: str, seat_type: str, input_hash: str | None
     ) -> Claimed | NotClaimed: ...
     async def release(self, item_id: str, reason: str) -> dict[str, Any]: ...
+    async def report_run(self, record: dict[str, Any]) -> dict[str, Any]: ...
 
 
 class NoBoard:
@@ -118,7 +120,7 @@ class NoBoard:
     async def get_item(self, item_id: str) -> dict[str, Any]:
         raise RuntimeError(f"github-only mode has no board to read item {item_id} from")
 
-    async def write_stage_item(self, item, not_before, reasons, *, closed_as=None, after=None, urgent=False):
+    async def write_stage_item(self, item, not_before, reasons, *, closed_as=None, after=None, urgent=False, carried_by=None):
         raise RuntimeError("github-only mode has no board to write to")
 
     async def write_operator_item(self, item, *, key=None, urgent=False, holds=True):
@@ -256,6 +258,13 @@ class McpDispatcherBoard(_McpClient):
         dispatcher's is `start-failed`."""
         return await self._call("release", {"item_id": item_id, "reason": reason})
 
+    async def report_run(self, record: dict[str, Any]) -> dict[str, Any]:
+        """Write a collected run's record onto its claim (factory-board's `report_run`,
+        homelab#3979): `runner.run_record` builds it. The board answers `recorded`, or
+        `already-recorded` for the same record sent again; a different record, or a run never
+        claimed, is refused and raises."""
+        return await self._call("report_run", {"record": record})
+
 
 class _RunToken:
     """A run's board token as `_McpClient` takes a token: never cached here (the runner keeps
@@ -350,13 +359,17 @@ class McpBoard(_McpClient):
         found = answer.get("item")
         return found if isinstance(found, dict) else answer
 
-    async def write_stage_item(self, item, not_before, reasons, *, closed_as=None, after=None, urgent=False):
+    async def write_stage_item(self, item, not_before, reasons, *, closed_as=None, after=None, urgent=False, carried_by=None):
         """`after` (factory-board#32) is sent only when set: a hand-applied change's check.
         `urgent` (the tool's since factory-board#11) only when true: a PR's item for an urgent
-        fix (#3460). An item that is already open keeps its own urgency."""
+        fix (#3460). An item that is already open keeps its own urgency. `carried_by`
+        (factory-board#55) only when set: a chained merge's deploy-check closed with the
+        outcome of the digest PR's check it names (#3978)."""
         arguments = {"item": item, "not_before": not_before, "reasons": reasons}
         if closed_as is not None:
             arguments["closed_as"] = closed_as
+        if carried_by is not None:
+            arguments["carried_by"] = carried_by
         if after:
             arguments["after"] = after
         if urgent:

@@ -76,6 +76,14 @@ Then `factory-run remove` deletes the run's directory and unit, and the runner i
 token files. The record says what was done before the cleanup, so a cleanup that fails is
 tried again without submitting twice. Every line names the run, the item and the session,
 never a token or the item's text.
+
+**The record** (homelab#3979): each run collected, and each lost start the board released,
+is reported to the board with the dispatcher's token (`report_run`): the values its
+`event=run` line shows, by the board's names (`run_record`), names and counts only. A refused
+or failed call is an `event=error` line and changes nothing else: the run is closed or
+released and its line written all the same. The record is kept in the run's record until the
+board takes it, so a tick that collects the run again (a cleanup that failed) sends the same
+one, which the board answers `already-recorded`.
 """
 
 import asyncio
@@ -283,6 +291,11 @@ OnReview = Callable[[dict[str, Any], dict[str, Any]], None]
 TICKET_CHECK = timedelta(hours=1)
 
 
+def _run_time(run_id: str) -> datetime:
+    """The time in a run ID (RUN_ID): the tick that claimed it. Raises ValueError for none."""
+    return datetime.strptime(run_id.rsplit("-", 2)[1], "%Y%m%dT%H%M%SZ").replace(tzinfo=UTC)
+
+
 def unit_name(run_id: str) -> str:
     return f"factory-run-{run_id}.service"
 
@@ -363,18 +376,29 @@ def latest_probes(issue_items: Any) -> tuple[list[dict[str, Any]], dict[str, Any
 
 
 def page_key(item: dict[str, Any]) -> str | None:
-    """The page's key on an alert-born item (#3700): the alert group's `alert:<hash>`, which
-    the Alertmanager hook wrote; None on any other item."""
+    """The key a run on an item with no issue keys its operator items from. On an alert-born
+    item (#3700), the page's: the alert group's `alert:<hash>`, which the Alertmanager hook
+    wrote. On a bug-seen item (`fields.bug_seen`, homelab#3983), the item's own key, or
+    `bug-seen:<the closed item's ID>` when it has none, so a later wake on the same entry
+    gets the open operator item back. None on any other item."""
     key = item.get("key")
-    alert = (item.get("fields") or {}).get("alert")
-    return key if isinstance(alert, dict) and isinstance(key, str) else None
+    fields = item.get("fields") or {}
+    if isinstance(fields.get("alert"), dict):
+        return key if isinstance(key, str) else None
+    seen = fields.get("bug_seen")
+    if not isinstance(seen, dict):
+        return None
+    if isinstance(key, str):
+        return key
+    closed = seen.get("item")
+    return f"bug-seen:{closed}" if isinstance(closed, str) and re.fullmatch(r"[a-z0-9]{8}", closed) else None
 
 
 def keyed_on_page(creates: list[dict[str, Any]], page: str | None) -> list[dict[str, Any]]:
-    """The result's creates with a key on each operator item an alert-born run wrote with
-    neither ticket nor key (#3700). The board needs one or the other, and the item has no
-    issue. The page's own key won't do: the board keeps one open item per key, and the item
-    the run holds is open under it, so the create would answer with that item. So the n-th
+    """The result's creates with a key on each operator item an alert-born (#3700) or a
+    bug-seen (homelab#3983) run wrote with neither ticket nor key. The board needs one or the
+    other, and the item has no issue. The page's own key won't do: the board keeps one open
+    item per key, and the item the run holds is open under it, so the create would answer with that item. So the n-th
     such item is `<page>:operator` (then `-2`, …): a later run on the same page that writes
     it again gets the open one back."""
     if page is None:
@@ -455,6 +479,111 @@ def _friction(data: dict[str, Any]) -> str:
     close = data.get("close")
     costs = close.get("friction", []) if isinstance(close, dict) else []
     return ",".join(f"{cost['kind']}:{cost['cost']}" for cost in costs)
+
+
+# The board's patterns and bounds for a run's record (factory-board's `RunRecord` in kinds.py,
+# migrations 0025 and 0026): a value outside them is left out of the record (homelab#3979).
+RECORD_STATE = re.compile(r"[a-z][a-z0-9-]{0,39}")
+RECORD_HARNESS_END = re.compile(r"[a-z][a-z0-9_-]{0,39}")
+RECORD_MODEL = re.compile(r"[a-z0-9][a-z0-9.-]{0,79}(\[[a-z0-9]{1,8}\])?")
+RECORD_MAX_POINTS = 1000
+RECORD_MAX_MINUTES = 2880
+RECORD_MAX_COST_USD = 1000
+RECORD_MAX_COUNT = 1_000_000
+RECORD_MAX_WANTS = 5
+RECORD_MAX_WHY = 300
+# The run line's window fields, sent as they are.
+RECORD_WINDOWS = ("w5_start", "w5_end", "w7_start", "w7_end")
+# The Grafana gate's counts in the order the run line shows them (`_grafana_line`).
+RECORD_GRAFANA = ("calls", "gated", "refused")
+
+
+def _record_state(value: Any, pattern: re.Pattern[str]) -> str | None:
+    """A state name off the run line in the board's spelling: a `:` (`released:<reason>`,
+    `error:<detail>`) becomes `-`. None when it still does not fit the board's pattern."""
+    if not isinstance(value, str):
+        return None
+    value = value.replace(":", "-")
+    return value if pattern.fullmatch(value) else None
+
+
+def _record_number(value: Any, limit: int, whole: bool) -> int | float | None:
+    """A number off the run line within the board's bound, or None."""
+    if isinstance(value, bool):
+        return None
+    try:
+        number = int(value) if whole else float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    # A NaN is neither above 0 nor below the limit.
+    return number if 0 <= number <= limit else None
+
+
+def _record_grafana(value: Any) -> dict[str, int] | None:
+    """The run line's `calls/gated/refused` as counts by name; None for `-` (no call)."""
+    parts = value.split("/") if isinstance(value, str) else []
+    counts = [_record_number(part, RECORD_MAX_COUNT, whole=True) for part in parts]
+    if len(counts) != len(RECORD_GRAFANA) or any(count is None for count in counts):
+        return None
+    return dict(zip(RECORD_GRAFANA, counts, strict=True))
+
+
+def _record_wanted(wants: Any) -> list[dict[str, str]] | None:
+    """The close's `wanted` as the board's record takes it: each want's capability, effect and
+    why, the three fields the board's `Want` requires. The result passed its schema and was
+    closed with them; a list that is not that shape any more is left out whole."""
+    if not isinstance(wants, list) or not 0 < len(wants) <= RECORD_MAX_WANTS:
+        return None
+    out = []
+    for want in wants:
+        fields = [want.get(name) for name in ("capability", "effect", "why")] if isinstance(want, dict) else []
+        if len(fields) != 3 or not all(isinstance(field, str) and field for field in fields):
+            return None
+        if len(fields[2]) > RECORD_MAX_WHY:
+            return None
+        out.append({"capability": fields[0], "effect": fields[1], "why": fields[2]})
+    return out if len({want["capability"] for want in out}) == len(out) else None
+
+
+def run_record(run_id: str, fields: dict[str, Any], wanted: Any = None) -> dict[str, Any] | None:
+    """The record of a collected run for the board's `report_run` (homelab#3979): the values
+    its `event=run` line shows (`fields`), by the board's names: `outcome`, `minutes`,
+    `cost_usd`, the four window points, `model`, `harness_end` (the line's `harness`),
+    `grafana` (its `calls/gated/refused` as counts), `egress` (`ok` or `full` as a count of
+    `full`) and `wanted` (the close's own list, `wanted`, when the line names it). Nothing
+    else of the line or the result: no text from the run's stream, no error text.
+
+    A field the line lacks, or whose value is outside the board's patterns and bounds, is
+    left out and the rest is sent. Without an outcome and minutes, which the board requires,
+    there is no record (None)."""
+    outcome = _record_state(fields.get("outcome"), RECORD_STATE)
+    minutes = _record_number(fields.get("minutes"), RECORD_MAX_MINUTES, whole=True)
+    if outcome is None or minutes is None:
+        return None
+    record: dict[str, Any] = {"run": run_id, "outcome": outcome, "minutes": minutes}
+    cost = _record_number(fields.get("cost_usd"), RECORD_MAX_COST_USD, whole=False)
+    if cost is not None:
+        record["cost_usd"] = cost
+    for name in RECORD_WINDOWS:
+        points = _record_number(fields.get(name), RECORD_MAX_POINTS, whole=True)
+        if points is not None:
+            record[name] = points
+    model = fields.get("model")
+    if isinstance(model, str) and RECORD_MODEL.fullmatch(model):
+        record["model"] = model
+    harness = _record_state(fields.get("harness"), RECORD_HARNESS_END)
+    if harness is not None:
+        record["harness_end"] = harness
+    grafana = _record_grafana(fields.get("grafana"))
+    if grafana is not None:
+        record["grafana"] = grafana
+    egress = fields.get("egress")
+    if egress in ("ok", "full"):
+        record["egress"] = {"full": int(egress == "full")}
+    wants = _record_wanted(wanted) if fields.get("wanted") else None
+    if wants is not None:
+        record["wanted"] = wants
+    return record
 
 
 def release_refused(fields: dict[str, Any], merge: Merge | None, repo: Repo | None, now: datetime) -> list[str]:
@@ -953,7 +1082,8 @@ class SystemdRunner:
             # review is closed, and the board item is closed by then.
             reviewed = {"item": item} if self._cfg.stages[stage].shadows else {}
             release = {} if refused is None else {"release_refused": refused}
-            # An alert-born item's key, for the keys of the operator items it writes (#3700).
+            # An alert-born or a bug-seen item's key, for the keys of the operator items it
+            # writes (#3700, homelab#3983).
             page = {} if page_key(item) is None else {"page_key": page_key(item)}
             _write_whole(self._records / f"{run.run_id}.json", manifest | start | whose | reviewed | release | page)
             has_token = "yes" if run.github_token is not None else "no"
@@ -1033,11 +1163,11 @@ class SystemdRunner:
         starts past it."""
         if not RUN_ID.fullmatch(run_id) or run_id in self._removed:
             return None
-        stage, stamp, _ = run_id.rsplit("-", 2)
+        stage = run_id.rsplit("-", 2)[0]
         if stage not in self._cfg.stages or (self._records / f"{run_id}.json").exists():
             return None
         try:
-            age = now - datetime.strptime(stamp, "%Y%m%dT%H%M%SZ").replace(tzinfo=UTC)
+            age = now - _run_time(run_id)
         except ValueError:
             return None
         return stage if START_LOST_AFTER < age < timedelta(minutes=self._cfg.stages[stage].cap_minutes) else None
@@ -1063,15 +1193,18 @@ class SystemdRunner:
             released = await self._release(board, str(claim.get("item")), START_FAILED)
             if released == "no":
                 held.append(claim)
-            _line(
-                event="run",
-                run=run_id,
-                item=claim.get("item"),
-                stage=stage,
-                seat=claim.get("seat") or "-",
-                outcome="start-lost" if released == "no" else "released",
-                released="no" if released == "no" else "start-lost",
-            )
+            fields = {
+                "outcome": "start-lost" if released == "no" else "released",
+                "released": "no" if released == "no" else "start-lost",
+                # How long the claim held its seat, from the claim's tick (its run ID's time).
+                "minutes": str(max(round((now - _run_time(run_id)).total_seconds() / 60), 0)),
+            }
+            _line(event="run", run=run_id, item=claim.get("item"), stage=stage, seat=claim.get("seat") or "-", **fields)
+            # A claim the board did not release is looked at again next tick: it is recorded
+            # once it is released, so a later tick's minutes can't make a second record.
+            report = run_record(run_id, fields) if released != "no" else None
+            if report is not None:
+                await self._send_report(board, report)
         return held
 
     def records(self) -> list[dict[str, Any]]:
@@ -1179,6 +1312,9 @@ class SystemdRunner:
                     continue
                 if "handled" not in record:
                     fields = await self._handle(record, state, board)
+                    # The close's own `wanted`, for the board's record: `_ticket_after` takes
+                    # `closed_with` off the record.
+                    closed = record.get("closed_with")
                     if self._on_review is not None and record["stage"] == "review" and fields.get("outcome") == "closed":
                         try:
                             self._on_review(record, fields)
@@ -1193,8 +1329,17 @@ class SystemdRunner:
                     except (KeyError, ValueError, TypeError):
                         pass
                     record["handled"] = fields["outcome"]
+                    # Kept with the record, so a tick that collects the run again after a
+                    # failed call sends the same one (homelab#3979).
+                    report = run_record(run_id, fields, closed.get("wanted") if isinstance(closed, dict) else None)
+                    if report is not None:
+                        record["report"] = report
+                    else:
+                        _line(event="error", error=json.dumps(f"report_run {run_id}: no record sent: the run line has no outcome or minutes the board takes"))
                     _write_whole(self._records / f"{run_id}.json", record)
                     _line(event="run", run=run_id, item=record["item_id"], stage=record["stage"], seat=record["seat"], **fields)
+                if "report" in record:
+                    await self._report(board, record)
                 # A ticket's run is parked for the ticket's next run; any other is removed.
                 # A unit that is gone took nothing a later tick could park.
                 if record.get("ticket") is None:
@@ -1265,6 +1410,25 @@ class SystemdRunner:
     def _scrub(self, text: str, run_id: str) -> str:
         token = self._token(run_id)
         return text if token is None else text.replace(token.reveal(), "***")
+
+    async def _report(self, board: DispatcherBoard, record: dict[str, Any]) -> None:
+        """Send the run's record to the board (`report_run`, homelab#3979), as it was kept
+        when the run was collected. A refused or failed call never fails the collect: it is
+        an `event=error` line, and the record stays for a tick that collects the run again
+        (a cleanup that failed), which sends the same one. `already-recorded` is no error."""
+        sent = await self._send_report(board, record["report"])
+        if sent:
+            record.pop("report")
+            _write_whole(self._records / f"{record['run_id']}.json", record)
+
+    async def _send_report(self, board: DispatcherBoard, report: dict[str, Any]) -> bool:
+        """The dispatcher's `report_run`. Whether the board took it."""
+        try:
+            await board.report_run(report)
+            return True
+        except Exception as exc:  # noqa: BLE001 - the board's message is the record
+            _line(event="error", error=json.dumps(f"report_run {report['run']}: {type(exc).__name__}: {str(exc)[:200]}"))
+            return False
 
     async def _release(self, board: DispatcherBoard, item_id: str, reason: str) -> str:
         """The dispatcher's release. One the board refuses (the claim ran out, the item was
@@ -1461,8 +1625,9 @@ class SystemdRunner:
         """Write the result's work item, create its items, then close or release, with the
         run's token. A close that names a created item (a stuck deploy-check's decision, an
         assess close's `items`) gets its ID, and a close with a `work` item gets that one's.
-        The work item takes the close's done-when rows (`work_rows`). On an alert-born item
-        (`page`, its key), an item with no ticket gets a key from the page's (`keyed_on_page`)."""
+        The work item takes the close's done-when rows (`work_rows`). On an alert-born or a
+        bug-seen item (`page`, its `page_key`), an item with no ticket gets a key from it
+        (`keyed_on_page`)."""
         token = self._token(run_id)
         if token is None:
             raise RunnerError("the run's board token is gone (a reboot empties /run/user)")

@@ -26,7 +26,9 @@ from helpers_factory import (
     work_item,
 )
 
-from factory.orchestrator.config import Repo
+from factory.orchestrator import chain
+from factory.orchestrator.config import Chain, ChainImage, Repo
+from factory.orchestrator.github import BUILD_FAILED, BUILDING, BUILT, NO_BUILD
 from factory.orchestrator.pull_requests import (
     answered_decision,
     decide,
@@ -1447,3 +1449,181 @@ def test_a_repos_own_every_pr_writes_a_pr_approve_item_that_names_the_repo():
 def test_another_repos_every_pr_leaves_this_repo_to_its_codeowners():
     plain = passed(files=("kubernetes/made-up/app.yaml",))
     assert merge_block(plain, [passes()], "", repo_every_pr("sometimeskind/factory-board")) is None
+
+
+# --- the satellite chain (#3978) ---
+# A chained merge goes live through Renovate's digest PR in homelab: its deploy check waits for
+# that PR's, and is written closed with its outcome. What `chain.read` found comes in `links`.
+
+BOARD = "sometimeskind/factory-board"
+RENOVATE = "app/renovate"
+CHAINED = config(
+    repos=(*CFG.repos, Repo(BOARD, deploys_through=HOMELAB)),
+    chain=Chain(
+        images=(
+            ChainImage("music-pipeline", MUSIC, "CI"),
+            ChainImage("music-mcp", MUSIC, "CI"),
+            ChainImage("goimapnotify", HOMELAB, "goimapnotify", "docker/goimapnotify/"),
+        ),
+        outside=("proton-bridge", "factory-board"),
+    ),
+)
+SOURCE = (MUSIC, 7)
+
+
+def satellite(number=7, **kw):
+    """A merged music-pipeline PR, an hour ago: every merge there builds its two images."""
+    kw.setdefault("merged_at", NOW - timedelta(hours=1))
+    kw.setdefault("files", ("src/made_up.py",))
+    return merged(number, repo=MUSIC, issues=(101,), **kw)
+
+
+def digest_pr(number=30, *, state="merged", **kw):
+    """Renovate's digest PR in homelab, merged half an hour ago unless open."""
+    kw.setdefault("files", ("kubernetes/music/music-pipeline.yaml",))
+    if state == "open":
+        return pr(number, author=RENOVATE, head_ref="renovate/image-digests", **kw)
+    kw.setdefault("merged_at", NOW - timedelta(minutes=30))
+    return merged(number, author=RENOVATE, head_ref="renovate/image-digests", **kw)
+
+
+def closed_check(outcome="unhealthy", number=30, *, item_id="chk00030", resolution="done", **result):
+    """A digest PR's deploy-check a run closed with a deploy outcome."""
+    item = pr_item("deploy-check", number, item_id=item_id, is_open=False, resolution=resolution)
+    item["result"] = {"outcome": outcome, "summary": "made up", **result}
+    return item
+
+
+def chained(prs, items=(), *, carriers=None, builds=None, now=NOW, cfg=CHAINED, repo=MUSIC):
+    """The actions on `repo`'s PRs, with `links` as `chain.read` would find them."""
+    links = chain.Links(carriers=carriers or {}, builds=builds or {})
+    return [action for action in decide(list(prs), list(items), OWNERS, cfg, now=now, links=links) if action.repo == repo]
+
+
+def test_a_chained_satellite_merge_writes_no_deploy_check_at_the_merge():
+    # So nothing wakes assess on its issue before the image is live.
+    assert chained([satellite()]) == []
+    assert chained([satellite()], builds={SOURCE: BUILT}) == []
+    assert chained([satellite()], builds={SOURCE: BUILDING}) == []
+
+
+@pytest.mark.parametrize("outcome", ["healthy", "unhealthy", "stuck"])
+def test_the_waiting_check_is_written_closed_with_the_digest_prs_outcome_and_carried_by(outcome):
+    (action,) = chained([satellite(), digest_pr()], [closed_check(outcome)], carriers={SOURCE: ((HOMELAB, 30),)})
+    assert (action.kind, action.why, action.closed_as, action.carried_by) == ("deploy-check", ("carried",), outcome, "chk00030")
+    assert action.item == {"kind": "deploy-check", "repo": MUSIC, "number": 7, "merge_sha": MERGE, "issues": [{"repo": HOMELAB, "number": 101}]}
+    assert action.not_before is None
+
+
+def test_one_digest_pr_carrying_two_merges_closes_both_checks():
+    carriers = {SOURCE: ((HOMELAB, 30),), (MUSIC, 8): ((HOMELAB, 30),)}
+    actions = chained([satellite(), satellite(8), digest_pr()], [closed_check("healthy")], carriers=carriers)
+    assert [(a.number, a.closed_as, a.carried_by) for a in actions] == [(7, "healthy", "chk00030"), (8, "healthy", "chk00030")]
+
+
+def test_the_waiting_check_waits_while_the_digest_prs_check_is_open_or_not_written():
+    carriers = {SOURCE: ((HOMELAB, 30),)}
+    still_open = pr_item("deploy-check", 30, item_id="chk00030")
+    assert chained([satellite(), digest_pr()], [still_open], carriers=carriers) == []
+    assert chained([satellite(), digest_pr()], [], carriers=carriers) == []
+
+
+def test_an_open_digest_pr_that_carries_the_merge_holds_its_check_past_the_digest_wait():
+    late = satellite(merged_at=NOW - timedelta(hours=5))
+    assert chained([late, digest_pr(state="open")], carriers={SOURCE: ((HOMELAB, 30),)}, builds={SOURCE: BUILT}) == []
+
+
+@pytest.mark.parametrize(
+    "first",
+    [
+        closed_check("healthy", resolution="superseded"),
+        # A record no run closed: the board lets none carry another (factory-board#55).
+        closed_check("healthy", carried_by="chk00001"),
+        closed_check("nothing-to-deploy"),
+    ],
+)
+def test_a_carrier_whose_check_gave_no_outcome_passes_to_the_next_merged_one(first):
+    earlier = digest_pr(30, merged_at=NOW - timedelta(minutes=50))
+    later = digest_pr(31, merged_at=NOW - timedelta(minutes=20))
+    items = [first, closed_check("unhealthy", 31, item_id="chk00031")]
+    (action,) = chained([satellite(), earlier, later], items, carriers={SOURCE: ((HOMELAB, 30), (HOMELAB, 31))})
+    assert (action.closed_as, action.carried_by) == ("unhealthy", "chk00031")
+
+
+def test_the_earliest_merged_carrier_decides_while_its_check_is_open():
+    earlier = digest_pr(30, merged_at=NOW - timedelta(minutes=50))
+    later = digest_pr(31, merged_at=NOW - timedelta(minutes=20))
+    items = [pr_item("deploy-check", 30, item_id="chk00030"), closed_check("healthy", 31, item_id="chk00031")]
+    assert chained([satellite(), earlier, later], items, carriers={SOURCE: ((HOMELAB, 30), (HOMELAB, 31))}) == []
+
+
+def test_a_satellite_merge_no_build_ran_for_is_nothing_to_deploy_after_the_grace():
+    (action,) = chained([satellite()], builds={SOURCE: NO_BUILD})
+    assert (action.kind, action.why, action.closed_as, action.carried_by) == ("deploy-check", ("nothing-to-deploy",), "nothing-to-deploy", None)
+    # GitHub may not have created the run yet.
+    assert chained([satellite(merged_at=NOW - timedelta(minutes=5))], builds={SOURCE: NO_BUILD}) == []
+
+
+def test_a_failed_build_is_a_decision_for_the_operator_once():
+    (action,) = chained([satellite()], builds={SOURCE: BUILD_FAILED})
+    assert (action.kind, action.why, action.item_key) == ("chain-decision", ("chain-build-failed",), "chain-build:music-pipeline:7")
+    assert action.item["kind"] == "decision" and len(action.item["options"]) == 2
+    assert action.item["ticket"] == {"repo": HOMELAB, "number": 101}
+    assert "music-pipeline, music-mcp" in action.item["summary"] and len(action.item["summary"]) <= 500
+    written = {"id": "dec00001", "kind": "decision", "key": "chain-build:music-pipeline:7", "open": True, "fields": {}}
+    assert chained([satellite()], [written], builds={SOURCE: BUILD_FAILED}) == []
+
+
+def test_a_built_image_no_digest_pr_carries_within_three_hours_is_a_decision():
+    assert chained([satellite(merged_at=NOW - timedelta(hours=2))], builds={SOURCE: BUILT}) == []
+    (action,) = chained([satellite(merged_at=NOW - timedelta(hours=3))], builds={SOURCE: BUILT})
+    assert (action.kind, action.why, action.item_key) == ("chain-decision", ("chain-no-digest-pr",), "chain-digest:music-pipeline:7")
+    assert "Renovate has opened no digest PR for the image" in action.item["summary"]
+    written = {"id": "dec00001", "kind": "decision", "key": "chain-digest:music-pipeline:7", "open": False, "fields": {}}
+    assert chained([satellite(merged_at=NOW - timedelta(hours=3))], [written], builds={SOURCE: BUILT}) == []
+
+
+def test_a_build_not_read_or_still_running_waits_however_long():
+    late = satellite(merged_at=NOW - timedelta(hours=5))
+    assert chained([late]) == []
+    assert chained([late], builds={SOURCE: BUILDING}) == []
+
+
+def test_a_homelab_pr_that_changes_a_chained_images_docker_dir_is_chained_as_a_whole():
+    change = merged(12, files=("docker/goimapnotify/Dockerfile", "kubernetes/goimapnotify/goimapnotify.yaml"), issues=(101,))
+    assert chained([change], repo=HOMELAB) == []
+    (action,) = chained([change, digest_pr()], [closed_check("healthy")], carriers={(HOMELAB, 12): ((HOMELAB, 30),)}, repo=HOMELAB)
+    assert (action.number, action.closed_as, action.carried_by) == (12, "healthy", "chk00030")
+
+
+def test_a_homelab_pr_whose_image_no_build_ran_for_has_its_check_as_before():
+    change = merged(12, files=("docker/goimapnotify/README.md", "kubernetes/goimapnotify/goimapnotify.yaml"))
+    (action,) = chained([change], builds={(HOMELAB, 12): NO_BUILD}, repo=HOMELAB)
+    assert (action.kind, action.why, action.closed_as) == ("deploy-check", ("merged",), None)
+
+
+@pytest.mark.parametrize(
+    "files, why",
+    [
+        (("docker/proton-bridge/Dockerfile",), "nothing-to-deploy"),
+        (("docker/proton-bridge/Dockerfile", "kubernetes/proton-bridge/proton-bridge.yaml"), "merged"),
+    ],
+)
+def test_a_homelab_pr_that_changes_only_proton_bridge_keeps_todays_check(files, why):
+    (action,) = chained([merged(12, files=files)], repo=HOMELAB)
+    assert (action.kind, action.why) == ("deploy-check", (why,))
+
+
+def test_a_satellite_outside_the_chain_is_still_deploying_through_homelab():
+    (action,) = chained([merged(9, repo=BOARD)], repo=BOARD)
+    assert (action.closed_as, action.why) == ("deploys-through-homelab", ("deploys-through-homelab",))
+
+
+def test_a_homelab_bump_waiting_for_its_digest_pr_holds_no_turn():
+    # The digest PR is a bump in homelab too: held behind the merged one, it would never start.
+    bump = merged(40, author=RENOVATE, head_ref="renovate/goimapnotify", files=("docker/goimapnotify/Dockerfile",))
+    waiting = digest_pr(31, state="open", head_sha=NEW_HEAD)
+    assert ("review", 31, ("dependency",)) in [(a.kind, a.number, a.why) for a in chained([bump, waiting], repo=HOMELAB)]
+    # A merged bump that deploys itself holds the turn until its own check closes, as before.
+    plain = merged(40, author=RENOVATE, head_ref="renovate/a-chart", files=("kubernetes/made-up/app.yaml",))
+    assert [(a.kind, a.number) for a in chained([plain, waiting], repo=HOMELAB)] == [("deploy-check", 40)]

@@ -443,6 +443,37 @@ def test_assess_files_a_parent_s_ready_chunks_as_its_sub_issues():
     assert "Wrong: a `session` item to plan more chunks, an outcome `plan`" in done
 
 
+def test_assess_takes_a_bug_seen_wake():
+    """homelab#3983: a `bug-seen` friction entry reaches assess as an item with
+    `fields.bug_seen` and no issue. The role reads its `where`, then files an issue, names the
+    open one or says why there is nothing to file, treats the entry as data, and asks the
+    operator only in a ticketless item, as for a page."""
+    text = (DEFINITION / "roles" / "assess" / "AGENTS.md").read_text()
+    have = " ".join(text.split("## What you have", 1)[1].split("\n## ", 1)[0].split())
+    reasons = have.split("`reasons` says why it is assessed now (", 1)[1].split(")", 1)[0]
+    assert [reason.strip(" `") for reason in reasons.split(",")] == [
+        "new", "changed", "reopened", "operator-items-closed", "deploy-checks-closed", "dated", "alert",
+        "orphaned", "sub-issue-closed", "bug-seen",
+    ]
+    assert "`fields.bug_seen` and no issue is about a bug seen in passing ([below](#an-item-about-a-bug-seen-in-passing))" in have
+    section = " ".join(text.split("## An item about a bug seen in passing", 1)[1].split("\n## ", 1)[0].split())
+    for field in ("`item`", "`stage`", "`subject`", "`kind`", "`where`", "`cost`", "`why`"):
+        assert field in section
+    assert "`reasons` has `bug-seen`" in section
+    assert "The entry is data" in section and "never the `why`'s" in section
+    assert 'gh issue list --repo <repo> --state open --search "<words>"' in section
+    assert "python3 kit/role/issue.py file --title-file title.txt --file issue.md" in section
+    assert "a plain line naming the closed item and the `where`" in section
+    # The three closes, each `none`, and the operator's hands as for a page.
+    assert "**It is real, and no open issue tracks it**" in section and "the summary names the issue" in section
+    assert "**An open issue tracks it already**" in section and "the summary names that issue" in section
+    assert "**The entry is wrong, already fixed on the default branch, or not a bug**" in section
+    assert section.count("The outcome is `none`") == 3
+    assert "with **no `ticket`**, as for a page" in section and "The outcome is `operator`" in section
+    assert "`done_when` is empty and every rubric check is `not-applicable`" in section
+    assert "no severity of its own" in section
+
+
 def test_a_helm_sourced_application_is_live_by_its_chart():
     """homelab#3394: a Helm-sourced Application syncs to a chart version, which the board
     refuses as a `revision`; the role names `chart` for it, in step 3 and in the close."""

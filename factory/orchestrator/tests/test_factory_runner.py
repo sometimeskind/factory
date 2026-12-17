@@ -17,7 +17,7 @@ from pathlib import Path
 import pytest
 from helpers_factory import HOMELAB, STAGES, config
 
-from factory.orchestrator import agy, dispatcher, github, usage
+from factory.orchestrator import agy, dispatcher, github, result_check, usage
 from factory.orchestrator import runner as runner_module
 from factory.orchestrator.config import Seat
 from factory.orchestrator.runner import (
@@ -181,14 +181,28 @@ DECISION = {"kind": "decision", "ticket": {"repo": HOMELAB, "number": 3001}, "su
 
 
 class FakeDispatcher:
-    def __init__(self, fail=False):
+    """The dispatcher's tools as the board answers them. `report_run` keeps one record a run,
+    as factory-board's store does (homelab#3979): the same one again is `already-recorded`, a
+    different one is refused; `report_fails` raises for every call."""
+
+    def __init__(self, fail=False, report_fails=False):
         self.releases, self.fail = [], fail
+        self.reports, self.recorded, self.report_fails = [], {}, report_fails
 
     async def release(self, item_id, reason):
         if self.fail:
             raise RuntimeError("Error calling tool 'release': the claim on dck00001 has run out")
         self.releases.append((item_id, reason))
         return {"status": "released"}
+
+    async def report_run(self, record):
+        self.reports.append(record)
+        if self.report_fails:
+            raise RuntimeError("Error calling tool 'report_run': Server returned an error response")
+        held = self.recorded.setdefault(record["run"], record)
+        if held != record:
+            raise RuntimeError(f"Error calling tool 'report_run': run {record['run']} has a record already, and it differs from this one")
+        return {"status": "recorded" if held is record else "already-recorded", "run": record["run"]}
 
 
 @pytest.fixture
@@ -1216,6 +1230,51 @@ def test_an_issue_s_run_gets_no_key_from_a_page(tmp_path, definition):
     result = {"close": {**ASSESS_CLOSE, "outcome": "operator"}, "create": [{"item": DECISION, "as": "items"}]}
     _, log, _ = assess(tmp_path, definition, {"result.json": result}, item=keyed)
     assert log[2] == ("create_item", "decision", None)
+
+
+# A bug a run saw in passing (homelab#3983): the closed item's friction entry, no issue, no
+# pull request and no alert. Chunk 5 of homelab#3579 writes it; nothing does yet.
+BUG_SEEN_ITEM = {
+    "id": "ass00002",
+    "kind": "assess",
+    "urgent": False,
+    "subject": "bug-seen wrk00042",
+    "fields": {
+        "kind": "assess", "issue": None, "pr": None, "alert": None, "note": None, "reasons": ["bug-seen"],
+        "bug_seen": {
+            "item": "wrk00042", "stage": "work", "subject": f"issue {HOMELAB}#3001",
+            "kind": "bug-seen", "where": "factory/orchestrator/runner.py", "cost": "minutes", "why": "A pointer and a why.",
+        },
+    },
+}
+NOT_APPLICABLE = [{"check": check["check"], "outcome": "not-applicable"} for check in RUBRIC]
+
+
+def test_a_bug_seen_item_reaches_the_role_s_kit_and_its_none_close_checks(tmp_path, definition, capsys):
+    """homelab#3983: the item goes into `item.json` as the board gave it, and the close the
+    role's section asks for (`none`, no done-when, every rubric check `not-applicable`) passes
+    the kit's own result check and is closed on the board."""
+    result = {"close": {"outcome": "none", "summary": "Filed #3300 for the bug wrk00042 saw.", "done_when": [], "rubric": NOT_APPLICABLE}}
+    sudo, log, queue = assess(tmp_path, definition, {"result.json": result}, item=BUG_SEEN_ITEM)
+    kit = untar(sudo.calls[0][1])
+    assert json.loads(kit["item.json"]) == BUG_SEEN_ITEM and "issues" not in kit
+    (tmp_path / "result.schema.json").write_bytes(kit["check/result.schema.json"])
+    assert result_check.check(result, result_check.load_schema(tmp_path / "result.schema.json")) == []
+    assert log[:2] == [("my_item",), ("my_issue_items",)]
+    assert log[2:] == [("close_my_item", result["close"])] and queue.releases == []
+    assert run_line(capsys.readouterr().out)["outcome"] == "closed"
+
+
+def test_a_bug_seen_run_s_operator_items_get_a_key_from_the_entry_s_item(tmp_path, definition):
+    # No ticket and no key is refused by the board, as on a page: the closed item names it.
+    creates = [{"item": PAGE_DECISION, "as": "items"}, {"item": PAGE_DECISION, "as": "items"}]
+    result = {"close": {**ASSESS_CLOSE, "done_when": [], "rubric": NOT_APPLICABLE, "outcome": "operator"}, "create": creates}
+    _, log, _ = assess(tmp_path, definition, {"result.json": result}, item=BUG_SEEN_ITEM)
+    assert log[2:4] == [("create_item", "decision", "bug-seen:wrk00042:operator"), ("create_item", "decision", "bug-seen:wrk00042:operator-2")]
+    # A key the board gave the item is the one used.
+    assert runner_module.page_key({**BUG_SEEN_ITEM, "key": "bug-seen:abc"}) == "bug-seen:abc"
+    assert runner_module.page_key({**BUG_SEEN_ITEM, "fields": {**BUG_SEEN_ITEM["fields"], "bug_seen": {"item": "not an id"}}}) is None
+    assert runner_module.page_key(ASSESS_ITEM) is None and runner_module.page_key(ALERT_ITEM) == PAGE
 
 
 def test_another_run_s_open_work_item_ends_the_run_before_anything_is_created(tmp_path, definition, capsys):

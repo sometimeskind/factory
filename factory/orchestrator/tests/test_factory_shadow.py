@@ -250,6 +250,9 @@ class FakeDispatcher:
     async def release(self, item_id, reason):
         return {"status": "released"}
 
+    async def report_run(self, record):
+        return {"status": "recorded", "run": record["run"]}
+
 
 @pytest.mark.parametrize(("result", "told"), [({"close": CLOSE}, True), ({"close": {"verdict": "pass"}}, False)])
 def test_the_runner_tells_of_a_review_the_board_closed_with_the_item_it_read(tmp_path, result, told):

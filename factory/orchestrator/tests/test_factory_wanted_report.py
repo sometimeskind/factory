@@ -157,3 +157,134 @@ def test_no_board_asks_no_board(tmp_path, capsys):
     assert asyncio.run(_wanted(args(tmp_path, no_board=True), board=board, now=NOW)) == 0
     assert board.asked == []
     assert "whys=unavailable" in capsys.readouterr().out.splitlines()
+
+
+# Friction (homelab#3982): run lines with `friction=<kind>:<cost>,…` as the runner writes them
+# (runner.py, `_friction`), and the board items whose results carry `where` and `why`.
+FRICTION_JOURNAL = """\
+event=run run=work-20261201T100000Z-ffaaaa item=it-f-1 stage=work seat=oslo outcome=closed released=no friction=slow:minutes,misleading:wrong-turn minutes=30
+event=run run=work-20261201T110000Z-ffbbbb item=it-f-2 stage=work seat=oslo outcome=closed released=no wanted=run-code:slower friction=slow:minutes minutes=20
+event=error error="run work-y: the board refused the result: event=run friction=toil:minutes"
+event=run run=review-20261201T120000Z-ffcccc item=it-f-3 stage=review seat=rome outcome=closed released=no friction=slow:minutes,flaky:minutes minutes=10
+event=run run=work-20261201T130000Z-ffdddd item=it-f-4 stage=work seat=oslo outcome=closed released=no friction=toil:minutes minutes=15
+event=run run=work-20261201T140000Z-ffeeee item=it-f-5 stage=work seat=oslo outcome=closed released=no minutes=5
+event=run run=assess-20261201T150000Z-ffffff item=it-f-6 stage=assess seat=paris outcome=closed released=no friction=slow,:minutes,toil: minutes=5
+"""
+
+
+def friction_item(item_id, run, *costs, closer=None):
+    return {
+        "id": item_id,
+        "kind": "work",
+        "claims": [{"run": "earlier-run"}, {"run": closer or run}],
+        "result": {"outcome": "ready", "summary": "x", "friction": [dict(zip(("kind", "where", "cost", "why"), cost, strict=True)) for cost in costs]},
+    }
+
+
+FRICTION_ITEMS = [
+    # Two entries of one run on one `where` (the second's text cut to the same one line).
+    friction_item(
+        "it-f-1",
+        "work-20261201T100000Z-ffaaaa",
+        ("slow", "ci.yml Pytest step", "minutes", "Waited\nfor the run."),
+        ("misleading", "ci.yml\n Pytest step", "wrong-turn", "The step name pointed elsewhere."),
+    ),
+    friction_item("it-f-2", "work-20261201T110000Z-ffbbbb", ("slow", "ci.yml Pytest step", "minutes", None)),
+    friction_item(
+        "it-f-3",
+        "review-20261201T120000Z-ffcccc",
+        ("slow", "ci.yml Pytest step", "minutes", "Slow again."),
+        ("flaky", "tests/test_x.py", "minutes", "Failed once, passed once."),
+    ),
+    # The run that closed this item is not the run whose line named friction: not taken.
+    friction_item("it-f-4", "work-20261201T130000Z-ffdddd", ("toil", "runner.py", "minutes", "Another run's reason."), closer="work-later"),
+    {"id": "it-f-5", "kind": "work", "result": {"outcome": "ready", "friction": []}},
+    {"id": "it-open", "kind": "work", "result": None},
+]
+
+
+def test_a_run_line_s_friction_is_read_and_a_malformed_one_is_none():
+    found = wanted_report.runs(FRICTION_JOURNAL.splitlines())
+    assert [run.run for run in found] == [
+        "work-20261201T100000Z-ffaaaa",
+        "work-20261201T110000Z-ffbbbb",
+        "review-20261201T120000Z-ffcccc",
+        "work-20261201T130000Z-ffdddd",
+        "work-20261201T140000Z-ffeeee",
+        "assess-20261201T150000Z-ffffff",
+    ]
+    assert found[0].friction == (("slow", "minutes"), ("misleading", "wrong-turn"))
+    assert found[1].wants == (("run-code", "slower"),) and found[1].friction == (("slow", "minutes"),)
+    # No `friction` field, and one with only malformed entries: none.
+    assert found[4].friction == ()
+    assert found[5].friction == ()
+    assert wanted_report.parse_friction("slow:minutes,,toil,:wrong-turn,flaky:") == (("slow", "minutes"),)
+
+
+def test_the_friction_section_counts_by_stage_and_where_with_the_runs_and_their_whys():
+    lines = wanted_report.friction_report(wanted_report.runs(FRICTION_JOURNAL.splitlines()), FRICTION_ITEMS, SINCE)
+    assert lines == [
+        "friction since=2026-11-23T19:00:00+00:00 runs=6 with_friction=4",
+        "stage=review friction=flaky:minutes runs=1 ids=review-20261201T120000Z-ffcccc",
+        "stage=review friction=slow:minutes runs=1 ids=review-20261201T120000Z-ffcccc",
+        "stage=work friction=slow:minutes runs=2 ids=work-20261201T100000Z-ffaaaa,work-20261201T110000Z-ffbbbb",
+        "stage=work friction=misleading:wrong-turn runs=1 ids=work-20261201T100000Z-ffaaaa",
+        "stage=work friction=toil:minutes runs=1 ids=work-20261201T130000Z-ffdddd",
+        (
+            'where="ci.yml Pytest step" kind=misleading,slow runs=3 pattern=yes'
+            " ids=work-20261201T100000Z-ffaaaa,work-20261201T110000Z-ffbbbb,review-20261201T120000Z-ffcccc"
+        ),
+        "  work-20261201T100000Z-ffaaaa: Waited for the run.",
+        "  work-20261201T100000Z-ffaaaa: The step name pointed elsewhere.",
+        "  work-20261201T110000Z-ffbbbb: (no why on the board)",
+        "  review-20261201T120000Z-ffcccc: Slow again.",
+        'where="tests/test_x.py" kind=flaky runs=1 pattern=no ids=review-20261201T120000Z-ffcccc',
+        "  review-20261201T120000Z-ffcccc: Failed once, passed once.",
+    ]
+
+
+def test_a_where_named_twice_by_one_run_counts_once():
+    found = wanted_report.runs(["event=run run=r-1 item=i-1 stage=work outcome=closed friction=slow:minutes,toil:minutes"])
+    items = [friction_item("i-1", "r-1", ("slow", "kit/x.py", "minutes", "a"), ("toil", "kit/x.py", "minutes", "b"))]
+    lines = wanted_report.friction_report(found, items, SINCE)
+    assert 'where="kit/x.py" kind=slow,toil runs=1 pattern=no ids=r-1' in lines
+    assert lines[-2:] == ["  r-1: a", "  r-1: b"]
+
+
+def test_a_long_where_is_cut_to_one_line():
+    found = wanted_report.runs(["event=run run=r-1 item=i-1 stage=work outcome=closed friction=slow:minutes"])
+    items = [friction_item("i-1", "r-1", ("slow", "y" * 400, "minutes", "why"))]
+    lines = wanted_report.friction_report(found, items, SINCE)
+    assert f'where="{"y" * (wanted_report.WHY_CHARS - 1)}…" kind=slow runs=1 pattern=no ids=r-1' in lines
+
+
+def test_without_the_board_the_friction_counts_stand_with_no_where_and_no_why():
+    lines = wanted_report.friction_report(wanted_report.runs(FRICTION_JOURNAL.splitlines()), None, SINCE)
+    assert lines[:2] == ["friction since=2026-11-23T19:00:00+00:00 runs=6 with_friction=4", "whys=unavailable"]
+    assert "stage=work friction=slow:minutes runs=2 ids=work-20261201T100000Z-ffaaaa,work-20261201T110000Z-ffbbbb" in lines
+    assert not any(line.startswith(("where=", "  ")) for line in lines)
+
+
+def test_a_week_with_no_friction_prints_the_friction_header_only():
+    lines = wanted_report.friction_report(wanted_report.runs(JOURNAL.splitlines()), ITEMS, SINCE)
+    assert lines == ["friction since=2026-11-23T19:00:00+00:00 runs=5 with_friction=0"]
+
+
+def test_the_command_prints_the_friction_section_after_the_wanted_one(tmp_path, capsys):
+    journal = tmp_path / "friction.txt"
+    journal.write_text(JOURNAL + FRICTION_JOURNAL)
+    assert asyncio.run(_wanted(args(tmp_path, journal=journal), board=FakeBoard(ITEMS + FRICTION_ITEMS), now=NOW)) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert out[0] == "wanted since=2026-11-23T19:00:00+00:00 runs=11 with_wanted=5"
+    start = out.index("friction since=2026-11-23T19:00:00+00:00 runs=11 with_friction=4")
+    assert all(not line.startswith("friction since=") for line in out[:start])
+    assert "  review-20261201T120000Z-ffcccc: Slow again." in out[start:]
+
+
+def test_without_the_board_the_command_prints_no_where(tmp_path, capsys):
+    journal = tmp_path / "friction.txt"
+    journal.write_text(FRICTION_JOURNAL)
+    assert asyncio.run(_wanted(args(tmp_path, journal=journal, no_board=True), board=FakeBoard(FRICTION_ITEMS), now=NOW)) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert out.count("whys=unavailable") == 2
+    assert not any(line.startswith("where=") for line in out)

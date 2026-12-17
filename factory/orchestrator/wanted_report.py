@@ -10,11 +10,19 @@ board item it closed (`list_pipeline_items`), cut to one line. Then one line a c
 across stages: three runs or more in the window is a pattern the retro stage must answer
 (#3001, build step 7), marked `pattern=yes`.
 
+A friction section follows (homelab#3982). A result may also carry `friction`, a list of
+`{kind, where, cost, why}` (homelab#3579), and the runner writes `friction=<kind>:<cost>,…` on
+the same line (runner.py, `_friction`). The section prints, per stage and per `kind:cost`,
+the count and the run IDs from the lines; then one line a `where`, read from the board item
+the run closed, with its kinds, the count of runs that named it, `pattern=yes` at
+`PATTERN_RUNS` runs or more, the run IDs, and each run's `why` under it.
+
 It runs on pilot as `core`, by hand or from a later report (#3259), and only prints: it
 writes nothing to the board or anywhere else. Without the board (`--no-board`, or a board
-that does not answer) the counts are printed with no `why`.
+that does not answer) the counts are printed with no `why`, and no `where`.
 """
 
+import json
 import re
 import subprocess
 from collections.abc import Iterable
@@ -30,13 +38,14 @@ WHY_CHARS = 160
 
 @dataclass(frozen=True)
 class RunWants:
-    """One `event=run` line: its run, item and stage, and the `capability:effect` pairs it
-    named, in the line's order."""
+    """One `event=run` line: its run, item and stage, the `capability:effect` pairs it named
+    and the `kind:cost` pairs of its friction, each in the line's order."""
 
     run: str
     item: str
     stage: str
     wants: tuple[tuple[str, str], ...]
+    friction: tuple[tuple[str, str], ...] = ()
 
 
 def fields(line: str) -> dict[str, str]:
@@ -60,6 +69,12 @@ def parse_wanted(value: str) -> tuple[tuple[str, str], ...]:
     return tuple(pairs)
 
 
+def parse_friction(value: str) -> tuple[tuple[str, str], ...]:
+    """`slow:minutes,toil:wrong-turn` as `(kind, cost)` pairs: the shape of `wanted`, read
+    the same way, so a malformed entry is left out."""
+    return parse_wanted(value)
+
+
 def runs(lines: Iterable[str]) -> list[RunWants]:
     """Every `event=run` line, with or without `wanted`. A run is counted once, at its first
     line: the runner writes one a run, and a journal read twice must not count it twice."""
@@ -70,7 +85,15 @@ def runs(lines: Iterable[str]) -> list[RunWants]:
         if said.get("event") != "run" or not said.get("run") or said["run"] in seen:
             continue
         seen.add(said["run"])
-        found.append(RunWants(said["run"], said.get("item", ""), said.get("stage", "-"), parse_wanted(said.get("wanted", ""))))
+        found.append(
+            RunWants(
+                said["run"],
+                said.get("item", ""),
+                said.get("stage", "-"),
+                parse_wanted(said.get("wanted", "")),
+                parse_friction(said.get("friction", "")),
+            )
+        )
     return found
 
 
@@ -151,6 +174,73 @@ def report(found: list[RunWants], items: list[dict[str, Any]] | None, since: dat
         stages = ",".join(sorted({run.stage for run in asked}))
         pattern = "yes" if len(asked) >= PATTERN_RUNS else "no"
         lines.append(f"capability={capability} runs={len(asked)} stages={stages} pattern={pattern} ids={','.join(run.run for run in asked)}")
+    return lines
+
+
+def places(items: Iterable[dict[str, Any]]) -> dict[str, list[tuple[str, str, str | None]]]:
+    """For each item whose result names `friction`: the item's ID, then each entry as
+    `(where, kind, why)`, `where` and `why` cut to one line, `why` None when the entry has
+    none. An entry with no `where` text is left out."""
+    found: dict[str, list[tuple[str, str, str | None]]] = {}
+    for item in items:
+        result = item.get("result")
+        friction = result.get("friction") if isinstance(result, dict) else None
+        if not isinstance(friction, list) or not isinstance(item.get("id"), str):
+            continue
+        entries: list[tuple[str, str, str | None]] = []
+        for cost in friction:
+            if not isinstance(cost, dict) or not isinstance(cost.get("where"), str):
+                continue
+            where = one_line(cost["where"])
+            why = cost.get("why")
+            if where:
+                entries.append((where, str(cost.get("kind")), one_line(why) if isinstance(why, str) and why.strip() else None))
+        found[item["id"]] = entries
+    return found
+
+
+def friction_report(found: list[RunWants], items: list[dict[str, Any]] | None, since: datetime) -> list[str]:
+    """The friction section's lines (homelab#3982). `items` None is a report without the
+    board: the per-stage counts only, no `where` and no `why`."""
+    naming = [run for run in found if run.friction]
+    lines = [f"friction since={since.isoformat(timespec='seconds')} runs={len(found)} with_friction={len(naming)}"]
+    if items is None:
+        lines.append("whys=unavailable")
+    # stage → kind:cost → run IDs, each in the order first seen, as the wanted lines.
+    table: dict[str, dict[str, list[str]]] = {}
+    for run in naming:
+        for kind, cost in run.friction:
+            ids = table.setdefault(run.stage, {}).setdefault(f"{kind}:{cost}", [])
+            if run.run not in ids:
+                ids.append(run.run)
+    for stage in sorted(table):
+        for pair in sorted(table[stage], key=lambda pair: (-len(table[stage][pair]), pair)):
+            ids = table[stage][pair]
+            lines.append(f"stage={stage} friction={pair} runs={len(ids)} ids={','.join(ids)}")
+    if items is None:
+        return lines
+    # where → its kinds, the runs that named it and each run's whys, in the order first seen.
+    # An item's result is its closing run's, so a run takes its item's entries only when the
+    # item's last claim names it (the `_closer` rule).
+    closers = {item["id"]: _closer(item) for item in items if isinstance(item.get("id"), str)}
+    entries = places(items)
+    kinds: dict[str, list[str]] = {}
+    named: dict[str, dict[str, list[str | None]]] = {}
+    for run in naming:
+        if closers.get(run.item, run.run) not in (None, run.run):
+            continue
+        for where, kind, why in entries.get(run.item, []):
+            if kind not in kinds.setdefault(where, []):
+                kinds[where].append(kind)
+            named.setdefault(where, {}).setdefault(run.run, []).append(why)
+    for where in sorted(named, key=lambda where: (-len(named[where]), where)):
+        by_run = named[where]
+        pattern = "yes" if len(by_run) >= PATTERN_RUNS else "no"
+        lines.append(
+            f"where={json.dumps(where, ensure_ascii=False)} kind={','.join(sorted(kinds[where]))} runs={len(by_run)} pattern={pattern} ids={','.join(by_run)}"
+        )
+        for run_id, said in by_run.items():
+            lines.extend(f"  {run_id}: {why or '(no why on the board)'}" for why in said)
     return lines
 
 

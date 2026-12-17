@@ -951,3 +951,41 @@ def test_the_orphaned_sweep_reads_a_revised_issue_as_assessed():
     assert why(sweep([revised(before)], assessments=[assessed(before)])) == [("assess", 101, ("orphaned",))]
     by_hand = revised(before, editor="sometimeskind")
     assert sweep([by_hand], assessments=[assessed(before)]) == []
+
+
+# --- the satellite chain (#3978) ---
+
+
+def test_apply_writes_a_carried_deploy_check_closed_with_the_check_it_names():
+    board = FakeBoard()
+    item = {"kind": "deploy-check", "repo": MUSIC, "number": 7, "merge_sha": MERGE, "issues": [{"repo": HOMELAB, "number": 101}]}
+    action = Action(
+        "deploy-check", MUSIC, 7, ("carried",), subject="pr", head=HEAD, item=item, closed_as="unhealthy", carried_by="chk00030"
+    )
+    assert asyncio.run(apply([action], board, write=True)) == (1, [])
+    assert board.writes == [(item, None, [], "unhealthy")]
+    assert board.carried == [(item, "chk00030")]
+
+
+def test_apply_names_no_carrying_check_for_any_other_deploy_check():
+    board = FakeBoard()
+    item = {"kind": "deploy-check", "repo": HOMELAB, "number": 12, "merge_sha": MERGE, "issues": []}
+    action = Action("deploy-check", HOMELAB, 12, ("nothing-to-deploy",), subject="pr", head=HEAD, item=item, closed_as="nothing-to-deploy")
+    assert asyncio.run(apply([action], board, write=True)) == (1, [])
+    assert board.carried == []
+
+
+def test_apply_writes_a_chain_decision_under_its_key():
+    board = FakeBoard()
+    item = {"kind": "decision", "summary": "made up", "options": ["one", "two"]}
+    action = Action("chain-decision", MUSIC, 7, ("chain-build-failed",), subject="pr", head=HEAD, item=item, item_key="chain-build:music-pipeline:7")
+    assert asyncio.run(apply([action], board, write=True)) == (1, [])
+    assert board.operator_writes == [(item, "chain-build:music-pipeline:7", False)]
+
+
+def test_an_issue_a_waiting_chained_merge_references_is_no_orphan():
+    # Its deploy check is written once the digest PR's closes, and that wakes assess: the
+    # sweep must not wake it before the image is live.
+    waiting = merged(7, repo=MUSIC, issues=(101,))
+    assert decide_orphans([issue(101)], [waiting], [], [assessed(issue(101))], [], [], CFG, chained=[waiting]) == []
+    assert why(sweep([issue(101)], prs=[waiting])) == [("assess", 101, ("orphaned",))]
