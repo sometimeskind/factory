@@ -280,9 +280,10 @@ def test_a_record_the_board_took_is_not_sent_again(tmp_path, definition, capsys)
 
 
 def test_the_record_carries_no_free_text_from_the_result_or_the_stream(tmp_path, definition, capsys):
-    # Within the result's bounds (a summary of at most 500 characters), so the close is taken.
-    said = "level=error msg=" + "the consumer could not read the scan " * 12
-    result = {"close": HEALTHY["close"] | {"summary": said, "evidence": [said[:200]], "wanted": WANTS[:1]}}
+    # Within the result's rules (at most 500 characters, no space at either end), so the close
+    # is taken.
+    said = ("level=error msg=" + "the consumer could not read the scan " * 12).strip()
+    result = {"close": HEALTHY["close"] | {"summary": said, "evidence": [said[:200].strip()], "wanted": WANTS[:1]}}
     tail = harness_tail(result="Traceback (most recent call last): " + "x" * 2000, session_id="s-1")
     runner, _, _ = make(tmp_path, definition, {"result.json": result, "harness.tail": tail})
     _, queue = collect(runner)
