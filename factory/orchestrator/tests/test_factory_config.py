@@ -301,9 +301,9 @@ def test_the_own_shares_are_optional():
     assert (cfg.own_five_hour_share, cfg.own_seven_day_share) == (None, None)
 
 
-def test_the_committed_definition_resumes_a_ticket_s_session():
-    # homelab#3693: the default until the operator runs the comparison.
-    assert config.load().continuation == "resume"
+def test_the_committed_definition_runs_both_continuation_arms_side_by_side():
+    # homelab#3693: `split` until each arm has its runs for the comparison.
+    assert config.load().continuation == "split"
 
 
 @pytest.mark.parametrize("continuation", ["resume", "handoff", "split"])
