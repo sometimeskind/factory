@@ -266,20 +266,26 @@ def test_the_review_role_reads_a_done_when_fact_on_github():
     assert "a fact on GitHub (a comment on a named issue or pull request, its state, a label) is read" in check
     assert "`gh issue view <n> --repo <repo> --comments`" in check and "`gh label list`" in check
     assert "It is met when the fact holds, and the note says what you read" in check
-    assert "a fact elsewhere, or a failed read, is not met" in check
+    # The token reaches the PR's repo and homelab, the issue repo (decision sp8frvzx).
+    assert "Your token reaches this repository and homelab only: a fact elsewhere, or a failed read, is not met" in check
     assert "Any other item the diff can't show (it needs the live system, or a step of the operator's) fails under `Closes`" in check
     have = " ".join(text.split("## What you have", 1)[1].split("\n## ", 1)[0].split())
-    assert "`gh issue view` and `gh label list` read a done-when item's fact on GitHub" in have
+    assert "`gh issue view` and `gh label list` read a done-when item's fact on GitHub, here or in homelab" in have
     # The reads the role names are the ones its settings allow, and its token can make.
     allow = settings("review")["permissions"]["allow"]
     assert {"Bash(gh issue view *)", "Bash(gh label list *)"} <= set(allow)
-    assert config.load().stages["review"].token.permissions.get("issues") == "read"
+    review = config.load().stages["review"]
+    assert review.token.permissions.get("issues") == "read" and review.token.repos == "item-and-homelab"
     golden = (DEFINITION / "golden" / "review" / "closes-github-fact.md").read_text()
     exists = " ".join(golden.split("## Expected: the comment exists", 1)[1].split("\n## ", 1)[0].split())
     assert "`gh issue view 9102 --repo sometimeskind/homelab --comments`" in exists
     assert "`done-when` `pass`" in exists and "Verdict `pass`" in exists
     missing = " ".join(golden.split("## Variant: the comment is missing", 1)[1].split("\n## ", 1)[0].split())
     assert "`done-when` `fail`" in missing and "Verdict `block`, class `fixable`" in missing
+    factory = " ".join(golden.split("## Variant: a factory pull request, the fact in homelab", 1)[1].split("\n## ", 1)[0].split())
+    assert "`done-when` `pass`" in factory
+    beyond = " ".join(golden.split("## Variant: the fact is in a repository the token does not reach", 1)[1].split("\n## ", 1)[0].split())
+    assert "`done-when` `fail` under `Closes`" in beyond
 
 
 def test_the_review_role_says_how_to_use_an_answered_decision():

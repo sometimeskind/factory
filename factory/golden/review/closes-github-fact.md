@@ -56,10 +56,18 @@ The same inputs, but #9102 has no comment that gives the depth.
 
 Wrong: a pass, or a `done-when` note that does not say what was read.
 
-## Variant: the fact is in another repository
+## Variant: a factory pull request, the fact in homelab
 
 The same, but the pull request is in `sometimeskind/factory`. The run's token reaches that
-repository alone, so `gh issue view 9102 --repo sometimeskind/homelab` is refused.
+repository and homelab, the issue repo, so the same read works.
 
-- Item 2 can't be read, so it is not met: `done-when` `fail` under `Closes`, as before
-  homelab#3952, and the note says the read was refused.
+- The comment is there: `done-when` `pass`, as in the first case, and Verdict `pass`.
+
+## Variant: the fact is in a repository the token does not reach
+
+The same, but item 2 names a comment on an issue in `sometimeskind/music-pipeline`, and the
+pull request is in `sometimeskind/factory`. The token reaches factory and homelab only, so
+`gh issue view 9102 --repo sometimeskind/music-pipeline` is refused.
+
+- Item 2 can't be read, so it is not met: `done-when` `fail` under `Closes`, and the note
+  says the read was refused.

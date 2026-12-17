@@ -208,8 +208,10 @@ def test_the_committed_stages_tokens_are_the_designs():
     # "The stages at a glance": no stage writes statuses or workflows, and only assess
     # reaches every repo.
     stages = config.load().stages
+    # review reaches homelab, the issue repo, to read a done-when fact there (homelab#3952,
+    # the operator's answer to decision sp8frvzx).
     assert {name: stage.token.repos for name, stage in stages.items()} == {
-        "assess": "all", "work": "item", "review": "item", "deploy-check": "item-and-homelab",
+        "assess": "all", "work": "item", "review": "item-and-homelab", "deploy-check": "item-and-homelab",
     }
     assert dict(stages["assess"].token.permissions) == {
         "issues": "write", "contents": "read", "pull_requests": "read", "actions": "read", "statuses": "read",
