@@ -91,6 +91,14 @@ observation is a dated `assess` item, not a PR state.
 - **Why the verdict is required.** A `work` run's token has `contents: write`, which is all
   GitHub needs to merge; without the required check a run could merge its own PR outside the
   code-owned paths.
+- **Bot PRs run in two lanes** (#4038). Review has no lane: every bump that may start gets its
+  `review` item at once, whatever the repo's other bumps are doing and in a held repo too,
+  and waits in the board's queue with every other review; its `pr-approve` item or block
+  `decision` is written as soon as its review closed. Merge is one at a time a repo: a
+  `merge` item is written for the oldest bump ready to merge, only while no other bump of
+  the repo has an open `merge` or `pr-merge` item or is merged with its deploy check open,
+  and never in a held repo, so a deploy check blames the right bump
+  (`pull_requests._merge_lanes`).
 - **A bot PR closed unmerged** gets no item, and its open `pr-approve`, `pr-merge` or block
   decision is superseded: closing the PR is how the operator declines a version
   (`pull_requests.py`).
@@ -157,8 +165,8 @@ homelab#3978).
   (Renovate opened no digest PR for the image). Each is written once, and the check still waits for
   a digest PR: a later build carries an earlier merge too.
 - **Dependency bumps.** A merged bump in a satellite stays in flight until its carried check
-  closes, so it holds its repo's next bump as before. A homelab bump that changes a chained
-  image's `docker/<image>/` does not hold homelab's turn while it waits: the digest PR that
+  closes, so it holds its repo's next merge as before. A homelab bump that changes a chained
+  image's `docker/<image>/` does not hold homelab's merges while it waits: the digest PR that
   carries it is a homelab bump too, and its check judges both.
 - **What is left.** A merge is read only while it is in the read's window of 48 hours
   (`closed_lookback_hours`): one no digest PR carried by then gets no deploy check, and its

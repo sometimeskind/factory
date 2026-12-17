@@ -19,6 +19,7 @@ from helpers_factory import (
     config,
     issue,
     merged,
+    merging,
     pr,
     pr_assess_item,
     pr_item,
@@ -554,22 +555,41 @@ def test_the_sweep_leaves_an_issue_the_operator_holds_an_item_on(tmp_path):
     assert board.operator_reads == 1 and board.writes == []
 
 
-def test_the_operators_decision_on_a_waiting_deploy_check_lets_the_next_bump_start(tmp_path):
+def test_the_operators_decision_on_a_waiting_deploy_check_lets_the_next_bump_merge(tmp_path):
     # #3413: the board's decision on #11's deploy check, 7 hours old, is on the operator's
-    # list only; the PR side reads it from there and #12 gets its review.
+    # list only; the PR side reads it from there and #12, passed, gets its merge item.
     done = merged(11, author="app/renovate")
     check = pr_item("deploy-check", 11, item_id="dc000011", merge_sha=done.merge_sha, issues=[])
     decision = {
         "id": "oper0011", "kind": "decision", "subject": f"pr {HOMELAB}#11", "open": True,
         "created_at": (NOW - timedelta(hours=7)).isoformat(), "fields": {"kind": "decision"},
     }
-    bump = pr(12, author="app/renovate", head_ref="renovate/made-up-12", labels=("update:patch",), files=("kubernetes/made-up/x.yaml",))
-    held = FakeBoard(pipeline=[check])
-    run("write", held, tmp_path, issues=[], prs=[done, bump], orphan_sweep=True)
+    bump = pr(
+        12, author="app/renovate", head_ref="renovate/made-up-12", labels=("update:patch",), files=("kubernetes/made-up/x.yaml",),
+        verdict="success",
+    )
+    passed = reviewed_item("pass", 12, item_id="rev00012")
+    held = FakeBoard(pipeline=[check, passed])
+    run("write", held, tmp_path, issues=[], prs=[done, bump], orphan_sweep=True, repos=merging().repos)
     assert [write[0]["kind"] for write in held.writes] == []
-    board = FakeBoard(pipeline=[check], operator=[decision])
-    run("write", board, tmp_path, issues=[], prs=[done, bump], orphan_sweep=True)
-    assert [(write[0]["kind"], write[0]["number"]) for write in board.writes] == [("review", 12)]
+    board = FakeBoard(pipeline=[check, passed], operator=[decision])
+    run("write", board, tmp_path, issues=[], prs=[done, bump], orphan_sweep=True, repos=merging().repos)
+    assert [(write[0]["kind"], write[0]["number"]) for write in board.writes] == [("merge", 12)]
+
+
+def test_bumps_are_reviewed_while_a_merged_ones_deploy_check_is_open(tmp_path, capsys):
+    # #4038: the journal shows a review written for each bump while #11's check runs.
+    done = merged(11, author="app/renovate")
+    check = pr_item("deploy-check", 11, item_id="dc000011", merge_sha=done.merge_sha, issues=[])
+    bumps = [
+        pr(number, author="app/renovate", head_ref=f"renovate/made-up-{number}", labels=("update:patch",), files=("kubernetes/made-up/x.yaml",))
+        for number in (12, 13)
+    ]
+    board = FakeBoard(pipeline=[check])
+    run("write", board, tmp_path, issues=[], prs=[done, *bumps], repos=merging().repos)
+    assert [(write[0]["kind"], write[0]["number"]) for write in board.writes] == [("review", 12), ("review", 13)]
+    out = capsys.readouterr().out
+    assert "kind=review pr=sometimeskind/homelab#12" in out and "kind=review pr=sometimeskind/homelab#13" in out
 
 
 def test_an_open_issue_filed_for_a_bump_holds_its_review(tmp_path):

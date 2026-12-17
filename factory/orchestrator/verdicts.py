@@ -222,7 +222,7 @@ def carried(items: list[dict[str, Any]], pr: PullRequest) -> dict[str, Any] | No
     branch now (`PullRequest.patch_bases`, #3541): after a PR is retargeted, the next head is
     reviewed. None when no such review passed last, when the head has no ID, and for a
     fork's PR. A dependency PR's pass carries as any other's (#3520): the
-    bump keeps its turn (`pull_requests._in_flight`) and goes on to its pr-approve or merge
+    bump gets no new review (`pull_requests._may_start`) and goes on to its pr-approve or merge
     item. A review of another change, closing whenever, doesn't touch it. The read keeps
     the IDs of every head a review names (`PullRequest.patch_ids`), so the tripwire and
     the merge script judge it as the writer did."""
