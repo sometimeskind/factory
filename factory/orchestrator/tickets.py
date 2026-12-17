@@ -14,7 +14,8 @@ file is what finds that directory again:
      "pull_requests": [{"repo": …, "number": …}],     # what the ticket's runs closed with
      "runs": 3, "points": 12, "cost_usd": 4.31,       # the 5-hour window's points, and dollars
      "tokens_in": 812, "tokens_out": 90311,           # the runs' tokens, summed (#3692): fresh
-     "cache_read": 6120544, "cache_write": 402117}    # input, output, and the prompt cache's
+     "cache_read": 6120544, "cache_write": 402117,    # input, output, and the prompt cache's
+     "handoff": "…", "handoff_run": "<run>"}           # the latest run's note for the next (#3693)
 
 A run's item names its ticket: an issue's `work` item by `fields.issue`, a continuation item
 by its pull request, which an earlier run of the ticket closed with. A continuation item no
@@ -103,11 +104,18 @@ def ended(
     points: int,
     cost_usd: float | None,
     tokens: dict[str, int | None] | None = None,
+    handoff: tuple[str, str] | None = None,
 ) -> dict[str, Any]:
     """The ticket after one more of its runs: where it is parked, and what it has used.
-    `tokens` are the run's token counts by name (`tokens_in`, `cache_read`, …); the ticket
-    keeps the sum of each, and a count the run did not have adds nothing, as a missing cost."""
+    `run_id` is the run whose directory is the ticket's home. `tokens` are the run's token
+    counts by name (`tokens_in`, `cache_read`, …); the ticket keeps the sum of each, and a
+    count the run did not have adds nothing, as a missing cost. `handoff` is the run's own ID
+    and the note it left for the next run (homelab#3693): the ticket keeps the latest written,
+    with the run that wrote it (`handoff_run`), so a run that wrote none (it hit its cap)
+    leaves the one before."""
     after = dict(ticket)
+    if handoff is not None:
+        after["handoff_run"], after["handoff"] = handoff
     after.setdefault("home", run_id)
     after["session_id"] = session_id
     after["runs"] = int(ticket.get("runs", 0)) + 1

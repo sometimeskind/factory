@@ -387,6 +387,34 @@ def test_the_work_roles_result_section_keeps_head_sha_and_more_to_ready():
     assert "`head_sha` and `more` belong to `ready` only" in section
 
 
+def test_a_work_result_carries_a_handoff_note_of_several_lines():
+    """homelab#3693: the note for the ticket's next run, beside the close, on any outcome."""
+    note = "Branch fix/loop-41, PR 7 ready.\n\n- Left:\tthe second pull request."
+    assert result_check.check(work_close("ready", head_sha="a" * 40) | {"handoff": note}, schema("work")) == []
+    assert result_check.check(work_close("gave-up") | {"handoff": note}, schema("work")) == []
+    assert result_check.check(work_close("gave-up") | {"handoff": "x" * result_check.HANDOFF_MAX}, schema("work")) == []
+
+
+@pytest.mark.parametrize(
+    ("handoff", "said"),
+    [
+        ("x" * (result_check.HANDOFF_MAX + 1), f"/handoff: at most {result_check.HANDOFF_MAX} characters"),
+        ("\n \n", "/handoff: at least 1 character"),
+        ("a\x1b[31m b", "/handoff: control or format character U+001B is not allowed"),
+        ("a" + chr(0x202E) + "b", "/handoff: control or format character U+202E is not allowed"),
+        (["a"], "/handoff: must be string"),
+    ],
+    ids=["too-long", "blank", "escape", "bidi-override", "not-text"],
+)
+def test_a_handoff_note_of_the_wrong_shape_is_refused(handoff, said):
+    assert said in result_check.check(work_close("gave-up") | {"handoff": handoff}, schema("work"))
+
+
+def test_only_a_work_run_writes_a_handoff_note():
+    problems = result_check.check(review_close() | {"handoff": "a note"}, schema("review"))
+    assert problems == ["/handoff: unknown field"]
+
+
 def test_a_helm_chart_live_by_chart_and_a_dependency_block_as_operator_check():
     # homelab#3394 and #3395: the shapes factory-board#33 added pass the run's own check.
     by_chart = {"close": {**HEALTHY["close"], "live": {"by": "chart", "on": "loki", "value": "21.6.4"}}}

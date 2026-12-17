@@ -16,6 +16,12 @@ them first, in order, then closes or releases.
 `work` item, `{"repo": ..., "files": [...], "evidence": [...]}`. The runner writes it before
 anything else (the board's `write_work_item`) and puts its ID into the close's `work`.
 
+`handoff` is for a `work` run (HANDOFF_STAGES, homelab#3693): its note for the ticket's next
+run, Markdown of at most HANDOFF_MAX characters. It never reaches the board: the runner keeps
+it with the ticket and puts it in a fresh continuation's kit as `handoff.md`. It rides in
+result.json because `factory-run collect` hands back a fixed set of files, and so it gets the
+same egress check as the rest of the result.
+
 What a stage may close with, create and release with is the board's (`STAGE_RESULTS`,
 `RUN_CREATES`, `RUN_RELEASES` in factory-board's `kinds.py`). The board's Pydantic models
 export JSON Schema; `factory/results/<stage>.json` holds that export, refreshed with
@@ -58,6 +64,12 @@ MAX_CREATES = 5
 # A placeholder for an ID the runner fills in after the create, so the close can be checked
 # before the item exists. It has the shape of the board's ItemRef.
 PLACEHOLDER_ID = "00000000"
+# The stages whose result may carry a `handoff` note for the ticket's next run (homelab#3693),
+# and its length: a few hundred words.
+HANDOFF_STAGES = frozenset({"work"})
+HANDOFF_MAX = 3000
+# In a handoff note a line break and a tab are text, not controls.
+_HANDOFF_WHITESPACE = frozenset("\n\t")
 
 # The JSON Schema keywords the board's export uses, and the ones that only describe.
 _CHECKED = {
@@ -253,13 +265,33 @@ def work_close_rules(close: Any) -> list[str]:
     return [f"/close/{name}: for the outcome ready only; leave it out" for name in READY_ONLY if name in close]
 
 
+def handoff_rules(handoff: Any) -> list[str]:
+    """The problems with a `handoff` note (homelab#3693): text of 1 to HANDOFF_MAX characters,
+    with line breaks and tabs but no other control or format character."""
+    if not isinstance(handoff, str):
+        return ["/handoff: must be string"]
+    problems = []
+    if not handoff.strip():
+        problems.append("/handoff: at least 1 character")
+    if len(handoff) > HANDOFF_MAX:
+        problems.append(f"/handoff: at most {HANDOFF_MAX} characters")
+    for char in handoff:
+        if char not in _HANDOFF_WHITESPACE and unicodedata.category(char) in _REFUSED_CATEGORIES:
+            problems.append(f"/handoff: control or format character U+{ord(char):04X} is not allowed")
+            break
+    return problems
+
+
 def check(data: Any, schema: dict[str, Any]) -> list[str]:
     """The problems with a result file's content under a stage's schema file: empty when
     the runner may submit it."""
     stage = schema["stage"]
     if not isinstance(data, dict):
         return ["/: the result is an object"]
-    problems = [f"/{name}: unknown field" for name in sorted(set(data) - {"close", "release", "create", "work"})]
+    known = {"close", "release", "create", "work"} | ({"handoff"} if stage in HANDOFF_STAGES else set())
+    problems = [f"/{name}: unknown field" for name in sorted(set(data) - known)]
+    if "handoff" in data and stage in HANDOFF_STAGES:
+        problems += handoff_rules(data["handoff"])
     if ("close" in data) == ("release" in data):
         return [*problems, "/: one of close or release, not both and not neither"]
     creates = data.get("create", [])

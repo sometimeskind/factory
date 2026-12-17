@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from factory.orchestrator import agy, claude_bg, config, runner
+from factory.orchestrator import agy, claude_bg, config, result_check, runner
 
 DEFINITION = config.DEFAULT_PATH.parent
 ROLES = sorted(path.name for path in (DEFINITION / "roles").iterdir() if path.is_dir())
@@ -189,6 +189,18 @@ def test_work_s_giving_up_names_where_the_run_reads_its_caps():
     giving_up = text.split("\n## Giving up\n", 1)[1].split("\n## ", 1)[0]
     assert f'"{runner.LIMITS_HEADING.removeprefix("## ")}"' in giving_up and "`date -u`" in giving_up
     assert "Bash(date *)" in settings("work")["permissions"]["allow"]
+
+
+def test_work_writes_a_handoff_note_and_reads_the_one_in_its_kit():
+    """homelab#3693: every work result carries `handoff`, within the length the result check
+    takes, and a run reads the note the runner puts in its kit."""
+    text = (DEFINITION / "roles" / "work" / "AGENTS.md").read_text()
+    section = text.split("\n## The handoff\n", 1)[1].split("\n## ", 1)[0]
+    assert "`handoff`" in section and f"at most {result_check.HANDOFF_MAX} characters" in section
+    assert f"`kit/{runner.HANDOFF_FILE}`" in section and f"`kit/{runner.HANDOFF_FILE}`" in text.split("\n## Grafana\n", 1)[0]
+    result = text.split("\n## The result\n", 1)[1].split("\n## ", 1)[0]
+    # Each shape the role shows carries the note.
+    assert result.count('"handoff": "…"') == 3
 
 
 @pytest.mark.parametrize("role", ROLES)
