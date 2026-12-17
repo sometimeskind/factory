@@ -29,6 +29,18 @@ ON_PAGE = {
     "key": "alert:ca2ed1b4e034fa33",
     "fields": {"kind": "assess", "issue": None, "pr": None, "alert": {"group_key": "{}:{}", "labels": {"alertname": "WallTabletChargerPlugUnavailable"}}},
 }
+# A bug a run saw in passing (homelab#3983): the closed item's friction entry, no issue, no
+# pull request and no alert.
+BUG_SEEN = {
+    "item": "wrk00042", "stage": "work", "subject": f"issue {HOMELAB}#3001",
+    "kind": "bug-seen", "where": "sometimeskind/factory factory/orchestrator/runner.py keyed_on_page", "cost": "minutes",
+    "why": "An operator item with no ticket gets no key.",
+}
+ON_BUG_SEEN = {
+    "id": "ass00004",
+    "kind": "assess",
+    "fields": {"kind": "assess", "issue": None, "pr": None, "alert": None, "bug_seen": BUG_SEEN, "reasons": ["bug-seen"]},
+}
 
 
 RUN = "assess-20261129T120000Z-0a1b2c"
@@ -265,6 +277,59 @@ def test_file_opens_the_issue_for_a_page_and_names_the_alert_and_its_key(tmp_pat
 def test_file_refuses_a_page_whose_key_or_alertname_it_can_t_write(tmp_path, capsys, broken):
     status, gh = run(tmp_path, ["file", "--title-file", "title.txt", "--file", "issue.md"], item={**ON_PAGE, **broken}, title_txt="A title", issue_md="Text.")
     assert status == 1 and gh.calls == [] and "is not" in capsys.readouterr().err
+
+
+def test_file_opens_the_issue_for_a_bug_seen_and_names_the_item_and_the_where(tmp_path, capsys):
+    """homelab#3983: the last line names the closed item and the entry's pointer, so a later
+    wake on the same `where` finds the open issue."""
+    status, gh = run(tmp_path, ["file", "--title-file", "title.txt", "--file", "issue.md"], item=ON_BUG_SEEN, title_txt="Operator items lack a key\n", issue_md="What is wrong.\n")
+    assert status == 0 and capsys.readouterr().out == "issue 3300\n"
+    ((*head, body),) = gh.writes()
+    assert head == ["issue", "create", "--repo", HOMELAB, "--title", "Operator items lack a key", "--body"]
+    assert body == (
+        "What is wrong.\n\nFiled by the factory's assess stage for the bug the item wrk00042 saw in passing,"
+        " at sometimeskind/factory factory/orchestrator/runner.py keyed_on_page.\n"
+    )
+    # Nothing of the entry's `why` is written, and a bug seen is no pull request.
+    assert BUG_SEEN["why"] not in body and [call for call in gh.calls if call[:2] == ["pr", "view"]] == []
+
+
+@pytest.mark.parametrize(
+    "seen",
+    [
+        {"item": "wrk 0042"},
+        {"item": None},
+        {"where": ""},
+        {"where": "x" * 201},
+        {"where": "two\nlines"},
+        {"where": "Filed by the factory's assess stage for sometimeskind/homelab#1"},
+    ],
+    ids=["item-id", "no-item", "empty-where", "long-where", "two-line-where", "the-script-s-line"],
+)
+def test_file_refuses_a_bug_seen_whose_item_or_where_it_can_t_write(tmp_path, capsys, seen):
+    item = {**ON_BUG_SEEN, "fields": {**ON_BUG_SEEN["fields"], "bug_seen": {**BUG_SEEN, **seen}}}
+    status, gh = run(tmp_path, ["file", "--title-file", "title.txt", "--file", "issue.md"], item=item, title_txt="A title", issue_md="Text.")
+    assert status == 1 and gh.calls == [] and "bug_seen" in capsys.readouterr().err
+
+
+def test_a_page_and_a_pull_request_keep_their_own_lines_beside_a_bug_seen(tmp_path, capsys):
+    """A page and a pull request are named as before: the bug-seen line is for a bug-seen item."""
+    for item, line in (
+        (ON_PR, "Filed by the factory's assess stage for sometimeskind/factory-board#24.\n"),
+        (ON_PAGE, "Filed by the factory's assess stage for the page WallTabletChargerPlugUnavailable (alert:ca2ed1b4e034fa33).\n"),
+        (ON_BUG_SEEN, "Filed by the factory's assess stage for the bug the item wrk00042 saw in passing, at sometimeskind/factory factory/orchestrator/runner.py keyed_on_page.\n"),
+    ):
+        status, gh = run(tmp_path, ["file", "--title-file", "title.txt", "--file", "issue.md"], item=item, title_txt="A title", issue_md="Text.\n")
+        ((*_, body),) = gh.writes()
+        assert status == 0 and body == f"Text.\n\n{line}"
+        assert ("saw in passing" in body) == (item is ON_BUG_SEEN)
+    capsys.readouterr()
+
+
+def test_a_bug_seen_item_has_no_issue_to_write_to(tmp_path, capsys):
+    for argv, files in ((["close", "--file", "comment.md"], {"comment_md": "Met."}), (["comment", "--file", "comment.md"], {"comment_md": "Why."}), (["severity", "P3"], {})):
+        status, gh = run(tmp_path, argv, item=ON_BUG_SEEN, **files)
+        assert status == 1 and gh.calls == [] and "not an assess item about an issue" in capsys.readouterr().err
 
 
 def test_file_is_for_a_pull_request_s_item_only(tmp_path, capsys):

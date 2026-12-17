@@ -363,18 +363,29 @@ def latest_probes(issue_items: Any) -> tuple[list[dict[str, Any]], dict[str, Any
 
 
 def page_key(item: dict[str, Any]) -> str | None:
-    """The page's key on an alert-born item (#3700): the alert group's `alert:<hash>`, which
-    the Alertmanager hook wrote; None on any other item."""
+    """The key a run on an item with no issue keys its operator items from. On an alert-born
+    item (#3700), the page's: the alert group's `alert:<hash>`, which the Alertmanager hook
+    wrote. On a bug-seen item (`fields.bug_seen`, homelab#3983), the item's own key, or
+    `bug-seen:<the closed item's ID>` when it has none, so a later wake on the same entry
+    gets the open operator item back. None on any other item."""
     key = item.get("key")
-    alert = (item.get("fields") or {}).get("alert")
-    return key if isinstance(alert, dict) and isinstance(key, str) else None
+    fields = item.get("fields") or {}
+    if isinstance(fields.get("alert"), dict):
+        return key if isinstance(key, str) else None
+    seen = fields.get("bug_seen")
+    if not isinstance(seen, dict):
+        return None
+    if isinstance(key, str):
+        return key
+    closed = seen.get("item")
+    return f"bug-seen:{closed}" if isinstance(closed, str) and re.fullmatch(r"[a-z0-9]{8}", closed) else None
 
 
 def keyed_on_page(creates: list[dict[str, Any]], page: str | None) -> list[dict[str, Any]]:
-    """The result's creates with a key on each operator item an alert-born run wrote with
-    neither ticket nor key (#3700). The board needs one or the other, and the item has no
-    issue. The page's own key won't do: the board keeps one open item per key, and the item
-    the run holds is open under it, so the create would answer with that item. So the n-th
+    """The result's creates with a key on each operator item an alert-born (#3700) or a
+    bug-seen (homelab#3983) run wrote with neither ticket nor key. The board needs one or the
+    other, and the item has no issue. The page's own key won't do: the board keeps one open
+    item per key, and the item the run holds is open under it, so the create would answer with that item. So the n-th
     such item is `<page>:operator` (then `-2`, …): a later run on the same page that writes
     it again gets the open one back."""
     if page is None:
@@ -952,7 +963,8 @@ class SystemdRunner:
             # review is closed, and the board item is closed by then.
             reviewed = {"item": item} if self._cfg.stages[stage].shadows else {}
             release = {} if refused is None else {"release_refused": refused}
-            # An alert-born item's key, for the keys of the operator items it writes (#3700).
+            # An alert-born or a bug-seen item's key, for the keys of the operator items it
+            # writes (#3700, homelab#3983).
             page = {} if page_key(item) is None else {"page_key": page_key(item)}
             _write_whole(self._records / f"{run.run_id}.json", manifest | start | whose | reviewed | release | page)
             has_token = "yes" if run.github_token is not None else "no"
@@ -1460,8 +1472,9 @@ class SystemdRunner:
         """Write the result's work item, create its items, then close or release, with the
         run's token. A close that names a created item (a stuck deploy-check's decision, an
         assess close's `items`) gets its ID, and a close with a `work` item gets that one's.
-        The work item takes the close's done-when rows (`work_rows`). On an alert-born item
-        (`page`, its key), an item with no ticket gets a key from the page's (`keyed_on_page`)."""
+        The work item takes the close's done-when rows (`work_rows`). On an alert-born or a
+        bug-seen item (`page`, its `page_key`), an item with no ticket gets a key from it
+        (`keyed_on_page`)."""
         token = self._token(run_id)
         if token is None:
             raise RunnerError("the run's board token is gone (a reboot empties /run/user)")

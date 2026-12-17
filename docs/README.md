@@ -117,6 +117,18 @@ the code or the tooling cost the run (`kind` `slow`, `misleading`, `flaky`, `toi
 in each role beside `wanted`. The run line carries `friction=<kind>:<cost>,…` (homelab#3907),
 words off the board's lists only: `where` and `why` are free text and the line is unquoted,
 so they stay on the board, in the item's `result`. Nothing reads it into a report yet.
+**A bug seen in passing** (homelab#3983, chunk 4 of homelab#3579): the assess role takes a
+`bug-seen` wake, an `assess` item with `fields.bug_seen` and no `issue`, `pr` or `alert`,
+whose `reasons` has `bug-seen`. `fields.bug_seen` holds the closed item's ID (`item`), the
+stage that ran it (`stage`), that item's `subject` and the entry itself (`kind`, `where`,
+`cost`, `why`), since the role can't read the board. The run reads the `where` and files a
+loop-ready issue (`issue.py file`, which ends it with a plain line naming the closed item and
+the `where`), names the open issue that tracks it, or says why there is nothing to file; a
+bug that needs the operator's hands gets a ticketless `decision` or `session` item, keyed by
+the runner from the item's key, or `bug-seen:<closed item>` without one (`page_key`), as a
+page's are (the assess role's "An item about a bug seen in passing"). The runner packs the
+item into `kit/item.json` as the board gives it. Chunk 5 of homelab#3579 writes the item when
+a run's item closes with such an entry; until it lands nothing does.
 
 ## The factory user
 
