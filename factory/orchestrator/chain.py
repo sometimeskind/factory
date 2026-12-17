@@ -25,7 +25,14 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from .config import Chain, ChainImage, Config
-from .github import BUILD_FAILED, BUILDING, BUILT, DEPENDENCY_AUTHORS, NO_BUILD, PullRequest
+from .github import (
+    BUILD_FAILED,
+    BUILDING,
+    BUILT,
+    DEPENDENCY_AUTHORS,
+    NO_BUILD,
+    PullRequest,
+)
 
 # The label docker/metadata-action sets to the commit the build ran on.
 REVISION_LABEL = "org.opencontainers.image.revision"

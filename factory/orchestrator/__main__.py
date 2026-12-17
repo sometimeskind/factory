@@ -35,7 +35,6 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from . import config as config_module
 from . import (
     chain,
     dependencies,
@@ -49,6 +48,7 @@ from . import (
     verdicts,
     wanted_report,
 )
+from . import config as config_module
 from . import merge as merge_module
 from .board import (
     Board,

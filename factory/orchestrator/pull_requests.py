@@ -166,7 +166,14 @@ from typing import Any, Protocol
 
 from . import chain, codeowners, dependencies, verdicts
 from .config import ChainImage, Config, Repo
-from .github import BUILD_FAILED, BUILT, DEPENDENCY_AUTHORS, NO_BUILD, Issue, PullRequest
+from .github import (
+    BUILD_FAILED,
+    BUILT,
+    DEPENDENCY_AUTHORS,
+    NO_BUILD,
+    Issue,
+    PullRequest,
+)
 from .reconciler import RECONCILER, Action, _tickets
 
 FACTORY_BRANCH = re.compile(r"fix/loop-\d+")
