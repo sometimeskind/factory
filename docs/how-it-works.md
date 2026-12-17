@@ -154,7 +154,7 @@ homelab#3978).
   satellite, and as before the chain for a homelab PR. The build failed: a `decision` for the
   operator, keyed `chain-build:<repo>:<pr>`. It built and no open or merged digest PR carries
   the merge `digest_wait_hours` (3) after it: a `decision`, keyed `chain-digest:<repo>:<pr>`
-  (Renovate has not picked up the image). Each is written once, and the check still waits for
+  (Renovate opened no digest PR for the image). Each is written once, and the check still waits for
   a digest PR: a later build carries an earlier merge too.
 - **Dependency bumps.** A merged bump in a satellite stays in flight until its carried check
   closes, so it holds its repo's next bump as before. A homelab bump that changes a chained

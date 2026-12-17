@@ -1256,7 +1256,7 @@ def _chain_decision(pr: PullRequest, why: str, built: tuple[ChainImage, ...], cf
         hours = int(cfg.chain.digest_wait.total_seconds() // 3600)
         summary = (
             f"{name}#{pr.number} is merged and its image ({shown}) built on {sha}, but no digest PR has carried it for "
-            f"{hours} hours: Renovate has not picked up the image. Its deploy check waits for that digest PR."
+            f"{hours} hours: Renovate has opened no digest PR for the image. Its deploy check waits for that digest PR."
         )
         options = [
             "Run Renovate: start it from its dependency dashboard, so it opens the digest PR, whose deploy check closes this one's.",

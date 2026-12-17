@@ -1578,7 +1578,7 @@ def test_a_built_image_no_digest_pr_carries_within_three_hours_is_a_decision():
     assert chained([satellite(merged_at=NOW - timedelta(hours=2))], builds={SOURCE: BUILT}) == []
     (action,) = chained([satellite(merged_at=NOW - timedelta(hours=3))], builds={SOURCE: BUILT})
     assert (action.kind, action.why, action.item_key) == ("chain-decision", ("chain-no-digest-pr",), "chain-digest:music-pipeline:7")
-    assert "Renovate has not picked up the image" in action.item["summary"]
+    assert "Renovate has opened no digest PR for the image" in action.item["summary"]
     written = {"id": "dec00001", "kind": "decision", "key": "chain-digest:music-pipeline:7", "open": False, "fields": {}}
     assert chained([satellite(merged_at=NOW - timedelta(hours=3))], [written], builds={SOURCE: BUILT}) == []
 
