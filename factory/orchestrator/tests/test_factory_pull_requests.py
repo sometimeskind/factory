@@ -1620,10 +1620,11 @@ def test_a_satellite_outside_the_chain_is_still_deploying_through_homelab():
 
 
 def test_a_homelab_bump_waiting_for_its_digest_pr_holds_no_turn():
-    # The digest PR is a bump in homelab too: held behind the merged one, it would never start.
+    # The digest PR is a bump in homelab too: held behind the merged one, it would never merge.
+    cfg = dataclasses.replace(CHAINED, repos=tuple(dataclasses.replace(repo, merge=True) for repo in CHAINED.repos))
     bump = merged(40, author=RENOVATE, head_ref="renovate/goimapnotify", files=("docker/goimapnotify/Dockerfile",))
-    waiting = digest_pr(31, state="open", head_sha=NEW_HEAD)
-    assert ("review", 31, ("dependency",)) in [(a.kind, a.number, a.why) for a in chained([bump, waiting], repo=HOMELAB)]
-    # A merged bump that deploys itself holds the turn until its own check closes, as before.
+    waiting = digest_pr(31, state="open", head_sha=NEW_HEAD, digest_only=True, verdict="success")
+    assert [(a.kind, a.number) for a in chained([bump, waiting], cfg=cfg, repo=HOMELAB)] == [("merge", 31)]
+    # A merged bump that deploys itself holds the merges until its own check closes, as before.
     plain = merged(40, author=RENOVATE, head_ref="renovate/a-chart", files=("kubernetes/made-up/app.yaml",))
-    assert [(a.kind, a.number) for a in chained([plain, waiting], repo=HOMELAB)] == [("deploy-check", 40)]
+    assert [(a.kind, a.number) for a in chained([plain, waiting], cfg=cfg, repo=HOMELAB)] == [("deploy-check", 40)]
