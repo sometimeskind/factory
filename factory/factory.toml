@@ -100,6 +100,16 @@ deploys_through = "sometimeskind/homelab"
 merge = true
 approve_every_pr = true
 
+# Working rooms (homelab#3249, #3997): the channel, the hook client and the lobby daemon run on
+# pilot beside the operator's sessions, settle their approvals and hold pilot's Matrix bot
+# token, so every PR waits on the operator's approval of its head, as factory-gateway's do.
+# They are installed through homelab's ucore/.
+[[github.repos]]
+name = "sometimeskind/agent-matrix"
+deploys_through = "sometimeskind/homelab"
+merge = true
+approve_every_pr = true
+
 # The factory's own program (homelab#3254): the tick on pilot runs this repo's trunk, so every
 # PR waits on the operator's approval of its head, as factory-board's do. A merge deploys
 # nothing through homelab (the tick picks trunk up itself), so no deploy_paths: its
