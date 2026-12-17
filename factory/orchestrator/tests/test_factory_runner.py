@@ -181,14 +181,28 @@ DECISION = {"kind": "decision", "ticket": {"repo": HOMELAB, "number": 3001}, "su
 
 
 class FakeDispatcher:
-    def __init__(self, fail=False):
+    """The dispatcher's tools as the board answers them. `report_run` keeps one record a run,
+    as factory-board's store does (homelab#3979): the same one again is `already-recorded`, a
+    different one is refused; `report_fails` raises for every call."""
+
+    def __init__(self, fail=False, report_fails=False):
         self.releases, self.fail = [], fail
+        self.reports, self.recorded, self.report_fails = [], {}, report_fails
 
     async def release(self, item_id, reason):
         if self.fail:
             raise RuntimeError("Error calling tool 'release': the claim on dck00001 has run out")
         self.releases.append((item_id, reason))
         return {"status": "released"}
+
+    async def report_run(self, record):
+        self.reports.append(record)
+        if self.report_fails:
+            raise RuntimeError("Error calling tool 'report_run': Server returned an error response")
+        held = self.recorded.setdefault(record["run"], record)
+        if held != record:
+            raise RuntimeError(f"Error calling tool 'report_run': run {record['run']} has a record already, and it differs from this one")
+        return {"status": "recorded" if held is record else "already-recorded", "run": record["run"]}
 
 
 @pytest.fixture
