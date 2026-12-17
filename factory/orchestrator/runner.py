@@ -185,6 +185,8 @@ READS_ISSUE_ITEMS = frozenset({"assess"})
 # An assess run's probes (#3680): what the kit carries for the launcher's probe step, which
 # factory-run.sh looks for by this name.
 PROBES_FILE = "probes.json"
+# A ticket's handoff note in the kit of its next run that starts a new session (homelab#3693).
+HANDOFF_FILE = "handoff.md"
 # How much of the board's refusal of a result the log keeps (_refusal).
 REFUSAL_CHARS = 1000
 # A deploy check is never released this long after its merge: the role's step 4 closes it,
@@ -647,6 +649,14 @@ def prompt(manifest: dict[str, Any]) -> str:
             else ""
         )
         + (
+            # The ticket's handoff note (homelab#3693), in the kit when the session is new.
+            f" The ticket's earlier run {manifest['handoff']} left a handoff note for you in"
+            " kit/handoff.md: read it after kit/item.json. It says what was so when that run"
+            " ended; the branch, the pull request and your item say what is so now."
+            if manifest.get("handoff")
+            else ""
+        )
+        + (
             f" This is a shadow run (the {manifest['shadow']} arm, #3410): a second review of the"
             " same PR, kept only to compare reviewers. Write nothing to GitHub: no `gh pr comment`,"
             " no review and no status, whatever your role says about the comment. Write comment.md as"
@@ -742,6 +752,7 @@ def kit(
     critical_namespaces: list[str] | None = None,
     refused: list[str] | None = None,
     probes: dict[str, Any] | None = None,
+    handoff: str | None = None,
 ) -> bytes:
     """The files a run starts from, as a tar for the wrapper's stdin. They are unpacked into
     the run's `kit/`, which the unit mounts read-only, so the agent can't change its own
@@ -753,8 +764,10 @@ def kit(
     which its result check reads. `probes` is for an assess run whose issue's latest closed
     `work` item carries probes (#3680): as `probes.json`, which the launcher's probe step
     (`role/probes.py`) runs before the model starts, writing `probe-results.json` beside it.
-    Every kit has the egress hooks' script and the critical namespaces they read (none:
-    every read counts as critical)."""
+    `handoff` is for a `work` run of a ticket that does not resume the session before it
+    (homelab#3693): the ticket's latest handoff note, as `handoff.md`. Every kit has the
+    egress hooks' script and the critical namespaces they read (none: every read counts as
+    critical)."""
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w") as archive:
         _add(archive, "manifest.json", json.dumps(manifest, indent=1).encode())
@@ -791,6 +804,8 @@ def kit(
             _add(archive, "issue-items.json", json.dumps(issue_items, indent=1).encode())
         if probes is not None:
             _add(archive, PROBES_FILE, json.dumps(probes, indent=1).encode())
+        if handoff is not None:
+            _add(archive, HANDOFF_FILE, handoff.encode())
         if issues is not None:
             _add_dir(archive, "issues")
             for name in sorted(issues):
@@ -962,7 +977,8 @@ class SystemdRunner:
             # before it did is released, as a failed start, and goes no further.
             raise RunnerError(f"the ticket on {ticket['issue']['repo']}#{ticket['issue']['number']} is at its cap")
         # A ticket with a parked directory starts there: with its session, or with a new one
-        # when its last run named none (#3242).
+        # when its last run named none (#3242) or the ticket is in the `handoff` arm
+        # (homelab#3693).
         if ticket is not None and ticket.get("home"):
             try:
                 await self._start_in(run, item, issue_items, role, schema, ticket)
@@ -1031,6 +1047,14 @@ class SystemdRunner:
             manifest["resume"] = resume
             # The arm the ticket is in (homelab#3693): the run line says which ran.
             manifest["continuation"] = arm
+        # The ticket's latest handoff note (homelab#3693), for a run of the ticket that does not
+        # go on in the session that wrote it: in the kit as `handoff.md`, and the prompt names
+        # the run that wrote it. A resumed run has the conversation itself.
+        handoff = ticket.get("handoff") if ticket is not None and not resume else None
+        if isinstance(handoff, str):
+            manifest["handoff"] = str(ticket.get("handoff_run") or "-")
+        else:
+            handoff = None
         if ticket is not None:
             # The ticket's cap and what its runs used toward it, for the run's limits (#3859):
             # the ticket's own count, so a resumed run is told its earlier runs' points.
@@ -1072,7 +1096,7 @@ class SystemdRunner:
         probes = await asyncio.to_thread(self._probes, issue_items) if issue_items is not None else None
         packed = kit(
             manifest, item, agent, role, schema, issues, issue_items,
-            GRAFANA_MCP if grafana else None, self.critical_namespaces(), refused, probes,
+            GRAFANA_MCP if grafana else None, self.critical_namespaces(), refused, probes, handoff,
         )
         secrets = self._secrets / run.run_id
         github = secrets / "github-token"
@@ -1397,6 +1421,8 @@ class SystemdRunner:
             tickets.window_points(fields),
             cost,
             counts,
+            # Off the record once the ticket has it: the ticket file is where it is kept.
+            (record["run_id"], record.pop("handoff")) if isinstance(record.get("handoff"), str) else None,
         )
         tickets.keep(self._tickets, after)
         # A run that started in the ticket's parked directory says which arm it ran in
@@ -1597,6 +1623,10 @@ class SystemdRunner:
             fields["outcome"] = "egress"
             fields["released"] = await self._release(board, item_id, REFUSED)
             return fields
+        if isinstance(data, dict) and isinstance(data.get("handoff"), str):
+            # The run's note for the ticket's next run (homelab#3693), checked with the rest
+            # of the result: `_ticket_after` hands it to the ticket. It never goes to the board.
+            record["handoff"] = data["handoff"]
         close = data.get("close") if isinstance(data, dict) else None
         alerts = close.get("alerts") if isinstance(close, dict) else None
         if record["stage"] == "deploy-check" and isinstance(close, dict) and close.get("outcome") != "stuck":

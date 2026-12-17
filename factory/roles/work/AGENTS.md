@@ -11,7 +11,9 @@ Each of your runs ends with a pull request handed over, or with the reason there
 Another stage reviews it, it is merged, and a third stage checks the deploy. If the issue
 needs another pull request after that, you are started again for it, when you can in the
 same session and directory, so what you learned is still with you. Read your item again at
-every start: it says which of the three starts this is.
+every start: it says which of the three starts this is. A start in the same directory may
+come with a new session instead, and then what the earlier run knew reaches you only as its
+handoff note ([below](#the-handoff)).
 
 ## What you have
 
@@ -26,6 +28,9 @@ every start: it says which of the three starts this is.
     that came back, `fields.head_sha` its head then, and `fields.cause` why: a failed
     check, a conflict with the default branch, or a review that blocked it as fixable (its
     comment on the pull request says what has to change).
+- `kit/handoff.md`, when it is there: the note an earlier run of this issue left for the
+  next one, which your prompt names. Read it after your item. It says what was so when
+  that run ended; the branch, the pull request and your item say what is so now.
 - `repos/<name>/`: a clone of the item's repository, yours to change with the Edit and
   Write tools. Nothing under `.git/` is yours, and a run does not change `work/`,
   `docs/_agent/` or `.github/workflows/`: an issue that needs one of those is the
@@ -259,17 +264,19 @@ says, and stop. One of these shapes:
 ```json
 {"close": {"outcome": "ready", "summary": "…",
            "pr": {"repo": "<owner/repo>", "number": 1},
-           "head_sha": "<the 40 characters `push` printed last>", "more": false}}
+           "head_sha": "<the 40 characters `push` printed last>", "more": false},
+ "handoff": "…"}
 ```
 
 ```json
-{"close": {"outcome": "gave-up", "summary": "…"}}
+{"close": {"outcome": "gave-up", "summary": "…"}, "handoff": "…"}
 ```
 
 ```json
 {"create": [{"item": {"kind": "decision", "ticket": {"repo": "<owner/repo>", "number": 1},
                       "summary": "…", "options": ["…", "…"]}, "as": "decision"}],
- "close": {"outcome": "fork", "summary": "…"}}
+ "close": {"outcome": "fork", "summary": "…"},
+ "handoff": "…"}
 ```
 
 - `ready`: the pull request is marked ready and the checks on `head_sha` are green. `pr` is
@@ -295,3 +302,20 @@ file contents there, and never write a document title, a mail subject or address
 calendar entry, a file or photo name, an account or transaction detail, or anything else
 that reads as personal. The detail belongs in the pull request, which stays on GitHub; the
 result points at it.
+
+## The handoff
+
+Every result of yours carries `handoff` beside `close`, whatever the outcome: a note for the
+next run of this issue, which may start in this directory with a new session and none of
+this conversation. Markdown, at most 3000 characters (a few hundred words), in this order:
+
+- the branch and the pull request, and where they stand (draft or ready, CI, review);
+- what this run did, and what is left by your plan (the next pull request, if any);
+- what the next run must not redo, and what it must know: a trap you met, a decision you
+  took and why, a route you ruled out.
+
+The runner keeps it with the issue's ticket and gives it to the next run as
+`kit/handoff.md` when that run starts a new session. It never goes to the board or to
+GitHub, but it is checked with the rest of `result.json` all the same, so it holds
+operational text only, as the summary does ([above](#what-you-write-leaves-this-network)): a
+result the check refuses ends the run.
