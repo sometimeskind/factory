@@ -12,6 +12,8 @@
       "command(gh run list)",
       "command(gh run view)",
       "command(gh release view)",
+      "command(gh issue view)",
+      "command(gh label list)",
       "command(python3 kit/check/git_read.py)",
       "command(python3 kit/check/result_check.py kit/check/result.schema.json result.json)",
       "write_file(comment.md)",

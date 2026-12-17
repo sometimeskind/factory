@@ -94,11 +94,15 @@ def test_review_reads_the_pr_and_writes_one_comment_and_its_result():
     assert {"Agent", "Task", "WebSearch", "WebFetch"} <= set(permissions["deny"])
     commands = [rule.removeprefix("Bash(").removesuffix(")") for rule in permissions["allow"] if rule.startswith("Bash(")]
     gh = [rule for rule in commands if rule.startswith("gh")]
-    reads = ("gh pr view ", "gh pr diff ", "gh run list ", "gh run view ", "gh release view ")
+    reads = ("gh pr view ", "gh pr diff ", "gh run list ", "gh run view ", "gh release view ", "gh issue view ", "gh label list ")
     # The one write on GitHub: a comment whose body is the file the run wrote.
     assert [rule for rule in gh if not rule.startswith(reads)] == ["gh pr comment * --body-file comment.md"]
     # homelab#3498: a bump's upstream notes, one release at a time, and no other release verb.
     assert [rule for rule in gh if rule.startswith("gh release")] == ["gh release view *"]
+    # homelab#3952: a done-when item's fact on GitHub, read only: no other issue or label verb,
+    # and no `gh api`, which no prefix rule can hold to a read.
+    assert [rule for rule in gh if rule.startswith(("gh issue", "gh label"))] == ["gh issue view *", "gh label list *"]
+    assert not [rule for rule in gh if rule.startswith("gh api")]
     # It reads the clone and never runs it: no kubectl, no interpreter but the result check.
     others = [rule for rule in commands if not rule.startswith("gh ")]
     assert others == ["python3 kit/check/git_read.py *", "python3 kit/check/result_check.py kit/check/result.schema.json result.json"]
@@ -249,6 +253,39 @@ def test_the_review_role_has_the_dependency_checklist():
     assert "the notes were not read, and where you looked" in flat
     assert "**A minor or a major with no notes found fails it**" in flat
     assert "Missing notes for a step fail it" not in flat
+
+
+def test_the_review_role_reads_a_done_when_fact_on_github():
+    """homelab#3952: a `Closes` claim on a done-when item that is a fact on GitHub (a comment,
+    an issue's state, a label) is checked with a read-only `gh` call, and is met when the fact
+    holds; only an item that needs the live system or the operator's step still fails. The
+    golden case has the comment there (pass) and missing (block)."""
+    text = (DEFINITION / "roles" / "review" / "AGENTS.md").read_text()
+    steps = " ".join(text.split("## Steps", 1)[1].split("\n## ", 1)[0].split())
+    check = steps.split("- `done-when`:", 1)[1].split("- `test`:", 1)[0]
+    assert "a fact on GitHub (a comment on a named issue or pull request, its state, a label) is read" in check
+    assert "`gh issue view <n> --repo <repo> --comments`" in check and "`gh label list`" in check
+    assert "It is met when the fact holds, and the note says what you read" in check
+    # The token reaches the PR's repo and homelab, the issue repo (decision sp8frvzx).
+    assert "Your token reaches this repository and homelab only: a fact elsewhere, or a failed read, is not met" in check
+    assert "Any other item the diff can't show (it needs the live system, or a step of the operator's) fails under `Closes`" in check
+    have = " ".join(text.split("## What you have", 1)[1].split("\n## ", 1)[0].split())
+    assert "`gh issue view` and `gh label list` read a done-when item's fact on GitHub, here or in homelab" in have
+    # The reads the role names are the ones its settings allow, and its token can make.
+    allow = settings("review")["permissions"]["allow"]
+    assert {"Bash(gh issue view *)", "Bash(gh label list *)"} <= set(allow)
+    review = config.load().stages["review"]
+    assert review.token.permissions.get("issues") == "read" and review.token.repos == "item-and-homelab"
+    golden = (DEFINITION / "golden" / "review" / "closes-github-fact.md").read_text()
+    exists = " ".join(golden.split("## Expected: the comment exists", 1)[1].split("\n## ", 1)[0].split())
+    assert "`gh issue view 9102 --repo sometimeskind/homelab --comments`" in exists
+    assert "`done-when` `pass`" in exists and "Verdict `pass`" in exists
+    missing = " ".join(golden.split("## Variant: the comment is missing", 1)[1].split("\n## ", 1)[0].split())
+    assert "`done-when` `fail`" in missing and "Verdict `block`, class `fixable`" in missing
+    factory = " ".join(golden.split("## Variant: a factory pull request, the fact in homelab", 1)[1].split("\n## ", 1)[0].split())
+    assert "`done-when` `pass`" in factory
+    beyond = " ".join(golden.split("## Variant: the fact is in a repository the token does not reach", 1)[1].split("\n## ", 1)[0].split())
+    assert "`done-when` `fail` under `Closes`" in beyond
 
 
 def test_the_review_role_says_how_to_use_an_answered_decision():
@@ -486,6 +523,8 @@ def test_review_agy_settings_match_the_shadow_allowlist_and_disable_auto_mode():
         "command(gh run list)",
         "command(gh run view)",
         "command(gh release view)",
+        "command(gh issue view)",
+        "command(gh label list)",
         "command(python3 kit/check/git_read.py)",
         "command(python3 kit/check/result_check.py kit/check/result.schema.json result.json)",
         "write_file(comment.md)",
