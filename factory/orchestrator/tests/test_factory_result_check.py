@@ -401,7 +401,7 @@ def test_a_work_result_carries_a_handoff_note_of_several_lines():
         ("x" * (result_check.HANDOFF_MAX + 1), f"/handoff: at most {result_check.HANDOFF_MAX} characters"),
         ("\n \n", "/handoff: at least 1 character"),
         ("a\x1b[31m b", "/handoff: control or format character U+001B is not allowed"),
-        ("a‮b", "/handoff: control or format character U+202E is not allowed"),
+        ("a" + chr(0x202E) + "b", "/handoff: control or format character U+202E is not allowed"),
         (["a"], "/handoff: must be string"),
     ],
     ids=["too-long", "blank", "escape", "bidi-override", "not-text"],
