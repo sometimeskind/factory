@@ -205,7 +205,14 @@ FRICTION_ITEMS = [
 
 def test_a_run_line_s_friction_is_read_and_a_malformed_one_is_none():
     found = wanted_report.runs(FRICTION_JOURNAL.splitlines())
-    assert [run.run for run in found][0] == "work-20261201T100000Z-ffaaaa" and len(found) == 6
+    assert [run.run for run in found] == [
+        "work-20261201T100000Z-ffaaaa",
+        "work-20261201T110000Z-ffbbbb",
+        "review-20261201T120000Z-ffcccc",
+        "work-20261201T130000Z-ffdddd",
+        "work-20261201T140000Z-ffeeee",
+        "assess-20261201T150000Z-ffffff",
+    ]
     assert found[0].friction == (("slow", "minutes"), ("misleading", "wrong-turn"))
     assert found[1].wants == (("run-code", "slower"),) and found[1].friction == (("slow", "minutes"),)
     # No `friction` field, and one with only malformed entries: none.
