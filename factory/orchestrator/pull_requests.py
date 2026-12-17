@@ -113,7 +113,8 @@ The rules (docs/how-it-works.md, "Rules that hold across the stages"; docs/READM
   moves, the PR goes back to draft or is closed. Any pr-merge item on a head, open or
   closed, settles that head: no `merge` item is written for it again.
 - **deploy-check**: one per merged PR, with the issues the PR references. Written closed
-  when the merge deploys nothing here (a satellite: "deploys through homelab"; no changed
+  when the merge deploys nothing here (a satellite whose merge builds no chained image, as
+  factory-board's: "deploys through homelab"; no changed
   path under the repo's `deploy_paths`: "nothing to deploy"); otherwise claimable from
   `deploy_check_delay` after the merge. The ones written closed come after every open one
   of the pass: a closed one wakes assess for an issue no open deploy-check names yet. A
@@ -125,6 +126,21 @@ The rules (docs/how-it-works.md, "Rules that hold across the stages"; docs/READM
   is open waits on that item too, by its ID (`after`, #3738). A dependency PR's deploy check
   names the repo's bumps merged before it whose own check is still open (`alongside`,
   #3413): the runner hands them to the run, which attributes a fault to any of them.
+- **The satellite chain** (#3477, #3978): a merge that builds an image of `[chain]`
+  (`chain.images`: a satellite's every merge, and a homelab PR that changes a chained
+  image's `docker/<image>/`, as a whole; never one outside the chain, as proton-bridge)
+  goes live only through Renovate's digest PR in the issue repo that pins the image, so no
+  deploy-check is written at its merge and nothing wakes assess on its issues before the
+  image is live. The tick reads the link (`chain.read`): the digest PRs whose pinned
+  revision is the merge or a later commit, and while none carries it, the merge's build.
+  Once the first merged digest PR's deploy-check closes with an outcome, the merge's is
+  written closed with that outcome and `carried_by` naming that check (factory-board#55),
+  and the board's trigger wakes assess on its issues, urgently when unhealthy. No build
+  `BUILD_GRACE` after the merge: `nothing-to-deploy` in a satellite, the check as before in
+  homelab. A failed build, or a build no digest PR carried within `digest_wait`: a `decision`
+  for the operator (`chain-decision`), once, and the check still waits (`_chained`). Such a
+  bump in the issue repo holds no turn while it waits (`_in_flight`): the digest PR is a bump
+  there too.
 - A trusted author's PR closed unmerged is a `decision` item.
 - **Urgent** (#3460): a PR's `review`, `merge` and `deploy-check` items are written urgent
   when the PR references an issue that an open urgent item on the board is about (its
@@ -137,8 +153,7 @@ The rules (docs/how-it-works.md, "Rules that hold across the stages"; docs/READM
 - An item a run holds is never closed here.
 
 The verdict of a closed `review` item, and the mechanical ones, are written by verdicts.py.
-Not built yet: a `pr-merge` item for a PR in a repo the factory may not merge, and the
-satellite chain's decisions (chain.py has its reads only, #3477).
+Not built yet: a `pr-merge` item for a PR in a repo the factory may not merge.
 """
 
 import json
@@ -149,9 +164,16 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol
 
-from . import codeowners, dependencies, verdicts
-from .config import Config, Repo
-from .github import DEPENDENCY_AUTHORS, Issue, PullRequest
+from . import chain, codeowners, dependencies, verdicts
+from .config import ChainImage, Config, Repo
+from .github import (
+    BUILD_FAILED,
+    BUILT,
+    DEPENDENCY_AUTHORS,
+    NO_BUILD,
+    Issue,
+    PullRequest,
+)
 from .reconciler import RECONCILER, Action, _tickets
 
 FACTORY_BRANCH = re.compile(r"fix/loop-\d+")
@@ -215,6 +237,19 @@ BLOCK_OPTIONS = (
     ),
     f"{CLOSE}: close the PR on GitHub yourself. The bot takes that version as declined and opens a PR for the next one.",
 )
+# The satellite chain (#3978). A chained merge's deploy check is written closed as `CARRIED`,
+# with the outcome of the digest PR's check: a run's close as done with one of these
+# (factory-board#55, which refuses any other).
+CARRIED = "carried"
+DEPLOY_OUTCOMES = ("healthy", "unhealthy", "stuck")
+# A merge GitHub shows no build of is believed to have none only this long after it:
+# `GitHub.build` reads a run GitHub has not created yet as none.
+BUILD_GRACE = timedelta(minutes=15)
+# The operator's `decision` on a chained merge, once a PR, under these keys (the board's keys
+# take no `#` or `/`): its build failed, or no digest PR carried it within `digest_wait`.
+CHAIN_BUILD_FAILED = "chain-build-failed"
+CHAIN_NO_DIGEST = "chain-no-digest-pr"
+CHAIN_KEYS = {CHAIN_BUILD_FAILED: "chain-build", CHAIN_NO_DIGEST: "chain-digest"}
 
 
 def _by_pr(items: list[dict[str, Any]], repos: Sequence[str] = ()) -> dict[tuple[str, int], list[dict[str, Any]]]:
@@ -723,6 +758,7 @@ def _in_flight(
     waits: Sequence[dict[str, Any]] = (),
     now: datetime | None = None,
     operator: str = "",
+    waits_for_digest: bool = False,
 ) -> bool:
     """A dependency PR between its review (or, digest-only, its merge item) and a closed deploy
     check (#3001, "One at a time"). Open: an open review, merge, pr-approve or pr-merge item
@@ -743,7 +779,10 @@ def _in_flight(
     `session` item is open (in `waits`, #3738) is not in flight from the first pass: the
     session has not rolled it out, so nothing of it is live to blame, and its deploy check
     starts only on the item's Done. Items on a head the PR has left count for nothing: this
-    pass supersedes them."""
+    pass supersedes them. A merged one with no deploy check that `waits_for_digest` (a bump
+    in the issue repo that changes a chained image's `docker/<image>/`, #3978) is not in
+    flight: its check waits for the digest PR, a bump in the same repo, which would
+    otherwise never start; that PR's own check judges both."""
     if pr.state == "open":
         head = pr.head_sha
         on_head = [item for item in items if item["fields"].get("head_sha") == head]
@@ -777,7 +816,7 @@ def _in_flight(
             return False
         checks = [item for item in items if item["kind"] == "deploy-check"]
         if not checks:
-            return True
+            return not waits_for_digest
         return any(item.get("open") for item in checks) and not _waited(waits, now)
     return False
 
@@ -834,7 +873,10 @@ def _starts(
     for name in sorted({pr.repo for pr in prs}):
         bots = [pr for pr in prs if pr.repo == name and _bot(pr, cfg)]
         if name not in repos or name in held or any(
-            _in_flight(pr, by_pr.get((pr.repo, pr.number), []), waits.get((pr.repo, pr.number), ()), now, cfg.operator)
+            _in_flight(
+                pr, by_pr.get((pr.repo, pr.number), []), waits.get((pr.repo, pr.number), ()), now, cfg.operator,
+                waits_for_digest=pr.repo == cfg.issue_repo and bool(chain.images(pr, cfg)),
+            )
             for pr in bots
         ):
             continue
@@ -1189,12 +1231,133 @@ def _decide_open(
     return actions
 
 
+def _outcome(check: dict[str, Any]) -> str | None:
+    """The deploy outcome a digest PR's closed deploy-check carries to a chained merge: one a
+    run closed as done with `healthy`, `unhealthy` or `stuck`. None for anything else: a check
+    written closed (the board lets no record carry another), superseded, or still open."""
+    result = check.get("result") if isinstance(check.get("result"), dict) else {}
+    outcome = result.get("outcome")
+    if check.get("open") or check.get("resolution") != "done" or result.get("carried_by") or outcome not in DEPLOY_OUTCOMES:
+        return None
+    return outcome
+
+
+def _chain_decision(pr: PullRequest, why: str, built: tuple[ChainImage, ...], cfg: Config) -> Action:
+    """The operator's `decision` on a chained merge (#3978), under its key: its build failed
+    (`CHAIN_BUILD_FAILED`), or it built and no digest PR carried it within `digest_wait`
+    (`CHAIN_NO_DIGEST`). Its deploy check keeps waiting for a digest PR either way: the
+    answer is the operator's to carry out."""
+    name = pr.repo.split("/")[-1]
+    shown = ", ".join(image.name for image in built)
+    sha = (pr.merge_sha or "")[:12]
+    if why == CHAIN_BUILD_FAILED:
+        summary = (
+            f"{name}#{pr.number} is merged, and the build of its image ({shown}) on {sha} failed, so nothing of it is live. "
+            "Its deploy check waits for a digest PR that carries the merge, and its issues are not woken before."
+        )
+        options = [
+            "Re-run the build: once it succeeds, Renovate's digest PR carries the merge, and its deploy check closes this one's.",
+            "Fix forward: a new PR fixes the build, and the digest PR for its image carries this merge too, as an earlier commit.",
+        ]
+    else:
+        hours = int(cfg.chain.digest_wait.total_seconds() // 3600)
+        summary = (
+            f"{name}#{pr.number} is merged and its image ({shown}) built on {sha}, but no digest PR has carried it for "
+            f"{hours} hours: Renovate has opened no digest PR for the image. Its deploy check waits for that digest PR."
+        )
+        options = [
+            "Run Renovate: start it from its dependency dashboard, so it opens the digest PR, whose deploy check closes this one's.",
+            "Push the image again: the build pushed none to the registry, so re-run it, and the digest PR that follows carries the merge.",
+        ]
+    item: dict[str, Any] = {"kind": "decision", "summary": _single_line(summary, 500), "options": options}
+    if pr.issues:
+        item["ticket"] = _ticket(pr, cfg)[0]
+    key = f"{CHAIN_KEYS[why]}:{name}:{pr.number}"
+    return Action("chain-decision", pr.repo, pr.number, (why,), subject="pr", head=pr.head_sha, item=item, item_key=key)
+
+
+def _chained(
+    pr: PullRequest,
+    item: dict[str, Any],
+    built: tuple[ChainImage, ...],
+    carriers: Sequence[tuple[PullRequest, list[dict[str, Any]]]],
+    build: str | None,
+    cfg: Config,
+    *,
+    now: datetime | None,
+    known_keys: frozenset[str],
+    urgent: bool,
+) -> list[Action] | None:
+    """A chained merge's deploy check (#3978): it builds an image of the chain (`built`), which
+    goes live only through the digest PR that pins it. `carriers`: the digest PRs that carry
+    it (`chain.read`), each with its items on the board. `build`: its build, read while no
+    digest PR carries it (`chain.build_of`).
+
+    Carried by a merged digest PR (the earliest merged first): nothing while that PR's
+    deploy-check is not written or open; once it closes with an outcome (`_outcome`), the
+    merge's deploy-check is written closed with that outcome, `carried_by` naming that check,
+    and the board's trigger wakes assess on its issues, urgently when unhealthy. One that
+    closed without an outcome passes to the next merged carrier. Carried only by an open one,
+    or by none whose check gave an outcome: nothing yet. Carried by none: by the build. Not
+    read yet, or running: nothing. None `BUILD_GRACE` after the merge: in a satellite the check
+    is written closed as `nothing-to-deploy`, and in a repo with deploy_paths (homelab's own
+    `docker/<image>/`) the answer is None, so the merge's check is as it was before the chain.
+    Failed: a `decision` (`CHAIN_BUILD_FAILED`), once. Built, and `digest_wait` after the merge:
+    a `decision` (`CHAIN_NO_DIGEST`), once. Nothing else is written until a digest PR carries
+    it: no deploy-check, so no wake before the image is live."""
+
+    def act(kind: str, why: str, **more: Any) -> Action:
+        return Action(kind, pr.repo, pr.number, (why,), subject="pr", head=pr.head_sha, **more)
+
+    merged = sorted(
+        (found for found in carriers if found[0].state == "merged" and found[0].merged_at is not None),
+        key=lambda found: (found[0].merged_at, found[0].number),
+    )
+    for carrier, items in merged:
+        checks = [found for found in items if found.get("kind") == "deploy-check"]
+        if not checks or any(found.get("open") for found in checks):
+            return []
+        check = next((found for found in checks if _outcome(found) is not None), None)
+        if check is not None:
+            return [act("deploy-check", CARRIED, item=item, closed_as=_outcome(check), carried_by=str(check["id"]), urgent=urgent)]
+    if carriers:
+        return []
+    assert pr.merged_at is not None
+    since = None if now is None else now - pr.merged_at
+    if build == NO_BUILD:
+        if since is None or since < BUILD_GRACE:
+            return []
+        repo = next(repo for repo in cfg.repos if repo.name == pr.repo)
+        if repo.deploy_paths:
+            return None
+        return [act("deploy-check", "nothing-to-deploy", item=item, closed_as="nothing-to-deploy", urgent=urgent)]
+    why = (
+        CHAIN_BUILD_FAILED if build == BUILD_FAILED
+        else CHAIN_NO_DIGEST if build == BUILT and since is not None and since >= cfg.chain.digest_wait
+        else None
+    )
+    if why is None:
+        return []
+    decision = _chain_decision(pr, why, built, cfg)
+    return [] if decision.item_key in known_keys else [decision]
+
+
 def _decide_done(
-    pr: PullRequest, items: list[dict[str, Any]], cfg: Config, *, urgent: bool = False, waits: Sequence[dict[str, Any]] = ()
+    pr: PullRequest,
+    items: list[dict[str, Any]],
+    cfg: Config,
+    *,
+    urgent: bool = False,
+    waits: Sequence[dict[str, Any]] = (),
+    carriers: Sequence[tuple[PullRequest, list[dict[str, Any]]]] = (),
+    build: str | None = None,
+    now: datetime | None = None,
+    known_keys: frozenset[str] = frozenset(),
 ) -> list[Action]:
     """`urgent`: its deploy-check is written urgent (`_urgent`). `waits`: the open operator
     items on the PR (`_operator_waits`); its deploy-check waits on its open `session` item
-    (#3738), by ID: that item's Done says the session rolled it out."""
+    (#3738), by ID: that item's Done says the session rolled it out. A chained merge's
+    (`chain.images`) is `_chained`'s, with its `carriers` and its `build`."""
 
     def act(kind: str, why: str, **more: Any) -> Action:
         return Action(kind, pr.repo, pr.number, (why,), subject="pr", head=pr.head_sha, **more)
@@ -1221,6 +1384,11 @@ def _decide_done(
         return actions
     repo = next(repo for repo in cfg.repos if repo.name == pr.repo)
     item = {"kind": "deploy-check", "repo": pr.repo, "number": pr.number, "merge_sha": pr.merge_sha, "issues": _ticket(pr, cfg)[:10]}
+    built = chain.images(pr, cfg)
+    if built:
+        found = _chained(pr, item, built, carriers, build, cfg, now=now, known_keys=known_keys, urgent=urgent)
+        if found is not None:
+            return actions + found
     if repo.deploys_through is not None:
         actions.append(act("deploy-check", "deploys-through-homelab", item=item, closed_as="deploys-through-homelab", urgent=urgent))
     elif pr.files_complete and not any(path.startswith(repo.deploy_paths) for path in pr.files):
@@ -1254,10 +1422,13 @@ def decide(
     answered: dict[str, dict[str, Any]] | None = None,
     fixing: frozenset[tuple[str, int]] = frozenset(),
     rebased: Mapping[tuple[str, int], str] | None = None,
+    links: chain.Links | None = None,
 ) -> list[Action]:
-    """`now` runs the red-CI clock of dependency PRs (its assess item and the bot's rebase)
-    and the operator wait of a merged bump's deploy check (`OPERATOR_WAIT`); without it both
-    are off. `rebased`: the base SHA each dependency PR was last asked to rebase at, by
+    """`now` runs the red-CI clock of dependency PRs (its assess item and the bot's rebase),
+    the operator wait of a merged bump's deploy check (`OPERATOR_WAIT`) and a chained merge's
+    clocks (`BUILD_GRACE`, `digest_wait`); without it they are off. `links`: what
+    `chain.read` found for the chained merges that wait (#3978); without it each waits.
+    `rebased`: the base SHA each dependency PR was last asked to rebase at, by
     (repo, number) (`asked_rebases`, #3539). `held`: the repos where no
     dependency PR starts (`dependencies.holds`). `operator_items`: the operator's open items
     (`list_operator_items`), where the board's own decision on a deploy check is when the
@@ -1272,6 +1443,8 @@ def decide(
     known_keys = frozenset(item["key"] for item in pipeline_items if item.get("key"))
     urgent_issues = _urgent_issues(pipeline_items, operator_items or [])
     urgent_work = [item for item in pipeline_items if item.get("kind") == "work" and item.get("urgent") is True]
+    links = links or chain.Links()
+    read = {(pr.repo, pr.number): pr for pr in prs}
     actions = []
     for pr in sorted(prs, key=lambda p: (p.repo, p.number)):
         if pr.author in cfg.ignored_authors:
@@ -1285,7 +1458,11 @@ def decide(
                 answered=answered, fixing=fixing, rebased=rebased,
             )
         else:
-            actions += _decide_done(pr, items, cfg, urgent=urgent, waits=waits.get((pr.repo, pr.number), ()))
+            carriers = [(read[found], by_pr.get(found, [])) for found in links.carriers.get((pr.repo, pr.number), ()) if found in read]
+            actions += _decide_done(
+                pr, items, cfg, urgent=urgent, waits=waits.get((pr.repo, pr.number), ()), carriers=carriers,
+                build=links.builds.get((pr.repo, pr.number)), now=now, known_keys=known_keys,
+            )
     # The deploy-checks written closed go last, after every open one. The board wakes assess
     # when a closed one arrives and no open deploy-check names its issue yet, so an open one
     # written later in the same pass would come too late (#3001, 2026-11-25). The sort keeps

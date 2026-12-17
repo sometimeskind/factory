@@ -94,13 +94,14 @@ observation is a dated `assess` item, not a PR state.
 - **A bot PR closed unmerged** gets no item, and its open `pr-approve`, `pr-merge` or block
   decision is superseded: closing the PR is how the operator declines a version
   (`pull_requests.py`).
-- **A satellite merge's deploy check** is written closed as `deploys-through-homelab`, and
-  that record wakes assess on the issues it references before the image is live. The chain
-  through Renovate's digest PR has its reads (`chain.py`) and no decisions yet (homelab#3477).
+- **A satellite merge's deploy check** waits for the Renovate digest PR that carries its
+  image, and takes that PR's outcome ("The satellite chain", below). Only a satellite whose
+  merge builds no image of the chain (factory-board) has its check written closed as
+  `deploys-through-homelab` at the merge.
 - **The reconciler logs the decisions it can't write yet.** A PR closed unmerged, an untrusted
   author's issue, and the continuation, fixable and orphan limits come out as `would-write`
-  lines only (`__main__.py`); the block decision on a bot PR, the tripwire's, `pr-approve`,
-  `pr-merge`, `terraform-apply` and the ticket cap are written.
+  lines only (`__main__.py`); the block decision on a bot PR, the chain's decisions, the
+  tripwire's, `pr-approve`, `pr-merge`, `terraform-apply` and the ticket cap are written.
 - **No run starts a subagent** or writes into another session: every role's settings deny
   `Agent`, `Task`, `ListAgents`, `SendMessage` and `herdr`.
 - **A run's GitHub token lasts an hour** and isn't renewed, while a `work` run may take 180
@@ -115,3 +116,50 @@ observation is a dated `assess` item, not a PR state.
   claim runs out, which then counts as an expiry (`runner.py`).
 - **Every tick line and run record carry the program's short SHA** (`sha=`, from
   `FACTORY_SHA`, which the tick wrapper sets).
+
+## The satellite chain
+
+A merge in a satellite deploys nothing by itself: its workflow builds an image and pushes it
+to ghcr.io, and the image goes live when Renovate's digest PR in homelab, which pins the new
+digest, merges and syncs. So the satellite's deploy check is the digest PR's, and the issues
+the satellite PR references are woken only once that check has closed (homelab#3477,
+homelab#3978).
+
+- **What is chained.** `[chain]` in `factory/factory.toml` lists each image of ours the
+  cluster pins (`[[chain.images]]`: its repo and the workflow that builds it) or leaves it
+  `outside`. A merge is chained when it builds one (`chain.images`): every merge of a
+  satellite in the table, and a homelab PR that changes a chained image's `docker/<image>/`,
+  which is chained as a whole, its manifests' change included. A merge that builds only an
+  image outside the chain (proton-bridge, whose build sets no revision label) keeps the deploy
+  check it had before.
+- **The link** (`chain.read`, in the tick). A digest PR is a dependency bot's PR in homelab,
+  open or merged. Its pins are the `ghcr.io/sometimeskind/<image>@sha256:` the lines of its
+  diff add (`chain.pins`), and each pinned image's config carries the commit its build ran on
+  (the `org.opencontainers.image.revision` label, read from ghcr with its anonymous pull
+  token, `chain.revision`). The digest PR carries a merge when that commit is the merge or a
+  later one of the image's repo (`GitHub.includes`), so one digest PR may carry several
+  merges. Nothing is read while no chained merge waits, and what can't change (a head's pins,
+  a digest's revision, an inclusion, a build that succeeded) is kept in `chain.json` beside
+  the tick's other state.
+- **The wait.** A chained merge gets no deploy check at its merge, so nothing wakes assess on
+  its issues then, and the orphaned sweep leaves those issues alone while it waits. Once the
+  first merged digest PR that carries it has its own deploy check closed by a run with
+  `healthy`, `unhealthy` or `stuck`, the reconciler writes the merge's deploy check closed
+  with that outcome and `carried_by` naming that check (factory-board#55). The board's
+  trigger then wakes assess on the issues it references, urgently when unhealthy, as for any
+  closed deploy check.
+- **Was an image built.** While no digest PR carries the merge, its build is read
+  (`GitHub.build`, the workflow's push runs on the merge commit). None ran, fifteen minutes
+  after the merge (`BUILD_GRACE`): the check is written closed as `nothing-to-deploy` for a
+  satellite, and as before the chain for a homelab PR. The build failed: a `decision` for the
+  operator, keyed `chain-build:<repo>:<pr>`. It built and no open or merged digest PR carries
+  the merge `digest_wait_hours` (3) after it: a `decision`, keyed `chain-digest:<repo>:<pr>`
+  (Renovate opened no digest PR for the image). Each is written once, and the check still waits for
+  a digest PR: a later build carries an earlier merge too.
+- **Dependency bumps.** A merged bump in a satellite stays in flight until its carried check
+  closes, so it holds its repo's next bump as before. A homelab bump that changes a chained
+  image's `docker/<image>/` does not hold homelab's turn while it waits: the digest PR that
+  carries it is a homelab bump too, and its check judges both.
+- **What is left.** A merge is read only while it is in the read's window of 48 hours
+  (`closed_lookback_hours`): one no digest PR carried by then gets no deploy check, and its
+  issues are left to the orphaned sweep.

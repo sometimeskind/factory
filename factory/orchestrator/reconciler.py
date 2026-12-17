@@ -55,12 +55,14 @@ The rules (docs/how-it-works.md, "The loop"):
 The orphaned sweep (`decide_orphans`) is the backstop for a missed wake: an open issue of a
 trusted author, not parked, assessed under its current hash, with nothing open that could
 move it (no stage item, no item of the operator's that holds it, no open PR of a trusted
-author that references it, no open sub-issue, no action decided in this pass) is assessed again with the reason
+author that references it, no open sub-issue, no action decided in this pass, no chained
+merge that references it and waits for its digest PR, #3978) is assessed again with the reason
 `orphaned`, due at once. After `orphan_limit` assessments in a row that only the sweep woke,
 the next one is a `decision` item instead: assess keeps leaving the issue with nothing open.
 """
 
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any
@@ -101,7 +103,9 @@ class Action:
     # A write: "assess", "review", "work" (a continuation), "merge", "deploy-check",
     # "pr-approve", "session" (a dependency bump an interactive session merges, under its
     # `item_key`), "block-decision" (the operator's `decision` on a dependency PR's blocked
-    # head, under its `item_key`, #3458), "assess-pr" (an assess item on a dependency PR red
+    # head, under its `item_key`, #3458), "chain-decision" (the operator's `decision` on a
+    # chained merge whose build failed or that no digest PR carries in time, under its
+    # `item_key`, #3978), "assess-pr" (an assess item on a dependency PR red
     # for a day, or answered Fix first on its block) or
     # "hold-nudge" (an urgent item: a repo's bumps held for a week, under its `item_key`). A close: "supersede" (the fact went away) or "done" (it came about: a
     # pr-approve, pr-merge or merge item).
@@ -128,6 +132,9 @@ class Action:
     item: dict[str, Any] | None = field(default=None, compare=False)
     # A deploy-check that needs no session is written closed, with this outcome.
     closed_as: str | None = None
+    # A chained merge's deploy-check written closed with a deploy outcome (`healthy`,
+    # `unhealthy`, `stuck`): the ID of the digest PR's deploy-check it was copied from (#3978).
+    carried_by: str | None = None
     # The board key of an item that is about no issue (the tripwire's).
     item_key: str | None = None
     # A deploy-check's operator items, as (key, item): written first, and the deploy-check
@@ -344,9 +351,16 @@ def decide_orphans(
     operator_items: list[dict[str, Any]],
     decided: list[Action],
     cfg: Config,
+    *,
+    chained: Sequence[PullRequest] = (),
 ) -> list[Action]:
+    """`chained`: the chained merges whose deploy check waits for a digest PR (`chain.waiting`,
+    #3978). The issues they reference are covered: their deploy check wakes assess once the
+    image is live, so the sweep must not wake it before."""
     pr_issues = {(pr.repo, pr.number): {(cfg.issue_repo, number) for number in pr.issues} for pr in prs}
     covered = operator_holds(issues, prs, operator_items, cfg)
+    for pr in chained:
+        covered |= pr_issues.get((pr.repo, pr.number), set())
     for item in pipeline_items:
         if item.get("open"):
             covered |= _tickets(item, pr_issues)
@@ -414,10 +428,11 @@ async def apply(actions: list[Action], board: Board, *, write: bool) -> tuple[in
                     closed_as=action.closed_as,
                     after=after or None,
                     urgent=action.urgent,
+                    carried_by=action.carried_by,
                 )
             elif action.kind == "pr-approve":
                 await board.write_operator_item(action.item)
-            elif action.kind in ("session", "block-decision"):
+            elif action.kind in ("session", "block-decision", "chain-decision"):
                 await board.write_operator_item(action.item, key=action.item_key)
             elif action.kind == "hold-nudge":
                 # Urgent, and holding nothing: the issue's fix stays the agents' to make.
