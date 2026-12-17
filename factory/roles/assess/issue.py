@@ -28,7 +28,9 @@ five things and nothing else, each to the one place the run's own item names.
         the issue's last line also holds the repository's other bumps while it is open
         (#3001): the reconciler reads it, and the label `hold-lifted` lifts it. For an
         alert-born item (a page, #3700) the same, with the alert's name and the page's key
-        as where it came from.
+        as where it came from. For a bug seen in passing (`fields.bug_seen`, homelab#3983)
+        the same, with the closed item that saw it and the entry's `where`, so a later wake
+        on the same pointer finds the open issue.
     python3 kit/role/issue.py file --parent <number> --title-file title.txt --file issue.md
         For an issue's item whose issue is a parent with an Order list (#3481): open a chunk's
         issue in the parent's repository and link it as the parent's sub-issue. `<number>` is
@@ -89,6 +91,8 @@ SOURCE = "Filed by the factory's assess stage for "
 SEVERITIES = ("P0", "P1", "P2", "P3")
 REVISED_MAX = 500
 TITLE_MAX = 200
+# A friction entry's `where`, as the board takes it in a result: one line, a pointer.
+WHERE_MAX = 200
 BODY_MAX = 60_000
 # Controls (newline and tab among them), format characters, surrogates, line and paragraph
 # separators: none belongs in a line that is appended to an issue's body or in a title.
@@ -348,6 +352,24 @@ def _page(item: dict) -> str | None:
     return f"the page {name} ({key})"
 
 
+def _bug_seen(item: dict) -> str | None:
+    """A bug-seen item's wake (homelab#3983), as the issue names it: `the bug the item <id>
+    saw in passing, at <where>`. None for an item with no `fields.bug_seen`."""
+    seen = (item.get("fields") or {}).get("bug_seen")
+    if item.get("kind") != "assess" or not isinstance(seen, dict):
+        return None
+    closed, where = seen.get("item"), seen.get("where")
+    if not isinstance(closed, str) or not re.fullmatch(r"[a-z0-9]{8}", closed):
+        raise Refused("the item's bug_seen names no board item")
+    if not isinstance(where, str) or not where.strip() or len(where) > WHERE_MAX:
+        raise Refused(f"the item's bug_seen where is not a pointer of at most {WHERE_MAX} characters")
+    if any(unicodedata.category(char) in _REFUSED for char in where):
+        raise Refused("the item's bug_seen where is not one line")
+    _no_credential(where, "the item's bug_seen where", _credentials())
+    _no_source(where, "the item's bug_seen where")
+    return f"the bug the item {closed} saw in passing, at {where.strip()}"
+
+
 def _link(repo: str, parent: int, child: int, gh) -> None:
     """Link `child` as a sub-issue of `parent`, both in `repo`: the REST endpoint takes the
     child's ID, not its number."""
@@ -382,16 +404,16 @@ def file_sub_issue(item: dict, parent: int, title_path: Path, path: Path, gh) ->
 
 
 def file(item: dict, title_path: Path, path: Path, gh) -> str:
-    page = _page(item)
-    repo, number = _subject(item, "pr") if page is None else ("", 0)
+    wake = _page(item) or _bug_seen(item)
+    repo, number = _subject(item, "pr") if wake is None else ("", 0)
     title = _one_line(title_path, TITLE_MAX, "the title")
     body = _text(path, BODY_MAX, "the issue's text")
     _no_credential(f"{title}\n{body}", "the issue", _credentials())
     _no_source(f"{title}\n{body}", "the issue")
-    # The pull request or the page is named by the script, so the issue always says where
-    # it came from; a merged bump's also holds its repo's other bumps until it closes.
-    source = f"{SOURCE}{page or f'{repo}#{number}'}"
-    if page is None and _merged_bump(repo, number, gh):
+    # The pull request, the page or the bug seen is named by the script, so the issue always
+    # says where it came from; a merged bump's also holds its repo's other bumps until it closes.
+    source = f"{SOURCE}{wake or f'{repo}#{number}'}"
+    if wake is None and _merged_bump(repo, number, gh):
         source += (
             f", a dependency bump: the factory starts no other bump in {repo} while this issue is open,"
             f" unless it carries the label `{HOLD_LIFTED}`"

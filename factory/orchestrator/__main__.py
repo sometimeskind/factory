@@ -36,8 +36,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from . import config as config_module
 from . import (
+    chain,
     dependencies,
     dispatcher,
     pull_requests,
@@ -49,6 +49,7 @@ from . import (
     verdicts,
     wanted_report,
 )
+from . import config as config_module
 from . import merge as merge_module
 from .board import (
     Board,
@@ -474,13 +475,20 @@ async def tick(
     # The base SHA each dependency PR was last asked to rebase at (#3539).
     rebases_path = seen_path.with_name(pull_requests.REBASES_FILE)
     rebased = pull_requests.asked_rebases(rebases_path)
+    # The satellite chain's link (#3978): the digest PRs that carry each chained merge whose
+    # deploy check waits, and its build while none does. `gh` and registry calls, so off the
+    # event loop; nothing is asked while no merge waits. A read without an answer counts for
+    # nothing in this pass; a state file that can't be written fails it.
+    chained = chain.waiting(prs, items, cfg)
+    links = await asyncio.to_thread(chain.read, prs, items, cfg, github, seen_path.with_name(chain.CHAIN_FILE)) if chained else chain.Links()
+    read_errors += links.errors
     actions += pull_requests.decide(
         prs, items, owners, cfg, now=now, held=held, operator_items=operator_items, rerunning=rerunning, answered=answered,
-        fixing=fixing, rebased=rebased,
+        fixing=fixing, rebased=rebased, links=links,
     )
     actions += pull_requests.hold_nudges(issues, items, cfg, now)
     if cfg.orphan_sweep:
-        actions += decide_orphans(issues, prs, items, assessments, operator_items, actions, cfg)
+        actions += decide_orphans(issues, prs, items, assessments, operator_items, actions, cfg, chained=chained)
     actions += verdicts.decide_tripwire(prs, items, cfg)
     # A page soon after a factory merge in its namespace gets the merge as a lead (#3475,
     # #3697). The manifests are read only once the board lists a page: until then no route

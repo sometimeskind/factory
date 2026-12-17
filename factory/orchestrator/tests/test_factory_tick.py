@@ -11,6 +11,7 @@ import pytest
 from helpers_factory import (
     HEAD,
     HOMELAB,
+    MERGE,
     MUSIC,
     NOW,
     FakeBoard,
@@ -27,7 +28,7 @@ from helpers_factory import (
 from factory.orchestrator import usage
 from factory.orchestrator.__main__ import Starter, dispatch, tick
 from factory.orchestrator.board import Claimed, NoBoard, NotClaimed, TokenCache
-from factory.orchestrator.config import Seat
+from factory.orchestrator.config import Chain, ChainImage, Seat
 from factory.orchestrator.dispatcher import Gates
 from factory.orchestrator.github import GitHubError, Read
 from factory.orchestrator.reconciler import issue_hash
@@ -587,6 +588,66 @@ def test_the_sweep_leaves_an_issue_whose_pr_got_an_action_in_this_pass(tmp_path)
     board = orphan_board()
     run("write", board, tmp_path, issues=[issue(101)], prs=[merged(issues=(101,))], orphan_sweep=True)
     assert [write[0]["kind"] for write in board.writes] == ["deploy-check"]
+
+
+# --- the satellite chain (#3978) ---
+
+CHAINED = {"chain": Chain(images=(ChainImage("music-pipeline", MUSIC, "CI"),))}
+DIGEST = "sha256:" + "1" * 64
+
+
+class ChainGitHub(FakeGitHub):
+    """The fake with the link's reads: builds by (merge, workflow), a PR's files by number,
+    inclusions by (merge, revision)."""
+
+    def __init__(self, issues, prs, builds=None, files=None, includes=None):
+        super().__init__(issues, prs)
+        self.builds, self.files, self.included = builds or {}, files or {}, includes or {}
+
+    def build(self, repo, sha, workflow):
+        return self.builds.get((sha, workflow))
+
+    def pr_files(self, repo, number):
+        return self.files.get(number)
+
+    def includes(self, repo, commit, later):
+        return self.included.get((commit, later))
+
+
+def chain_tick(tmp_path, github, board, **changes):
+    return asyncio.run(tick(config("write", **CHAINED, **changes), github, board, NOW, tmp_path / "seen.json"))
+
+
+def test_a_chained_merge_writes_no_deploy_check_and_the_sweep_leaves_its_issue(tmp_path):
+    # Nothing wakes assess on the issue at the merge: no record, and no orphaned item.
+    board = orphan_board()
+    github = ChainGitHub([issue(101)], [merged(7, repo=MUSIC, issues=(101,))], builds={(MERGE, "CI"): "building"})
+    assert chain_tick(tmp_path, github, board, orphan_sweep=True) == 0
+    assert board.writes == [] and board.operator_writes == []
+
+
+def test_a_chained_merge_whose_build_failed_gets_the_operators_decision(tmp_path, capsys):
+    board = FakeBoard()
+    github = ChainGitHub([], [merged(7, repo=MUSIC, issues=(101,))], builds={(MERGE, "CI"): "failed"})
+    assert chain_tick(tmp_path, github, board) == 0
+    assert board.writes == [] and [write[1] for write in board.operator_writes] == ["chain-build:music-pipeline:7"]
+    assert f"does=write kind=chain-decision pr={MUSIC}#7" in capsys.readouterr().out
+
+
+def test_a_chained_merges_check_is_written_closed_once_its_digest_prs_closes(tmp_path):
+    # The digest PR's pin and its revision were read in an earlier pass and kept.
+    digest = merged(30, author="app/renovate", files=("kubernetes/music-pipeline/music-pipeline.yaml",), merged_at=NOW - timedelta(minutes=30))
+    (tmp_path / "chain.json").write_text(json.dumps({
+        "pins": {f"{HOMELAB}#30@{HEAD}": [["music-pipeline", DIGEST]]},
+        "revisions": {f"music-pipeline@{DIGEST}": MERGE},
+    }))
+    check = pr_item("deploy-check", 30, item_id="chk00030", is_open=False)
+    check["result"] = {"outcome": "unhealthy", "summary": "made up"}
+    board = FakeBoard(pipeline=[check])
+    github = ChainGitHub([], [merged(7, repo=MUSIC, issues=(101,)), digest], includes={(MERGE, MERGE): True})
+    assert chain_tick(tmp_path, github, board) == 0
+    item = {"kind": "deploy-check", "repo": MUSIC, "number": 7, "merge_sha": MERGE, "issues": [{"repo": HOMELAB, "number": 101}]}
+    assert board.writes == [(item, None, [], "unhealthy")] and board.carried == [(item, "chk00030")]
 
 
 # --- the token cache ---

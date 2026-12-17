@@ -32,9 +32,10 @@ same base branch. A PR retargeted to another base has its cached IDs dropped. So
 pass carries over a rebase that leaves the change as it was (verdicts.carried), a bot's
 rebase after a merge to trunk included.
 
-The satellite chain (#3477) has two reads of its own, asked one at a time and not cached here:
-whether one commit includes another (`includes`), and how the build of a merge commit went
-(`build`).
+The satellite chain (#3477) has three reads of its own, asked one at a time and not cached
+here (chain.py's `read` keeps what can't change): whether one commit includes another
+(`includes`), how the build of a merge commit went (`build`), and a digest PR's files with
+their patches (`pr_files`).
 
 The tick reads the repos side by side, one thread a repo, so `read` may run in several
 threads at once: the counters and the cache file are changed under a lock.
@@ -1017,6 +1018,11 @@ class GitHub:
         if any(run.get("conclusion") != "skipped" for run in mine):
             return BUILD_FAILED
         return NO_BUILD
+
+    def pr_files(self, repo: str, number: int) -> list[dict] | None:
+        """A PR's files with their patches, the first hundred, as REST lists them: where a
+        digest PR's new pins are (chain.py, #3978). None when GitHub did not answer."""
+        return self._pr_files(repo, number)
 
     def write_verdict(self, repo: str, sha: str, state: str, description: str, url: str | None = None) -> None:
         """Write the `pipeline/review` status on the commit, as whoever `gh` is: on pilot the
