@@ -116,7 +116,14 @@ the code or the tooling cost the run (`kind` `slow`, `misleading`, `flaky`, `toi
 `bug-seen`; `where`, a pointer; `cost` `minutes` or `wrong-turn`; and a `why`), described
 in each role beside `wanted`. The run line carries `friction=<kind>:<cost>,…` (homelab#3907),
 words off the board's lists only: `where` and `why` are free text and the line is unquoted,
-so they stay on the board, in the item's `result`. Nothing reads it into a report yet.
+so they stay on the board, in the item's `result`. The `wanted` report prints it too
+(homelab#3982), in a friction section after the wanted lines: a header with the window, the
+run count and how many runs named friction; one line per stage and `kind:cost` with the
+count and the run IDs, from the run lines; then one line per `where`, read from the board
+items the runs closed (the same last-claim rule as a `why`), with its kinds, the count of runs
+that named it (a run's two entries on one `where` count once), `pattern=yes` at three runs or
+more, the run IDs, and each run's `why` under it. Without the board it says
+`whys=unavailable` and prints the per-stage counts only.
 
 ## The factory user
 

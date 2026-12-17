@@ -18,7 +18,8 @@ paused, one line a tick that says so.
 Lines name issues and PRs by number only, never by title, and never show a token.
 
 `python -m factory.orchestrator wanted`: what a week's runs said they lacked, by stage and
-`capability:effect`, read from the tick's `event=run` lines and the board (wanted_report.py).
+`capability:effect`, read from the tick's `event=run` lines and the board (wanted_report.py),
+then what cost them (`friction`), by stage and `kind:cost` and by `where`.
 It prints and writes nothing.
 """
 
@@ -676,7 +677,8 @@ async def _main(args: argparse.Namespace) -> int:
 async def _wanted(args: argparse.Namespace, board: Board | None = None, now: datetime | None = None) -> int:
     """The `wanted` report: the run lines since `--days` ago, from the journal or from
     `--journal` (`-` for stdin), and the `why` of each from the board's items, read with the
-    reconciler's token. A board that does not answer leaves the counts without a `why`."""
+    reconciler's token; then the friction section, its `where` and `why` from the same items.
+    A board that does not answer leaves the counts without a `where` or a `why`."""
     now = now or datetime.now(UTC)
     since = now - timedelta(days=args.days)
     if args.journal is None:
@@ -695,7 +697,8 @@ async def _wanted(args: argparse.Namespace, board: Board | None = None, now: dat
                 items = await board.list_pipeline_items(since.isoformat())
         except Exception as exc:  # noqa: BLE001 - the counts are still worth printing
             print(f"board: {type(exc).__name__}: {str(exc)[:200]}", file=sys.stderr, flush=True)
-    for line in wanted_report.report(wanted_report.runs(lines), items, since):
+    found = wanted_report.runs(lines)
+    for line in wanted_report.report(found, items, since) + wanted_report.friction_report(found, items, since):
         print(line, flush=True)
     return 0
 
@@ -712,7 +715,7 @@ def main() -> int:
     wanted.add_argument("--config", type=Path, default=config_module.DEFAULT_PATH)
     wanted.add_argument("--days", type=float, default=7, help="the window, in days back from now")
     wanted.add_argument("--journal", type=Path, help="read the run lines from this file (- for stdin), not the journal")
-    wanted.add_argument("--no-board", action="store_true", help="counts only: no `why` from the board")
+    wanted.add_argument("--no-board", action="store_true", help="counts only: no `where` or `why` from the board")
     try:
         args = parser.parse_args()
         if args.command == "wanted":
