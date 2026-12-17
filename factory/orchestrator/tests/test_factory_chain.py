@@ -1,13 +1,17 @@
 """The satellite chain's reads (#3477): which of our images a digest PR pins, and the commit an
 image was built from, read from ghcr through a fake. Digests and commits are made up."""
 
+import dataclasses
 import json
 import urllib.request
+from datetime import timedelta
 
 import pytest
+from helpers_factory import HOMELAB, MUSIC, NOW, config, merged, pr, pr_item
 
 from factory.orchestrator import chain
 from factory.orchestrator.config import Chain, ChainImage
+from factory.orchestrator.github import BUILD_FAILED, BUILDING, BUILT, NO_BUILD
 
 CHAIN = Chain(
     images=(
@@ -167,3 +171,162 @@ def test_the_token_is_not_sent_to_the_storage_a_blob_redirects_to():
     assert not elsewhere.has_header("Authorization")
     same = handler.redirect_request(request, None, 307, "Temporary Redirect", {}, "https://ghcr.io/v2/elsewhere")
     assert same.get_header("Authorization") == "Bearer an-anonymous-token"
+
+
+# ---- the link (#3978) ----
+
+LINKED = config(chain=CHAIN)
+EARLY, LATE = "e" * 40, "f" * 40
+
+
+class Reader:
+    """GitHub as the link reads it: a digest PR's files by number, whether a revision includes
+    a merge by (merge, revision), a build by (merge, workflow). What was asked is kept."""
+
+    def __init__(self, files=None, includes=None, builds=None):
+        self.files, self.included, self.builds, self.asked = files or {}, includes or {}, builds or {}, []
+
+    def pr_files(self, repo, number):
+        self.asked.append(("files", number))
+        return self.files.get(number)
+
+    def includes(self, repo, commit, later):
+        self.asked.append(("includes", repo, commit, later))
+        return self.included.get((commit, later))
+
+    def build(self, repo, sha, workflow):
+        self.asked.append(("build", repo, sha, workflow))
+        return self.builds.get((sha, workflow))
+
+
+def labelled(revisions):
+    """ghcr for the link: each digest's image manifest names a config whose revision label is
+    `revisions[digest]`. The URLs asked are kept in `calls`."""
+    calls = []
+
+    def fetch(url, headers):
+        calls.append(url)
+        path = url.split("?")[0]
+        if path == "https://ghcr.io/token":
+            return 200, json.dumps({"token": "an-anonymous-token"}).encode()
+        digest = path.rsplit("/", 1)[1]
+        if "/manifests/" in path:
+            return 200, json.dumps({"mediaType": MANIFEST, "config": {"digest": digest}}).encode()
+        return 200, json.dumps({"config": {"Labels": {chain.REVISION_LABEL: revisions[digest]}}}).encode()
+
+    fetch.calls = calls
+    return fetch
+
+
+def source(number, sha, hours_ago):
+    """A merged music-pipeline PR at `sha`: every merge there builds its two images."""
+    return dataclasses.replace(merged(number, repo=MUSIC, merged_at=NOW - timedelta(hours=hours_ago)), merge_sha=sha)
+
+
+def digest_files(image="music-pipeline", digest=DIGEST):
+    return [{"filename": f"kubernetes/{image}/{image}.yaml", "patch": "\n".join([
+        "@@ -20 +20 @@ spec:",
+        f"-        image: ghcr.io/sometimeskind/{image}@{OTHER}",
+        f"+        image: ghcr.io/sometimeskind/{image}@{digest}",
+    ])}]
+
+
+def renovate(number=30, *, state="open", **kw):
+    kw.setdefault("files", ("kubernetes/music-pipeline/music-pipeline.yaml",))
+    if state == "merged":
+        return merged(number, author="app/renovate", **kw)
+    return pr(number, author="app/renovate", **kw)
+
+
+def test_a_digest_prs_pinned_revision_carries_the_earlier_and_the_same_merge(tmp_path):
+    # One digest PR carrying two merges: its pin was built from the later one.
+    early, late = source(7, EARLY, 2), source(8, LATE, 1)
+    github = Reader(files={30: digest_files()}, includes={(EARLY, LATE): True, (LATE, LATE): True})
+    links = chain.read([early, late, renovate()], [], LINKED, github, tmp_path / chain.CHAIN_FILE, fetch=labelled({DIGEST: LATE}))
+    assert links.carriers == {(MUSIC, 7): ((HOMELAB, 30),), (MUSIC, 8): ((HOMELAB, 30),)}
+    assert links.builds == {} and links.errors == []
+    assert ("includes", MUSIC, EARLY, LATE) in github.asked and ("includes", MUSIC, LATE, LATE) in github.asked
+
+
+def test_a_revision_before_the_merge_does_not_carry_it_and_the_merge_has_its_build_read(tmp_path):
+    early, late = source(7, EARLY, 2), source(8, LATE, 1)
+    github = Reader(files={30: digest_files()}, includes={(EARLY, EARLY): True, (LATE, EARLY): False}, builds={(LATE, "CI"): BUILT})
+    links = chain.read([early, late, renovate()], [], LINKED, github, tmp_path / chain.CHAIN_FILE, fetch=labelled({DIGEST: EARLY}))
+    assert links.carriers == {(MUSIC, 7): ((HOMELAB, 30),)}
+    # The merge's two images are built by one workflow: one read.
+    assert links.builds == {(MUSIC, 8): BUILT}
+    assert [ask for ask in github.asked if ask[0] == "build"] == [("build", MUSIC, LATE, "CI")]
+
+
+def test_a_pin_of_another_repos_image_carries_no_merge(tmp_path):
+    github = Reader(files={30: digest_files("goimapnotify")}, builds={(LATE, "CI"): BUILT})
+    links = chain.read([source(8, LATE, 1), renovate()], [], LINKED, github, tmp_path / chain.CHAIN_FILE, fetch=labelled({DIGEST: LATE}))
+    assert links.carriers == {} and links.builds == {(MUSIC, 8): BUILT}
+    assert not any(ask[0] == "includes" for ask in github.asked)
+
+
+def test_a_digest_pr_merged_before_the_merge_or_closed_unmerged_is_not_read(tmp_path):
+    before = renovate(30, state="merged", merged_at=NOW - timedelta(hours=3))
+    closed = dataclasses.replace(renovate(31), state="closed")
+    github = Reader(files={30: digest_files(), 31: digest_files()}, builds={(LATE, "CI"): BUILT})
+    links = chain.read([source(8, LATE, 1), before, closed], [], LINKED, github, tmp_path / chain.CHAIN_FILE, fetch=labelled({}))
+    assert links.carriers == {} and not any(ask[0] == "files" for ask in github.asked)
+
+
+def test_what_cant_change_is_read_once_and_kept(tmp_path):
+    path = tmp_path / chain.CHAIN_FILE
+    prs = [source(7, EARLY, 2), source(8, LATE, 1), renovate()]
+    github = Reader(files={30: digest_files()}, includes={(EARLY, LATE): True, (LATE, LATE): False}, builds={(LATE, "CI"): BUILT})
+    fetch = labelled({DIGEST: LATE})
+    first = chain.read(prs, [], LINKED, github, path, fetch=fetch)
+    again = Reader()
+    fetched = len(fetch.calls)
+    second = chain.read(prs, [], LINKED, again, path, fetch=fetch)
+    assert (second.carriers, second.builds) == (first.carriers, first.builds) == ({(MUSIC, 7): ((HOMELAB, 30),)}, {(MUSIC, 8): BUILT})
+    # The head's pins, the digest's revision, both inclusions and the build: nothing asked again.
+    assert again.asked == [] and len(fetch.calls) == fetched
+
+
+def test_a_read_without_an_answer_counts_for_nothing_and_is_asked_again(tmp_path):
+    path = tmp_path / chain.CHAIN_FILE
+    prs = [source(8, LATE, 1), renovate()]
+    github = Reader(files={30: digest_files()})
+    links = chain.read(prs, [], LINKED, github, path, fetch=labelled({DIGEST: LATE}))
+    # GitHub did not say whether the revision includes the merge, nor how the build went.
+    assert links.carriers == {} and links.builds == {(MUSIC, 8): None}
+    again = Reader()
+    chain.read(prs, [], LINKED, again, path, fetch=labelled({DIGEST: LATE}))
+    assert ("includes", MUSIC, LATE, LATE) in again.asked and ("build", MUSIC, LATE, "CI") in again.asked
+
+
+def test_nothing_is_read_while_no_chained_merge_waits(tmp_path):
+    # Its deploy check is on the board, or the merge builds no image of the chain.
+    checked = pr_item("deploy-check", 8, repo=MUSIC)
+    elsewhere = merged(12, files=("docker/proton-bridge/Dockerfile",))
+    github = Reader(files={30: digest_files()})
+    links = chain.read([source(8, LATE, 1), elsewhere, renovate()], [checked], LINKED, github, tmp_path / chain.CHAIN_FILE)
+    assert (links.carriers, links.builds, github.asked) == ({}, {}, [])
+    assert not (tmp_path / chain.CHAIN_FILE).exists()
+
+
+def test_the_merges_that_wait_and_the_images_each_builds():
+    homelab = merged(12, files=("docker/goimapnotify/Dockerfile", "kubernetes/goimapnotify/goimapnotify.yaml"))
+    proton = merged(13, files=("docker/proton-bridge/Dockerfile",))
+    assert [image.name for image in chain.images(homelab, LINKED)] == ["goimapnotify"]
+    assert chain.images(proton, LINKED) == ()
+    assert [image.name for image in chain.images(source(8, LATE, 1), LINKED)] == ["music-pipeline", "music-mcp"]
+    assert chain.waiting([homelab, proton, source(8, LATE, 1), renovate()], [], LINKED) == [homelab, source(8, LATE, 1)]
+
+
+@pytest.mark.parametrize(
+    "found, build",
+    [
+        ([BUILT, BUILD_FAILED], BUILT),
+        ([None, BUILDING], None),
+        ([BUILDING, BUILD_FAILED], BUILDING),
+        ([BUILD_FAILED, NO_BUILD], BUILD_FAILED),
+        ([NO_BUILD, NO_BUILD], NO_BUILD),
+    ],
+)
+def test_a_merges_build_from_its_workflows(found, build):
+    assert chain.build_of(found) == build

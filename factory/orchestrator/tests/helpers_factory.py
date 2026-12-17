@@ -200,6 +200,8 @@ class FakeBoard:
         self.afters = []
         # The items of the stage writes that were urgent (#3460).
         self.urgent_writes = []
+        # The stage writes that named a carrying check, as (item, its ID) (#3978).
+        self.carried = []
         # The items `get_item` answers, by ID, and the IDs it was asked for (#3746). An ID in
         # `refuse` is refused.
         self.items, self.item_reads = dict(items or {}), []
@@ -225,11 +227,13 @@ class FakeBoard:
         if (item.get("issue") or item).get("number", item.get("kind")) in self.refuse:
             raise RuntimeError("the board refused it")
 
-    async def write_stage_item(self, item, not_before, reasons, *, closed_as=None, after=None, urgent=False):
+    async def write_stage_item(self, item, not_before, reasons, *, closed_as=None, after=None, urgent=False, carried_by=None):
         self._refuse(item)
         self.writes.append((item, not_before, reasons, closed_as))
         if after:
             self.afters.append(list(after))
+        if carried_by is not None:
+            self.carried.append((item, carried_by))
         if urgent:
             self.urgent_writes.append(item)
         return {"status": "created"}
