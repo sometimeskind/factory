@@ -3,8 +3,9 @@
 The `work` stage is ticket-long: one agent takes an issue from its first pull request to its
 last, and each of its runs ends with a pull request handed over. Between two runs the run's
 directory stays parked on pilot (`factory-run park`), with the clone and Claude Code's
-session, and the next run of the ticket starts in it with `--resume`. This file is what
-finds that directory again:
+session, and the next run of the ticket starts in it: with `--resume`, or with a new session
+when `[runner] continuation` puts the ticket in the `handoff` arm (`arm`, homelab#3693). This
+file is what finds that directory again:
 
     ~/.local/state/factory/tickets/<owner>__<repo>__<number>.json
     {"issue": {"repo": …, "number": …},
@@ -119,6 +120,17 @@ def ended(
     if pull_request is not None and pull_request not in known:
         after["pull_requests"] = [*ticket.get("pull_requests", []), {"repo": pull_request[0], "number": pull_request[1]}]
     return after
+
+
+def arm(continuation: str, ticket: dict[str, Any]) -> str:
+    """How the ticket's next run in its parked directory goes on (homelab#3693): `resume` its
+    session or `handoff` to a new one. `continuation` is `[runner] continuation`; under `split`
+    the ticket's issue number picks the arm, an even one `resume` and an odd one `handoff`, so
+    every run of one ticket is in the same arm."""
+    if continuation != "split":
+        return continuation
+    issue = _named(ticket.get("issue"))
+    return "resume" if issue is None or issue[1] % 2 == 0 else "handoff"
 
 
 def window_points(fields: dict[str, Any]) -> int:

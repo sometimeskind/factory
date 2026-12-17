@@ -20,6 +20,10 @@ DISPATCHER_MODES = ("off", "dry-run", RUN_MODE)
 # nothing merged; or `run`: it merges. It runs after the dispatcher's read of the pause, so it
 # needs a dispatcher that is not off.
 MERGE_MODES = ("off", "dry-run", RUN_MODE)
+# How a `work` ticket's next run goes on in its parked directory (homelab#3693): `resume` the
+# ticket's session; `handoff`, a new session, with what the earlier run left for it; or
+# `split` by the ticket's issue number, so the two arms run side by side (tickets.arm).
+CONTINUATIONS = ("resume", "handoff", "split")
 # The stages a stage.toml may define: the board's stage kinds but `merge`, which is a script
 # in the tick and takes no seat. A misspelt directory must not leave a stage unread.
 STAGE_NAMES = ("assess", "work", "review", "deploy-check", "retro", "health", "digest")
@@ -266,6 +270,9 @@ class Config:
     own_seven_day_share: float | None = None
     # The satellite chain's table (#3477). Empty: every merge's deploy check is as before.
     chain: Chain = Chain()
+    # One of CONTINUATIONS: `[runner] continuation`. "resume" is how a ticket went on before
+    # homelab#3693.
+    continuation: str = "resume"
 
     @property
     def issue_repo(self) -> str:
@@ -445,7 +452,7 @@ def _chain(table: dict, repos: list[Repo]) -> Chain:
 
 def parse(data: dict, stages: dict[str, dict]) -> Config:
     """`data` is factory.toml, `stages` each stage.toml by its directory's name."""
-    unknown = sorted(set(data) - {"board", "github", "reconciler", "dispatcher", "merge", "chain"})
+    unknown = sorted(set(data) - {"board", "github", "reconciler", "dispatcher", "merge", "chain", "runner"})
     if unknown:
         raise ConfigError(f"unknown section(s): {', '.join(unknown)}")
     board = _take(data.get("board", {}), "board", {"url": str, "reconciler_token": str, "dispatcher_token": str})
@@ -504,6 +511,9 @@ def parse(data: dict, stages: dict[str, dict]) -> Config:
         raise ConfigError(f"[merge] mode must be one of: {', '.join(MERGE_MODES)}")
     if merge["mode"] != "off" and disp["mode"] == "off":
         raise ConfigError("[merge] needs a dispatcher that is not off: only its read shows the pause")
+    runner = _take(data.get("runner", {}), "runner", {"continuation": str}, optional=frozenset({"continuation"}))
+    if runner.get("continuation", "resume") not in CONTINUATIONS:
+        raise ConfigError(f"[runner] continuation must be one of: {', '.join(CONTINUATIONS)}")
 
     defined = {name: _stage(name, table) for name, table in sorted(stages.items())}
     seen: dict[str, str] = {}
@@ -625,6 +635,7 @@ def parse(data: dict, stages: dict[str, dict]) -> Config:
         own_five_hour_share=disp.get("own_five_hour_share"),
         own_seven_day_share=disp.get("own_seven_day_share"),
         chain=_chain(data.get("chain", {}), repos),
+        continuation=runner.get("continuation", "resume"),
     )
 
 

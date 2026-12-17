@@ -303,3 +303,15 @@ mode = "run"
 # operator (#3275): every stage reads them through the Grafana gate, and deploy-check judges
 # by the alerts. A PR on a code-owned path still needs the approval (CODEOWNERS).
 approve_every_pr = false
+
+# The runner (factory/orchestrator/runner.py).
+[runner]
+# How a `work` ticket's next run goes on in the ticket's parked directory (homelab#3693):
+# resume:  with the ticket's session (`--resume`), as every ticket did before.
+# handoff: with a new session, in the same directory (its clones and branches as the earlier
+#          run left them); the earlier run's handoff note reaches its kit once the work role
+#          writes one (homelab#3693's other pull request). Until then the run starts from its
+#          item, the issue and the branch alone.
+# split:   by the ticket's issue number: an even one resumes, an odd one hands off, so the two
+#          arms run side by side on similar work. The run line says which ran (`continuation`).
+continuation = "resume"

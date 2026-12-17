@@ -638,7 +638,8 @@ def prompt(manifest: dict[str, Any]) -> str:
             else ""
         )
         + (
-            # A ticket whose last run named no session (#3242: a `--bg` run that hit its cap).
+            # A ticket whose last run named no session (#3242: a `--bg` run that hit its cap),
+            # or one in the `handoff` arm (homelab#3693).
             f" An earlier run of this ticket, {manifest['resumes']}, worked in this same directory:"
             " its clones and branches are as it left them, but its conversation is not yours. This"
             " is a new run with a new item; read kit/item.json first."
@@ -975,12 +976,15 @@ class SystemdRunner:
         await self._start_in(run, item, issue_items, role, schema, None if ticket is None else ticket)
 
     async def _start_in(self, run: Run, item: dict[str, Any], issue_items: Any, role: Path, schema: Path, ticket: dict[str, Any] | None) -> None:
-        """Start the run: in its ticket's parked directory with the ticket's session when
-        the ticket has one, else in a directory of its own with a new session."""
+        """Start the run: in its ticket's parked directory when the ticket has one, with the
+        ticket's session when it has one and the ticket's arm is `resume` (homelab#3693), else
+        with a new one; or in a directory of its own with a new session."""
         stage = run.item["kind"]
         harness = self._stage_harness(stage)
         home = ticket.get("home") if ticket else None
-        resume = bool(home and ticket and ticket.get("session_id"))
+        # A continuation's arm, for the run line: the config's, or by the issue under `split`.
+        arm = tickets.arm(self._cfg.continuation, ticket) if home and ticket else None
+        resume = bool(home and ticket and ticket.get("session_id")) and arm == "resume"
         if resume:
             session_id = ticket["session_id"]
         elif getattr(harness, "SESSION_FROM_END", False):
@@ -1025,6 +1029,8 @@ class SystemdRunner:
             manifest["resumes"] = home
             # Whether the session goes on, or a new one starts in the parked directory.
             manifest["resume"] = resume
+            # The arm the ticket is in (homelab#3693): the run line says which ran.
+            manifest["continuation"] = arm
         if ticket is not None:
             # The ticket's cap and what its runs used toward it, for the run's limits (#3859):
             # the ticket's own count, so a resumed run is told its earlier runs' points.
@@ -1393,7 +1399,11 @@ class SystemdRunner:
             counts,
         )
         tickets.keep(self._tickets, after)
+        # A run that started in the ticket's parked directory says which arm it ran in
+        # (homelab#3693); a ticket's first run, and one started fresh, has none.
+        arm = record.get("continuation")
         return {
+            **({"continuation": arm} if arm in ("resume", "handoff") else {}),
             "ticket": f"{issue['repo']}#{issue['number']}",
             "ticket_runs": str(after["runs"]),
             "ticket_points": str(after["points"]),

@@ -99,6 +99,8 @@ def test_a_ticket_s_first_run_is_new_and_parked_at_its_end(tmp_path, definition,
     fields = run_line(capsys.readouterr().out)
     assert (fields["ticket"], fields["ticket_runs"], fields["ticket_cost_usd"]) == (f"{HOMELAB}#41", "1", "0.31")
     assert fields["minutes"] == "0"
+    # A ticket's first run goes on from nothing: it is in no continuation's arm.
+    assert "continuation" not in fields
 
 
 @pytest.mark.parametrize("item", [ON_ISSUE, ON_PR], ids=["the-issue-s-next-item", "a-continuation-item"])
@@ -118,6 +120,46 @@ def test_the_ticket_s_next_run_starts_in_the_parked_directory_with_the_session_r
     ticket = world.ticket()
     assert (ticket["home"], ticket["session_id"], ticket["runs"], ticket["cost_usd"]) == (FIRST, session, 2, 0.62)
     assert ticket["pull_requests"] == [{"repo": WIDGETS, "number": 7}]
+
+
+@pytest.mark.parametrize(
+    ("continuation", "arm"),
+    [("resume", "resume"), ("handoff", "handoff"), ("split", "handoff")],
+    ids=["resume", "handoff", "split-on-an-odd-issue"],
+)
+def test_the_ticket_s_next_run_goes_on_in_the_arm_its_config_picks_and_its_run_line_says_which(tmp_path, definition, capsys, continuation, arm):
+    # homelab#3693: `[runner] continuation`. Issue 41 is odd, so `split` hands it off.
+    world = World(tmp_path, definition)
+    world.runner._cfg = config(stages=STAGES, continuation=continuation)
+    world.start(FIRST)
+    world.finish()
+    session = world.ticket()["session_id"]
+    capsys.readouterr()
+    args, kit = world.start(SECOND, ON_PR)
+    agent = json.loads(kit["agent.json"])["argv"]
+    # Either arm starts in the parked directory: the clones and the branch are as they were.
+    assert args == ["start", SECOND, "180", "yes", FIRST]
+    assert json.loads(kit["manifest.json"])["continuation"] == arm
+    if arm == "resume":
+        assert agent[agent.index("--resume") + 1] == session and f"ran before, as {FIRST}" in agent[-1]
+    else:
+        # A new session, and a prompt that says the conversation before is not the run's.
+        assert "--resume" not in agent and agent[agent.index("--session-id") + 1] != session
+        assert f"An earlier run of this ticket, {FIRST}" in agent[-1] and "ran before" not in agent[-1]
+    assert world.finish() == 0 and world.sudo.commands()[-2:] == ["collect", "park"]
+    assert run_line(capsys.readouterr().out)["continuation"] == arm
+    # The ticket keeps the session the run ended in: a handed-off ticket's is the new one.
+    assert (world.ticket()["session_id"] == session) == (arm == "resume")
+
+
+def test_split_picks_the_arm_by_the_ticket_s_issue_number():
+    def ticket(number):
+        return {"issue": {"repo": HOMELAB, "number": number}}
+
+    assert [tickets.arm("split", ticket(number)) for number in (40, 41, 3692, 3693)] == ["resume", "handoff", "resume", "handoff"]
+    # Resume and handoff are the arm whatever the number.
+    assert {tickets.arm("resume", ticket(number)) for number in (40, 41)} == {"resume"}
+    assert {tickets.arm("handoff", ticket(number)) for number in (40, 41)} == {"handoff"}
 
 
 def test_the_ticket_sums_its_runs_tokens_and_its_run_line_shows_the_totals(tmp_path, definition, capsys):

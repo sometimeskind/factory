@@ -301,6 +301,38 @@ def test_the_own_shares_are_optional():
     assert (cfg.own_five_hour_share, cfg.own_seven_day_share) == (None, None)
 
 
+def test_the_committed_definition_resumes_a_ticket_s_session():
+    # homelab#3693: the default until the operator runs the comparison.
+    assert config.load().continuation == "resume"
+
+
+@pytest.mark.parametrize("continuation", ["resume", "handoff", "split"])
+def test_each_continuation_is_accepted(continuation):
+    data = copy.deepcopy(raw())
+    data["runner"] = {"continuation": continuation}
+    assert parse(data).continuation == continuation
+
+
+def test_without_the_runner_section_a_ticket_resumes():
+    data = copy.deepcopy(raw())
+    data.pop("runner", None)
+    assert parse(data).continuation == "resume"
+    data["runner"] = {}
+    assert parse(data).continuation == "resume"
+
+
+@pytest.mark.parametrize(
+    "runner",
+    [{"continuation": "fresh"}, {"continuation": "Split"}, {"continuation": True}, {"continuation": "split", "arms": 2}],
+    ids=["unknown-arm", "capitalised", "not-a-string", "unknown-key"],
+)
+def test_a_wrong_runner_section_is_refused(runner):
+    data = copy.deepcopy(raw())
+    data["runner"] = runner
+    with pytest.raises(config.ConfigError, match=r"\[runner\]"):
+        parse(data)
+
+
 def test_switching_on_a_stage_that_is_defined_is_accepted():
     data = copy.deepcopy(raw())
     data["dispatcher"]["switched_on"] = ["deploy-check"]
