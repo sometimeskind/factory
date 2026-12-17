@@ -8,6 +8,8 @@
       "Bash(gh run list *)",
       "Bash(gh run view *)",
       "Bash(gh release view *)",
+      "Bash(gh issue view *)",
+      "Bash(gh label list *)",
       "Bash(gh pr comment * --body-file comment.md)",
       "Bash(python3 kit/check/git_read.py *)",
       "Bash(python3 kit/check/result_check.py kit/check/result.schema.json result.json)",

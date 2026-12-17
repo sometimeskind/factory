@@ -76,8 +76,10 @@ STAGE = "review"
 DIR = "shadow"
 QUEUE_FILE = "queue.json"
 BACKOFF_FILE = "backoff.json"
-# What a shadow run's token may do: read the PR, its files and its checks. Never write.
-READ_ONLY = {"pull_requests": "read", "contents": "read", "actions": "read"}
+# What a shadow run's token may do: read the PR, its files and its checks, and the issues a
+# done-when item names a fact of (homelab#3952), as the review's own token does. Never write.
+# The repos are the stage's (`item-and-homelab`), so it reads where the review reads.
+READ_ONLY = {"pull_requests": "read", "contents": "read", "actions": "read", "issues": "read"}
 # A review older than this is not shadowed any more: the queue never grows without end.
 QUEUE_MAX_AGE = timedelta(days=2)
 # An arm past its usage limit waits this long when the stream named no reset, at most BACKOFF_MAX.

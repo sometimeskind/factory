@@ -42,11 +42,16 @@ type = "normal"
 name = "hanoi"
 type = "urgent"
 
-# The PR's repo only. No statuses: the orchestrator writes the verdict from the closed item.
+# The PR's repo and homelab, the issue repo. No statuses: the orchestrator writes the verdict
+# from the closed item. issues read, in both: a done-when item that is a fact on GitHub (a
+# comment on an issue, its state, a label) is checked with `gh issue view` or `gh label list`
+# (homelab#3952). homelab is here for that read, on the operator's answer to decision
+# sp8frvzx; it also gives a factory PR's review pull_requests write on homelab.
 [token]
-repos = "item"
+repos = "item-and-homelab"
 
 [token.permissions]
 pull_requests = "write"
 contents = "read"
 actions = "read"
+issues = "read"
