@@ -10,34 +10,37 @@ The rules (docs/how-it-works.md, "Rules that hold across the stages"; docs/READM
   `decision` item when it is ready and nothing else while open; decisions are only logged in
   build step 3.
 - **A dependency bot's PR** (#3001, "Dependency and bot PRs"; nothing while its author is in
-  `ignored_authors`): one at a time a repo (`_starts`, `_in_flight`), except that a merged
+  `ignored_authors`), in two lanes (#4038). **Review: no lane**: every bump that may start
+  (`_may_start`, `_starts`) gets its `review` item, whatever any other bump of its repo is
+  doing and in a held repo too, and waits in the board's queue with every other review; its
+  `pr-approve` item or block `decision` is written as soon as its review closed. **Merge: one
+  at a time a repo** (`_merge_lanes`, `_one_merge_a_repo`): a `merge` item is written for the
+  oldest bump `merge_block` lets merge, and only while no bump of the repo is in flight
+  (`_in_flight`: an open `merge` or `pr-merge` item on its head, or merged with no closed
+  deploy check) and the repo is not held, so a deploy check blames the right bump. A merged
   bump whose deploy check has waited `OPERATOR_WAIT` (6 hours) on an open `decision` or
-  `terraform-apply` item no longer holds the next one (#3413), and neither does an open one
-  whose `pr-approve` item on its head has waited as long, until the operator approves it
-  (#3536; a `pr-merge` item still holds). Approved, it is in flight again beside the bump
-  that started meanwhile, and its merge item does not wait for that one: both may merge, and
-  the deploy check of whichever merges second names the other while the other's check is
-  still open (`alongside`). A bump under the repo's
+  `terraform-apply` item no longer holds the next merge (#3413), and the deploy check of
+  whichever merges second names the other while the other's check is still open
+  (`alongside`). A bump under the repo's
   `session_paths`, or over 100 files, gets a `session` item once (`/dependency-upgrades <n>`)
   and nothing else. Merged while that item is open (a merge by hand, or a session's before
   its Done), it is not in flight, from the first pass (#3738): nothing of it is live until
   the item's Done, which its deploy check waits on. One that conflicts gets nothing: the bot
-  rebases it. The PR its repo may
+  rebases it. A bump that may
   start gets a `review` item, or, digest-only or approved by the operator on its head with
-  no review closed there (#3737; only in a repo with `merge = true`), its `merge` item
-  straight away: the approval is the verdict, so no review asks again. Its head goes
+  no review closed there (#3737; only in a repo with `merge = true`), no review, and its
+  `merge` item in the merge lane: the approval is the verdict, so no review asks again. Its head goes
   to the operator (`pr-approve`, `_bot_approval`) once the review closed on it, when it is a
   major, held by `manual-review` or on a code-owned path, with the review's summary;
   a digest-only one on a code-owned path at its start. **A blocked head** (#3458) gets a
   `decision` instead (`block-decision`, keyed `dependency-block:<repo>:<pr>:<head>`), the
   block's reason first, with three options: Fix first writes one `assess` item on the PR
   (`_fix_first`, its note naming the head and the block) and no work item; Merge anyway
-  writes the pr-approve item; Close is the operator's own. Open, it holds the repo as an
-  open pr-approve item does; answered any other way than Merge anyway, it frees the repo.
+  writes the pr-approve item; Close is the operator's own. It holds no other bump (#4038).
   It is done on the operator's approval of its head and superseded when the head moves or
   the PR closes or merges. A head the bot rebased without
   changing the diff takes the pass of the review before (`verdicts.carried`, #3520): it
-  keeps its turn, gets no new review and goes on as if the review had closed on it. The
+  gets no new review and goes on as if the review had closed on it. The
   operator's approval overrides a
   review's block. No continuation item: no stage owns the bot's branch. A head red for
   `RED_CI` (24 hours, from the earliest failure on it now) gets one `assess` item on the PR,
@@ -48,9 +51,10 @@ The rules (docs/how-it-works.md, "Rules that hold across the stages"; docs/READM
   `ask_rebases` ticks Renovate's rebase box or comments `@dependabot rebase`, and keeps the
   base it asked at by PR in `REBASES_FILE` (`asked_rebases`, passed back as `rebased`). No
   item and no run; the assess item and its clock are as before, and the rebase's new head
-  starts the clock again. **The hold**: no bump starts
+  starts the clock again. **The hold**: no bump merges
   in a repo while the issue assess filed for an unhealthy bump there is open, unless it
-  carries `hold-lifted` (`dependencies.holds`), nor while a merged bump's assess item is open.
+  carries `hold-lifted` (`dependencies.holds`), nor while a merged bump's assess item is open;
+  its bumps are still reviewed (#4038).
   **The revert rule**: a PR that puts back a version a revert merged in the last 30 days took
   out (`PullRequest.reverted_by`, read in github.py from the revert's `Reverts #<n>` and the
   reverted PR's diff) gets a `decision` and no review or merge until the operator approves it.
@@ -100,8 +104,8 @@ The rules (docs/how-it-works.md, "Rules that hold across the stages"; docs/READM
   stands in for it, #3737), in a repo with `merge = true`, with the operator's approval
   of the head when the diff touches a code-owned path, `[merge] approve_every_pr` is set or the repo's entry sets it,
   or when a bot's bump that is not digest-only is a major or held by `manual-review`
-  (`dependencies.operator_approves`), and with nothing of the operator's open on the PR. A
-  bot's PR under the repo's `session_paths` is never merged here: the operator's interactive
+  (`dependencies.operator_approves`), and with nothing of the operator's open on the PR; a
+  bot's PR only in its repo's merge lane (above). A bot's PR under the repo's `session_paths` is never merged here: the operator's interactive
   session does it (`dependency-session`). Nobody claims a
   `merge` item: the merge script (merge.py) takes the open ones in the tick. It is superseded
   when any of that stops holding, closed as done when GitHub shows the merge, and
@@ -139,7 +143,7 @@ The rules (docs/how-it-works.md, "Rules that hold across the stages"; docs/READM
   `BUILD_GRACE` after the merge: `nothing-to-deploy` in a satellite, the check as before in
   homelab. A failed build, or a build no digest PR carried within `digest_wait`: a `decision`
   for the operator (`chain-decision`), once, and the check still waits (`_chained`). Such a
-  bump in the issue repo holds no turn while it waits (`_in_flight`): the digest PR is a bump
+  bump in the issue repo holds no merge while it waits (`_in_flight`): the digest PR is a bump
   there too.
 - A trusted author's PR closed unmerged is a `decision` item.
 - **Urgent** (#3460): a PR's `review`, `merge` and `deploy-check` items are written urgent
@@ -178,8 +182,9 @@ from .reconciler import RECONCILER, Action, _tickets
 
 FACTORY_BRANCH = re.compile(r"fix/loop-\d+")
 PR_ITEM_KINDS = ("pr-approve", "pr-merge")
-# The items that, open on a dependency PR, put it in flight (`_in_flight`).
-IN_FLIGHT_KINDS = ("review", "merge", *PR_ITEM_KINDS)
+# The items that, open on a dependency PR's head, put it in flight (`_in_flight`): its merge
+# is under way (#4038). A review or an operator's item before the merge holds no other bump.
+IN_FLIGHT_KINDS = ("merge", "pr-merge")
 # How much of a review's summary a dependency PR's pr-approve item carries (the review
 # role's "A dependency pull request" tells the run so; the item's summary is 500 at most).
 REVIEW_SUMMARY_SHOWN = 300
@@ -196,7 +201,7 @@ REBASES_FILE = "bot-rebases.json"
 # gets an urgent item about it (#3001, "Dependency and bot PRs").
 HOLD_NUDGE = timedelta(days=7)
 # A merged bump whose open deploy check has waited this long on an operator item stops
-# holding its repo's next bump (#3413, the operator's answer of 2026-12-02).
+# holding its repo's next merge (#3413, the operator's answer of 2026-12-02).
 OPERATOR_WAIT = timedelta(hours=6)
 # The operator items a deploy check waits on: the board's decision after two failed runs,
 # and a hand-applied module's apply (`after`, #3312).
@@ -744,9 +749,8 @@ def _created(item: dict[str, Any]) -> datetime | None:
 
 
 def _waited(waits: Sequence[dict[str, Any]], now: datetime | None) -> bool:
-    """An open operator item the PR waits on (a deploy check's, or its pr-approve item) is
-    `OPERATOR_WAIT` old or more. One whose creation can't be read counts as new: the
-    one-at-a-time rule holds."""
+    """An open operator item a merged PR's deploy check waits on is `OPERATOR_WAIT` old or
+    more. One whose creation can't be read counts as new: the merge lane holds."""
     if now is None:
         return False
     return any(at is not None and now - at >= OPERATOR_WAIT for at in map(_created, waits))
@@ -757,56 +761,25 @@ def _in_flight(
     items: list[dict[str, Any]],
     waits: Sequence[dict[str, Any]] = (),
     now: datetime | None = None,
-    operator: str = "",
     waits_for_digest: bool = False,
 ) -> bool:
-    """A dependency PR between its review (or, digest-only, its merge item) and a closed deploy
-    check (#3001, "One at a time"). Open: an open review, merge, pr-approve or pr-merge item
-    on its head, or a review closed on its head (or a pass carried to it from a head with
-    the same diff, `verdicts.carried`, #3520) or a pr-approve item the operator's approval
-    closed there, unless a pr-merge item (GitHub refused it) or the operator's rejection of
-    its pr-approve item settled the head. An open pr-approve item on its head that has
-    waited `OPERATOR_WAIT` (#3536), with no other of those kinds open there and no approval
-    by `operator` on the PR yet, is not in flight: the repo's next bump starts. The approval
-    puts the PR in flight again, in the pass that reads it. A block's decision on its head
-    (#3458) counts as that pr-approve item does while open; closed, the PR is in flight only
-    when the answer was Merge anyway (its pr-approve item follows) or the operator approved
-    the head, so a caller that writes on the answer passes `operator` too. Merged: no
-    deploy-check yet, or
-    an open one, unless that one has waited `OPERATOR_WAIT` on the operator (`waits`, the
-    PR's open decision or terraform-apply items; #3413): then the repo's next bump starts,
-    and its deploy check names this one beside its own (`alongside`). A merged one whose own
-    `session` item is open (in `waits`, #3738) is not in flight from the first pass: the
-    session has not rolled it out, so nothing of it is live to blame, and its deploy check
-    starts only on the item's Done. Items on a head the PR has left count for nothing: this
-    pass supersedes them. A merged one with no deploy check that `waits_for_digest` (a bump
-    in the issue repo that changes a chained image's `docker/<image>/`, #3978) is not in
-    flight: its check waits for the digest PR, a bump in the same repo, which would
-    otherwise never start; that PR's own check judges both."""
+    """A dependency PR between its merge item and a closed deploy check: it holds its repo's
+    merge lane (#3001, "One at a time"; since #4038 the merges alone, so that a deploy check
+    blames the right bump). Open: an open `merge` or `pr-merge` item on its head. Its review,
+    its pr-approve item and its block decision hold no other bump. Merged: no deploy-check
+    yet, or an open one, unless that one has waited `OPERATOR_WAIT` on the operator (`waits`,
+    the PR's open decision or terraform-apply items; #3413): then the repo's next bump may
+    merge, and its deploy check names this one beside its own (`alongside`). A merged one
+    whose own `session` item is open (in `waits`, #3738) is not in flight from the first
+    pass: the session has not rolled it out, so nothing of it is live to blame, and its
+    deploy check starts only on the item's Done. Items on a head the PR has left count for
+    nothing: this pass supersedes them. A merged one with no deploy check that
+    `waits_for_digest` (a bump in the issue repo that changes a chained image's
+    `docker/<image>/`, #3978) is not in flight: its check waits for the digest PR, a bump in
+    the same repo, which would otherwise never merge; that PR's own check judges both."""
     if pr.state == "open":
-        head = pr.head_sha
-        on_head = [item for item in items if item["fields"].get("head_sha") == head]
-        if _open(on_head, *(kind for kind in IN_FLIGHT_KINDS if kind != "pr-approve")) is not None:
-            return True
-        asked = _open(on_head, "pr-approve")
-        if asked is not None:
-            return operator in pr.approved_by or not _waited([asked], now)
-        if any(
-            item["kind"] == "pr-merge" or (item["kind"] == "pr-approve" and item.get("resolution") == "rejected")
-            for item in on_head
-        ):
-            return False
-        if any(item["kind"] == "pr-approve" and item.get("resolution") == "done" for item in on_head):
-            return True
-        decision = _block_decision(items, pr)
-        if decision is not None and decision.get("open"):
-            # A block's decision waits on the operator as a pr-approve item does (#3458).
-            return operator in pr.approved_by or not _waited([decision], now)
-        if decision is not None:
-            # Answered Merge anyway: its pr-approve item is written in this pass. Any other
-            # close frees the repo: Fix first's fix is the factory's own PR, Close the operator's.
-            return operator in pr.approved_by or _block_answer(decision) == MERGE_ANYWAY
-        return verdicts.reviewed(items, pr.repo, pr.number, head, carry=pr) is not None
+        on_head = [item for item in items if item["fields"].get("head_sha") == pr.head_sha]
+        return _open(on_head, *IN_FLIGHT_KINDS) is not None
     if pr.state == "merged":
         # An open assess item on it: its deploy check was unhealthy, and assess has not yet
         # filed the issue whose hold takes over (`dependencies.holds`).
@@ -825,8 +798,8 @@ def _may_start(pr: PullRequest, items: list[dict[str, Any]], cfg: Config, repo: 
     """An open dependency PR that could start now: ready, green, without a conflict, not
     one for an interactive session, and nothing settled on its head yet (a review, a carried
     pass, a merge or a pr-approve item, any pr-merge item). One the operator approved on its
-    head starts too, with its merge item and no review (#3737), but only in a repo the
-    factory merges in: elsewhere the operator merges it, and it leaves the turn to the next."""
+    head starts too, with no review (#3737), but only in a repo the factory merges in:
+    elsewhere the operator merges it."""
     head = pr.head_sha
     return (
         pr.state == "open"
@@ -853,42 +826,64 @@ def _starts(
     prs: list[PullRequest],
     by_pr: dict[tuple[str, int], list[dict[str, Any]]],
     cfg: Config,
+    fixing: frozenset[tuple[str, int]] = frozenset(),
+) -> set[tuple[str, int]]:
+    """The dependency PRs that may start now, as (repo, number): each one that may start
+    (`_may_start`), whatever any other bump of its repo is doing, and in a held repo too
+    (#4038, "Review: no lane"). Its review then waits in the board's queue with every other
+    review, and the dispatcher's seats bound how many run at once. A PR whose fix is in
+    flight (`_fixing`, #3458) does not start, unless the operator approved its head."""
+    repos = {repo.name: repo for repo in cfg.repos}
+    return {
+        (pr.repo, pr.number)
+        for pr in prs
+        if pr.repo in repos
+        and _bot(pr, cfg)
+        and _may_start(pr, by_pr.get((pr.repo, pr.number), []), cfg, repos[pr.repo])
+        and (cfg.operator in pr.approved_by or not _fixing(pr, by_pr.get((pr.repo, pr.number), []), fixing))
+    }
+
+
+def _merge_lanes(
+    prs: list[PullRequest],
+    by_pr: dict[tuple[str, int], list[dict[str, Any]]],
+    cfg: Config,
     held: frozenset[str] = frozenset(),
     waits: dict[tuple[str, int], list[dict[str, Any]]] | None = None,
     now: datetime | None = None,
-    fixing: frozenset[tuple[str, int]] = frozenset(),
-) -> set[tuple[str, int]]:
-    """The dependency PR each repo may start now, as (repo, number): the oldest that may start,
-    and only in a repo where no dependency PR is in flight (#3001, "One at a time": a bump's
-    deploy check blames the right PR, and the bot's rebase after a neighbour's merge would
-    void a verdict already spent). A merged one whose deploy check has waited `OPERATOR_WAIT`
-    on the operator (`waits`, by PR) is not in flight (#3413), nor an open one whose
-    pr-approve item has waited as long and that the operator has not approved (#3536).
-    Nothing starts in a `held` repo: an unhealthy bump's issue is open there
-    (`dependencies.holds`). A PR whose fix is in flight (`_fixing`, #3458) does not start,
-    and leaves the turn to the next, unless the operator approved its head."""
-    repos = {repo.name: repo for repo in cfg.repos}
+) -> frozenset[str]:
+    """The repos whose merge lane is free (#4038, "Merge: one at a time a repo"): no
+    dependency PR there is in flight (`_in_flight`), so a deploy check blames the right bump.
+    A merged one whose deploy check has waited `OPERATOR_WAIT` on the operator (`waits`, by
+    PR) is not in flight (#3413). No lane is free in a `held` repo: an unhealthy bump's issue
+    is open there (`dependencies.holds`)."""
     waits = waits or {}
-    starts = set()
-    for name in sorted({pr.repo for pr in prs}):
-        bots = [pr for pr in prs if pr.repo == name and _bot(pr, cfg)]
-        if name not in repos or name in held or any(
-            _in_flight(
-                pr, by_pr.get((pr.repo, pr.number), []), waits.get((pr.repo, pr.number), ()), now, cfg.operator,
-                waits_for_digest=pr.repo == cfg.issue_repo and bool(chain.images(pr, cfg)),
-            )
-            for pr in bots
-        ):
-            continue
-        waiting = [
-            pr
-            for pr in bots
-            if _may_start(pr, by_pr.get((pr.repo, pr.number), []), cfg, repos[name])
-            and (cfg.operator in pr.approved_by or not _fixing(pr, by_pr.get((pr.repo, pr.number), []), fixing))
-        ]
-        if waiting:
-            starts.add((name, min(pr.number for pr in waiting)))
-    return starts
+    names = {repo.name for repo in cfg.repos}
+    busy = {
+        pr.repo
+        for pr in prs
+        if _bot(pr, cfg)
+        and _in_flight(
+            pr, by_pr.get((pr.repo, pr.number), []), waits.get((pr.repo, pr.number), ()), now,
+            waits_for_digest=pr.repo == cfg.issue_repo and bool(chain.images(pr, cfg)),
+        )
+    }
+    return frozenset(names - busy - held)
+
+
+def _one_merge_a_repo(actions: list[Action], read: Mapping[tuple[str, int], PullRequest], cfg: Config, free: frozenset[str]) -> list[Action]:
+    """The actions with at most one dependency PR's `merge` write a repo (#4038): of the
+    bumps `_bot_writes` found ready to merge, the oldest, and only in a repo whose merge lane
+    is free (`_merge_lanes`). Every other action, and a merge of any other PR, is kept."""
+
+    def bump_merge(action: Action) -> bool:
+        found = read.get((action.repo, action.number))
+        return action.kind == "merge" and found is not None and _bot(found, cfg)
+
+    oldest: dict[str, int] = {}
+    for action in filter(bump_merge, actions):
+        oldest[action.repo] = min(action.number, oldest.get(action.repo, action.number))
+    return [action for action in actions if not bump_merge(action) or (action.repo in free and oldest[action.repo] == action.number)]
 
 
 def alongside(prs: list[PullRequest], pipeline_items: list[dict[str, Any]], cfg: Config) -> dict[str, list[dict[str, Any]]]:
@@ -998,12 +993,14 @@ def _bot_writes(
     it puts back a version a recent revert took out and the operator hasn't approved it; a
     `bot-rebase` action when a red head's base moved (`_rebase`, #3539), beside the rest; a `review` item when it may start and is neither digest-only nor
     approved by the operator on its head (#3737); a `pr-approve`
-    item when its head needs the operator (`_bot_approval`), except that a head the review
+    item when its head needs the operator (`_bot_approval`), as soon as a review closed on it
+    or, digest-only, when it may start (#4038: no lane), except that a head the review
     blocked gets a `decision` first (`_block_question`, #3458) and its pr-approve item only
     once the operator answers Merge anyway, and an `assess` item on the PR once they answer
-    Fix first (`_fix_first`); and its `merge` item when `merge_block` lets it, once it is in
-    flight or may start. `fixing`: its fix is in flight (`_fixing`, #3458), so no review and
-    no block decision is written for it."""
+    Fix first (`_fix_first`); and its `merge` item when `merge_block` lets it, which the
+    caller keeps only for the oldest such bump of a repo whose merge lane is free
+    (`_one_merge_a_repo`). `fixing`: its fix is in flight (`_fixing`, #3458), so no review, no
+    block decision and, unless the operator approved its head, no merge item is written for it."""
 
     def act(kind: str, why: str, **more: Any) -> Action:
         return Action(kind, pr.repo, pr.number, (why,), subject="pr", head=pr.head_sha, **more)
@@ -1029,9 +1026,9 @@ def _bot_writes(
         return [*actions, act("assess-pr", "red-ci", item=red)]
     stage = {"repo": pr.repo, "number": pr.number, "head_sha": pr.head_sha}
     approved = cfg.operator in pr.approved_by
-    # With the operator, as `_starts` asks: an approval of the head keeps a bump whose block
-    # decision closed in flight (#3458), so its merge item follows.
-    going = start or _in_flight(pr, items, operator=cfg.operator)
+    # The operator is asked once a review closed on the head (or its pass carried to it), or,
+    # digest-only, when it may start: whatever any other bump of the repo is doing (#4038).
+    going = start or verdicts.reviewed(items, pr.repo, pr.number, pr.head_sha, carry=pr) is not None
     # The operator's approval of the head is its verdict (#3737): no review run asks again.
     if start and not verdicts.dependency_digests(pr) and not approved and review is None and not fixing:
         actions.append(act("review", "dependency", item={"kind": "review", **stage}, urgent=urgent))
@@ -1060,7 +1057,8 @@ def _bot_writes(
             if pr.issues:
                 item["ticket"] = _ticket(pr, cfg)[0]
             actions.append(act("pr-approve", "dependency", item=item))
-    if going and block is None and merge is None:
+    # Ready to merge: the caller keeps it only in the repo's free merge lane (`_one_merge_a_repo`).
+    if block is None and merge is None and (approved or not fixing):
         actions.append(act("merge", "passed-and-green", item={"kind": "merge", **stage}, urgent=urgent))
     return actions
 
@@ -1080,7 +1078,8 @@ def _decide_open(
     fixing: frozenset[tuple[str, int]] = frozenset(),
     rebased: Mapping[tuple[str, int], str] | None = None,
 ) -> list[Action]:
-    """`start`: this is the dependency PR its repo may start now (`_starts`). `known_keys`:
+    """`start`: this dependency PR may start now (`_starts`): its review, or digest-only its
+    pr-approve item. A bump's merge item is the caller's to keep (`_one_merge_a_repo`). `known_keys`:
     the keys of the board's items, open or closed within the lookback. `urgent`: its review
     and merge items are written urgent (`_urgent`). `rerunning`: the heads this pass runs
     again (`reruns`), whose failed check gets no continuation yet. `answered`: the decisions
@@ -1430,7 +1429,8 @@ def decide(
     `chain.read` found for the chained merges that wait (#3978); without it each waits.
     `rebased`: the base SHA each dependency PR was last asked to rebase at, by
     (repo, number) (`asked_rebases`, #3539). `held`: the repos where no
-    dependency PR starts (`dependencies.holds`). `operator_items`: the operator's open items
+    dependency PR merges (`dependencies.holds`); their bumps are still reviewed (#4038).
+    `operator_items`: the operator's open items
     (`list_operator_items`), where the board's own decision on a deploy check is when the
     pipeline's list leaves it out, and an urgent one makes a PR on its issue urgent.
     `rerunning`: the heads this pass runs again (`reruns`, #3416). `answered`: the decisions
@@ -1439,7 +1439,8 @@ def decide(
     no review and no block decision while it is."""
     by_pr = _by_pr(pipeline_items, [repo.name for repo in cfg.repos])
     waits = _operator_waits(pipeline_items, operator_items or [], repos=[repo.name for repo in cfg.repos])
-    starts = _starts(prs, by_pr, cfg, held, waits, now, fixing)
+    starts = _starts(prs, by_pr, cfg, fixing)
+    free = _merge_lanes(prs, by_pr, cfg, held, waits, now)
     known_keys = frozenset(item["key"] for item in pipeline_items if item.get("key"))
     urgent_issues = _urgent_issues(pipeline_items, operator_items or [])
     urgent_work = [item for item in pipeline_items if item.get("kind") == "work" and item.get("urgent") is True]
@@ -1463,6 +1464,8 @@ def decide(
                 pr, items, cfg, urgent=urgent, waits=waits.get((pr.repo, pr.number), ()), carriers=carriers,
                 build=links.builds.get((pr.repo, pr.number)), now=now, known_keys=known_keys,
             )
+    # One bump's merge a repo, in its free merge lane (#4038).
+    actions = _one_merge_a_repo(actions, read, cfg, free)
     # The deploy-checks written closed go last, after every open one. The board wakes assess
     # when a closed one arrives and no open deploy-check names its issue yet, so an open one
     # written later in the same pass would come too late (#3001, 2026-11-25). The sort keeps

@@ -1021,8 +1021,8 @@ def test_a_session_bump_whose_session_item_is_done_gets_its_deploy_check_as_befo
     assert (action.kind, action.why, action.after_ids, action.after_items) == ("deploy-check", ("merged",), (), ())
 
 
-# The same rule before the merge (#3536): an open bump whose pr-approve item on its head has
-# waited 6 hours on the operator no longer holds the repo's next bump.
+# Before the merge nothing holds the lane (#4038): #3536's 6 hours on an open pr-approve item
+# are gone, and a pr-merge item (GitHub refused the merge) holds the repo's merges.
 
 
 def asking(hours_ago, number=12, **kw):
