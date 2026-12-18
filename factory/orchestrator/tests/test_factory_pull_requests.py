@@ -86,18 +86,19 @@ def test_a_dependency_bots_pr_keeps_its_items():
     assert what([pr(author="app/dependabot", head_sha=NEW_HEAD)], [pr_item("review")]) == []
 
 
-def test_a_ready_pr_from_a_fork_gets_only_a_decision():
-    assert what([pr(from_fork=True, files=OWNED)]) == [("decision", 12, ("untrusted-author",))]
+def test_a_ready_pr_from_a_fork_gets_nothing():
+    # homelab#3940: a fork's PR gets no item and no run, a decision included.
+    assert what([pr(from_fork=True, files=OWNED)]) == []
 
 
-def test_a_ready_pr_by_an_untrusted_author_gets_only_a_decision():
+def test_a_ready_pr_by_an_untrusted_author_gets_nothing():
     for author in ("someone-else", "app/made-up-bot", ""):
-        assert what([pr(author=author, files=OWNED)]) == [("decision", 12, ("untrusted-author",))]
+        assert what([pr(author=author, files=OWNED)]) == []
 
 
 def test_an_untrusted_authors_failing_pr_on_the_factorys_branch_gets_no_continuation():
     untrusted = pr(author="app/made-up-bot", head_ref="fix/loop-101", checks="failed", conflicting=True)
-    assert what([untrusted]) == [("decision", 12, ("untrusted-author",))]
+    assert what([untrusted]) == []
 
 
 def test_an_untrusted_authors_draft_gets_nothing():
@@ -125,8 +126,7 @@ def test_a_satellites_pr_gets_a_review_item_too():
 
 
 def test_a_handoff_pr_gets_no_review_item():
-    # Its mechanical verdict stands in for a review (#3469). Its App is a trusted author, so
-    # it gets no untrusted-author decision either.
+    # Its mechanical verdict stands in for a review (#3469).
     docs = pr(author=HANDOFF, head_ref="docs/agent-20261130T141204Z", files=("work/3001-backlog-loop.md",))
     assert kinds([docs]) == []
 
@@ -637,7 +637,7 @@ def test_a_code_owned_pr_the_operator_approved_gets_no_pr_approve_item():
 
 
 def test_an_untrusted_authors_code_owned_pr_gets_no_pr_approve_item():
-    assert kinds([pr(files=OWNED, author="someone-else")]) == ["decision"]
+    assert kinds([pr(files=OWNED, author="someone-else")]) == []
 
 
 def test_a_pr_approve_item_is_written_once_while_it_is_open():

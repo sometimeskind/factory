@@ -281,9 +281,9 @@ def test_a_parked_parent_gets_none():
     assert held_decide([parked], assessments=[assessed_at(parent(labels=["parked"]), 2)]) == []
 
 
-def test_another_authors_parent_gets_no_assess_item():
+def test_another_authors_parent_gets_nothing():
     theirs = parent(1, author="someone-else")
-    assert why(held_decide([theirs], assessments=[assessed_at(theirs, 2)])) == [("decision", 101, ("untrusted-author",))]
+    assert held_decide([theirs], assessments=[assessed_at(theirs, 2)]) == []
 
 
 def test_a_parent_with_another_open_sub_issue_is_woken_all_the_same():
@@ -339,9 +339,10 @@ def test_the_apps_issue_is_assessed():
     assert why(decide([issue(author="app/sometimeskind-pilot")], [], [], CFG, NOW)) == [("assess", 101, ("new",))]
 
 
-def test_another_authors_issue_is_a_decision_not_an_assess_item():
+def test_another_authors_open_issue_gets_nothing():
+    # homelab#3940: a stranger's issue gets no item and no run, a decision included.
     for author in ("app/renovate", "someone-else", ""):
-        assert why(decide([issue(author=author)], [], [], CFG, NOW)) == [("decision", 101, ("untrusted-author",))]
+        assert decide([issue(author=author)], [], [], CFG, NOW) == []
 
 
 def test_another_authors_closed_issue_gets_nothing():
@@ -592,7 +593,7 @@ def test_a_closed_sub_issue_does_not_cover():
 
 
 def test_an_issue_with_an_action_decided_in_this_pass_is_no_orphan():
-    decided = [Action("decision", HOMELAB, 101, ("untrusted-author",))]
+    decided = [Action("decision", HOMELAB, 101, ("orphaned-limit",))]
     assert sweep([issue()], decided=decided) == []
 
 
@@ -670,7 +671,7 @@ def test_the_orphan_limit_comes_from_the_config():
 
 
 def test_decisions_are_deterministic_and_ordered():
-    issues = [issue(103), issue(101), issue(102, author="app/renovate")]
+    issues = [issue(103), issue(101), issue(102)]
     assert [a.number for a in decide(issues, [], [], CFG, NOW)] == [101, 102, 103]
     assert decide(issues, [], [], CFG, NOW) == decide(list(reversed(issues)), [], [], CFG, NOW)
 
@@ -680,7 +681,7 @@ def test_apply_writes_in_the_boards_tool_shapes():
     actions = [
         Action("assess", HOMELAB, 101, ("new",), not_before=NOW + timedelta(minutes=10)),
         Action("supersede", HOMELAB, 102, ("parked",), item_id="abcd1234"),
-        Action("decision", HOMELAB, 103, ("untrusted-author",)),
+        Action("decision", HOMELAB, 103, ("orphaned-limit",)),
     ]
     written, errors = asyncio.run(apply(actions, board, write=True))
     assert (written, errors) == (2, [])
