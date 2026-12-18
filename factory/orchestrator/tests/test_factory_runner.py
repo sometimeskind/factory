@@ -19,7 +19,7 @@ from helpers_factory import HOMELAB, STAGES, config
 
 from factory.orchestrator import agy, dispatcher, github, result_check, usage
 from factory.orchestrator import runner as runner_module
-from factory.orchestrator.config import Seat
+from factory.orchestrator.config import Seat, Stage
 from factory.orchestrator.runner import (
     CollectRefused,
     Run,
@@ -1153,6 +1153,60 @@ def test_a_merge_time_github_does_not_give_is_none_and_the_probes_still_go(tmp_p
     sudo, _, _ = assess(tmp_path, definition, issue_items=issue_items(latest), pr_merge=lambda repo, number: None)
     probes = json.loads(untar(sudo.calls[0][1])["probes.json"])
     assert probes == {"pr": pr, "merged_at": None, "probes": [{"item": "2", "probe": PROBE}]}
+
+
+# --- a plan run (homelab#4078): the items about its issue, and no probe ---
+
+PLAN_RUN = "plan-20261218T120000Z-abc123"
+PLAN_ITEM = {
+    "id": "pln00001",
+    "kind": "plan",
+    "urgent": False,
+    "subject": f"issue {HOMELAB}#3001",
+    "input_hash": "a" * 64,
+    "fields": {"kind": "plan", "issue": {"repo": HOMELAB, "number": 3001}},
+}
+
+
+def plan(tmp_path, definition, *, issue_items=None):
+    """Start a plan run on a fixture role (the committed one is the next pull request's)."""
+    role = definition / "roles" / "plan"
+    role.mkdir()
+    (role / "AGENTS.md").write_text("You plan one issue.\n")
+    (role / "settings.json").write_text(json.dumps({"model": "claude-opus-5-5", "permissions": {"deny": ["WebFetch"]}}))
+    (definition / "results" / "plan.json").write_text("{}\n")
+    log, sudo = [], FakeSudo()
+    stage = Stage("plan", 60, (Seat("bern", "normal"),), kubectl=True)
+    runner = SystemdRunner(
+        config(stages={**STAGES, "plan": stage}),
+        state_dir=tmp_path / "state",
+        runtime_dir=tmp_path / "runtime",
+        definition_dir=definition,
+        open_board=lambda token: FakeRunBoard(log, PLAN_ITEM, issue_items=issue_items),
+        sudo=sudo,
+        show=lambda run_id: EXITED,
+        sha="abc1234",
+        pr_merge=lambda repo, number: pytest.fail("a plan run reads no merge: it runs no probe"),
+    )
+    asyncio.run(runner.start(Run(PLAN_ITEM, PLAN_RUN, Secret(RUN_TOKEN), Seat("bern", "normal"), None, 60)))
+    return sudo, log
+
+
+def test_a_plan_run_s_kit_has_the_items_about_its_issue(tmp_path, definition):
+    assert runner_module.RUN_ID.fullmatch(PLAN_RUN)
+    sudo, log = plan(tmp_path, definition)
+    assert log == [("my_item",), ("my_issue_items",)]
+    kit = untar(sudo.calls[0][1])
+    assert json.loads(kit["issue-items.json"]) == ISSUE_ITEMS
+    assert json.loads(kit["manifest.json"])["stage"] == "plan"
+    assert sudo.calls[0][0] == ["start", PLAN_RUN, "60", "no"]
+
+
+def test_a_plan_run_gets_no_probes_whatever_its_issue_s_work_items_carry(tmp_path, definition):
+    latest = work_item("wrk00002", "2026-12-08T10:00:00+00:00", [{"item": "2", "kind": "probe", "probe": PROBE}], {"repo": HOMELAB, "number": 71})
+    sudo, _ = plan(tmp_path, definition, issue_items=issue_items(latest))
+    kit = untar(sudo.calls[0][1])
+    assert "probes.json" not in kit and json.loads(kit["issue-items.json"])["items"][-1]["id"] == "wrk00002"
 
 
 def test_the_work_item_is_written_first_and_the_close_names_it(tmp_path, definition, capsys):

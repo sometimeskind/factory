@@ -129,6 +129,27 @@ def test_an_assess_item_on_a_revised_issue_is_claimed_with_its_current_hash():
     assert decision.does == "start" and decision.input_hash == CURRENT
 
 
+# homelab#4078: the plan stage, one normal seat and no urgent one.
+PLAN = Stage("plan", 60, (Seat("bern", "normal"),))
+
+
+def test_a_plan_item_is_claimed_with_its_issues_current_hash():
+    decision = run([item("plan", "pln00001", on_issue=True)], stages={**STAGES, "plan": PLAN}, switched_on=frozenset({"plan"}))
+    assert (decision.does, decision.input_hash, decision.cap_minutes, decision.seat) == ("start", CURRENT, 60, Seat("bern", "normal"))
+
+
+def test_a_plan_item_whose_issue_was_not_read_is_passed_over():
+    queue = [item("plan", "pln00009", number=999, on_issue=True), item("plan", "pln00001", on_issue=True)]
+    decision = run(queue, stages={**STAGES, "plan": PLAN}, switched_on=frozenset({"plan"}))
+    assert decision.item["id"] == "pln00001" and decision.skipped == (("pln00009", "no-hash"),)
+
+
+def test_a_plan_item_while_plan_is_not_switched_on_starts_nothing():
+    # The committed definition until homelab#4039's chunk 4: the stage is defined, not on.
+    decision = run([item("plan", "pln00001", on_issue=True), item("assess", "ass00001")], stages={**STAGES, "plan": PLAN})
+    assert (decision.does, decision.item["id"], decision.off) == ("start", "ass00001", 1)
+
+
 def test_a_continuation_item_carries_no_hash_and_is_never_stale():
     decision = run([item("work", "wrk00001", number=12)])
     assert decision.does == "start" and decision.input_hash is None and decision.cap_minutes == 180

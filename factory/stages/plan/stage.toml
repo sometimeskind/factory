@@ -1,0 +1,40 @@
+# The plan stage (homelab#4078, chunk 3 of homelab#4039; factory/README.md).
+# Read by factory/orchestrator/config.py, which refuses a key it does not know. The stage is
+# started only while factory.toml's [dispatcher] switched_on lists it, and it is not listed
+# yet: no assess run routes an issue to it until homelab#4039's chunk 4.
+#
+# A plan run takes one issue too large for one repository's few pull requests, reads the issue,
+# every listed repo's clone and what the board did about the issue (issue-items.json), and
+# appends the issue's `## Order` list, so the issue reaches a `work` item without a session.
+
+# Minutes a run may take. The board ends the claim ten minutes after it.
+cap_minutes = 60
+
+# No fallback_model (homelab#4039's design for route 2): a plan runs on the role's own model,
+# Opus (roles/plan/settings.json, which homelab#4078's next pull request adds with the rest of
+# the role), and on no other. A usage limit on it is handled as for any
+# stage without a fallback (config.Stage.fallback_model).
+
+# The run reads the cluster with factory's read-only kubeconfig (ServiceAccount
+# kube-system/factory-agent): its unit checks the kubeconfig before the agent starts.
+kubectl = true
+
+# No grafana: a plan reads code and the issue, not what the code does once it runs.
+
+# One normal seat, and no urgent one: a plan is never urgent. The seat's name is a capital
+# city's, unique across the factory (see stages/assess/stage.toml).
+[[seats]]
+name = "bern"
+type = "normal"
+
+# The run's GitHub token, minted per run and narrowed to these. Every listed repo, to read
+# each clone; issues write for the Order list, which the role's order script appends to the
+# item's own issue alone. No code write: the token is the boundary, the script the guard.
+[token]
+repos = "all"
+
+[token.permissions]
+issues = "write"
+contents = "read"
+pull_requests = "read"
+actions = "read"

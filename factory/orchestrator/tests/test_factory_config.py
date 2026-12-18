@@ -197,24 +197,42 @@ def test_the_committed_definition_runs_three_stages_with_the_designs_values():
 
 def test_the_committed_stages_have_the_designs_caps_and_a_normal_and_an_urgent_seat_each():
     stages = config.load().stages
-    assert {name: stage.cap_minutes for name, stage in stages.items()} == {"assess": 40, "work": 180, "review": 40, "deploy-check": 30}
-    for stage in stages.values():
-        assert sorted(seat.type for seat in stage.seats) == ["normal", "urgent"]
+    assert {name: stage.cap_minutes for name, stage in stages.items()} == {
+        "assess": 40, "work": 180, "review": 40, "deploy-check": 30, "plan": 60,
+    }
+    for name, stage in stages.items():
+        # A plan is never urgent (homelab#4078): one normal seat, and no urgent one.
+        assert sorted(seat.type for seat in stage.seats) == (["normal"] if name == "plan" else ["normal", "urgent"])
     names = [seat.name for stage in stages.values() for seat in stage.seats]
-    assert len(names) == len(set(names)) == 8
+    assert len(names) == len(set(names)) == 9
+
+
+def test_the_committed_plan_stage_is_defined_and_not_switched_on():
+    """homelab#4078: the plan stage exists and could run a plan item, but no run starts for it
+    until homelab#4039's chunk 4 switches it on. It reads the cluster and not Grafana, and it
+    has no fallback model: the role's own (Opus) is the one it runs on."""
+    cfg = config.load()
+    plan = cfg.stages["plan"]
+    assert "plan" not in cfg.switched_on
+    assert (plan.kubectl, plan.grafana, plan.fallback_model, plan.harness) == (True, False, None, "claude")
+    assert "plan" in config.STAGE_NAMES
 
 
 def test_the_committed_stages_tokens_are_the_designs():
-    # "The stages at a glance": no stage writes statuses or workflows, and only assess
-    # reaches every repo.
+    # "The stages at a glance": no stage writes statuses or workflows, and only assess and
+    # plan reach every repo.
     stages = config.load().stages
     # review reaches homelab, the issue repo, to read a done-when fact there (homelab#3952,
     # the operator's answer to decision sp8frvzx).
     assert {name: stage.token.repos for name, stage in stages.items()} == {
-        "assess": "all", "work": "item", "review": "item-and-homelab", "deploy-check": "item-and-homelab",
+        "assess": "all", "work": "item", "review": "item-and-homelab", "deploy-check": "item-and-homelab", "plan": "all",
     }
     assert dict(stages["assess"].token.permissions) == {
         "issues": "write", "contents": "read", "pull_requests": "read", "actions": "read", "statuses": "read",
+    }
+    # homelab#4078: every clone read, and its own issue's Order list written; no code write.
+    assert dict(stages["plan"].token.permissions) == {
+        "issues": "write", "contents": "read", "pull_requests": "read", "actions": "read",
     }
     # checks and statuses read: gh pr checks (statusCheckRollup) and gh run watch need them (#3307).
     assert dict(stages["work"].token.permissions) == {
@@ -237,7 +255,7 @@ def test_the_run_mode_is_accepted_now_that_the_runner_exists():
 
 def test_the_stages_that_read_the_cluster_say_so():
     cfg = config.load()
-    assert {name for name, stage in cfg.stages.items() if stage.kubectl} == {"assess", "work", "deploy-check"}
+    assert {name for name, stage in cfg.stages.items() if stage.kubectl} == {"assess", "work", "deploy-check", "plan"}
     stages = raw_stages()
     stages["review"]["kubectl"] = "yes"
     with pytest.raises(config.ConfigError, match="kubectl must be a bool"):
