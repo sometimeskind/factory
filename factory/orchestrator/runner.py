@@ -650,10 +650,10 @@ def prompt(manifest: dict[str, Any]) -> str:
         )
         + (
             # The ticket's handoff note (homelab#3693), in the kit when the session is new.
-            f" The ticket's earlier run {manifest['handoff']} left a handoff note for you in"
+            f" The ticket's earlier run {manifest['handoff_run']} left a handoff note for you in"
             " kit/handoff.md: read it after kit/item.json. It says what was so when that run"
             " ended; the branch, the pull request and your item say what is so now."
-            if manifest.get("handoff")
+            if manifest.get("handoff_run")
             else ""
         )
         + (
@@ -1052,7 +1052,9 @@ class SystemdRunner:
         # the run that wrote it. A resumed run has the conversation itself.
         handoff = ticket.get("handoff") if ticket is not None and not resume else None
         if isinstance(handoff, str):
-            manifest["handoff"] = str(ticket.get("handoff_run") or "-")
+            # Under a key of its own: the manifest is the run's record, whose `handoff` is only
+            # ever the run's own note (homelab#4082).
+            manifest["handoff_run"] = str(ticket.get("handoff_run") or "-")
         else:
             handoff = None
         if ticket is not None:
