@@ -106,11 +106,20 @@ observation is a dated `assess` item, not a PR state.
   image, and takes that PR's outcome ("The satellite chain", below). Only a satellite whose
   merge builds no image of the chain (factory-board) has its check written closed as
   `deploys-through-homelab` at the merge.
-- **The reconciler logs the decisions it can't write yet.** A PR closed unmerged, and the
-  continuation, fixable and orphan limits come out as `would-write` lines only
-  (`__main__.py`); the block decision on a bot PR, the chain's decisions, the tripwire's,
-  `pr-approve`, `pr-merge`, `terraform-apply` and the ticket cap are written. A stranger's or
-  a fork's issue or PR gets no item and no run, a decision included (homelab#3940).
+- **The reconciler writes every decision it takes as a keyed item** (homelab#4095). A trusted
+  author's PR closed unmerged (`closed-unmerged:<repo>:<pr>`), the continuation and fixable
+  limits (`continuation-limit:<repo>:<pr>`, `fixable-limit:<repo>:<pr>`), a bump that puts
+  back a reverted version (`reverted-version:<repo>:<pr>:<revert>`) and the orphaned sweep's
+  limit (`orphaned-limit:<repo>:<issue>`) are `decision` items for the operator, once a key,
+  with the PR's first referenced issue (or the issue) as their ticket, beside the block
+  decision on a bot PR, the chain's decisions, the tripwire's, `pr-approve`, `pr-merge`,
+  `terraform-apply` and the ticket cap. The reconciler reads no answer: the item's close wakes
+  assess on its ticket. It supersedes each when its fact goes away: the two limits when the
+  PR merges or closes, a reverted version on the operator's approval, the merge or the close,
+  a close unmerged when the PR is reopened or merged, the orphaned limit when the issue
+  closes or an assess run closes on it. A key that aged out of `item_lookback` while its fact
+  holds is written again. A stranger's or a fork's issue or PR gets no item and no run, a
+  decision included (homelab#3940).
 - **No run starts a subagent** or writes into another session: every role's settings deny
   `Agent`, `Task`, `ListAgents`, `SendMessage` and `herdr`.
 - **A run's GitHub token lasts an hour** and isn't renewed, while a `work` run may take 180
