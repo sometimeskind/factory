@@ -29,6 +29,7 @@ from factory.orchestrator import dependencies
 from factory.orchestrator.dependencies import holds
 from factory.orchestrator.github import GitHubError
 from factory.orchestrator.pull_requests import (
+    BLOCK_OPTIONS,
     alongside,
     ask_rebases,
     asked_rebases,
@@ -217,7 +218,7 @@ def test_a_blocked_patch_merges_on_the_approval_of_its_merge_anyway():
     found = bump(verdict="failure")
     block = reviewed_item("block", item_id="rev00012", summary="The notes change a default our values set.")
     # Merge anyway: the pr-approve item as before the decision, the block among its reasons.
-    answered = block_decision(is_open=False, option="Merge anyway: made up")
+    answered = block_decision(is_open=False, option=MERGE_ANYWAY)
     (action,) = actions([found], [block, answered])
     assert action.kind == "pr-approve" and "the review blocked it" in action.item["summary"]
     # The approval closes the item, writes a mechanical success, and overrides the block.
@@ -236,22 +237,29 @@ def test_a_blocked_patch_merges_on_the_approval_of_its_merge_anyway():
 # reason first, and not only for an approval that would override it.
 
 BLOCK_KEY = f"dependency-block:homelab:12:{HEAD[:12]}"
+# The options of a block decision, by the 1-based index the board stores as the answer.
+FIX_FIRST, MERGE_ANYWAY, CLOSE = 1, 2, 3
 
 
-def block_decision(number=12, *, head=HEAD, is_open=True, option=None, resolution=None, hours_ago=1, item_id="dec00012", held_by=RECONCILER):
+def block_decision(
+    number=12, *, head=HEAD, is_open=True, option=None, answer=True, resolution=None, hours_ago=1, item_id="dec00012", held_by=RECONCILER
+):
     """The reconciler's decision on a blocked bump's head, as `list_pipeline_items` lists it:
-    open, or closed with the option the operator picked (`result.option`)."""
+    open, or closed with the option the operator picked in the board's shape, `result.option`
+    its 1-based index in `fields.options` and `result.answer` its text (`answer=False` leaves
+    the text out)."""
     item = {
         "id": item_id, "assignee": "operator", "kind": "decision", "key": f"dependency-block:homelab:{number}:{head[:12]}",
         "held_by": held_by, "open": is_open, "created_at": (NOW - timedelta(hours=hours_ago)).isoformat(),
-        "fields": {"kind": "decision", "ticket": None, "summary": "The review blocked it.", "options": ["a", "b", "c"]},
+        "fields": {"kind": "decision", "ticket": None, "summary": "The review blocked it.", "options": list(BLOCK_OPTIONS)},
     }
     if not is_open:
         answered = option is not None
+        result = {"option": option, "answer": BLOCK_OPTIONS[option - 1]} if answered and answer else {"option": option}
         item |= {
             "closed_at": (NOW - timedelta(minutes=30)).isoformat(),
             "resolution": resolution or ("answered" if answered else "superseded"),
-            "result": {"option": option} if answered else None,
+            "result": result if answered else None,
         }
     return item
 
@@ -290,10 +298,11 @@ def test_a_hold_with_no_block_still_gets_a_pr_approve_item():
     [
         block_decision(),
         block_decision(is_open=False),
-        block_decision(is_open=False, option="Close: made up"),
+        block_decision(is_open=False, option=CLOSE),
         block_decision(is_open=False, resolution="rejected"),
+        block_decision(is_open=False, option=7, answer=False),
     ],
-    ids=["open", "superseded", "close", "rejected"],
+    ids=["open", "superseded", "close", "rejected", "no-such-option"],
 )
 def test_a_blocked_bumps_decision_is_written_once_a_head(decision):
     block = reviewed_item("block", item_id="rev00012")
@@ -323,7 +332,7 @@ def test_the_operators_approval_closes_the_open_decision():
 
 @pytest.mark.parametrize(
     "decision",
-    [block_decision(is_open=False, resolution="done"), block_decision(is_open=False, option="Close: made up")],
+    [block_decision(is_open=False, resolution="done"), block_decision(is_open=False, option=CLOSE)],
     ids=["closed-on-the-approval", "answered-close"],
 )
 def test_an_approved_bump_whose_decision_is_closed_gets_its_merge_item(decision):
@@ -342,7 +351,7 @@ def test_a_closed_or_merged_bump_supersedes_its_open_decision(state):
 
 def test_fix_first_writes_one_assess_item_on_the_pr_and_no_work_item():
     block = reviewed_item("block", item_id="rev00012", summary="Release 1.2 renames an option our values still set.")
-    decision = block_decision(is_open=False, option="Fix first: made up")
+    decision = block_decision(is_open=False, option=FIX_FIRST)
     (action,) = actions([bump(verdict="failure")], [block, decision])
     assert (action.kind, action.number, action.why, action.head) == ("assess-pr", 12, ("fix-first",), HEAD)
     assert action.item["kind"] == "assess" and action.item["pr"] == {"repo": HOMELAB, "number": 12} and "issue" not in action.item
@@ -363,14 +372,26 @@ def test_fix_first_holds_nothing_of_the_next_bump():
         "id": "ass00012", "kind": "assess", "subject": f"pr {HOMELAB}#12", "open": True,
         "fields": {"kind": "assess", "issue": None, "pr": {"repo": HOMELAB, "number": 12}, "note": f"Blocked {HEAD[:12]} fix first"},
     }
-    items = [block, block_decision(is_open=False, option="Fix first: made up"), written]
+    items = [block, block_decision(is_open=False, option=FIX_FIRST), written]
     assert what([bump(12, verdict="failure"), bump(13)], items) == [("review", 13, ("dependency",))]
 
 
 def test_merge_anyway_writes_the_pr_approve_item_beside_the_next_bumps_review():
     block = reviewed_item("block", 12, item_id="rev00012")
-    items = [block, block_decision(is_open=False, option="Merge anyway: made up")]
+    items = [block, block_decision(is_open=False, option=MERGE_ANYWAY)]
     assert what([bump(12, verdict="failure"), bump(13)], items) == [("pr-approve", 12, ("dependency",)), ("review", 13, ("dependency",))]
+
+
+@pytest.mark.parametrize(
+    ("option", "kind", "why"),
+    [(FIX_FIRST, "assess-pr", "fix-first"), (MERGE_ANYWAY, "pr-approve", "dependency")],
+    ids=["fix-first", "merge-anyway"],
+)
+def test_an_answer_with_no_text_is_read_by_its_index_in_the_options(option, kind, why):
+    # The board's answer is the option's 1-based index; its text, when there, is the same option's.
+    block = reviewed_item("block", 12, item_id="rev00012")
+    decision = block_decision(is_open=False, option=option, answer=False)
+    assert what([bump(12, verdict="failure")], [block, decision]) == [(kind, 12, (why,))]
 
 
 def test_an_open_decision_holds_no_other_bump():
@@ -803,7 +824,7 @@ def test_an_open_fix_first_assess_item_holds_the_bumps_reviews_until_the_issue_i
         "id": "ass00012", "kind": "assess", "subject": f"pr {HOMELAB}#12", "open": True, "held_by": None,
         "fields": {"kind": "assess", "issue": None, "pr": {"repo": HOMELAB, "number": 12}, "note": f"Blocked {HEAD[:12]} fix first"},
     }
-    old = block_decision(is_open=False, option="Fix first: made up")
+    old = block_decision(is_open=False, option=FIX_FIRST)
     found = decide([bump(12, head_sha=NEW_HEAD), bump(13)], [reviewed_item("block", 12, item_id="rev00012"), old, written], OWNERS, CFG)
     assert [(action.kind, action.number) for action in found] == [("review", 13)]
 

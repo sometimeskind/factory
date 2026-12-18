@@ -225,8 +225,9 @@ DECISION_ANSWERED = "decision-answered"
 ANSWERED = "answered"
 # A review block on a dependency PR (#3458): the reconciler's `decision` item on the blocked
 # head, under its key `dependency-block:<repo>:<pr>:<12 of the head>` (the board's keys take no
-# `#` or `/`), and its three options. The answer is the option's text in the closed item's
-# `result.option`; it is read by the label before the first colon.
+# `#` or `/`), and its three options. The board closes it with the option's 1-based index in
+# `result.option` and its text in `result.answer` (#4071); it is read by the label before the
+# text's first colon, or by the option the index names when there is no text.
 BLOCK_KEY = re.compile(r"dependency-block:([^:/#]+):(\d+):([0-9a-f]{12})")
 FIX_FIRST = "Fix first"
 MERGE_ANYWAY = "Merge anyway"
@@ -387,8 +388,15 @@ def _block_answer(decision: dict[str, Any] | None) -> str | None:
     none of the three."""
     if decision is None or decision.get("open") or decision.get("resolution") != ANSWERED:
         return None
-    option = str((decision.get("result") or {}).get("option") or "")
-    label = option.split(":", 1)[0].strip()
+    result = decision.get("result") or {}
+    text = result.get("answer")
+    if not isinstance(text, str) or not text:
+        # No text: the option the 1-based index names in the decision's options.
+        options = (decision.get("fields") or {}).get("options") or []
+        index = result.get("option")
+        named = type(index) is int and 1 <= index <= len(options)
+        text = str(options[index - 1]) if named else ""
+    label = text.split(":", 1)[0].strip()
     return label if label in (FIX_FIRST, MERGE_ANYWAY, CLOSE) else None
 
 
