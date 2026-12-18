@@ -101,7 +101,8 @@ A dependency bot's pull request has steps of its own ([below](#a-dependency-pull
      changed default, a new dependency). It fails even when the pull request's body names
      the change or argues for it: the issue's text, its `Intent revised` lines included, is
      the measure, and the block is `escalate` unless the author can simply take the change
-     out (`fixable`). So does a change that does less than the pull request claims. A typo fixed beside a changed line does not.
+     out (`fixable`). So does a change that does less than the pull request claims. A typo
+     fixed beside a changed line does not.
    - `done-when`: every done-when item of the issue that the pull request claims to meet
      (a ticked box, "Closes", a sentence in its body) is supported by the diff. `Closes` or
      `Fixes` claims them all; `Refs` claims only what the body says. An item that is a fact
