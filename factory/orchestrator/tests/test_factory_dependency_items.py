@@ -515,8 +515,8 @@ def test_an_ignored_bots_pr_gets_nothing():
     assert what([bump(author="app/dependabot", title="Bump made-up from 1.2.3 to 1.2.4")]) == []
 
 
-def test_a_bump_from_a_fork_is_a_decision():
-    assert what([bump(from_fork=True)]) == [("decision", 12, ("untrusted-author",))]
+def test_a_bump_from_a_fork_gets_nothing():
+    assert what([bump(from_fork=True)]) == []
 
 
 def test_a_closed_bump_gets_no_decision():
