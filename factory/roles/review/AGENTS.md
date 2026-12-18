@@ -29,13 +29,12 @@ Whether the fix works in the live system is another stage's question, not yours.
   `diff origin/<base>...<head_sha>` (the base branch is `baseRefName` in
   `gh pr view <number> --repo <repo> --json baseRefName,headRefOid,title,body,commits`).
 - **The two read points.** You judge the change against the files as they would be after
-  the merge, not as they were when its branch forked. The diff is read from the merge base
-  to `head_sha`, as above. A file the pull request changes is read at `head_sha`
-  (`show <head_sha>:<path>`); every other file, and every grep for what uses a changed thing,
-  is read at `origin/<base>`, the base branch's tip in the clone
+  the merge, not as they were when its branch forked. A file the pull request changes is
+  read at `head_sha` (`show <head_sha>:<path>`); every other file, and every grep for what
+  uses a changed thing, is read at `origin/<base>`, the base branch's tip in the clone
   (`show origin/<base>:<path>`, `grep <pattern> origin/<base>`). A branch behind its base
-  holds, in each file it does not change, the base as it was at the fork: not what merges. `python3 kit/check/git_read.py <name> diff --name-only <head_sha>...origin/<base>`
-  lists the files the base has changed since the fork: when one of them touches what the
+  holds, in each file it does not change, the base as it was at the fork: not what merges.
+  `diff --name-only <head_sha>...origin/<base>` lists the files the base has changed since the fork: when one of them touches what the
   pull request changes, the review says so in its summary. Your verdict is still on
   `head_sha`.
 - **You read the code and never run it.** No test, script, build or tool from the clone is
@@ -99,8 +98,10 @@ A dependency bot's pull request has steps of its own ([below](#a-dependency-pull
 3. **Make the four checks**, each `pass`, `fail` or `not-applicable`:
    - `scope`: the diff does what the issue asks and no more. A change the issue does not
      ask for and the fix does not need fails it (an unrelated refactor, a second fix, a
-     changed default, a new dependency). So does a change that does less than the pull
-     request claims. A typo fixed beside a changed line does not.
+     changed default, a new dependency). It fails even when the pull request's body names
+     the change or argues for it: the issue's text, its `Intent revised` lines included, is
+     the measure, and the block is `escalate` unless the author can simply take the change
+     out (`fixable`). So does a change that does less than the pull request claims. A typo fixed beside a changed line does not.
    - `done-when`: every done-when item of the issue that the pull request claims to meet
      (a ticked box, "Closes", a sentence in its body) is supported by the diff. `Closes` or
      `Fixes` claims them all; `Refs` claims only what the body says. An item that is a fact
@@ -330,22 +331,22 @@ says, and stop. One of these shapes:
 
 ```json
 {"close": {"verdict": "pass", "summary": "…", "comment": 1234567890,
-           "checks": [{"check": "scope", "outcome": "pass"},
-                      {"check": "done-when", "outcome": "pass"},
-                      {"check": "test", "outcome": "not-applicable", "note": "…"},
-                      {"check": "quoted-data", "outcome": "pass"}]}}
+  "checks": [{"check": "scope", "outcome": "pass"},
+    {"check": "done-when", "outcome": "pass"},
+    {"check": "test", "outcome": "not-applicable", "note": "…"},
+    {"check": "quoted-data", "outcome": "pass"}]}}
 ```
 
 ```json
 {"close": {"verdict": "block", "block": "fixable", "summary": "…", "comment": 1234567890,
-           "checks": [{"check": "scope", "outcome": "fail", "note": "…"}, …]}}
+  "checks": [{"check": "scope", "outcome": "fail", "note": "…"}, …]}}
 ```
 
 ```json
 {"create": [{"item": {"kind": "decision", "ticket": {"repo": "<owner/repo>", "number": 1},
-                      "summary": "…", "options": ["…", "…"]}, "as": "decision"}],
+    "summary": "…", "options": ["…", "…"]}, "as": "decision"}],
  "close": {"verdict": "block", "block": "escalate", "summary": "…", "comment": 1234567890,
-           "checks": […]}}
+  "checks": […]}}
 ```
 
 - `checks` has all four, once each. A `fail` needs a `note`; a block needs a failed check,
