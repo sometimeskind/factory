@@ -426,6 +426,19 @@ def test_an_issue_reopened_after_a_close_is_still_reopened():
     assert why(decide([reopened], [], [last], CFG, NOW)) == [("assess", 101, ("reopened",))]
 
 
+def test_an_issue_closed_elsewhere_and_reopened_unedited_is_reopened():
+    # homelab#4082: assessed open, closed by a PR or the operator (no assessment since #3750),
+    # reopened with nothing edited: its hash is the last assessment's again.
+    last = assessed(issue(), closed_at=NOW - timedelta(days=2))
+    reopened = issue(reopened_at=NOW - timedelta(hours=1))
+    assert why(decide([reopened], [], [last], CFG, NOW)) == [("assess", 101, ("reopened",))]
+
+
+def test_a_reopen_before_the_last_assessment_of_an_unchanged_issue_wakes_nothing():
+    last = assessed(issue(), closed_at=NOW - timedelta(days=2))
+    assert decide([issue(reopened_at=NOW - timedelta(days=9))], [], [last], CFG, NOW) == []
+
+
 # An open assess item on an issue closed before the window can never be claimed: the
 # dispatcher claims with the issue's hash, and the reconciler stops reading the issue (#3238).
 
