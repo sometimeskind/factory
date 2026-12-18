@@ -228,7 +228,8 @@ class McpDispatcherBoard(_McpClient):
         self, item_id: str, run_id: str, cap_minutes: int, seat: str, seat_type: str, input_hash: str | None
     ) -> Claimed | NotClaimed:
         """Claim the item for the run `run_id`, from `seat`. `input_hash` is the issue's
-        current hash, for an assess item on an issue and a work item that carries one."""
+        current hash, for an assess or a plan item on an issue and a work item that carries
+        one."""
         arguments: dict[str, Any] = {
             "item_id": item_id,
             "run_id": run_id,

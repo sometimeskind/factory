@@ -121,7 +121,7 @@ from .secret import Secret
 from .tokens import GitHubToken
 
 # The run ID as new_run_id makes it; the wrapper checks the same shape.
-RUN_ID = re.compile(r"(assess|work|review|deploy-check|retro|health|digest)-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6}")
+RUN_ID = re.compile(r"(assess|work|review|deploy-check|plan|retro|health|digest)-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6}")
 WRAPPER = Path("/usr/local/libexec/factory/factory-run")
 # Where a run's directory is, as the unit sees it (the wrapper's RUNS).
 FACTORY_RUNS = "/var/home/factory/runs"
@@ -180,11 +180,14 @@ MODEL_BACKOFF_FILE = "model-backoff.json"
 MODEL_BACKOFF = timedelta(hours=6)
 MODEL_BACKOFF_MAX = timedelta(days=8)
 ROLE_FILES = ("AGENTS.md", claude_code.ROLE_SETTINGS)
-# The stages whose kit has `issue-items.json` (the board's `my_issue_items`, an assess run's tool).
-READS_ISSUE_ITEMS = frozenset({"assess"})
+# The stages whose kit has `issue-items.json` (the board's `my_issue_items`): assess, and plan,
+# which reads what was done about its issue before it writes the issue's Order list (homelab#4078).
+READS_ISSUE_ITEMS = frozenset({"assess", "plan"})
 # An assess run's probes (#3680): what the kit carries for the launcher's probe step, which
-# factory-run.sh looks for by this name.
+# factory-run.sh looks for by this name. The stages whose kit may carry it: the one whose role
+# has the probe step's script (`role/probes.py`).
 PROBES_FILE = "probes.json"
+PROBED = frozenset({"assess"})
 # A ticket's handoff note in the kit of its next run that starts a new session (homelab#3693).
 HANDOFF_FILE = "handoff.md"
 # How much of the board's refusal of a result the log keeps (_refusal).
@@ -758,7 +761,8 @@ def kit(
     the run's `kit/`, which the unit mounts read-only, so the agent can't change its own
     role, settings or check. `issues` is for a stage that reads the issue's text (review):
     its `issues/` directory is there even when it is empty, so "no issue" is not a guess.
-    `issue_items` is for an assess run: the board's `my_issue_items` as `issue-items.json`.
+    `issue_items` is for an assess or a plan run: the board's `my_issue_items` as
+    `issue-items.json`.
     `mcp` is the run's `--mcp-config`, as `mcp.json` (a stage with Grafana). `refused` is for
     a deploy check: why its release is refused (`release_refused`), as `check/release.json`,
     which its result check reads. `probes` is for an assess run whose issue's latest closed
@@ -967,7 +971,7 @@ class SystemdRunner:
         self._role_problem(stage, role)
         async with self._open_board(run.run_token) as board:
             item = await board.my_item()
-            # An assess run reads what was done about its issue, and never sees the board.
+            # An assess or a plan run reads what was done about its issue, and never sees the board.
             issue_items = await board.my_issue_items() if stage in READS_ISSUE_ITEMS else None
         if item.get("id") != run.item["id"]:
             raise RunnerError(f"my_item answered {item.get('id')}, not {run.item['id']}")
@@ -1092,8 +1096,10 @@ class SystemdRunner:
         # A deploy check's releases the role forbids, read as `core` (#3657): in the kit for
         # the run's own check, and in the record for the check before the submit.
         refused = await asyncio.to_thread(self._release_refused, item) if stage == "deploy-check" else None
-        # The probes of the issue's latest closed work item, run before the model (#3680).
-        probes = await asyncio.to_thread(self._probes, issue_items) if issue_items is not None else None
+        # The probes of the issue's latest closed work item, run before the model (#3680): an
+        # assess run's only, whose role has the probe step's script. A plan run reads the same
+        # items and runs no probe (homelab#4078).
+        probes = await asyncio.to_thread(self._probes, issue_items) if issue_items is not None and stage in PROBED else None
         packed = kit(
             manifest, item, agent, role, schema, issues, issue_items,
             GRAFANA_MCP if grafana else None, self.critical_namespaces(), refused, probes, handoff,

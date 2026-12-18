@@ -17,10 +17,11 @@ The rules (docs/how-it-works.md, "The loop"; docs/README.md, "The factory's tick
     `Intent revised` line (`revised`, reconciler.revised_from, #3843) is still its own: the
     board stamps the item with the hash its assessment was claimed under, from before the
     line, and the claim carries that hash, which the board compares with the item's.
-  - `no-hash`: an `assess` item on an issue, or a `work` item that carries a hash, whose
-    issue the reconciler did not read in this pass, so there is no current hash to claim
-    it with. An `assess` item on a PR (factory-board#18: `pr` set, `issue` null) carries no
-    hash and is claimed without one.
+  - `no-hash`: an `assess` or a `plan` item on an issue, or a `work` item that carries a
+    hash, whose issue the reconciler did not read in this pass, so there is no current hash
+    to claim it with. An `assess` item on a PR (factory-board#18: `pr` set, `issue` null)
+    carries no hash and is claimed without one. A `plan` item (homelab#4078) is claimed with
+    its issue's current hash, as an assess item is.
   - `no-stage`: a stage with no `factory/stages/<stage>/stage.toml`, so no seat and no cap.
 - The pause: while the operator's pause stands on the board (`paused` in the answer of
   `list_claimable`), only a `health` or a `digest` item is considered. With none of those
@@ -117,6 +118,9 @@ MEMINFO = Path("/proc/meminfo")
 # read (`usage-share`) or the factory's own points are (`own-share`).
 STARTS_WHEN_PAUSED = frozenset({"health", "digest"})
 USAGE_SHARES = frozenset({"usage-share", "own-share"})
+# The stages whose item on an issue is claimed with the issue's current hash: the board stamps
+# it on the item (homelab#4078 for `plan`). A `work` item carries its own (`_claimable`).
+CLAIMED_WITH_THE_HASH = frozenset({"assess", "plan"})
 
 
 @dataclass(frozen=True)
@@ -153,7 +157,7 @@ class Decision:
     queue: int
     # The board's running claims: the seats that are taken.
     running: int
-    # The hash a claim would carry (assess on an issue, and work on an issue).
+    # The hash a claim would carry (assess, plan and work on an issue).
     input_hash: str | None = None
     cap_minutes: int | None = None
     # The seat the run would take, on a start.
@@ -289,9 +293,9 @@ def _claimable(
     for item in queue:
         kind, issue = item["kind"], _issue(item)
         current = hashes.get(issue) if issue else None
-        # The board stamps an assess item on an issue with the hash and checks a work item's;
-        # an assess item on a PR has no issue, so no hash, and is claimed without one.
-        carries = (kind == "assess" and issue is not None) or (kind == "work" and item.get("input_hash") is not None)
+        # The board stamps an assess or a plan item on an issue with the hash and checks a work
+        # item's; an assess item on a PR has no issue, so no hash, and is claimed without one.
+        carries = (kind in CLAIMED_WITH_THE_HASH and issue is not None) or (kind == "work" and item.get("input_hash") is not None)
         if kind not in cfg.stages:
             skipped.append((item["id"], "no-stage"))
         elif carries and current is None:
