@@ -6,9 +6,8 @@ before the write that replaces it.
 
 The rules (docs/how-it-works.md, "Rules that hold across the stages"; docs/README.md):
 
-- A PR from a fork, or by anyone else who is not a trusted author or a dependency bot, gets a
-  `decision` item when it is ready and nothing else while open; decisions are only logged in
-  build step 3.
+- A PR from a fork, or by anyone else who is not a trusted author or a dependency bot, gets
+  nothing while open: no item and no run, a decision included (homelab#3940).
 - **A dependency bot's PR** (#3001, "Dependency and bot PRs"; nothing while its author is in
   `ignored_authors`), in two lanes (#4038). **Review: no lane**: every bump that may start
   (`_may_start`, `_starts`) gets its `review` item, whatever any other bump of its repo is
@@ -1166,8 +1165,7 @@ def _decide_open(
             merge = None
 
     if not trusted:
-        if ready:
-            actions.append(act("decision", "untrusted-author"))
+        # Nothing new for a stranger's or a fork's PR, a decision included (homelab#3940).
         return actions
     if not ready:
         return actions

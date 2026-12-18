@@ -7,9 +7,8 @@ tick re-reads the state and writes only what is missing.
 
 The rules (docs/how-it-works.md, "The loop"):
 
-- Only an issue opened by a trusted author is assessed. Anyone else's open issue is a
-  `decision` item for the operator that withholds the title; in build step 3 that item is
-  only logged.
+- Only an issue opened by a trusted author is assessed. Anyone else's issue gets nothing:
+  no item and no run, a decision included (homelab#3940).
 - A `parked` issue gets nothing, and its unclaimed assess item is closed as superseded.
 - An open issue is assessed when it was never assessed (`new`), or when its staleness hash
   differs from the one its last assessment ran under (`changed`, or `reopened` when it was
@@ -285,8 +284,7 @@ def decide(
                 actions.append(Action("supersede", issue.repo, issue.number, ("parked",), item_id=item["id"]))
             continue
         if issue.author not in cfg.trusted_authors:
-            if issue.is_open:
-                actions.append(Action("decision", issue.repo, issue.number, ("untrusted-author",)))
+            # Nothing for a stranger's issue, a decision included (homelab#3940).
             continue
         if held:
             continue
