@@ -433,11 +433,52 @@ def test_a_refused_review_request_is_an_error_and_the_item_is_still_written(tmp_
     assert "review request" in capsys.readouterr().out
 
 
-def test_a_decision_on_a_pr_is_only_logged(tmp_path, capsys):
+def test_a_decision_on_a_pr_is_written_once_under_its_key(tmp_path, capsys):
+    # homelab#4095: written to the board, not only logged.
+    gone = pr(state="closed", closed_at=NOW, issues=(101,))
     board = FakeBoard()
-    status, _ = run("write", board, tmp_path, issues=[], prs=[pr(state="closed", closed_at=NOW)])
-    assert status == 0 and board.writes == [] and board.operator_writes == []
-    assert f"does=would-write kind=decision pr={HOMELAB}#12 head={'a' * 12} why=closed-unmerged" in capsys.readouterr().out
+    status, _ = run("write", board, tmp_path, issues=[], prs=[gone])
+    assert status == 0 and board.writes == []
+    ((item, key, urgent),) = board.operator_writes
+    assert (item["kind"], item["ticket"], key, urgent) == ("decision", {"repo": HOMELAB, "number": 101}, "closed-unmerged:homelab:12", False)
+    out = capsys.readouterr().out
+    assert f"does=write kind=pr-decision pr={HOMELAB}#12 head={'a' * 12} why=closed-unmerged" in out
+    assert "would-write" not in out
+    # The next pass lists it under its key: nothing is written again, and it stays open.
+    written = {"id": "dec00001", "kind": "decision", "key": key, "held_by": "process:reconciler", "open": True,
+               "created_at": NOW.isoformat(), "fields": item}
+    board = FakeBoard(pipeline=[written])
+    status, _ = run("write", board, tmp_path, issues=[], prs=[gone])
+    assert status == 0 and board.operator_writes == [] and board.closes == []
+
+
+def test_a_reopened_pr_closes_its_closed_unmerged_decision(tmp_path):
+    written = {"id": "dec00001", "kind": "decision", "key": "closed-unmerged:homelab:12", "held_by": "process:reconciler",
+               "open": True, "created_at": NOW.isoformat(), "fields": {"kind": "decision", "ticket": {"repo": HOMELAB, "number": 101}}}
+    board = FakeBoard(pipeline=[written])
+    status, _ = run("write", board, tmp_path, issues=[], prs=[pr(checks="pending", issues=(101,))])
+    assert status == 0 and board.closes == [("dec00001", "reopened", True)]
+
+
+def test_the_orphaned_limit_decision_is_written_under_its_key(tmp_path, capsys):
+    one = issue(101)
+    earlier = [
+        assess_item(101, item_id=f"ass0000{n}", is_open=False, reasons=["orphaned"], input_hash=issue_hash(one, "parked"),
+                    closed_at=NOW - timedelta(hours=n))
+        for n in (1, 2)
+    ]
+    board = FakeBoard(pipeline=earlier, assessments=[earlier[0]])
+    status, _ = run("write", board, tmp_path, issues=[one], orphan_sweep=True)
+    assert status == 0 and board.writes == []
+    ((item, key, urgent),) = board.operator_writes
+    assert (item["kind"], item["ticket"], key, urgent) == ("decision", {"repo": HOMELAB, "number": 101}, "orphaned-limit:homelab:101", False)
+    assert f"does=write kind=orphan-decision issue={HOMELAB}#101 why=orphaned-limit" in capsys.readouterr().out
+    # The next pass: open, it is neither written again nor closed.
+    written = {"id": "dec00101", "kind": "decision", "key": key, "held_by": "process:reconciler", "open": True,
+               "created_at": NOW.isoformat(), "fields": item}
+    board = FakeBoard(pipeline=[*earlier, written], assessments=[earlier[0]])
+    status, _ = run("write", board, tmp_path, issues=[one], orphan_sweep=True)
+    assert status == 0 and board.operator_writes == [] and board.closes == []
 
 
 def test_a_pr_from_a_fork_is_not_even_logged(tmp_path, capsys):
