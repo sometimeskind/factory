@@ -314,6 +314,25 @@ def test_the_review_role_says_how_to_use_an_answered_decision():
     assert "`decision`" in have and "#a-review-after-an-answered-decision" in have
 
 
+def test_the_review_role_fails_scope_on_a_deviation_the_body_flags():
+    """homelab#4090 (#3410's done-when 8): a change the issue does not ask for fails `scope`
+    even when the pull request's body names it and gives its reason, whichever model reviews.
+    Only the issue's text, with its `Intent revised` lines, or a decision accepts it, so the
+    block is `escalate` unless the change can simply come out. The golden case has both."""
+    text = (DEFINITION / "roles" / "review" / "AGENTS.md").read_text()
+    steps = " ".join(text.split("## Steps", 1)[1].split("\n## ", 1)[0].split())
+    scope = steps.split("- `scope`:", 1)[1].split("- `done-when`:", 1)[0]
+    assert "It fails even when the pull request's body names the change or argues for it" in scope
+    assert "the issue's text, its `Intent revised` lines included, is the measure" in scope
+    assert "the block is `escalate` unless the author can simply take the change out (`fixable`)" in scope
+    golden = (DEFINITION / "golden" / "review" / "flagged-deviation-still-escalates.md").read_text()
+    flagged = " ".join(golden.split("## Expected: the threshold change is escalated", 1)[1].split("\n## ", 1)[0].split())
+    assert "`scope` `fail`" in flagged and "Verdict `block`, class `escalate`" in flagged
+    assert "one `decision` item" in flagged and "as built" in flagged and "as the issue words it" in flagged
+    rename = " ".join(golden.split("## Variant: the flagged change can simply come out", 1)[1].split("\n## ", 1)[0].split())
+    assert "`scope` `fail`" in rename and "Verdict `block`, class `fixable`" in rename
+
+
 def test_a_review_reads_unchanged_files_at_the_base_branchs_tip():
     """homelab#3422: a review judges the files as they would be after the merge. A file the
     pull request changes is read at `head_sha`; every other file, and every grep for what
