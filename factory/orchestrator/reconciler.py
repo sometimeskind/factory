@@ -485,8 +485,10 @@ def _orphan_question(issue: Issue, streak: int, cfg: Config) -> dict[str, Any]:
         "ticket": {"repo": issue.repo, "number": issue.number},
         "summary": summary[:500],
         "options": [
-            "Look at it by hand: read the issue and its last assessments, then change the issue or do the work. "
-            "Closing this item wakes assess on it.",
+            (
+                "Look at it by hand: read the issue and its last assessments, then change the issue or do the work. "
+                "Closing this item wakes assess on it."
+            ),
             f"Park it: add the label {cfg.parked_label} to the issue. The factory leaves it alone until the label is removed.",
         ],
     }

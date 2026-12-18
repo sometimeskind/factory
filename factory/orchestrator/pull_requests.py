@@ -358,8 +358,10 @@ def _pr_question(pr: PullRequest, why: str, cfg: Config, *, rounds: int = 0, cau
             "It gets no review and no merge until you approve its head."
         )
         options = [
-            "Approve: approve the PR's head on GitHub once the version's fault is fixed. It is then reviewed and merged as any "
-            "other bump, and this item closes.",
+            (
+                "Approve: approve the PR's head on GitHub once the version's fault is fixed. It is then reviewed and merged as any "
+                "other bump, and this item closes."
+            ),
             f"{CLOSE}: close the PR on GitHub. The bot takes the version as declined and opens a PR for the next one.",
         ]
     item: dict[str, Any] = {"kind": "decision", "summary": _single_line(summary, 500), "options": options}
