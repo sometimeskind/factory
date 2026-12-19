@@ -282,13 +282,14 @@ usage_backoff_minutes = 60
 # The factory's own budget is own_five_hour_share and own_seven_day_share below.
 five_hour_share = 0.85
 seven_day_share = 0.85
-# The factory's own share (#3753): no run starts while the factory's own runs have used this
-# share of the current 5-hour window, or that share of the current week, whatever the
-# operator's sessions used (the operator, 2026-12-10). Counted from each collected run's
-# points (usage.py's ledger, own-usage.json); a run's points include whatever else ran
-# beside it, so it stops early rather than late. An urgent item is held by the weekly one only.
+# The factory's own share (#3753): no run starts while the factory's own runs have used
+# own_five_hour_share of the current 5-hour window, or own_seven_day_share of the current
+# week, whatever the operator's sessions used (the operator, 2026-12-10; the weekly share
+# from 0.50 to 0.75 on 2026-12-19, homelab#4124). Counted from each collected run's points
+# (usage.py's ledger, own-usage.json); a run's points include whatever else ran beside it,
+# so it stops early rather than late. An urgent item is held by the weekly one only.
 own_five_hour_share = 0.50
-own_seven_day_share = 0.50
+own_seven_day_share = 0.75
 # An urgent item starts while the 5-hour window is under this share (#3453): a fix for
 # something broken doesn't wait hours for the window to start again. Not 1.0: the reconciler
 # and the board write urgent items with nobody's say (an alert's, an unhealthy deploy

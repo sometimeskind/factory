@@ -192,7 +192,7 @@ def test_the_committed_definition_runs_three_stages_with_the_designs_values():
     # The combined ceiling, and the factory's own share whatever the sessions use (#3753).
     assert (cfg.five_hour_share, cfg.seven_day_share, cfg.usage_reading.total_seconds()) == (0.85, 0.85, 600)
     assert cfg.urgent_five_hour_share == 0.85
-    assert (cfg.own_five_hour_share, cfg.own_seven_day_share) == (0.5, 0.5)
+    assert (cfg.own_five_hour_share, cfg.own_seven_day_share) == (0.5, 0.75)
 
 
 def test_the_committed_stages_have_the_designs_caps_and_a_normal_and_an_urgent_seat_each():
