@@ -2,4 +2,4 @@
 # board with (factory/orchestrator/board.py). Installed into the tick's venv by
 # ucore/factory/factory-tick.sh; CI installs nothing, the tests use a fake board.
 # Pinned; Renovate's pip_requirements manager keeps it current.
-fastmcp==4.2.8
+fastmcp==4.2.10
