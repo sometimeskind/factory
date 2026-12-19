@@ -121,7 +121,7 @@ The rules (docs/how-it-works.md, "Rules that hold across the stages"; docs/READM
   closed, settles that head: no `merge` item is written for it again.
 - **deploy-check**: one per merged PR, with the issues the PR references. Written closed
   when the merge deploys nothing here (a satellite whose merge builds no chained image, as
-  factory-board's: "deploys through homelab"; no changed
+  agent-matrix's: "deploys through homelab"; no changed
   path under the repo's `deploy_paths`: "nothing to deploy"); otherwise claimable from
   `deploy_check_delay` after the merge. The ones written closed come after every open one
   of the pass: a closed one wakes assess for an issue no open deploy-check names yet. A
