@@ -37,9 +37,10 @@ handoff note ([below](#the-handoff)).
   operator's (a fork, below).
 - `python3 kit/role/git_work.py`, from the working directory, for every change to the
   clone's git: `start`, `status`, `diff`, `diff --staged`, `add <path>…`,
-  `restore <path>…`, `commit --file message.txt`, `sync`, `push`. It takes no branch, no
-  remote and no option: the branch is `fix/loop-<issue number>`, or your pull request's own,
-  and it is the only thing pushed. Plain `git` and a command that starts with `cd` are
+  `restore <path>…`, `rm <path>…` (deletes tracked files and stages it: the Write and
+  Edit tools can't delete one), `commit --file message.txt`, `sync`, `push`. It takes no
+  branch, no remote and no option: the branch is `fix/loop-<issue number>`, or your pull
+  request's own, and it is the only thing pushed. Plain `git` and a command that starts with `cd` are
   refused.
 - `python3 kit/check/git_read.py <name> <verb> …` to read the clone's history (`log`,
   `show`, `diff`, `grep`, `ls-tree`, `merge-base`, `rev-parse`), each option spelled in full.

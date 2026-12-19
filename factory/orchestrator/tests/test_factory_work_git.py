@@ -129,7 +129,7 @@ def test_a_pull_request_that_is_not_the_factory_s_open_one_is_refused(run_dir, c
 
 def test_nothing_is_committed_or_pushed_off_the_run_s_branch(run_dir, capsys):
     (run_dir / "message.txt").write_text("x\n")
-    for argv in (["add", "a.txt"], ["commit", "--file", str(run_dir / "message.txt")], ["push"], ["sync"], ["restore", "a.txt"]):
+    for argv in (["add", "a.txt"], ["commit", "--file", str(run_dir / "message.txt")], ["push"], ["sync"], ["restore", "a.txt"], ["rm", "a.txt"]):
         assert call(run_dir, argv) == 2 and "run `start` first" in capsys.readouterr().err
 
 
@@ -138,6 +138,47 @@ def test_a_path_the_run_may_not_change_is_refused(run_dir, capsys, path):
     assert call(run_dir, ["start"]) == 0
     capsys.readouterr()
     assert call(run_dir, ["add", path]) == 2 and capsys.readouterr().err.startswith("refused: ")
+
+
+def test_rm_deletes_a_tracked_file_and_stages_the_deletion(run_dir, capsys):
+    clone, remote = run_dir / "repos" / "widgets", run_dir.parent / "remote.git"
+    assert call(run_dir, ["start"]) == 0
+    capsys.readouterr()
+    assert call(run_dir, ["rm", "a.txt"]) == 0 and capsys.readouterr().out == "removed 1 path(s)\n"
+    assert not (clone / "a.txt").exists()
+    assert git(clone, "diff", "--staged", "--name-status") == "D\ta.txt"
+    (run_dir / "message.txt").write_text("chore: drop a.txt\n")
+    assert call(run_dir, ["commit", "--file", str(run_dir / "message.txt")]) == 0 and call(run_dir, ["push"]) == 0
+    assert "a.txt" not in git(remote, "ls-tree", "--name-only", "fix/loop-41").split()
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["rm", "../seed/a.txt"],
+        ["rm", "/etc/passwd"],
+        ["rm", ".git/config"],
+        ["rm", "work/plan.md"],
+        ["rm", "work"],
+        ["rm", ".github/workflows/ci.yml"],
+        ["rm", "--cached"],
+        ["rm", "new.txt"],
+        ["rm", "a.txt", "new.txt"],
+        ["rm", "."],
+        ["rm"],
+    ],
+    ids=["outside", "absolute", "git-s-own", "withheld", "withheld-dir", "workflow", "option", "untracked", "one-untracked", "a-directory", "no-path"],
+)
+def test_rm_refuses_a_path_the_run_may_not_delete_and_changes_nothing(run_dir, capsys, argv):
+    clone, seed = run_dir / "repos" / "widgets", run_dir.parent / "seed"
+    assert call(run_dir, ["start"]) == 0
+    (clone / "new.txt").write_text("untracked\n")
+    before = git(clone, "status", "--porcelain", "--untracked-files=all")
+    capsys.readouterr()
+    assert call(run_dir, argv) == 2 and capsys.readouterr().err.startswith("refused: ")
+    assert git(clone, "status", "--porcelain", "--untracked-files=all") == before == "?? new.txt"
+    for path in (clone / "a.txt", clone / "new.txt", clone / "work" / "plan.md", clone / ".github" / "workflows" / "ci.yml", clone / ".git" / "config", seed / "a.txt"):
+        assert path.is_file()
 
 
 def test_a_directory_s_add_never_stages_a_withheld_path(run_dir, capsys):

@@ -13,6 +13,7 @@ script, which changes the one clone the run's item names and pushes one branch:
     python3 kit/role/git_work.py diff [--staged]
     python3 kit/role/git_work.py add <path>…        (with what was deleted under a path)
     python3 kit/role/git_work.py restore <path>…    (the working tree back to the commit)
+    python3 kit/role/git_work.py rm <path>…         (a tracked file deleted, and staged so)
     python3 kit/role/git_work.py commit --file message.txt
         Commit what is staged, with the file as the message and the run's trailer.
     python3 kit/role/git_work.py sync
@@ -281,6 +282,20 @@ def restore(work: Work, given: list[str]) -> str:
     return f"restored {len(paths)} path(s)"
 
 
+def rm(work: Work, given: list[str]) -> str:
+    """Delete tracked files from the working tree and stage it (#4110): the run's Write and
+    Edit tools can only write a file. Never recursive, so a directory, which could hold a
+    withheld path, is refused by git itself."""
+    work.on_its_branch()
+    paths = work.paths(given)
+    # Every path is checked before any is deleted, so a refusal changes nothing.
+    for path in paths:
+        if work.git("ls-files", "--error-unmatch", "--", path, check=False).returncode != 0:
+            raise Refused(f"{path} is not tracked: nothing to delete")
+    work.git("rm", "--quiet", "--", *paths)
+    return f"removed {len(paths)} path(s)"
+
+
 def commit(work: Work, message_path: Path) -> str:
     work.on_its_branch()
     try:
@@ -329,10 +344,12 @@ def main(argv: list[str], kit: Path = KIT, root: Path | None = None, run=_run) -
             said = add(work, rest)
         elif command == "restore":
             said = restore(work, rest)
+        elif command == "rm":
+            said = rm(work, rest)
         elif command == "commit" and len(rest) == 2 and rest[0] == "--file":
             said = commit(work, Path(rest[1]))
         else:
-            raise Refused("usage: start | status | diff [--staged] | add <path>… | restore <path>… | commit --file <file> | sync | push")
+            raise Refused("usage: start | status | diff [--staged] | add <path>… | restore <path>… | rm <path>… | commit --file <file> | sync | push")
     except Refused as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return 2
