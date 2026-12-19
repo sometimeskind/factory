@@ -104,8 +104,10 @@ observation is a dated `assess` item, not a PR state.
   (`pull_requests.py`).
 - **A satellite merge's deploy check** waits for the Renovate digest PR that carries its
   image, and takes that PR's outcome ("The satellite chain", below). Only a satellite whose
-  merge builds no image of the chain (factory-board) has its check written closed as
-  `deploys-through-homelab` at the merge.
+  merge builds no image of the chain (agent-matrix, installed through homelab's `ucore/`)
+  has its check written closed as `deploys-through-homelab` at the merge. factory-board is
+  in the chain since homelab#3864: its image goes live through Renovate's digest PR of its
+  own, so a board change needs no hand bump in homelab.
 - **The reconciler writes every decision it takes as a keyed item** (homelab#4095). A trusted
   author's PR closed unmerged (`closed-unmerged:<repo>:<pr>`), the continuation and fixable
   limits (`continuation-limit:<repo>:<pr>`, `fixable-limit:<repo>:<pr>`), a bump that puts

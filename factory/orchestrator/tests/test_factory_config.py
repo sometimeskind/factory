@@ -459,7 +459,10 @@ def test_the_committed_chain_maps_each_satellite_image_to_its_repo():
         "transaction-pipeline": ("sometimeskind/transaction-pipeline", "CI"),
         "meals-mcp": ("sometimeskind/meals-mcp", "CI"),
         "factory-gateway": ("sometimeskind/factory-gateway", "CI"),
+        # homelab#3864: a board change goes live through its own Renovate digest PR.
+        "factory-board": ("sometimeskind/factory-board", "CI"),
     }
+    assert "factory-board" not in chain.outside
     # One merge in music-pipeline builds both its images.
     assert [image.name for image in chain.of("sometimeskind/music-pipeline")] == ["music-pipeline", "music-mcp"]
 

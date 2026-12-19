@@ -132,9 +132,8 @@ digest_wait_hours = 3
 # Our images the chain leaves out; a merge that builds only one of them keeps the deploy
 # check it had before. proton-bridge: its build sets no revision label and its bumps are held
 # for manual review (the operator, 2026-12-09), so a homelab PR that changes only
-# docker/proton-bridge/ is as before. factory-board: not among the issue's six satellites.
-# prins.id: built in a repo the factory does not list.
-outside = ["proton-bridge", "factory-board", "prins.id"]
+# docker/proton-bridge/ is as before. prins.id: built in a repo the factory does not list.
+outside = ["proton-bridge", "prins.id"]
 
 # The six satellites, by the workflow (its name) whose run on a merge to the default
 # branch builds and pushes the image. One merge in music-pipeline builds two images.
@@ -178,6 +177,14 @@ workflow = "CI"
 [[chain.images]]
 name = "factory-gateway"
 repo = "sometimeskind/factory-gateway"
+workflow = "CI"
+
+# The board (homelab#3864): homelab pins it in kubernetes/factory-board/ (the migrate init
+# container and the server, one digest), and Renovate bumps it in a PR of its own, outside the
+# image digests group. A board change is then one repository: no hand bump in homelab.
+[[chain.images]]
+name = "factory-board"
+repo = "sometimeskind/factory-board"
 workflow = "CI"
 
 # Built from homelab's own docker/<image>/ by .github/workflows/<image>.yml. A homelab PR
