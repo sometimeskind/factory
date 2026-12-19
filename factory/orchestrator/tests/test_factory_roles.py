@@ -609,6 +609,9 @@ def test_review_agy_settings_match_the_shadow_allowlist_and_disable_auto_mode():
         "command(git)",
         "command(herdr)",
         "command(gh pr comment)",
+        # The limits block says `date -u` gives the time; `date -f <file>` echoes the file's
+        # lines, so it is denied rather than allowed (homelab#4082).
+        "command(date)",
         # An explicit deny returns a tool error and the turn goes on; a command that is
         # neither allowed nor denied falls to Ask, which ends the run (#3410).
         "command(ls)",

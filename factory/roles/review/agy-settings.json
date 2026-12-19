@@ -21,6 +21,7 @@
     ],
     "deny": [
       "command(git)",
+      "command(date)",
       "command(herdr)",
       "command(gh pr comment)",
       "command(ls)",

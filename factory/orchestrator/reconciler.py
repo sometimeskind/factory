@@ -222,12 +222,15 @@ def _reason(issue: Issue, last: dict[str, Any] | None, parked_label: str) -> str
     assessed = last is not None and last.get("input_hash") is not None
     if not assessed:
         return "new"
+    # A reopen after the last assessment comes before the hash: an issue closed elsewhere (no
+    # assessment since #3750) and reopened unedited has that assessment's hash again (homelab#4082).
+    closed_item = _time(last.get("closed_at"))
+    if issue.reopened_at is not None and closed_item is not None and issue.reopened_at > closed_item:
+        return "reopened"
     # The run's own `Intent revised` line is no change (#3843).
     if assessed_as(issue, last["input_hash"], parked_label):
         return None
-    closed_item = _time(last.get("closed_at"))
-    reopened = issue.reopened_at is not None and closed_item is not None and issue.reopened_at > closed_item
-    return "reopened" if reopened else "changed"
+    return "changed"
 
 
 def _assessed_from(last: dict[str, Any] | None) -> datetime | None:

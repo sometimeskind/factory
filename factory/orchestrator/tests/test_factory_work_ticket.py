@@ -163,15 +163,30 @@ def test_a_run_s_handoff_note_is_kept_by_the_ticket_and_given_to_its_next_fresh_
     world.sudo.collected = {"result.json": READY | {"handoff": NOTE}, "harness.tail": harness_tail()}
     _, kit = world.start(FIRST)
     # The ticket's first run has no note to read.
-    assert "handoff.md" not in kit and "handoff" not in json.loads(kit["manifest.json"])
+    assert "handoff.md" not in kit and "handoff_run" not in json.loads(kit["manifest.json"])
     assert world.finish() == 0
     assert (world.ticket()["handoff"], world.ticket()["handoff_run"]) == (NOTE, FIRST)
     # It never reaches the board.
     assert "Not to redo" not in repr(world.log)
     _, kit = world.start(SECOND, ON_PR)
-    assert kit["handoff.md"].decode() == NOTE and json.loads(kit["manifest.json"])["handoff"] == FIRST
+    assert kit["handoff.md"].decode() == NOTE and json.loads(kit["manifest.json"])["handoff_run"] == FIRST
     prompt = json.loads(kit["agent.json"])["argv"][-1]
     assert f"The ticket's earlier run {FIRST} left a handoff note for you in kit/handoff.md" in prompt
+
+
+def test_a_handed_off_run_that_writes_no_note_keeps_the_ticket_s_note(tmp_path, definition):
+    # homelab#4082: the manifest names the note's writer for the prompt; a run that started
+    # from the note and wrote none of its own must not hand that run ID to the ticket as a note.
+    world = World(tmp_path, definition)
+    world.runner._cfg = config(stages=STAGES, continuation="handoff")
+    world.sudo.collected = {"result.json": READY | {"handoff": NOTE}, "harness.tail": harness_tail()}
+    world.start(FIRST)
+    world.finish()
+    world.sudo.collected = {"result.json": READY, "harness.tail": harness_tail()}
+    _, kit = world.start(SECOND, ON_PR)
+    assert kit["handoff.md"].decode() == NOTE
+    assert world.finish() == 0
+    assert (world.ticket()["handoff"], world.ticket()["handoff_run"]) == (NOTE, FIRST)
 
 
 def test_a_resumed_run_gets_no_handoff_file_and_a_run_that_writes_no_note_keeps_the_last(tmp_path, definition):
