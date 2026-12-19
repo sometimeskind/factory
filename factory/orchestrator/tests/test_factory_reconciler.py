@@ -23,6 +23,7 @@ from helpers_factory import (
 )
 
 from factory.orchestrator.reconciler import (
+    RECONCILER,
     Action,
     apply,
     decide,
@@ -281,9 +282,9 @@ def test_a_parked_parent_gets_none():
     assert held_decide([parked], assessments=[assessed_at(parent(labels=["parked"]), 2)]) == []
 
 
-def test_another_authors_parent_gets_no_assess_item():
+def test_another_authors_parent_gets_nothing():
     theirs = parent(1, author="someone-else")
-    assert why(held_decide([theirs], assessments=[assessed_at(theirs, 2)])) == [("decision", 101, ("untrusted-author",))]
+    assert held_decide([theirs], assessments=[assessed_at(theirs, 2)]) == []
 
 
 def test_a_parent_with_another_open_sub_issue_is_woken_all_the_same():
@@ -339,9 +340,10 @@ def test_the_apps_issue_is_assessed():
     assert why(decide([issue(author="app/sometimeskind-pilot")], [], [], CFG, NOW)) == [("assess", 101, ("new",))]
 
 
-def test_another_authors_issue_is_a_decision_not_an_assess_item():
+def test_another_authors_open_issue_gets_nothing():
+    # homelab#3940: a stranger's issue gets no item and no run, a decision included.
     for author in ("app/renovate", "someone-else", ""):
-        assert why(decide([issue(author=author)], [], [], CFG, NOW)) == [("decision", 101, ("untrusted-author",))]
+        assert decide([issue(author=author)], [], [], CFG, NOW) == []
 
 
 def test_another_authors_closed_issue_gets_nothing():
@@ -592,7 +594,7 @@ def test_a_closed_sub_issue_does_not_cover():
 
 
 def test_an_issue_with_an_action_decided_in_this_pass_is_no_orphan():
-    decided = [Action("decision", HOMELAB, 101, ("untrusted-author",))]
+    decided = [Action("orphan-decision", HOMELAB, 101, ("orphaned-limit",))]
     assert sweep([issue()], decided=decided) == []
 
 
@@ -643,7 +645,7 @@ def test_one_assessment_the_sweep_woke_is_followed_by_another():
 def test_after_the_limit_of_sweep_only_assessments_the_next_is_a_decision():
     earlier = [woken(101, ["orphaned"], 2), woken(101, ["orphaned"], 1)]
     (action,) = sweep([issue()], items=earlier)
-    assert (action.kind, action.number, action.why) == ("decision", 101, ("orphaned-limit",))
+    assert (action.kind, action.number, action.why) == ("orphan-decision", 101, ("orphaned-limit",))
 
 
 def test_only_assessments_in_a_row_count_toward_the_limit():
@@ -663,14 +665,87 @@ def test_another_issues_sweep_assessments_do_not_count():
 
 def test_the_orphan_limit_comes_from_the_config():
     earlier = [woken(101, ["orphaned"], 1)]
-    assert why(sweep([issue()], items=earlier, cfg=config(orphan_limit=1))) == [("decision", 101, ("orphaned-limit",))]
+    assert why(sweep([issue()], items=earlier, cfg=config(orphan_limit=1))) == [("orphan-decision", 101, ("orphaned-limit",))]
+
+
+# --- the orphaned limit's decision, written under its key (homelab#4095) ---
+
+ORPHAN_KEY = "orphaned-limit:homelab:101"
+
+
+def orphan_decision(number=101, *, is_open=True, held_by=RECONCILER, hours_ago=3):
+    """The decision the sweep wrote under its key, as `list_pipeline_items` lists it."""
+    item = {
+        "id": f"dec00{number}", "assignee": "operator", "kind": "decision", "key": f"orphaned-limit:homelab:{number}",
+        "subject": f"issue {HOMELAB}#{number}", "held_by": held_by, "open": is_open,
+        "created_at": (NOW - timedelta(hours=hours_ago)).isoformat(),
+        "fields": {"kind": "decision", "ticket": {"repo": HOMELAB, "number": number}, "summary": "made up", "options": ["a", "b"]},
+    }
+    if not is_open:
+        item |= {"closed_at": (NOW - timedelta(hours=1)).isoformat(), "resolution": "answered", "result": {"option": 1}}
+    return item
+
+
+def test_the_orphaned_limit_is_a_decision_item_under_its_key_with_the_issue_as_ticket():
+    earlier = [woken(101, ["orphaned"], 2), woken(101, ["orphaned"], 1)]
+    (action,) = sweep([issue()], items=earlier)
+    assert (action.kind, action.subject, action.item_key) == ("orphan-decision", "issue", ORPHAN_KEY)
+    assert action.item["kind"] == "decision" and action.item["ticket"] == {"repo": HOMELAB, "number": 101}
+    assert len(action.item["summary"]) <= 500
+    # Look at it by hand or park it: no option raises the limit.
+    assert [option.split(":", 1)[0] for option in action.item["options"]] == ["Look at it by hand", "Park it"]
+
+
+def test_the_orphaned_limit_decision_is_written_once_per_key():
+    earlier = [woken(101, ["orphaned"], 4), woken(101, ["orphaned"], 3)]
+    # Open, it holds the issue; closed within the lookback, its key is known.
+    assert sweep([issue()], items=[*earlier, orphan_decision()]) == []
+    assert sweep([issue()], items=[*earlier, orphan_decision(is_open=False)]) == []
+    # Another issue's decision is not this one's.
+    assert why(sweep([issue()], items=[*earlier, orphan_decision(102, is_open=False)])) == [("orphan-decision", 101, ("orphaned-limit",))]
+
+
+def test_a_closed_issue_closes_its_orphaned_limit_decision():
+    gone = issue(is_open=False, closed_at=NOW - timedelta(hours=1))
+    (action,) = decide([gone], [orphan_decision()], [], CFG, NOW)
+    assert (action.kind, action.number, action.why, action.item_id) == ("supersede", 101, ("closed",), "dec00101")
+
+
+def test_an_issue_closed_before_the_window_closes_its_orphaned_limit_decision():
+    # Every open issue is read, so one missing from the read is closed and out of the window.
+    assert why(decide([], [orphan_decision()], [], CFG, NOW)) == [("supersede", 101, ("closed",))]
+    # Unless the read of closed issues was cut: it may be one of those left out.
+    assert decide([], [orphan_decision()], [], CFG, NOW, cut={HOMELAB}) == []
+
+
+def test_an_assess_run_that_closed_since_closes_the_orphaned_limit_decision():
+    one = issue()
+    ran = assessed(one, closed_at=NOW - timedelta(hours=1))
+    assert why(decide([one], [orphan_decision(hours_ago=3)], [ran], CFG, NOW)) == [("supersede", 101, ("assessed",))]
+    # The same run listed with the pipeline's items closes it too.
+    assert ("supersede", 101, ("assessed",)) in why(decide([one], [orphan_decision(hours_ago=3), ran], [], CFG, NOW))
+
+
+def test_the_orphaned_limit_decision_stays_while_its_fact_holds():
+    one = issue()
+    before = assessed(one, closed_at=NOW - timedelta(hours=4))
+    assert decide([one], [orphan_decision(hours_ago=3)], [before], CFG, NOW) == []
+    # An assess item closed without a run (superseded) is no assessment.
+    skipped = assess_item(101, is_open=False, closed_at=NOW - timedelta(hours=1))
+    assert decide([one], [orphan_decision(hours_ago=3)], [skipped, before], CFG, NOW) == []
+
+
+def test_an_orphaned_limit_decision_someone_else_holds_or_closed_is_left_alone():
+    gone = issue(is_open=False, closed_at=NOW - timedelta(hours=1))
+    assert decide([gone], [orphan_decision(held_by="human:tom")], [], CFG, NOW) == []
+    assert decide([gone], [orphan_decision(is_open=False)], [], CFG, NOW) == []
 
 
 # --- apply ---
 
 
 def test_decisions_are_deterministic_and_ordered():
-    issues = [issue(103), issue(101), issue(102, author="app/renovate")]
+    issues = [issue(103), issue(101), issue(102)]
     assert [a.number for a in decide(issues, [], [], CFG, NOW)] == [101, 102, 103]
     assert decide(issues, [], [], CFG, NOW) == decide(list(reversed(issues)), [], [], CFG, NOW)
 
@@ -680,12 +755,23 @@ def test_apply_writes_in_the_boards_tool_shapes():
     actions = [
         Action("assess", HOMELAB, 101, ("new",), not_before=NOW + timedelta(minutes=10)),
         Action("supersede", HOMELAB, 102, ("parked",), item_id="abcd1234"),
-        Action("decision", HOMELAB, 103, ("untrusted-author",)),
     ]
     written, errors = asyncio.run(apply(actions, board, write=True))
     assert (written, errors) == (2, [])
     assert board.writes == [({"kind": "assess", "issue": {"repo": HOMELAB, "number": 101}}, "2026-11-24T12:10:00+00:00", ["new"], None)]
     assert board.closes == [("abcd1234", "parked", True)]
+
+
+def test_apply_writes_each_decision_as_an_operator_item_under_its_key():
+    # homelab#4095: no decision is only logged any more.
+    board = FakeBoard()
+    item = {"kind": "decision", "ticket": {"repo": HOMELAB, "number": 103}, "summary": "made up", "options": ["one", "two"]}
+    actions = [
+        Action("orphan-decision", HOMELAB, 103, ("orphaned-limit",), item=item, item_key="orphaned-limit:homelab:103"),
+        Action("pr-decision", HOMELAB, 12, ("closed-unmerged",), subject="pr", head=HEAD, item=item, item_key="closed-unmerged:homelab:12"),
+    ]
+    assert asyncio.run(apply(actions, board, write=True)) == (2, [])
+    assert board.operator_writes == [(item, "orphaned-limit:homelab:103", False), (item, "closed-unmerged:homelab:12", False)]
 
 
 def test_apply_writes_nothing_unless_told_to():

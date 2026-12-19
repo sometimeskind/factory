@@ -6,9 +6,8 @@ before the write that replaces it.
 
 The rules (docs/how-it-works.md, "Rules that hold across the stages"; docs/README.md):
 
-- A PR from a fork, or by anyone else who is not a trusted author or a dependency bot, gets a
-  `decision` item when it is ready and nothing else while open; decisions are only logged in
-  build step 3.
+- A PR from a fork, or by anyone else who is not a trusted author or a dependency bot, gets
+  nothing while open: no item and no run, a decision included (homelab#3940).
 - **A dependency bot's PR** (#3001, "Dependency and bot PRs"; nothing while its author is in
   `ignored_authors`), in two lanes (#4038). **Review: no lane**: every bump that may start
   (`_may_start`, `_starts`) gets its `review` item, whatever any other bump of its repo is
@@ -57,7 +56,9 @@ The rules (docs/how-it-works.md, "Rules that hold across the stages"; docs/READM
   its bumps are still reviewed (#4038).
   **The revert rule**: a PR that puts back a version a revert merged in the last 30 days took
   out (`PullRequest.reverted_by`, read in github.py from the revert's `Reverts #<n>` and the
-  reverted PR's diff) gets a `decision` and no review or merge until the operator approves it.
+  reverted PR's diff) gets a `decision` (`reverted-version:<repo>:<pr>:<revert>`, homelab#4095)
+  and no review or merge until the operator approves it. The decision is superseded on that
+  approval, the merge or the close.
 - **review**: a ready PR with green checks on its head that the operator has not approved,
   once per head commit. A head that conflicts with its base gets none: it can't merge, and
   its rebase makes a new head with a review of its own (the operator, 2026-11-28). A
@@ -77,7 +78,9 @@ The rules (docs/how-it-works.md, "Rules that hold across the stages"; docs/READM
   App, when the ready PR conflicts, a check on its head failed, or the review the board
   closed last on its head is a `fixable` block (cause `review-block`); once per head commit
   and cause. After `continuation_limit` of them on one PR, or `fixable_rounds` of the
-  `review-block` ones, the next is a `decision` item. A conflict GitHub has not computed
+  `review-block` ones, the next is a `decision` item for the operator instead
+  (`continuation-limit:<repo>:<pr>`, `fixable-limit:<repo>:<pr>`, homelab#4095): take the PR
+  over or close it. It is superseded when the PR merges or closes. A conflict GitHub has not computed
   yet (`UNKNOWN`) writes none, and an open `conflict` one stays: only a `MERGEABLE` read
   of its head, or a new head, ends it (#3497). A failed check gets none in the pass that
   re-runs its head (`rerunning`, below): only a run that fails again is the work's.
@@ -118,7 +121,7 @@ The rules (docs/how-it-works.md, "Rules that hold across the stages"; docs/READM
   closed, settles that head: no `merge` item is written for it again.
 - **deploy-check**: one per merged PR, with the issues the PR references. Written closed
   when the merge deploys nothing here (a satellite whose merge builds no chained image, as
-  factory-board's: "deploys through homelab"; no changed
+  agent-matrix's: "deploys through homelab"; no changed
   path under the repo's `deploy_paths`: "nothing to deploy"); otherwise claimable from
   `deploy_check_delay` after the merge. The ones written closed come after every open one
   of the pass: a closed one wakes assess for an issue no open deploy-check names yet. A
@@ -145,7 +148,13 @@ The rules (docs/how-it-works.md, "Rules that hold across the stages"; docs/READM
   for the operator (`chain-decision`), once, and the check still waits (`_chained`). Such a
   bump in the issue repo holds no merge while it waits (`_in_flight`): the digest PR is a bump
   there too.
-- A trusted author's PR closed unmerged is a `decision` item.
+- A trusted author's PR closed unmerged is a `decision` item (`closed-unmerged:<repo>:<pr>`,
+  homelab#4095): re-open it to the factory or leave it closed. It is superseded when the PR
+  is reopened or merged.
+- **The operator's decisions of homelab#4095** (the two limits, a close unmerged, a reverted
+  version) are written once a key, with the first issue the PR references as their ticket,
+  so their close wakes assess; the reconciler reads no answer. A key that aged out of the
+  item lookback while its fact holds is written again.
 - **Urgent** (#3460): a PR's `review`, `merge` and `deploy-check` items are written urgent
   when the PR references an issue that an open urgent item on the board is about (its
   `issue`, `ticket` or `issues`), or when it came from an urgent `work` item: one whose run
@@ -256,26 +265,120 @@ BUILD_GRACE = timedelta(minutes=15)
 CHAIN_BUILD_FAILED = "chain-build-failed"
 CHAIN_NO_DIGEST = "chain-no-digest-pr"
 CHAIN_KEYS = {CHAIN_BUILD_FAILED: "chain-build", CHAIN_NO_DIGEST: "chain-digest"}
+# The operator's `decision` items on a PR (homelab#4095), the action's `why` and the first part
+# of its key: `<why>:<repo>:<pr>`, and `:<revert>` after a reverted version (the board's keys
+# take no `#` or `/`). Written once a key; superseded when the fact goes away (`_gone`).
+CONTINUATION_LIMIT = "continuation-limit"
+FIXABLE_LIMIT = "fixable-limit"
+CLOSED_UNMERGED = "closed-unmerged"
+REVERTED_VERSION = "reverted-version"
+PR_DECISION = "pr-decision"
+PR_DECISION_KEY = re.compile(r"(continuation-limit|fixable-limit|closed-unmerged|reverted-version):([^:/#]+):(\d+)(?::\d+)?")
+TAKE_OVER = (
+    "Take it over: finish the PR by hand or in a session on its branch. Once it is ready and green, the factory "
+    "reviews and merges it as any other; it sends it back to work no more."
+)
+CLOSE_IT = "Close it: close the PR on GitHub. Closing this item wakes assess on the issue, which decides what follows."
+
+
+def _keyed_pr(key: str) -> tuple[str, int] | None:
+    """The PR a decision's key names, as (the repo's last name part, number): a block's
+    (`BLOCK_KEY`) or one of the decisions of homelab#4095 (`PR_DECISION_KEY`)."""
+    block = BLOCK_KEY.fullmatch(key)
+    if block is not None:
+        return block.group(1), int(block.group(2))
+    other = PR_DECISION_KEY.fullmatch(key)
+    return (other.group(2), int(other.group(3))) if other is not None else None
 
 
 def _by_pr(items: list[dict[str, Any]], repos: Sequence[str] = ()) -> dict[tuple[str, int], list[dict[str, Any]]]:
-    """The items on each PR, by (repo, number). A block's decision (#3458) names its PR by its
-    key alone (`BLOCK_KEY`), whose repo is the last part of one of `repos`' names."""
+    """The items on each PR, by (repo, number). The reconciler's decisions on a PR (a block's,
+    #3458, and those of homelab#4095) name it by their key alone (`_keyed_pr`), whose repo is
+    the last part of one of `repos`' names."""
     found: dict[tuple[str, int], list[dict[str, Any]]] = {}
     names = {name.split("/")[-1]: name for name in repos}
     for item in items:
         fields = item.get("fields") or {}
         # Only with its fields, as every PR item: the rules below read them.
-        keyed = BLOCK_KEY.fullmatch(item.get("key") or "") if item.get("kind") == "decision" and isinstance(item.get("fields"), dict) else None
+        keyed = _keyed_pr(item.get("key") or "") if item.get("kind") == "decision" and isinstance(item.get("fields"), dict) else None
         if (item.get("subject") or "").startswith("pr ") and "repo" in fields and "number" in fields:
             found.setdefault((fields["repo"], fields["number"]), []).append(item)
         elif item.get("kind") == "assess" and isinstance(fields.get("pr"), dict):
             # An assess item about a PR (the red-CI clock's, or the board's after an
             # unhealthy deploy check) names it under `pr`.
             found.setdefault((fields["pr"].get("repo"), fields["pr"].get("number")), []).append(item)
-        elif keyed is not None and keyed.group(1) in names:
-            found.setdefault((names[keyed.group(1)], int(keyed.group(2))), []).append(item)
+        elif keyed is not None and keyed[0] in names:
+            found.setdefault((names[keyed[0]], keyed[1]), []).append(item)
     return found
+
+
+def _pr_decision_key(pr: PullRequest, why: str) -> str:
+    key = f"{why}:{pr.repo.split('/')[-1]}:{pr.number}"
+    return f"{key}:{pr.reverted_by}" if why == REVERTED_VERSION else key
+
+
+def _pr_decisions(items: list[dict[str, Any]], *whys: str) -> list[dict[str, Any]]:
+    """The open decisions of homelab#4095 the reconciler holds on the PR, of these kinds (the
+    first part of the key): an item a run or the operator holds is never closed here."""
+    found = []
+    for item in items:
+        keyed = PR_DECISION_KEY.fullmatch(item.get("key") or "")
+        if item.get("kind") == "decision" and keyed is not None and keyed.group(1) in whys and item.get("open") and item.get("held_by") == RECONCILER:
+            found.append(item)
+    return found
+
+
+def _pr_question(pr: PullRequest, why: str, cfg: Config, *, rounds: int = 0, cause: str | None = None) -> dict[str, Any]:
+    """The `decision` item of homelab#4095 on a PR: what happened, and the courses that follow
+    (no option raises a limit). The ticket is the first issue the PR references, if any, so
+    its close wakes assess on it; the reconciler reads no answer."""
+    name = f"{pr.repo.split('/')[-1]}#{pr.number}"
+    head = pr.head_sha[:12]
+    if why == CONTINUATION_LIMIT:
+        summary = (
+            f"{name} went back to work {rounds} times, the continuation limit of {cfg.continuation_limit}, and needs another "
+            f"round ({cause}) at {head}. The factory sends it back no more."
+        )
+        options = [TAKE_OVER, CLOSE_IT]
+    elif why == FIXABLE_LIMIT:
+        summary = (
+            f"The review blocked {name} as fixable {rounds} times, the limit of {cfg.fixable_rounds} rounds, and blocks it "
+            f"again at {head}: its comment on the PR says what is left. The factory sends it back no more."
+        )
+        options = [TAKE_OVER, CLOSE_IT]
+    elif why == CLOSED_UNMERGED:
+        summary = f"{name} was closed without a merge at {head}. Nothing of it is live, and the factory does nothing more with it."
+        options = [
+            "Re-open it to the factory: reopen the PR on GitHub. The factory takes it up again from its head, as any open PR.",
+            "Leave it closed: closing this item wakes assess on the issue, which decides whether it still needs work.",
+        ]
+    else:
+        summary = (
+            f"{name} puts back a version that the revert {pr.repo.split('/')[-1]}#{pr.reverted_by} took out in the last 30 days. "
+            "It gets no review and no merge until you approve its head."
+        )
+        options = [
+            (
+                "Approve: approve the PR's head on GitHub once the version's fault is fixed. It is then reviewed and merged as any "
+                "other bump, and this item closes."
+            ),
+            f"{CLOSE}: close the PR on GitHub. The bot takes the version as declined and opens a PR for the next one.",
+        ]
+    item: dict[str, Any] = {"kind": "decision", "summary": _single_line(summary, 500), "options": options}
+    if pr.issues:
+        item["ticket"] = _ticket(pr, cfg)[0]
+    return item
+
+
+def _pr_decision(pr: PullRequest, why: str, cfg: Config, known_keys: frozenset[str], **said: Any) -> list[Action]:
+    """The decision of homelab#4095 on the PR as an action under its key, or none while the
+    board lists that key (open, or closed within the item lookback): once a key. A key that
+    aged out of the lookback while its fact holds is written again."""
+    key = _pr_decision_key(pr, why)
+    if key in known_keys:
+        return []
+    item = _pr_question(pr, why, cfg, **said)
+    return [Action(PR_DECISION, pr.repo, pr.number, (why,), subject="pr", head=pr.head_sha, item=item, item_key=key)]
 
 
 def _urgent_issues(pipeline_items: list[dict[str, Any]], operator_items: list[dict[str, Any]]) -> frozenset[tuple[str, int]]:
@@ -997,7 +1100,7 @@ def _bot_writes(
 ) -> list[Action]:
     """The items for a ready dependency PR (#3001, "Dependency and bot PRs"): a `session` item
     once for a bump an interactive session merges; else nothing while it conflicts (the bot
-    rebases it); a `decision` (logged only, as every decision today) and nothing else while
+    rebases it); a `decision` (`reverted-version`, once a revert) and nothing else while
     it puts back a version a recent revert took out and the operator hasn't approved it; a
     `bot-rebase` action when a red head's base moved (`_rebase`, #3539), beside the rest; a `review` item when it may start and is neither digest-only nor
     approved by the operator on its head (#3737); a `pr-approve`
@@ -1023,8 +1126,8 @@ def _bot_writes(
         return []
     if pr.reverted_by is not None and cfg.operator not in pr.approved_by:
         # It puts back a version a recent revert took out: the operator decides, and their
-        # approval on GitHub is the answer that lets it go on.
-        return [act("decision", "reverted-version", item={"revert": pr.reverted_by})]
+        # approval on GitHub is the answer that lets it go on (homelab#4095: once a revert).
+        return _pr_decision(pr, REVERTED_VERSION, cfg, known_keys)
     actions = []
     if _rebase(pr, now, rebased or {}):
         # A write to GitHub, by `ask_rebases`: the base it asks at is kept, once a base SHA.
@@ -1153,6 +1256,12 @@ def _decide_open(
             actions.append(act("supersede", "head-moved", item_id=asked["id"]))
         elif approved:
             actions.append(act("done", "approved", item_id=asked["id"]))
+    # The decisions of homelab#4095 whose fact went away on an open PR: it was reopened, or
+    # the operator approved the version a revert took out.
+    for asked in _pr_decisions(items, CLOSED_UNMERGED):
+        actions.append(act("supersede", "reopened", item_id=asked["id"]))
+    for asked in _pr_decisions(items, REVERTED_VERSION) if approved else ():
+        actions.append(act("supersede", "approved", item_id=asked["id"]))
     # Asked without the items this pass closes: an approval that closes its pr-approve item
     # lets the merge item be written in the same pass.
     closing = {action.item_id for action in actions}
@@ -1166,8 +1275,7 @@ def _decide_open(
             merge = None
 
     if not trusted:
-        if ready:
-            actions.append(act("decision", "untrusted-author"))
+        # Nothing new for a stranger's or a fork's PR, a decision included (homelab#3940).
         return actions
     if not ready:
         return actions
@@ -1206,11 +1314,12 @@ def _decide_open(
         )
         if cause and not _settled(items, "work", pr.head_sha, cause):
             # Superseded ones count too: each was a round the PR went back for.
-            if sum(item["kind"] == "work" for item in items) >= cfg.continuation_limit:
-                actions.append(act("decision", "continuation-limit"))
+            continued = sum(item["kind"] == "work" for item in items)
+            if continued >= cfg.continuation_limit:
+                actions += _pr_decision(pr, CONTINUATION_LIMIT, cfg, known_keys, rounds=continued, cause=cause)
             elif cause == "review-block" and _rounds(items) >= cfg.fixable_rounds:
                 # The tuning register's cap that ended the ticket: the review's rounds.
-                actions.append(act("decision", "fixable-limit"))
+                actions += _pr_decision(pr, FIXABLE_LIMIT, cfg, known_keys, rounds=_rounds(items))
             else:
                 actions.append(act("work", cause, item={"kind": "work", **stage, "cause": cause}))
 
@@ -1383,9 +1492,14 @@ def _decide_done(
         elif item["kind"] == "decision" and item.get("held_by") == RECONCILER and BLOCK_KEY.fullmatch(item.get("key") or ""):
             # A block's decision (#3458) asks about an open PR only.
             actions.append(act("supersede", pr.state, item_id=item["id"]))
+    # The decisions of homelab#4095 about an open PR go with its merge or close; the one
+    # about its close goes with the merge only.
+    gone = (CONTINUATION_LIMIT, FIXABLE_LIMIT, REVERTED_VERSION) + ((CLOSED_UNMERGED,) if pr.state == "merged" else ())
+    for asked in _pr_decisions(items, *gone):
+        actions.append(act("supersede", pr.state, item_id=asked["id"]))
     if pr.state == "closed":
         if pr.author in cfg.trusted_authors and not pr.from_fork:
-            actions.append(act("decision", "closed-unmerged"))
+            actions += _pr_decision(pr, CLOSED_UNMERGED, cfg, known_keys)
         return actions
     if pr.merge_sha is None or pr.merged_at is None or any(item["kind"] == "deploy-check" for item in items):
         return actions

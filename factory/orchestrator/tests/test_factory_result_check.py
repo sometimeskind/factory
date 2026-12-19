@@ -45,7 +45,7 @@ def schema(stage="deploy-check"):
 
 def test_every_stage_the_board_has_a_result_for_has_a_schema_file_with_its_source():
     files = sorted(path.stem for path in RESULTS.glob("*.json"))
-    assert files == ["assess", "deploy-check", "review", "work"]
+    assert files == ["assess", "deploy-check", "incident", "plan", "review", "work"]
     data = json.loads((RESULTS / "deploy-check.json").read_text())
     assert data["board"]["repo"] == "sometimeskind/factory-board" and len(data["board"]["commit"]) == 40
     assert set(data["creates"]) == {"decision"} and data["releases"] == {"not-live": {"not_before": True}}

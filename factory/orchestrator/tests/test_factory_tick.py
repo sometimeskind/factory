@@ -103,7 +103,7 @@ def run(mode, board, tmp_path, issues=ISSUES, prs=(), refuse_status=False, **cha
     return status, github
 
 
-def test_write_mode_writes_stage_items_and_only_logs_the_decision(tmp_path, capsys):
+def test_write_mode_writes_stage_items_and_nothing_for_an_untrusted_authors_issue(tmp_path, capsys):
     board = FakeBoard(pipeline=[assess_item(102, item_id="park0001", reasons=["new"])])
     status, github = run("write", board, tmp_path)
     # Every repo is read: the satellites for their PRs.
@@ -112,8 +112,9 @@ def test_write_mode_writes_stage_items_and_only_logs_the_decision(tmp_path, caps
     assert board.closes == [("park0001", "parked", True)]
     out = capsys.readouterr().out
     assert "does=write kind=assess issue=sometimeskind/homelab#101 why=new" in out
-    assert "does=would-write kind=decision issue=sometimeskind/homelab#103 why=untrusted-author" in out
-    assert "event=tick" in out and "mode=write" in out and "actions=3 written=2 errors=0" in out
+    # homelab#3940: #103 is a stranger's, so it gets no item, a decision included.
+    assert "issue=sometimeskind/homelab#103" not in out
+    assert "event=tick" in out and "mode=write" in out and "actions=2 written=2 errors=0" in out
 
 
 def test_log_only_reads_the_board_and_writes_nothing(tmp_path, capsys):
@@ -122,20 +123,20 @@ def test_log_only_reads_the_board_and_writes_nothing(tmp_path, capsys):
     assert status == 0 and board.writes == [] and board.closes == []
     out = capsys.readouterr().out
     assert "does=would-write kind=assess" in out and "does=would-write kind=supersede" in out
-    assert "actions=3 written=0" in out
+    assert "actions=2 written=0" in out
 
 
 def test_github_only_never_needs_a_board(tmp_path, capsys):
     status, _ = run("github-only", NoBoard(), tmp_path)
-    assert status == 0 and "actions=2 written=0" in capsys.readouterr().out
+    assert status == 0 and "actions=1 written=0" in capsys.readouterr().out
 
 
 def test_an_action_is_logged_once_while_it_stays_decided(tmp_path, capsys):
     run("log-only", FakeBoard(), tmp_path)
-    assert capsys.readouterr().out.count("event=action") == 2
+    assert capsys.readouterr().out.count("event=action") == 1
     run("log-only", FakeBoard(), tmp_path)
     again = capsys.readouterr().out
-    assert again.count("event=action") == 0 and "actions=2" in again
+    assert again.count("event=action") == 0 and "actions=1" in again
     run("log-only", FakeBoard(), tmp_path, issues=[*ISSUES, issue(104)])
     assert capsys.readouterr().out.count("event=action") == 1
 
@@ -432,11 +433,60 @@ def test_a_refused_review_request_is_an_error_and_the_item_is_still_written(tmp_
     assert "review request" in capsys.readouterr().out
 
 
-def test_a_decision_on_a_pr_is_only_logged(tmp_path, capsys):
+def test_a_decision_on_a_pr_is_written_once_under_its_key(tmp_path, capsys):
+    # homelab#4095: written to the board, not only logged.
+    gone = pr(state="closed", closed_at=NOW, issues=(101,))
+    board = FakeBoard()
+    status, _ = run("write", board, tmp_path, issues=[], prs=[gone])
+    assert status == 0 and board.writes == []
+    ((item, key, urgent),) = board.operator_writes
+    assert (item["kind"], item["ticket"], key, urgent) == ("decision", {"repo": HOMELAB, "number": 101}, "closed-unmerged:homelab:12", False)
+    out = capsys.readouterr().out
+    assert f"does=write kind=pr-decision pr={HOMELAB}#12 head={'a' * 12} why=closed-unmerged" in out
+    assert "would-write" not in out
+    # The next pass lists it under its key: nothing is written again, and it stays open.
+    written = {"id": "dec00001", "kind": "decision", "key": key, "held_by": "process:reconciler", "open": True,
+               "created_at": NOW.isoformat(), "fields": item}
+    board = FakeBoard(pipeline=[written])
+    status, _ = run("write", board, tmp_path, issues=[], prs=[gone])
+    assert status == 0 and board.operator_writes == [] and board.closes == []
+
+
+def test_a_reopened_pr_closes_its_closed_unmerged_decision(tmp_path):
+    written = {"id": "dec00001", "kind": "decision", "key": "closed-unmerged:homelab:12", "held_by": "process:reconciler",
+               "open": True, "created_at": NOW.isoformat(), "fields": {"kind": "decision", "ticket": {"repo": HOMELAB, "number": 101}}}
+    board = FakeBoard(pipeline=[written])
+    status, _ = run("write", board, tmp_path, issues=[], prs=[pr(checks="pending", issues=(101,))])
+    assert status == 0 and board.closes == [("dec00001", "reopened", True)]
+
+
+def test_the_orphaned_limit_decision_is_written_under_its_key(tmp_path, capsys):
+    one = issue(101)
+    earlier = [
+        assess_item(101, item_id=f"ass0000{n}", is_open=False, reasons=["orphaned"], input_hash=issue_hash(one, "parked"),
+                    closed_at=NOW - timedelta(hours=n))
+        for n in (1, 2)
+    ]
+    board = FakeBoard(pipeline=earlier, assessments=[earlier[0]])
+    status, _ = run("write", board, tmp_path, issues=[one], orphan_sweep=True)
+    assert status == 0 and board.writes == []
+    ((item, key, urgent),) = board.operator_writes
+    assert (item["kind"], item["ticket"], key, urgent) == ("decision", {"repo": HOMELAB, "number": 101}, "orphaned-limit:homelab:101", False)
+    assert f"does=write kind=orphan-decision issue={HOMELAB}#101 why=orphaned-limit" in capsys.readouterr().out
+    # The next pass: open, it is neither written again nor closed.
+    written = {"id": "dec00101", "kind": "decision", "key": key, "held_by": "process:reconciler", "open": True,
+               "created_at": NOW.isoformat(), "fields": item}
+    board = FakeBoard(pipeline=[*earlier, written], assessments=[earlier[0]])
+    status, _ = run("write", board, tmp_path, issues=[one], orphan_sweep=True)
+    assert status == 0 and board.operator_writes == [] and board.closes == []
+
+
+def test_a_pr_from_a_fork_is_not_even_logged(tmp_path, capsys):
+    # homelab#3940: a fork's PR gets no item and no run, a decision included.
     board = FakeBoard()
     status, _ = run("write", board, tmp_path, issues=[], prs=[pr(from_fork=True)])
     assert status == 0 and board.writes == [] and board.operator_writes == []
-    assert f"does=would-write kind=decision pr={HOMELAB}#12 head={'a' * 12} why=untrusted-author" in capsys.readouterr().out
+    assert "event=action" not in capsys.readouterr().out
 
 
 def test_each_repo_watches_the_reviews_of_its_prs_with_an_open_pr_approve_item(tmp_path):

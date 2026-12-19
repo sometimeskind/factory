@@ -86,18 +86,19 @@ def test_a_dependency_bots_pr_keeps_its_items():
     assert what([pr(author="app/dependabot", head_sha=NEW_HEAD)], [pr_item("review")]) == []
 
 
-def test_a_ready_pr_from_a_fork_gets_only_a_decision():
-    assert what([pr(from_fork=True, files=OWNED)]) == [("decision", 12, ("untrusted-author",))]
+def test_a_ready_pr_from_a_fork_gets_nothing():
+    # homelab#3940: a fork's PR gets no item and no run, a decision included.
+    assert what([pr(from_fork=True, files=OWNED)]) == []
 
 
-def test_a_ready_pr_by_an_untrusted_author_gets_only_a_decision():
+def test_a_ready_pr_by_an_untrusted_author_gets_nothing():
     for author in ("someone-else", "app/made-up-bot", ""):
-        assert what([pr(author=author, files=OWNED)]) == [("decision", 12, ("untrusted-author",))]
+        assert what([pr(author=author, files=OWNED)]) == []
 
 
 def test_an_untrusted_authors_failing_pr_on_the_factorys_branch_gets_no_continuation():
     untrusted = pr(author="app/made-up-bot", head_ref="fix/loop-101", checks="failed", conflicting=True)
-    assert what([untrusted]) == [("decision", 12, ("untrusted-author",))]
+    assert what([untrusted]) == []
 
 
 def test_an_untrusted_authors_draft_gets_nothing():
@@ -125,8 +126,7 @@ def test_a_satellites_pr_gets_a_review_item_too():
 
 
 def test_a_handoff_pr_gets_no_review_item():
-    # Its mechanical verdict stands in for a review (#3469). Its App is a trusted author, so
-    # it gets no untrusted-author decision either.
+    # Its mechanical verdict stands in for a review (#3469).
     docs = pr(author=HANDOFF, head_ref="docs/agent-20261130T141204Z", files=("work/3001-backlog-loop.md",))
     assert kinds([docs]) == []
 
@@ -505,7 +505,7 @@ def test_after_the_continuation_limit_the_next_is_a_decision():
         pr_item("work", item_id=f"work000{n}", cause="failed-check", head_sha=str(n) * 40, is_open=False, resolution=resolution)
         for n, resolution in enumerate(("done", "superseded", "done"))
     ]
-    assert what([loop_pr(checks="failed")], earlier) == [("decision", 12, ("continuation-limit",))]
+    assert what([loop_pr(checks="failed")], earlier) == [("pr-decision", 12, ("continuation-limit",))]
 
 
 def test_below_the_continuation_limit_the_next_is_still_a_continuation():
@@ -520,7 +520,7 @@ def test_the_continuation_limit_counts_one_prs_items_only():
 
 def test_the_continuation_limit_comes_from_the_config():
     earlier = [pr_item("work", cause="conflict", head_sha="1" * 40, is_open=False)]
-    assert what([loop_pr(checks="failed")], earlier, config(continuation_limit=1)) == [("decision", 12, ("continuation-limit",))]
+    assert what([loop_pr(checks="failed")], earlier, config(continuation_limit=1)) == [("pr-decision", 12, ("continuation-limit",))]
 
 
 def fixable(head_sha=None, block="fixable"):
@@ -561,14 +561,14 @@ def test_after_two_fixable_rounds_the_next_is_a_decision():
     earlier = [
         pr_item("work", item_id=f"work000{n}", cause="review-block", head_sha=str(n) * 40, is_open=False) for n in range(2)
     ]
-    assert ("decision", 12, ("fixable-limit",)) in what([loop_pr(checks="green")], [fixable(), *earlier])
+    assert ("pr-decision", 12, ("fixable-limit",)) in what([loop_pr(checks="green")], [fixable(), *earlier])
     # The other causes still go back to work: the limit is the review's rounds only.
     assert ("work", 12, ("failed-check",)) in what([loop_pr(checks="failed")], earlier)
 
 
 def test_the_fixable_rounds_come_from_the_config():
     earlier = [pr_item("work", item_id="work0001", cause="review-block", head_sha="1" * 40, is_open=False)]
-    assert ("decision", 12, ("fixable-limit",)) in what([loop_pr(checks="green")], [fixable(), *earlier], config(fixable_rounds=1))
+    assert ("pr-decision", 12, ("fixable-limit",)) in what([loop_pr(checks="green")], [fixable(), *earlier], config(fixable_rounds=1))
 
 
 # --- pr-approve ---
@@ -637,7 +637,7 @@ def test_a_code_owned_pr_the_operator_approved_gets_no_pr_approve_item():
 
 
 def test_an_untrusted_authors_code_owned_pr_gets_no_pr_approve_item():
-    assert kinds([pr(files=OWNED, author="someone-else")]) == ["decision"]
+    assert kinds([pr(files=OWNED, author="someone-else")]) == []
 
 
 def test_a_pr_approve_item_is_written_once_while_it_is_open():
@@ -861,7 +861,7 @@ def test_an_untrusted_authors_merged_pr_gets_a_deploy_check_too():
 def test_a_trusted_authors_pr_closed_unmerged_is_a_decision():
     for author in ("sometimeskind", APP):
         gone = pr(state="closed", closed_at=NOW - timedelta(hours=1), author=author)
-        assert what([gone]) == [("decision", 12, ("closed-unmerged",))]
+        assert what([gone]) == [("pr-decision", 12, ("closed-unmerged",))]
 
 
 def test_an_untrusted_authors_pr_closed_unmerged_gets_nothing():
@@ -871,7 +871,7 @@ def test_an_untrusted_authors_pr_closed_unmerged_gets_nothing():
 
 def test_a_pr_closed_unmerged_gets_no_deploy_check():
     gone = pr(state="closed", closed_at=NOW, files=("kubernetes/made-up/app.yaml",))
-    assert kinds([gone]) == ["decision"]
+    assert kinds([gone]) == ["pr-decision"]
 
 
 def test_a_close_supersedes_the_open_items_before_the_decision():
@@ -880,8 +880,133 @@ def test_a_close_supersedes_the_open_items_before_the_decision():
     assert [(a.kind, a.why, a.item_id) for a in actions] == [
         ("supersede", ("closed",), "rev00001"),
         ("supersede", ("closed",), "appr0001"),
-        ("decision", ("closed-unmerged",), None),
+        ("pr-decision", ("closed-unmerged",), None),
     ]
+
+
+# --- the operator's decisions on a PR, written under their keys (homelab#4095) ---
+
+
+def decision_item(key, *, item_id="dec00001", is_open=True, held_by=RECONCILER):
+    """A decision the reconciler wrote under its key, as `list_pipeline_items` lists it: open,
+    or closed with the operator's answer."""
+    item = {
+        "id": item_id, "assignee": "operator", "kind": "decision", "key": key, "subject": f"issue {HOMELAB}#101",
+        "held_by": held_by, "open": is_open, "created_at": (NOW - timedelta(hours=3)).isoformat(),
+        "fields": {"kind": "decision", "ticket": {"repo": HOMELAB, "number": 101}, "summary": "made up", "options": ["a", "b"]},
+    }
+    if not is_open:
+        item |= {"closed_at": (NOW - timedelta(hours=1)).isoformat(), "resolution": "answered", "result": {"option": 1}}
+    return item
+
+
+def labels(action):
+    """The label before each option's first colon."""
+    return [option.split(":", 1)[0] for option in action.item["options"]]
+
+
+def continued(cause="failed-check", rounds=3):
+    """The PR's closed continuations, one a head: `rounds` of them."""
+    return [pr_item("work", item_id=f"work000{n}", cause=cause, head_sha=str(n) * 40, is_open=False) for n in range(rounds)]
+
+
+def bot_pr(**kw):
+    """A ready, green Renovate patch bump (the test config ignores Dependabot only)."""
+    return pr(author="app/renovate", head_ref="renovate/made-up", labels=("update:patch",), files=("kubernetes/made-up/deployment.yaml",), **kw)
+
+
+def test_the_continuation_limit_is_a_decision_item_under_its_key_with_the_prs_issue_as_ticket():
+    (action,) = decide([loop_pr(checks="failed", issues=(101, 102))], continued(), OWNERS, CFG)
+    assert (action.kind, action.why, action.item_key) == ("pr-decision", ("continuation-limit",), "continuation-limit:homelab:12")
+    assert action.item["kind"] == "decision" and action.item["ticket"] == {"repo": HOMELAB, "number": 101}
+    assert len(action.item["summary"]) <= 500
+    # Take it over or close it: no option raises the limit.
+    assert labels(action) == ["Take it over", "Close it"]
+
+
+def test_a_pr_that_references_no_issue_gets_its_decision_without_a_ticket():
+    (action,) = decide([loop_pr(checks="failed")], continued(), OWNERS, CFG)
+    assert "ticket" not in action.item
+
+
+def test_the_continuation_limit_decision_is_written_once_per_key():
+    key = "continuation-limit:homelab:12"
+    assert what([loop_pr(checks="failed")], [*continued(), decision_item(key)]) == []
+    assert what([loop_pr(checks="failed")], [*continued(), decision_item(key, is_open=False)]) == []
+    # Another PR's decision is not this one's.
+    assert what([loop_pr(checks="failed")], [*continued(), decision_item("continuation-limit:homelab:13")]) == [
+        ("pr-decision", 12, ("continuation-limit",))
+    ]
+
+
+def test_the_fixable_limit_is_a_decision_item_under_its_key_once():
+    rounds = continued("review-block", 2)
+    found = decide([loop_pr(checks="green", issues=(101,))], [fixable(), *rounds], OWNERS, CFG)
+    (action,) = [action for action in found if action.kind == "pr-decision"]
+    assert (action.why, action.item_key) == (("fixable-limit",), "fixable-limit:homelab:12")
+    assert action.item["ticket"] == {"repo": HOMELAB, "number": 101} and labels(action) == ["Take it over", "Close it"]
+    written = decision_item("fixable-limit:homelab:12")
+    assert "pr-decision" not in kinds([loop_pr(checks="green")], [fixable(), *rounds, written])
+
+
+def test_a_merge_or_a_close_supersedes_a_limit_decision():
+    for key in ("continuation-limit:homelab:12", "fixable-limit:homelab:12"):
+        asked = decision_item(key)
+        assert what([merged(author=APP)], [asked, pr_item("deploy-check", item_id="dep00001")]) == [("supersede", 12, ("merged",))]
+        assert what([loop_pr(state="closed", closed_at=NOW)], [asked]) == [
+            ("supersede", 12, ("closed",)),
+            ("pr-decision", 12, ("closed-unmerged",)),
+        ]
+        # While the PR is open it stays.
+        assert what([loop_pr(checks="pending")], [asked]) == []
+
+
+def test_a_decision_on_another_pr_or_one_someone_else_holds_is_not_closed():
+    assert what([merged(author=APP)], [decision_item("continuation-limit:homelab:13"), pr_item("deploy-check", item_id="dep00001")]) == []
+    held = decision_item("continuation-limit:homelab:12", held_by="human:tom")
+    assert what([merged(author=APP)], [held, pr_item("deploy-check", item_id="dep00001")]) == []
+
+
+def test_closed_unmerged_is_a_decision_item_under_its_key_once():
+    gone = pr(state="closed", closed_at=NOW, issues=(101,))
+    (action,) = decide([gone], [], OWNERS, CFG)
+    assert (action.kind, action.why, action.item_key) == ("pr-decision", ("closed-unmerged",), "closed-unmerged:homelab:12")
+    assert action.item["kind"] == "decision" and action.item["ticket"] == {"repo": HOMELAB, "number": 101}
+    assert labels(action) == ["Re-open it to the factory", "Leave it closed"]
+    key = "closed-unmerged:homelab:12"
+    assert what([gone], [decision_item(key)]) == []
+    assert what([gone], [decision_item(key, is_open=False)]) == []
+
+
+def test_a_satellites_decision_is_keyed_by_the_repos_short_name():
+    (action,) = decide([pr(repo=MUSIC, state="closed", closed_at=NOW)], [], OWNERS, CFG)
+    assert action.item_key == "closed-unmerged:music-pipeline:12"
+
+
+def test_a_reopen_or_a_merge_supersedes_the_closed_unmerged_decision():
+    asked = decision_item("closed-unmerged:homelab:12")
+    assert what([pr(checks="pending")], [asked]) == [("supersede", 12, ("reopened",))]
+    assert what([merged()], [asked, pr_item("deploy-check", item_id="dep00001")]) == [("supersede", 12, ("merged",))]
+
+
+def test_a_reverted_version_is_a_decision_item_under_its_key_with_the_revert():
+    (action,) = decide([bot_pr(reverted_by=1762, issues=(101,))], [], OWNERS, CFG)
+    assert (action.kind, action.why, action.item_key) == ("pr-decision", ("reverted-version",), "reverted-version:homelab:12:1762")
+    assert action.item["kind"] == "decision" and action.item["ticket"] == {"repo": HOMELAB, "number": 101}
+    assert labels(action) == ["Approve", "Close"]
+    assert what([bot_pr(reverted_by=1762)], [decision_item("reverted-version:homelab:12:1762")]) == []
+    assert what([bot_pr(reverted_by=1762)], [decision_item("reverted-version:homelab:12:1762", is_open=False)]) == []
+
+
+def test_the_operators_approval_a_merge_or_a_close_supersedes_the_reverted_version_decision():
+    asked = decision_item("reverted-version:homelab:12:1762")
+    approved = bot_pr(reverted_by=1762, approved_by=("sometimeskind",))
+    assert what([approved], [asked]) == [("supersede", 12, ("approved",))]
+    bot_merged = merged(author="app/renovate", head_ref="renovate/made-up", reverted_by=1762)
+    assert what([bot_merged], [asked, pr_item("deploy-check", item_id="dep00001")]) == [("supersede", 12, ("merged",))]
+    assert what([bot_pr(state="closed", closed_at=NOW, reverted_by=1762)], [asked]) == [("supersede", 12, ("closed",))]
+    # Not approved and open: it stays.
+    assert what([bot_pr(reverted_by=1762)], [asked]) == []
 
 
 # --- the whole pass ---
@@ -1271,7 +1396,7 @@ def test_the_merge_closes_the_merge_item_and_the_refused_item_as_done():
 
 def test_a_pr_closed_unmerged_supersedes_its_merge_item():
     found = decide([pr(state="closed")], [merge_item()], OWNERS, MERGING)
-    assert [(action.kind, action.item_id, action.why) for action in found] == [("supersede", "mrg00001", ("closed",)), ("decision", None, ("closed-unmerged",))]
+    assert [(action.kind, action.item_id, action.why) for action in found] == [("supersede", "mrg00001", ("closed",)), ("pr-decision", None, ("closed-unmerged",))]
 
 
 # --- every PR approved (2026-11-29, until the stages read alert state and Loki) ---

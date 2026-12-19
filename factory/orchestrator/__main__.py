@@ -499,7 +499,8 @@ async def tick(
     actions += verdicts.decide(prs, items, cfg, actions)
     # After the orphaned sweep, which a re-run must not stand in for: it is no item.
     actions += reruns
-    writes = [action for action in actions if action.kind != "decision"]
+    # Every action is carried out: each decision is an item under its key (homelab#4095).
+    writes = actions
     written, errors = await apply(writes, board, write=cfg.mode == "write")
     errors = read_errors + errors
     # The caps on `work` tickets, from the runner's state on pilot. Items this pass closed
@@ -538,7 +539,7 @@ async def tick(
         said = {"run": done.run_id, "workflow": json.dumps(done.workflow)} if done.run_id is not None else {"run": "none"}
         _line(event="rerun", pr=f"{done.repo}#{done.number}", head=done.head[:12], **said)
     for action in _new_actions(actions, seen_path):
-        does = "write" if cfg.mode == "write" and action.kind != "decision" else "would-write"
+        does = "write" if cfg.mode == "write" else "would-write"
         about = {action.subject: f"{action.repo}#{action.number}"}
         if action.head:
             about["head"] = action.head[:12]

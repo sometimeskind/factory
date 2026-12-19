@@ -197,7 +197,14 @@ answer.
       effort with one is an interactive session's); its first step is not the operator's;
       and no file it changes is under a `.claude/` directory at any depth (Claude Code
       refuses an agent's edits there) or under `.github/workflows/` (the stage's token may
-      not push it). The `work` object holds `repo`, `files` (at most 30, for the whole
+      not push it). An image's digest bump in homelab is not a second repository when the
+      image is in `[[chain.images]]` of `factory/factory.toml` (a satellite's, and
+      factory-board's since homelab#3864): Renovate opens that bump and the factory merges
+      it, so an issue whose only homelab part is that bump is `work` in the image's own
+      repository (a factory-board issue is `work` in `sometimeskind/factory-board`). Its
+      `files` name no homelab file, the work run opens no homelab pull request for the bump,
+      and you are asked again once the digest PR's deploy check closes, as for any chained
+      merge. The `work` object holds `repo`, `files` (at most 30, for the whole
       issue, as far as you can tell), `pull_requests` (1, 2 or 3) and, for a fix forward
       after an unhealthy deploy check or an alert, `evidence`: pointers to where the fault
       shows, even one that has cleared ([A fault that has cleared](#a-fault-that-has-cleared)).
