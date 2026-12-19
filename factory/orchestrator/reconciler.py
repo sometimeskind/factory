@@ -57,13 +57,17 @@ move it (no stage item, no item of the operator's that holds it, no open PR of a
 author that references it, no open sub-issue, no action decided in this pass, no chained
 merge that references it and waits for its digest PR, #3978) is assessed again with the reason
 `orphaned`, due at once. After `orphan_limit` assessments in a row that only the sweep woke,
-the next one is a `decision` item instead: assess keeps leaving the issue with nothing open.
+the next one is a `decision` item for the operator instead, with the issue as its ticket:
+assess keeps leaving the issue with nothing open. It is written under the key
+`orphaned-limit:<repo>:<issue>`, once while the board lists that key (homelab#4095), and
+superseded when the issue is closed or an assess run closes on it after the item was written
+(`_orphan_decisions_gone`). The reconciler reads no answer: its close wakes assess.
 """
 
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from .board import Board
@@ -95,6 +99,12 @@ FACTORY_APP = "app/sometimeskind-pilot"
 # The line `issue.py revise` appends to the body as it was: a blank line, the dated line, a
 # newline. Its text is one line with no control character, which the script checks.
 _REVISED = re.compile(r"(?:\r?\n){2}Intent revised [0-9]{4}-[0-9]{2}-[0-9]{2}: [^\r\n]*(?:\r?\n)?\Z")
+# The orphaned sweep's decision at its limit (homelab#4095), under its key
+# `orphaned-limit:<repo>:<issue>` (the board's keys take no `#` or `/`), and why it is
+# superseded once an assess run closed on the issue after it was written.
+ORPHANED_LIMIT = "orphaned-limit"
+ORPHAN_KEY = re.compile(r"orphaned-limit:([^:/#]+):(\d+)")
+ASSESSED = "assessed"
 
 
 @dataclass(frozen=True)
@@ -115,7 +125,10 @@ class Action:
     # "tripwire": a verdict nothing on the board accounts for: the pause and an urgent decision.
     # "lead": a page soon after a factory merge in its namespace (selfstop.py): the merge is
     # recorded on the page's item (`item_id`) as a lead (`item`); nothing is paused (#3697).
-    # "decision": an item for the operator, logged only in build step 3.
+    # "pr-decision": the operator's `decision` on a PR (the continuation or fixable limit, a
+    # PR closed unmerged, a reverted version; pull_requests.py), and "orphan-decision": the
+    # operator's `decision` on an issue at the orphaned sweep's limit; each under its
+    # `item_key`, once a key (homelab#4095).
     kind: str
     repo: str
     number: int
@@ -321,7 +334,57 @@ def decide(
         for number, item in sorted(_by_issue(pipeline_items, repo, want_open=True).items()):
             if number not in read and item.get("held_by") is None:
                 actions.append(Action("supersede", repo, number, (PAST_LOOKBACK,), item_id=item["id"]))
+    return actions + _orphan_decisions_gone(issues, pipeline_items, assessments, cfg, cut)
+
+
+def _aware(text: Any) -> datetime | None:
+    """A board time, with UTC when it names no zone; None when it can't be read."""
+    try:
+        at = datetime.fromisoformat(str(text))
+    except ValueError:
+        return None
+    return at if at.tzinfo is not None else at.replace(tzinfo=UTC)
+
+
+def _orphan_decisions_gone(
+    issues: list[Issue], pipeline_items: list[dict[str, Any]], assessments: list[dict[str, Any]], cfg: Config, cut: frozenset[str] | set[str]
+) -> list[Action]:
+    """Supersede each open orphaned-limit decision the reconciler holds whose fact went away
+    (homelab#4095): its issue is closed (`closed`: closed in the read, or missing from a read
+    of its repo that was not cut, which reads every open issue), or an assess run closed on it
+    after the decision was written (`ASSESSED`: an assess item with a hash, from the pipeline's
+    items or the last assessments). One whose creation can't be read waits for the issue."""
+    repos = {repo.name.split("/")[-1]: repo.name for repo in cfg.repos if repo.issues}
+    read = {(issue.repo, issue.number): issue for issue in issues}
+    runs = [
+        item for item in [*pipeline_items, *assessments]
+        if item.get("kind") == "assess" and not item.get("open") and item.get("input_hash") is not None
+    ]
+    actions = []
+    for item in pipeline_items:
+        keyed = ORPHAN_KEY.fullmatch(item.get("key") or "")
+        if keyed is None or item.get("kind") != "decision" or not item.get("open") or item.get("held_by") != RECONCILER:
+            continue
+        repo, number = repos.get(keyed.group(1)), int(keyed.group(2))
+        if repo is None:
+            continue
+        issue = read.get((repo, number))
+        written = _aware(item.get("created_at"))
+        if (issue is None and repo not in cut) or (issue is not None and not issue.is_open):
+            gone = CLOSED
+        elif written is not None and any(_ran_on(run, repo, number, written) for run in runs):
+            gone = ASSESSED
+        else:
+            continue
+        actions.append(Action("supersede", repo, number, (gone,), item_id=item["id"]))
     return actions
+
+
+def _ran_on(run: dict[str, Any], repo: str, number: int, since: datetime) -> bool:
+    """The closed assess run is on this issue and closed after `since`."""
+    ticket = (run.get("fields") or {}).get("issue") or {}
+    closed = _aware(run.get("closed_at"))
+    return ticket.get("repo") == repo and ticket.get("number") == number and closed is not None and closed > since
 
 
 def _past_lookback(issue: Issue, cfg: Config, now: datetime) -> bool:
@@ -367,6 +430,7 @@ def decide_orphans(
             covered.add((action.repo, action.number))
         else:
             covered |= pr_issues.get((action.repo, action.number), set())
+    known = frozenset(item["key"] for item in pipeline_items if item.get("key"))
     actions = []
     for issue in sorted(issues, key=lambda i: (i.repo, i.number)):
         if not issue.is_open or (issue.repo, issue.number) in covered:
@@ -393,10 +457,41 @@ def decide_orphans(
                 break
             streak += 1
         if streak >= cfg.orphan_limit:
-            actions.append(Action("decision", issue.repo, issue.number, ("orphaned-limit",)))
+            # Once a key: while the board lists it (open, or closed within the lookback),
+            # the operator has been asked; one that aged out is asked again.
+            key = orphan_key(issue.repo, issue.number)
+            if key not in known:
+                item = _orphan_question(issue, streak, cfg)
+                actions.append(Action("orphan-decision", issue.repo, issue.number, (ORPHANED_LIMIT,), item=item, item_key=key))
         else:
             actions.append(Action("assess", issue.repo, issue.number, ("orphaned",)))
     return actions
+
+
+def orphan_key(repo: str, number: int) -> str:
+    return f"{ORPHANED_LIMIT}:{repo.split('/')[-1]}:{number}"
+
+
+def _orphan_question(issue: Issue, streak: int, cfg: Config) -> dict[str, Any]:
+    """The orphaned limit's `decision` (homelab#4095): the issue is its ticket, so its close
+    wakes assess. No option raises the limit."""
+    name = f"{issue.repo.split('/')[-1]}#{issue.number}"
+    summary = (
+        f"{name} was assessed {streak} times in a row woken only by the orphaned sweep, and each run left nothing "
+        "open on it: no stage item, no PR and no operator item. The sweep stops waking it while this item is open."
+    )
+    return {
+        "kind": "decision",
+        "ticket": {"repo": issue.repo, "number": issue.number},
+        "summary": summary[:500],
+        "options": [
+            (
+                "Look at it by hand: read the issue and its last assessments, then change the issue or do the work. "
+                "Closing this item wakes assess on it."
+            ),
+            f"Park it: add the label {cfg.parked_label} to the issue. The factory leaves it alone until the label is removed.",
+        ],
+    }
 
 
 async def apply(actions: list[Action], board: Board, *, write: bool) -> tuple[int, list[str]]:
@@ -430,7 +525,7 @@ async def apply(actions: list[Action], board: Board, *, write: bool) -> tuple[in
                 )
             elif action.kind == "pr-approve":
                 await board.write_operator_item(action.item)
-            elif action.kind in ("session", "block-decision", "chain-decision"):
+            elif action.kind in ("session", "block-decision", "chain-decision", "pr-decision", "orphan-decision"):
                 await board.write_operator_item(action.item, key=action.item_key)
             elif action.kind == "hold-nudge":
                 # Urgent, and holding nothing: the issue's fix stays the agents' to make.
@@ -451,8 +546,8 @@ async def apply(actions: list[Action], board: Board, *, write: bool) -> tuple[in
             elif action.kind in ("supersede", "done"):
                 await board.close_for_fact(action.item_id, action.why[0], superseded=action.kind == "supersede")
             else:
-                # A decision is only logged, a verdict is verdicts.py's to write, and a
-                # bot-rebase is pull_requests.ask_rebases'.
+                # A verdict is verdicts.py's to write, a bot-rebase pull_requests.ask_rebases'
+                # and a rerun pull_requests.rerun's.
                 continue
             written += 1
         except Exception as exc:  # noqa: BLE001 - the board's refusal is the message

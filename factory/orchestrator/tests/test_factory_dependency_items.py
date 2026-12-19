@@ -847,17 +847,18 @@ def test_the_operators_approval_still_lets_a_bump_whose_fix_is_in_flight_merge()
 
 def test_a_bump_that_puts_back_a_reverted_version_gets_a_decision_and_nothing_else():
     (found,) = actions([bump(12, reverted_by=1762)])
-    assert (found.kind, found.number, found.why, found.item) == ("decision", 12, ("reverted-version",), {"revert": 1762})
+    assert (found.kind, found.number, found.why) == ("pr-decision", 12, ("reverted-version",))
+    assert (found.item["kind"], found.item_key) == ("decision", "reverted-version:homelab:12:1762")
 
 
 def test_a_reverted_version_neither_merges_nor_takes_the_repos_turn():
     digest = bump(12, reverted_by=1762, digest_only=True, verdict="success", labels=())
-    assert what([digest, bump(14)]) == [("decision", 12, ("reverted-version",)), ("review", 14, ("dependency",))]
+    assert what([digest, bump(14)]) == [("pr-decision", 12, ("reverted-version",)), ("review", 14, ("dependency",))]
 
 
 def test_the_operators_approval_lets_a_reverted_version_go_on():
     approved = bump(12, reverted_by=1762, approved_by=frozenset({"sometimeskind"}))
-    assert "decision" not in [kind for kind, _, _ in what([approved])]
+    assert "pr-decision" not in [kind for kind, _, _ in what([approved])]
 
 
 
