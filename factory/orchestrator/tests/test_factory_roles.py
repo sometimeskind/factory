@@ -59,21 +59,31 @@ def test_a_roles_settings_name_a_model_and_keep_the_denies(role):
     assert {rule for rule in data["permissions"]["allow"] if "(" not in rule} <= GRAFANA_TOOLS
 
 
+# The roles that read no Grafana: plan reads the code, the issue and the cluster's objects
+# (homelab#4078), so its stage has no `grafana` and its role denies the gate's tools.
+NO_GRAFANA = {"plan"}
+
+
 @pytest.mark.parametrize("role", ROLES)
 def test_a_role_has_grafana_and_the_egress_hooks(role):
-    """#3275: every stage reads Grafana through the gate, and what it writes out is checked
-    against what it read (factory/orchestrator/egress.py)."""
+    """#3275: every stage but plan reads Grafana through the gate, and what every stage writes
+    out is checked against what it read (factory/orchestrator/egress.py)."""
     data = settings(role)
-    assert GRAFANA_TOOLS <= set(data["permissions"]["allow"])
-    assert config.load().stages[role].grafana is True
+    text = (DEFINITION / "roles" / role / "AGENTS.md").read_text()
+    if role in NO_GRAFANA:
+        assert not GRAFANA_TOOLS & set(data["permissions"]["allow"]) and GRAFANA_TOOLS <= set(data["permissions"]["deny"])
+        assert config.load().stages[role].grafana is False
+        assert "grafana_search" not in text and "grafana_execute" not in text
+    else:
+        assert GRAFANA_TOOLS <= set(data["permissions"]["allow"])
+        assert config.load().stages[role].grafana is True
+        assert "grafana_search" in text and "grafana_execute" in text
     hooks = data["hooks"]
     assert set(hooks) == {"PreToolUse", "PostToolUse"}
     assert hooks["PreToolUse"] == [{"matcher": "Write|Edit|MultiEdit|NotebookEdit|Bash", "hooks": [{"type": "command", "command": f"{EGRESS} check"}]}]
     assert hooks["PostToolUse"] == [
         {"matcher": "Bash|mcp__grafana__grafana_execute", "hooks": [{"type": "command", "command": f"{EGRESS} record"}]}
     ]
-    text = (DEFINITION / "roles" / role / "AGENTS.md").read_text()
-    assert "grafana_search" in text and "grafana_execute" in text
     assert "## What you write leaves this network" in text and "kit/check/egress.py" in text
 
 
@@ -141,6 +151,40 @@ def test_assess_reads_and_writes_the_issue_through_its_script_alone():
     assert files == {"result.json", "comment.md", "revised.txt", "title.txt", "issue.md"}
     assert config.load().stages["assess"].kubectl is True
     assert "assess" in config.load().switched_on
+
+
+def test_plan_runs_on_opus_and_writes_its_issue_s_order_list_through_its_script_alone():
+    """homelab#4078: a plan run is on Opus with no fallback, reads the clones, the issue and the
+    cluster, and its one write is the order script's append to its own issue. The stage is
+    defined and not switched on until homelab#4039's chunk 4."""
+    data = settings("plan")
+    assert data["model"] == "claude-opus-5-5"
+    cfg = config.load()
+    assert cfg.stages["plan"].fallback_model is None and "plan" not in cfg.switched_on
+    permissions = data["permissions"]
+    assert {"Agent", "Task", "WebSearch", "WebFetch", "Bash(git *)"} <= set(permissions["deny"])
+    commands = [rule.removeprefix("Bash(").removesuffix(")") for rule in permissions["allow"] if rule.startswith("Bash(")]
+    verbs = ("kubectl get ", "kubectl describe ", "kubectl top ", "kubectl events ")
+    assert all(rule.startswith(verbs) for rule in commands if rule.startswith("kubectl"))
+    # gh reads only: the run's token may write issues, and the script is the one way to.
+    reads = ("gh issue view ", "gh issue list ", "gh pr view ", "gh pr diff ", "gh pr list ", "gh run list ", "gh run view ")
+    assert all(rule.startswith(reads) for rule in commands if rule.startswith("gh"))
+    assert sorted(rule for rule in commands if rule.startswith("python3")) == [
+        "python3 kit/check/git_read.py *",
+        "python3 kit/check/result_check.py kit/check/result.schema.json result.json",
+        # The issue's number varies, and the script takes the item's issue alone.
+        "python3 kit/role/order.py append --issue * --file order.md",
+    ]
+    assert (DEFINITION / "roles" / "plan" / "order.py").is_file()
+    files = {rule.split("(")[1].rstrip(")") for rule in tool_rules(permissions)}
+    assert files == {"result.json", "order.md"}
+    text = " ".join((DEFINITION / "roles" / "plan" / "AGENTS.md").read_text().split())
+    assert "python3 kit/role/order.py append --issue <number> --file order.md" in text
+    assert "`(after 2)`" in text and "`## Order`" in text and "Run it once" in text
+    # The two closes the board takes, each shown, the decision named by `as`.
+    schema = json.loads((DEFINITION / "results" / "plan.json").read_text())["close"]
+    assert schema["$defs"]["PlanOutcome"]["enum"] == ["planned", "operator"]
+    assert '"outcome": "planned"' in text and '"outcome": "operator"' in text and '"as": "decision"' in text
 
 
 @pytest.mark.parametrize("role", ROLES)

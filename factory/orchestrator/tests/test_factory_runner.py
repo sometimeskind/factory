@@ -1169,7 +1169,7 @@ PLAN_ITEM = {
 
 
 def plan(tmp_path, definition, *, issue_items=None):
-    """Start a plan run on a fixture role (the committed one is the next pull request's)."""
+    """Start a plan run on a fixture role, so these tests don't depend on the committed one."""
     role = definition / "roles" / "plan"
     role.mkdir()
     (role / "AGENTS.md").write_text("You plan one issue.\n")
