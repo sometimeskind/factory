@@ -11,8 +11,7 @@
 cap_minutes = 60
 
 # No fallback_model (homelab#4039's design for route 2): a plan runs on the role's own model,
-# Opus (roles/plan/settings.json, which homelab#4078's next pull request adds with the rest of
-# the role), and on no other. A usage limit on it is handled as for any
+# Opus (roles/plan/settings.json), and on no other. A usage limit on it is handled as for any
 # stage without a fallback (config.Stage.fallback_model).
 
 # The run reads the cluster with factory's read-only kubeconfig (ServiceAccount
