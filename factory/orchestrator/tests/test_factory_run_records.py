@@ -6,17 +6,15 @@ collect, and a run collected again sends the same record."""
 import asyncio
 import dataclasses
 import json
-import shutil
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from helpers_factory import STAGES, config
+from helpers_factory import STAGES, FakeSchemas, config
 from test_factory_runner import (
     EXITED,
     GONE,
     HEALTHY,
     ITEM,
-    RESULTS,
     RUN_ID,
     RUN_TOKEN,
     TIMEOUT,
@@ -53,8 +51,6 @@ def definition(tmp_path):
     role.mkdir(parents=True)
     (role / "AGENTS.md").write_text("You check that a merged change is live and healthy.\n")
     (role / "settings.json").write_text(json.dumps({"model": "sonnet", "permissions": {"deny": ["WebFetch"]}}))
-    (root / "results").mkdir()
-    shutil.copy(RESULTS / "deploy-check.json", root / "results" / "deploy-check.json")
     return root
 
 
@@ -76,6 +72,7 @@ def make(tmp_path, definition, collected, *, state=EXITED, fail=()):
         usage_probe=lambda now: usage.Reading(0.36, 0.31, FIVE_HOUR_RESETS, now, WEEK_RESETS),
         grafana_counts=tmp_path / "grafana",
         grafana_policy=tmp_path / "policy" / "grafana-gate-policy.toml",
+        result_schemas=FakeSchemas(),
     )
     start = usage.Reading(0.33, 0.3, FIVE_HOUR_RESETS, datetime(2026, 11, 26, 12, 0, tzinfo=UTC), WEEK_RESETS)
     asyncio.run(runner.start(dataclasses.replace(a_run(), usage=start)))

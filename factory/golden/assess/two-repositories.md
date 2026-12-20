@@ -4,7 +4,8 @@ Synthetic (homelab#4132), so it is published with the rest of `factory/`. The is
 and the queue are made up and stand for no real issue. It is the assess run that hands over
 the issue of `golden/plan/two-repositories.md`. The case is a snapshot: a replay gives a run
 these inputs as they are written here (#3107, "Inputs are frozen").
-`test_factory_roles.py` checks each `result.json` below against `results/assess.json`.
+`test_factory_roles.py` checks each `result.json` below against the assess schema in
+`orchestrator/tests/results/assess.json`, a copy of the board's.
 
 ## Inputs
 

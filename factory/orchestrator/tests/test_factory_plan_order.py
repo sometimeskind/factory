@@ -8,6 +8,7 @@ import re
 from pathlib import Path
 
 import pytest
+from helpers_factory import RESULTS
 
 from factory.orchestrator import result_check
 
@@ -262,7 +263,8 @@ def test_the_golden_case_s_order_list_is_what_the_script_appends(tmp_path, capsy
 
 
 def test_the_golden_case_s_results_are_ones_the_board_takes():
-    schema = result_check.load_schema(DEFINITION / "results" / "plan.json")
+    # The plan schema as the board serves it, from the tests' own copy (homelab#4166).
+    schema = result_check.load_schema(RESULTS / "plan.json")
     results = [json.loads(content) for part in parts().values() for info, content in part if info == "result.json"]
     assert [result["close"]["outcome"] for result in results] == ["planned", "operator"]
     for result in results:

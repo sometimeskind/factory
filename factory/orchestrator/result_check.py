@@ -24,9 +24,12 @@ same egress check as the rest of the result.
 
 What a stage may close with, create and release with is the board's (`STAGE_RESULTS`,
 `RUN_CREATES`, `RUN_RELEASES` in factory-board's `kinds.py`). The board's Pydantic models
-export JSON Schema; `factory/results/<stage>.json` holds that export, refreshed with
-`factory/results/refresh.py` (see its docstring), so nothing here imports the board.
-JSON Schema carries the shape only: the models' cross-field rules (a `stuck` close needs
+export JSON Schema, and the running board serves it (its dispatcher tool `result_schemas`,
+homelab#4166): the runner reads the run's stage's when it builds the kit, puts it there as
+`check/result.schema.json` and keeps the same copy in the run's record for its own check
+before the submit. Nothing here imports the board or reads it: this file checks a schema it
+is handed (`parse_schema`) or reads one file (`load_schema`). JSON Schema carries the shape
+only: the models' cross-field rules (a `stuck` close needs
 `decision`, a revision is a full SHA, options differ) are checked by the board alone, and a
 result it refuses ends the run. Two are checked here too, as their refusals cost runs: a
 done-when row of kind `probe` carries its `probe`, whatever the outcome (`done_when_rules`,
@@ -84,7 +87,8 @@ _REFUSED_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 
 
 class SchemaError(ValueError):
-    """The schema file uses something this checker does not know: refresh this file too."""
+    """The schema is not a stage's, or uses something this checker does not know: the
+    board's models changed in a way this file has to learn."""
 
 
 def _keywords(schema: Any, where: str) -> None:
@@ -209,11 +213,13 @@ def validate(value: Any, schema: Any, root: dict[str, Any], where: str = "") -> 
     return problems
 
 
-def load_schema(path: Path) -> dict[str, Any]:
-    """A stage's schema file, checked for keywords this checker does not know."""
-    data = json.loads(path.read_text())
+def parse_schema(data: Any, where: str, stage: str | None = None) -> dict[str, Any]:
+    """A stage's schema as the board serves it, checked for keywords this checker does not
+    know; with `stage`, also that it is that stage's. `where` names it in the error."""
     if not isinstance(data, dict) or not isinstance(data.get("stage"), str):
-        raise SchemaError(f"{path}: not a stage's schema file")
+        raise SchemaError(f"{where}: not a stage's schema")
+    if stage is not None and data["stage"] != stage:
+        raise SchemaError(f"{where}: the {data['stage']} stage's schema, not the {stage} stage's")
     if data.get("close") is not None:
         _keywords(data["close"], "close")
     for kind, schema in (data.get("creates") or {}).items():
@@ -221,6 +227,12 @@ def load_schema(path: Path) -> dict[str, Any]:
     if data.get("work") is not None:
         _keywords(data["work"], "work")
     return data
+
+
+def load_schema(path: Path) -> dict[str, Any]:
+    """A stage's schema file (the kit's `check/result.schema.json`), checked as `parse_schema`
+    checks the board's answer."""
+    return parse_schema(json.loads(path.read_text()), str(path))
 
 
 def list_fields(schema: dict[str, Any]) -> set[str]:

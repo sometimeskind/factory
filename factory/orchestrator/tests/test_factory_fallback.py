@@ -5,13 +5,12 @@ stages; an end on the fallback too closes the gate, as before."""
 import asyncio
 import dataclasses
 import json
-import shutil
 import tomllib
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
-from helpers_factory import STAGES, config
+from helpers_factory import STAGES, FakeSchemas, config
 from test_factory_runner import (
     EXITED,
     FAILED,
@@ -54,8 +53,6 @@ def definition(tmp_path):
     role.mkdir(parents=True)
     (role / "AGENTS.md").write_text("You check that a merged change is live and healthy.\n")
     (role / "settings.json").write_text(json.dumps({"model": OWN}))
-    (root / "results").mkdir()
-    shutil.copy(FACTORY / "results" / "deploy-check.json", root / "results" / "deploy-check.json")
     return root
 
 
@@ -79,6 +76,7 @@ class World:
             sudo=self.sudo,
             show=lambda run_id: self.state,
             sha="abc1234",
+            result_schemas=FakeSchemas(),
         )
 
     def start(self, run_id=RUN_ID):

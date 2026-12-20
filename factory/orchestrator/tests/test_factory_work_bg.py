@@ -5,12 +5,10 @@ and a run is read by the harness it started with."""
 
 import asyncio
 import json
-import shutil
 from dataclasses import replace
-from pathlib import Path
 
 import pytest
-from helpers_factory import STAGES, config
+from helpers_factory import STAGES, FakeSchemas, config
 from test_factory_runner import (
     EXITED,
     GH_TOKEN,
@@ -31,8 +29,7 @@ from factory.orchestrator.runner import Run, RunnerError, SystemdRunner
 from factory.orchestrator.secret import Secret
 from factory.orchestrator.tokens import GitHubToken
 
-RESULTS = Path(__file__).resolve().parents[2] / "results"
-SESSION = "db81364d-9ac6-4897-bd22-602dc45cc843"
+SESSION ="db81364d-9ac6-4897-bd22-602dc45cc843"
 BG_STAGES = {**STAGES, "work": replace(STAGES["work"], harness="claude-bg")}
 
 
@@ -43,8 +40,6 @@ def definition(tmp_path):
     role.mkdir(parents=True)
     (role / "AGENTS.md").write_text("You do the work.\n")
     (role / "settings.json").write_text(json.dumps({"model": "opus", "worktree": {"bgIsolation": "none"}}))
-    (root / "results").mkdir()
-    shutil.copy(RESULTS / "work.json", root / "results" / "work.json")
     return root
 
 
@@ -68,6 +63,7 @@ class World:
             show=lambda run_id: self.state,
             sha="abc1234",
             pr_branch=lambda repo, number: "fix/loop-41",
+            result_schemas=FakeSchemas(),
         )
 
     def start(self, run_id):

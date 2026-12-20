@@ -5,7 +5,8 @@ and the queue are made up and stand for no real issue. The case is a snapshot: a
 a run these inputs as they are written here (#3107, "Inputs are frozen").
 `test_factory_plan_order.py` runs each `order.md` below through `roles/plan/order.py` against
 the issue body above it, checks the body after and what the script prints, and checks each
-`result.json` against `results/plan.json`.
+`result.json` against the plan schema in `orchestrator/tests/results/plan.json`, a copy of
+the board's.
 
 ## Inputs
 

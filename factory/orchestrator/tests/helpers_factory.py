@@ -2,6 +2,7 @@
 Issue and PR numbers and texts are made up."""
 
 import dataclasses
+import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -186,6 +187,31 @@ def work_item(issue_number=101, *, item_id="wrk00001", repo=HOMELAB, urgent=Fals
         result = None if pr is None else {"outcome": "ready", "summary": "made up", "pr": {"repo": repo, "number": pr}, "head_sha": HEAD}
         item |= {"closed_at": (NOW - timedelta(hours=1)).isoformat(), "resolution": "done", "result": result}
     return item
+
+
+# Each stage's result schema as the board serves it (its `result_schemas`, homelab#4166): copies
+# of factory-board's export at the commit each file names, for the stages the tests check.
+RESULTS = Path(__file__).resolve().parent / "results"
+
+
+def result_schema(stage):
+    """A stage's result schema, as the board answers `result_schemas` for it."""
+    return json.loads((RESULTS / f"{stage}.json").read_text())
+
+
+class FakeSchemas:
+    """The dispatcher's `result_schemas` as the board answers it, from the fixtures in
+    RESULTS. `refuse` is the board's error for every call; `served` overrides a stage's
+    answer. `asked` keeps each stage asked for."""
+
+    def __init__(self, refuse=None, served=None):
+        self.refuse, self.served, self.asked = refuse, dict(served or {}), []
+
+    async def __call__(self, stage):
+        self.asked.append(stage)
+        if self.refuse is not None:
+            raise RuntimeError(self.refuse)
+        return self.served[stage] if stage in self.served else result_schema(stage)
 
 
 class FakeBoard:

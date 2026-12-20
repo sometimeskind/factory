@@ -1,5 +1,5 @@
 """The board as the orchestrator uses it: the reconciler's tools of factory-board#11 and #13,
-the dispatcher's of #12 and #16, and nothing else.
+the dispatcher's of #12 and #16 (and `result_schemas`, #68), and nothing else.
 
 `McpBoard` is the reconciler's (an MCP client over the private route, with the static
 process:reconciler token) and `McpDispatcherBoard` the dispatcher's, with its own token: the
@@ -97,6 +97,7 @@ class DispatcherBoard(Protocol):
     ) -> Claimed | NotClaimed: ...
     async def release(self, item_id: str, reason: str) -> dict[str, Any]: ...
     async def report_run(self, record: dict[str, Any]) -> dict[str, Any]: ...
+    async def result_schemas(self, stage: str) -> dict[str, Any]: ...
 
 
 class NoBoard:
@@ -265,6 +266,13 @@ class McpDispatcherBoard(_McpClient):
         `already-recorded` for the same record sent again; a different record, or a run never
         claimed, is refused and raises."""
         return await self._call("report_run", {"record": record})
+
+    async def result_schemas(self, stage: str) -> dict[str, Any]:
+        """What a `stage` run's result may hold, as JSON Schema built from the running board's
+        models (factory-board's `result_schemas`, homelab#4117): `stage`, `close`, `creates`,
+        `work`, `releases`, `format` and `board`. The runner reads it when it builds a run's
+        kit (homelab#4166). A stage the board has no result for is refused and raises."""
+        return await self._call("result_schemas", {"stage": stage})
 
 
 class _RunToken:
