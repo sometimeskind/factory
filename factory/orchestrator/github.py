@@ -213,14 +213,14 @@ RERUN_CONCLUSIONS = ("failure", "timed_out")
 _KEYWORD = r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|refs?)\b:?\s+"
 _CODE = re.compile(r"```.*?```|~~~.*?~~~|`[^`\n]*`", re.DOTALL)
 
-# A branch named for an issue, `<word>/<N>-...`: the shape of scripts/backlog-queue.py's
-# NAMED_BRANCH (homelab#4202). Keep the two in step.
-NAMED_BRANCH = re.compile(r"[A-Za-z0-9_]+/([0-9]+)-")
+# A branch named for an issue, `<letters>/<N>-...`: scripts/backlog-queue.py's NAMED_BRANCH
+# (homelab#4202). Keep the two in step.
+NAMED_BRANCH = re.compile(r"^[A-Za-z]+/(\d+)-")
 # The branches are listed a hundred a request, at most this many requests a full read: past
 # that the rest are left out, and the read says so.
 BRANCH_PAGES = 10
 
-Run =Callable[[list[str]], subprocess.CompletedProcess]
+Run = Callable[[list[str]], subprocess.CompletedProcess]
 
 
 class GitHubError(RuntimeError):
@@ -351,9 +351,9 @@ class Branch:
     # The issue its name is for (`NAMED_BRANCH`), open or not; None for a name of another shape.
     issue: int | None = None
     # The head SHAs of the PRs from it GitHub lists as closed, merged ones included: read only
-    # for a branch that could claim an open issue (named for one, and no open PR from this
-    # repo has it as its head). None for any other branch, and when that request failed (the
-    # read has a note then).
+    # for a branch that could claim an open issue (named for one, and no open PR, a fork's
+    # included, has a head of its name). None for any other branch, and when that request
+    # failed (the read has a note then).
     closed_heads: tuple[str, ...] | None = None
 
 
@@ -1461,8 +1461,8 @@ class GitHub:
         else:
             notes.append(f"{100 * BRANCH_PAGES} branches or more: any past them are left out")
         is_open = {node["number"] for node in open_issues}
-        # A fork's PR has its own repo's branch as its head, whatever its name.
-        heads = {node["headRefName"] for node in open_prs if not node.get("isCrossRepository")}
+        # Every open PR's head by name, a fork's included, as the script's `fetch_repo` has them.
+        heads = {node["headRefName"] for node in open_prs}
         branches = []
         for entry in listed:
             named = NAMED_BRANCH.match(entry["name"])

@@ -2032,9 +2032,11 @@ def branches_gh(**kwargs):
         # Named for a closed issue, and for one the read does not hold: no request.
         branch("feat/90-long-ago", "5" * 40),
         branch("feat/4000-elsewhere", "6" * 40),
-        # Not named for an issue: no request.
+        # Not named for an issue: no request. Before the slash the shape takes letters only.
         branch("fix/loop-102", "7" * 40),
         branch("renovate/made-up-1.x", "8" * 40),
+        branch("fix2/102-a-try", "9" * 40),
+        branch("my_fix/102-a-try", "a" * 39 + "b"),
     ]
     gh.closed = {"fix/102-a-retry": [closed_pr(EARLIER)], "fix/103-a-leftover": [closed_pr(LEFTOVER, merged=True), closed_pr(EARLIER)]}
     return gh
@@ -2042,9 +2044,10 @@ def branches_gh(**kwargs):
 
 def claims(read):
     """scripts/backlog-queue.py's `claim_branches` rule, applied to the read: a branch named for
-    an open issue claims it when no open PR has it as its head and its tip is no closed PR's head."""
+    an open issue claims it when no open PR, a fork's included, has a head of its name and its
+    tip is no closed PR's head."""
     is_open = {issue.number for issue in read.issues if issue.is_open}
-    heads = {pr.head_ref for pr in read.prs if pr.state == "open" and not pr.from_fork}
+    heads = {pr.head_ref for pr in read.prs if pr.state == "open"}
     return {
         found.name: found.issue
         for found in read.branches
@@ -2069,6 +2072,8 @@ def test_the_read_has_the_branches_and_the_closed_heads_of_each_that_could_claim
         Branch("feat/4000-elsewhere", "6" * 40, 4000),
         Branch("fix/loop-102", "7" * 40),
         Branch("renovate/made-up-1.x", "8" * 40),
+        Branch("fix2/102-a-try", "9" * 40),
+        Branch("my_fix/102-a-try", "a" * 39 + "b"),
     )
     # Only the two branches that could claim an open issue cost a request each.
     assert sorted(args[1] for args in closed_asks(gh)) == [
@@ -2154,13 +2159,14 @@ def test_past_the_last_page_the_branches_are_cut_and_the_read_says_so(tmp_path, 
     assert "200 branches or more" in note
 
 
-def test_a_forks_pr_does_not_hide_the_branch_of_the_same_name(tmp_path):
+def test_a_forks_pr_hides_the_branch_of_the_same_name_as_the_script_has_it(tmp_path):
+    # scripts/backlog-queue.py's `fetch_repo` takes every open PR's head name, a fork's too.
     gh = FakeGh(answer(lambda found: found["openPrs"]["nodes"][0].update(isCrossRepository=True)))
     gh.branches = [branch("feat/101-a-change", HEAD)]
     gh.closed = {"feat/101-a-change": []}
     read = GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW, **KW)
-    assert read.branches == (Branch("feat/101-a-change", HEAD, 101, ()),)
-    assert claims(read) == {"feat/101-a-change": 101}
+    assert read.branches == (Branch("feat/101-a-change", HEAD, 101),)
+    assert not closed_asks(gh) and claims(read) == {}
 
 
 def test_a_repo_whose_issues_are_not_assessed_lists_no_branches(tmp_path):
