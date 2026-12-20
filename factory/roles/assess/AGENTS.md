@@ -151,7 +151,10 @@ answer.
    merge): the outcome is `none`, and the summary names it. Otherwise an issue whose body
    has an `Order` list is a parent, and while some chunk of it is not done,
    [A parent with an Order list](#a-parent-with-an-order-list) decides it in place of
-   steps 7 to 11 (#3481). With every chunk done, it goes on at step 7.
+   steps 7 to 11 (#3481). With every chunk done, it goes on at step 7, and a done-when row
+   still unmet for want of work is handed to the plan stage: `plan`, with the `plan` field
+   naming `more-chunks` and no `session` item
+   ([Handing an issue to the plan stage](#handing-an-issue-to-the-plan-stage)).
 7. **Is it done?** Every done-when row `met`, and at least one: close the issue
    ([Closing an issue](#closing-an-issue)); the outcome is `close`.
 8. **Is it only waiting?** Nothing can be done before a date (the unmet rows are all
@@ -220,9 +223,15 @@ answer.
       whose command the operator would run. Its summary names the step and where it is
       written down; its options are whole courses (do it as written, do first the part pull
       requests can reach, don't do it).
-    - No check failed but the gate does not hold: `plan`, with one `session` item whose
-      `prompt` is one line a fresh session can start from: the issue, what to plan or which
-      step of its work doc is next, what you found.
+    - No check failed and the gate fails only on its size or its repositories (more than
+      three pull requests, or more than one repository): `plan`, with the `plan` field
+      (`why` `repositories`, or `size` when it is one repository) and no `session` item. The plan stage splits the issue
+      into an Order list ([Handing an issue to the plan stage](#handing-an-issue-to-the-plan-stage)).
+    - No check failed but the gate fails on anything else (a work doc, a file under
+      `.claude/` or `.github/workflows/`, a first step that is the operator's), whatever its
+      size or repositories: `plan`, with one `session` item whose `prompt` is one line a
+      fresh session can start from: the issue, what to plan or which step of its work doc
+      is next, what you found.
     - Only `located` failed: read further first. If it still can't be located without the
       live system or the web, `plan` with a `session` item.
 12. **Write what the outcome needs, then the result.**
@@ -305,7 +314,8 @@ rejected.
 - A `session` has a `summary` and a one-line `prompt`.
 - Every item's `ticket` is your issue (`repo`, `number`): the item holds the issue with the
   operator until they close it, and closing the last one brings the issue back to you. An
-  `operator` or `plan` result needs at least one. An item about a page or a bug seen in
+  `operator` result needs at least one, and so does a `plan` result without the `plan`
+  field ([Handing an issue to the plan stage](#handing-an-issue-to-the-plan-stage)). An item about a page or a bug seen in
   passing has no ticket ([An item about a page](#an-item-about-a-page),
   [An item about a bug seen in passing](#an-item-about-a-bug-seen-in-passing)).
 - Name each item in the close with `"as": "items"`.
@@ -398,21 +408,48 @@ operator's answers, and `none` when something open already covers it. Then:
      the summary why the chunk is not filed.
 4. **A chunk that can't be written yet**: one that needs a design choice first gets a
    `decision` item, after its reasoning comment; one too large or too unclear to write as an
-   issue gets a `session` item, its prompt naming the parent and the chunk.
+   issue goes to the plan stage, with the `plan` field naming `more-chunks` and no `session`
+   item, its `note` naming the chunk
+   ([Handing an issue to the plan stage](#handing-an-issue-to-the-plan-stage)).
 5. **The outcome.** A parent with an open sub-issue never gets a `work` item, and every
    rubric check is `not-applicable`.
-   - A chunk filed, and no item written: `none`. The summary names each sub-issue filed, as
-     `#<number> (chunk <n>)`.
-   - An item written: `operator` with a `decision` among them, `plan` with `session` items
-     alone. The summary still names each sub-issue filed.
+   - A chunk filed, and no item written and no chunk handed to the plan stage: `none`. The
+     summary names each sub-issue filed, as `#<number> (chunk <n>)`.
+   - An item written: `operator` with a `decision` among them. Otherwise, with a chunk too
+     large or too unclear, a refused link's `session` item, or both: `plan`, with the `plan`
+     field for the chunk and the `session` items for the links. The summary still names each
+     sub-issue filed.
    - Nothing filed and nothing to ask, with a sub-issue open: `none`. The summary names the
      open sub-issues and the chunks that wait for them.
    - Every chunk done: this section no longer decides (step 6). The parent's own done-when
      goes through steps 7 and 8 as any issue's: `close` when every row is `met`, `wait` when
      the unmet rows are all `cannot-judge` (a soak, a dated check) or a dated note says to
-     look later. Only when a row is unmet for want of work is the outcome `plan`, with one
-     `session` item whose prompt names the parent and those rows, so the plan gets the
-     chunks it still lacks.
+     look later. Only when a row is unmet for want of work is the outcome `plan`, with the
+     `plan` field naming `more-chunks` and no `session` item, its `note` naming those rows,
+     so the plan stage appends the chunks the list still lacks.
+
+## Handing an issue to the plan stage
+
+The plan stage splits an issue the work stage can't take as it stands into an `## Order`
+list of chunks, each one repository and at most three pull requests, and appends it to the
+issue; the next assessment files the chunks that are ready as sub-issues
+([A parent with an Order list](#a-parent-with-an-order-list)). A `plan` close that names the
+`plan` field hands the issue over: the board writes the plan stage's item from it, and no
+operator's item is needed. Its fields:
+
+- `why`: `repositories` when the fix reaches more than one repository, `size` when it takes
+  more than three pull requests of one, `more-chunks` when a parent's Order list needs
+  chunks it lacks (a chunk too large or too unclear to write as an issue, or every chunk
+  done and a done-when row unmet for want of work).
+- `repos`: the repositories the fix reaches, as `owner/name`, as far as you can tell; for
+  `more-chunks`, those of the chunks still to be planned.
+- `note`: one line, what to look at: the files, the chunk or the unmet rows, what you found.
+
+The rest still goes to the operator as a `session` item, with no `plan` field, whatever the
+issue's size or repositories: an issue with a work doc, a change under `.claude/` or
+`.github/workflows/`, a first step that is the operator's, `located` still failing after
+reading further, a sub-issue whose link was refused, and an issue to revise with the
+operator (step 9).
 
 ## An item about a pull request
 
@@ -563,6 +600,21 @@ when the outcome was decided before step 10. A `work` close:
 ```
 
 - `operator` and `plan` put their items in `create`, each `{"item": {…}, "as": "items"}`.
+- `plan` that hands the issue to the plan stage names the `plan` field in the close
+  ([Handing an issue to the plan stage](#handing-an-issue-to-the-plan-stage)) and needs no
+  item. No other outcome names it:
+
+  ```json
+  {"close": {"outcome": "plan", "summary": "…",
+             "plan": {"why": "repositories",
+                      "repos": ["sometimeskind/music-pipeline", "sometimeskind/homelab"],
+                      "note": "…"},
+             "done_when": [{"item": "1", "state": "unmet", "evidence": "…"}],
+             "rubric": [{"check": "verifiable", "outcome": "pass"},
+                        {"check": "one-behaviour", "outcome": "pass"},
+                        {"check": "prs-alone", "outcome": "pass"},
+                        {"check": "located", "outcome": "pass"}]}}
+  ```
 - `work` needs a rubric with no failed check and a `kind` on every row (step 3).
 - `wait` needs `"wait": {"not_before": "<ISO time with its UTC offset>", "note": "<what to
   check then>"}`, at most 90 days ahead, and a `cannot-judge` row.

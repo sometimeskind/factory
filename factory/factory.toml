@@ -263,7 +263,9 @@ mode = "run"
 # Each is defined in stages/<stage>/stage.toml (its seats, time cap and GitHub token).
 # Several may be on at once: a run's Claude Code state is its own directory, so one stage's
 # runs can't read another's transcripts (#3001).
-switched_on = ["deploy-check", "review", "assess", "work"]
+# plan since homelab#4132: assess hands it an issue too large for one repository's few pull
+# requests.
+switched_on = ["deploy-check", "review", "assess", "work", "plan"]
 # Nothing starts while pilot has less memory available than this.
 memory_floor_mb = 1536
 # At most this many starts in any hour, of every stage but deploy-check. Since #3240 the usage

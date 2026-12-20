@@ -183,7 +183,7 @@ def test_the_committed_definition_runs_three_stages_with_the_designs_values():
     # Phase B switches the stages on one at a time, least dangerous first.
     cfg = config.load()
     assert cfg.dispatcher_mode == "run" and cfg.dispatcher_token.startswith("op://")
-    assert cfg.switched_on == frozenset({"deploy-check", "review", "assess", "work"})
+    assert cfg.switched_on == frozenset({"deploy-check", "review", "assess", "work", "plan"})
     assert dict(cfg.pilot_seats) == {"normal": 1, "urgent": 1}
     assert (cfg.memory_floor_mb, cfg.starts_per_hour) == (1536, 12)
     # Deploy checks have a start limit of their own (#3414).
@@ -207,13 +207,13 @@ def test_the_committed_stages_have_the_designs_caps_and_a_normal_and_an_urgent_s
     assert len(names) == len(set(names)) == 9
 
 
-def test_the_committed_plan_stage_is_defined_and_not_switched_on():
-    """homelab#4078: the plan stage exists and could run a plan item, but no run starts for it
-    until homelab#4039's chunk 4 switches it on. It reads the cluster and not Grafana, and it
-    has no fallback model: the role's own (Opus) is the one it runs on."""
+def test_the_committed_plan_stage_is_defined_and_switched_on():
+    """homelab#4078: the plan stage runs a plan item, and homelab#4039's chunk 4 (homelab#4132)
+    switches it on. It reads the cluster and not Grafana, and it has no fallback model: the
+    role's own (Opus) is the one it runs on."""
     cfg = config.load()
     plan = cfg.stages["plan"]
-    assert "plan" not in cfg.switched_on
+    assert "plan" in cfg.switched_on
     assert (plan.kubectl, plan.grafana, plan.fallback_model, plan.harness) == (True, False, None, "claude")
     assert "plan" in config.STAGE_NAMES
 

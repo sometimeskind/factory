@@ -1,7 +1,7 @@
 # The plan stage (homelab#4078, chunk 3 of homelab#4039; factory/README.md).
 # Read by factory/orchestrator/config.py, which refuses a key it does not know. The stage is
-# started only while factory.toml's [dispatcher] switched_on lists it, and it is not listed
-# yet: no assess run routes an issue to it until homelab#4039's chunk 4.
+# started only while factory.toml's [dispatcher] switched_on lists it, which it does since
+# homelab#4039's chunk 4 (homelab#4132), when assess began to route issues to it.
 #
 # A plan run takes one issue too large for one repository's few pull requests, reads the issue,
 # every listed repo's clone and what the board did about the issue (issue-items.json), and

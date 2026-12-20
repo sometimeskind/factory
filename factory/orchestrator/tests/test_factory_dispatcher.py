@@ -145,7 +145,7 @@ def test_a_plan_item_whose_issue_was_not_read_is_passed_over():
 
 
 def test_a_plan_item_while_plan_is_not_switched_on_starts_nothing():
-    # The committed definition until homelab#4039's chunk 4: the stage is defined, not on.
+    # As the committed definition was until homelab#4039's chunk 4: the stage defined, not on.
     decision = run([item("plan", "pln00001", on_issue=True), item("assess", "ass00001")], stages={**STAGES, "plan": PLAN})
     assert (decision.does, decision.item["id"], decision.off) == ("start", "ass00001", 1)
 
