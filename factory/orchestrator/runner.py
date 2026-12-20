@@ -1379,10 +1379,14 @@ class SystemdRunner:
                 if "report" in record:
                     await self._report(board, record)
                 # A ticket's run is parked for the ticket's next run; any other is removed.
-                # A unit that is gone took nothing a later tick could park.
+                # A unit that is gone (a stop, a reboot) left its directory kitted: it is parked
+                # by its home, the run the directory is named after, since the launcher finds a
+                # gone unit's directory by that name (homelab#4118).
                 if record.get("ticket") is None:
                     await asyncio.to_thread(self._sudo, ["remove", run_id], None)
-                elif not state.gone:
+                elif state.gone:
+                    await asyncio.to_thread(self._sudo, ["park", record.get("resumes") or run_id], None)
+                else:
                     await asyncio.to_thread(self._sudo, ["park", run_id], None)
                 self._forget(run_id)
                 self._removed.add(run_id)

@@ -318,11 +318,47 @@ def test_a_start_that_fails_twice_is_the_dispatcher_s_to_release(tmp_path, defin
     assert world.runner.records() == []
 
 
-def test_a_unit_that_is_gone_is_not_parked(tmp_path, definition):
+def test_a_ticket_s_first_run_whose_unit_is_gone_is_parked_by_its_own_id(tmp_path, definition):
+    # homelab#4118: a stop or a reboot took the unit, not the directory. It is parked all the
+    # same, so the ticket's next run can take it; the launcher finds it by the run's name.
     world = World(tmp_path, definition)
     world.start(FIRST)
     world.state = GONE
-    assert world.finish() == 0 and world.sudo.commands() == ["start"] and world.runner.records() == []
+    assert world.finish() == 0 and world.sudo.commands() == ["start", "park"]
+    assert world.sudo.calls[-1][0] == ["park", FIRST] and world.runner.records() == []
+    assert world.ticket()["home"] == FIRST
+
+
+@pytest.mark.parametrize(("state", "parked"), [(EXITED, SECOND), (GONE, FIRST)], ids=["its-unit-there-by-its-own-id", "its-unit-gone-by-its-home"])
+def test_a_ticket_s_run_in_the_parked_directory_is_parked_by_its_home_once_its_unit_is_gone(tmp_path, definition, state, parked):
+    # A unit that is there names its directory itself; a gone one's run ID names no
+    # directory of its own, so the park names the directory's run, the ticket's home.
+    world = World(tmp_path, definition)
+    world.start(FIRST)
+    world.finish()
+    world.start(SECOND, ON_PR)
+    world.state = state
+    assert world.finish() == 0 and world.sudo.calls[-1][0] == ["park", parked]
+    assert world.runner.records() == [] and world.ticket()["home"] == FIRST
+
+
+def test_a_gone_unit_s_park_that_fails_is_tried_again_next_tick(tmp_path, definition, capsys):
+    world = World(tmp_path, definition, fail={"park"})
+    world.start(FIRST)
+    world.state = GONE
+    assert world.finish() == 1 and len(world.runner.records()) == 1
+    assert f"runner {FIRST}: RunnerError" in capsys.readouterr().out
+    world.sudo.fail.clear()
+    assert world.finish() == 0 and world.sudo.commands() == ["start", "park", "park"]
+    # Counted once: the second tick only parks.
+    assert world.runner.records() == [] and world.ticket()["runs"] == 1
+
+
+def test_a_run_with_no_ticket_whose_unit_is_gone_is_removed(tmp_path, definition):
+    world = World(tmp_path, definition)
+    world.start(FIRST, ON_PR)
+    world.state = GONE
+    assert world.finish() == 0 and world.sudo.calls[-1][0] == ["remove", FIRST] and world.runner.records() == []
 
 
 def test_the_ticket_counts_the_window_s_points_of_its_runs():
