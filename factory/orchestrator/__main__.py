@@ -145,7 +145,8 @@ async def _start(
 ) -> int:
     """Claim the decision's item from its seat, then mint the run's GitHub token and hand both
     to the runner. A claimed run that can't be started is released at once as `start-failed`,
-    so the item goes back to the queue instead of waiting for the claim to run out.
+    so the item goes back to the queue instead of waiting for the claim to run out, and its
+    failed starts in a row are counted for its start back-off (homelab#4154).
     `alongside`: the bumps each dependency PR's deploy check names beside its own, by item
     ID (`pull_requests.alongside`, #3413). `decisions`: for a review item, the operator's
     answered decision it follows, or None (`pull_requests.answered_decision`, #3746)."""
@@ -193,9 +194,25 @@ async def _start(
             _line(event="error", error=json.dumps(f"release {run_id}: {str(release_exc)[:200]}"))
         _line(event="start", run=run_id, item=item["id"], outcome=f"{step}-failed", released=released)
         _line(event="error", error=json.dumps(f"start {run_id}: {said[:300]}"))
+        _count_start(starter, item["id"], failed=True, input_hash=decision.input_hash, now=now)
         return 1
     _line(event="start", run=run_id, item=item["id"], outcome="started", seat=seat.name)
+    _count_start(starter, item["id"], failed=False, input_hash=decision.input_hash, now=now)
     return 0
+
+
+def _count_start(starter: Starter, item_id: str, *, failed: bool, input_hash: str | None, now: datetime) -> None:
+    """The item's count of failed starts in a row, for its start back-off (homelab#4154): one
+    more after a start that failed, none after one that succeeded. The back-off is a guard:
+    a file that can't be written is logged, and the start's outcome stands."""
+    path = starter.starts_path.with_name(dispatcher.START_FAILURES_FILE)
+    try:
+        if failed:
+            dispatcher.record_start_failure(path, item_id, input_hash, now)
+        else:
+            dispatcher.clear_start_failures(path, item_id)
+    except OSError as exc:
+        _line(event="error", error=json.dumps(f"dispatcher: {dispatcher.START_FAILURES_FILE} not written: {str(exc)[:120]}"))
 
 
 async def _with_reading(gates: dispatcher.Gates, starter: Starter, now: datetime) -> dispatcher.Gates:
