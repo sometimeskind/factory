@@ -407,8 +407,14 @@ def test_a_pass_writes_its_open_deploy_checks_before_the_ones_written_closed(tmp
         assert logged == [f"{HOMELAB}#13", f"{HOMELAB}#14", f"{HOMELAB}#12"]
 
 
+def passed_reviews():
+    """The reviews the board closed as pass on PR 12's head in homelab and music-pipeline: a
+    pr-approve item waits for one (homelab#4168)."""
+    return [reviewed_item("pass", item_id="rev00012"), reviewed_item("pass", item_id="rev00112", repo=MUSIC)]
+
+
 def test_each_repos_codeowners_decides_its_pr_approve_items(tmp_path):
-    board = FakeBoard()
+    board = FakeBoard(pipeline=passed_reviews())
     files = ("kubernetes/apps/made-up.yaml",)
     run("write", board, tmp_path, issues=[], prs=[pr(files=files), pr(repo=MUSIC, files=files)])
     assert [(item["kind"], item["repo"]) for item in board.operator_writes] == [("pr-approve", HOMELAB)]
@@ -416,9 +422,9 @@ def test_each_repos_codeowners_decides_its_pr_approve_items(tmp_path):
 
 def test_the_operator_is_asked_on_github_for_a_review_with_each_pr_approve_item(tmp_path):
     files = ("kubernetes/apps/made-up.yaml",)
-    _, github = run("write", FakeBoard(), tmp_path, issues=[], prs=[pr(files=files), pr(repo=MUSIC, files=files)])
+    _, github = run("write", FakeBoard(pipeline=passed_reviews()), tmp_path, issues=[], prs=[pr(files=files), pr(repo=MUSIC, files=files)])
     assert github.requested == [(HOMELAB, 12, "sometimeskind")]
-    _, github = run("log-only", FakeBoard(), tmp_path / "dry", issues=[], prs=[pr(files=files)])
+    _, github = run("log-only", FakeBoard(pipeline=passed_reviews()), tmp_path / "dry", issues=[], prs=[pr(files=files)])
     assert github.requested == []
 
 
@@ -427,7 +433,7 @@ def test_a_refused_review_request_is_an_error_and_the_item_is_still_written(tmp_
         def request_review(self, repo, number, login):
             raise GitHubError("gh: HTTP 422")
 
-    board = FakeBoard()
+    board = FakeBoard(pipeline=passed_reviews())
     status = asyncio.run(tick(config("write"), Refusing([], [pr(files=("kubernetes/apps/made-up.yaml",))]), board, NOW, tmp_path / "seen.json"))
     assert status == 1 and [item["kind"] for item in board.operator_writes] == ["pr-approve"]
     assert "review request" in capsys.readouterr().out
@@ -517,7 +523,7 @@ def test_the_boards_items_are_read_once_with_the_item_lookback(tmp_path):
 
 def test_no_pr_text_reaches_the_log(tmp_path, capsys):
     private = pr(head_ref="feat/a-private-branch", files=("kubernetes/apps/a-private-path.yaml",), issues=(101,))
-    board = FakeBoard()
+    board = FakeBoard(pipeline=passed_reviews())
     run("write", board, tmp_path, issues=[], prs=[private])
     out = capsys.readouterr().out
     assert "kind=pr-approve" in out and board.operator_writes[0]["summary"]

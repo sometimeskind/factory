@@ -92,9 +92,14 @@ The rules (docs/how-it-works.md, "Rules that hold across the stages"; docs/READM
   re-run (`event=rerun`) and their count (`reruns=` on the tick line), so a flaky job can be
   found and fixed (#3098). A draft gets none: a work run's draft fails on purpose.
 - **pr-approve**: a ready PR with green checks whose diff touches a code-owned path (or any
-  PR, with `[merge] approve_every_pr`, or in a repo whose entry sets it) and which the operator has not approved on its head. The reconciler holds the item: it closes
+  PR, with `[merge] approve_every_pr`, or in a repo whose entry sets it) and which the operator has not approved on its head,
+  once the head has a passing verdict (`_passed`, homelab#4168): the review the board closed
+  last on it passed (or a rebase carried a pass to it, `verdicts.carried`), or, where no review
+  closed there, a mechanical success covers it (`verdicts.mechanical`). No item while the
+  review is queued or running, nor after it blocked. The reconciler holds the item: it closes
   it as done on the approval or the merge, and as superseded when the head moves, the PR
-  goes back to draft or is closed. An item someone else wrote (a session's, held by the
+  goes back to draft or is closed, or a review blocks the head it is on (`review-block`; a
+  dependency bot's, written on a block after Merge anyway, stays). An item someone else wrote (a session's, held by the
   operator) is left alone, and stands in the new one's place. One the operator rejected is
   not written again for the same head. With each one written, the operator is asked for a
   review on GitHub (`request_reviews`): CODEOWNERS asks only for a code-owned path, and only
@@ -577,6 +582,17 @@ def _escalated_on(items: list[dict[str, Any]], repo: str, number: int, head: str
     if result.get("verdict") == "block" and result.get("block") == "escalate" and isinstance(decision, str) and decision:
         return decision
     return None
+
+
+def _passed(items: list[dict[str, Any]], pr: PullRequest, cfg: Config) -> bool:
+    """The PR's head has a passing verdict (homelab#4168): the review the board closed last on
+    it passed (or a rebase carried a pass to it, `verdicts.carried`), or, where no review
+    closed on it, a mechanical success covers it (`verdicts.mechanical`), as the verdict writer
+    has it. An open review, none, or a block is no pass."""
+    record = verdicts.reviewed(items, pr.repo, pr.number, pr.head_sha, carry=pr)
+    if record is not None:
+        return record["result"].get("verdict") == "pass"
+    return verdicts.mechanical(pr, cfg) is not None
 
 
 def _review_open_on_head(items: list[dict[str, Any]], pr: PullRequest) -> bool:
@@ -1266,6 +1282,11 @@ def _decide_open(
             why = "head-moved" if approve["fields"]["head_sha"] != pr.head_sha else "not-ready"
             actions.append(act("supersede", why, item_id=approve["id"]))
             approve = None
+        elif approve["kind"] == "pr-approve" and pr.author not in DEPENDENCY_AUTHORS and _blocked(items, pr) is not None:
+            # A review that blocked the head the item is on (homelab#4168): the approval it asks
+            # for can't lead to a merge. A bot's item after Merge anyway asks on a block on purpose.
+            actions.append(act("supersede", "review-block", item_id=approve["id"]))
+            approve = None
     for asked in _block_decisions(items):
         # A block's decision (#3458), as its pr-approve item: done on the approval of its head,
         # superseded when the head moves. One a draft keeps: its answer still holds.
@@ -1342,7 +1363,8 @@ def _decide_open(
             else:
                 actions.append(act("work", cause, item={"kind": "work", **stage, "cause": cause}))
 
-    if pr.checks == "green" and not approved and approve is None:
+    # The operator is asked only once the head has a passing verdict (homelab#4168).
+    if pr.checks == "green" and not approved and approve is None and _passed(items, pr, cfg):
         patterns = _code_owned(pr, owners)
         rejected = any(
             item["kind"] == "pr-approve" and item.get("resolution") == "rejected" and item["fields"]["head_sha"] == pr.head_sha
