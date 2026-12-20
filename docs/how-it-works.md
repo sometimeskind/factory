@@ -175,7 +175,10 @@ homelab#3978).
   operator, keyed `chain-build:<repo>:<pr>`. It built and no open or merged digest PR carries
   the merge `digest_wait_hours` (3) after it: a `decision`, keyed `chain-digest:<repo>:<pr>`
   (Renovate opened no digest PR for the image). Each is written once, and the check still waits for
-  a digest PR: a later build carries an earlier merge too.
+  a digest PR: a later build carries an earlier merge too. Once an open or merged digest PR
+  carries the merge, or the merge's check is written, the reconciler supersedes the decision
+  (`carried`), so it no longer waits on the operator and its close wakes assess on its ticket
+  (homelab#4140).
 - **Dependency bumps.** A merged bump in a satellite stays in flight until its carried check
   closes, so it holds its repo's next merge as before. A homelab bump that changes a chained
   image's `docker/<image>/` does not hold homelab's merges while it waits: the digest PR that
