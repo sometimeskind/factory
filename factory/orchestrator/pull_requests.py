@@ -145,7 +145,9 @@ The rules (docs/how-it-works.md, "Rules that hold across the stages"; docs/READM
   and the board's trigger wakes assess on its issues, urgently when unhealthy. No build
   `BUILD_GRACE` after the merge: `nothing-to-deploy` in a satellite, the check as before in
   homelab. A failed build, or a build no digest PR carried within `digest_wait`: a `decision`
-  for the operator (`chain-decision`), once, and the check still waits (`_chained`). Such a
+  for the operator (`chain-decision`), once, and the check still waits (`_chained`). The
+  decision is superseded (`carried`) once a digest PR, open or merged, carries the merge, or
+  once the merge's check is written (homelab#4140): its close wakes assess as any. Such a
   bump in the issue repo holds no merge while it waits (`_in_flight`): the digest PR is a bump
   there too.
 - A trusted author's PR closed unmerged is a `decision` item (`closed-unmerged:<repo>:<pr>`,
@@ -265,6 +267,8 @@ BUILD_GRACE = timedelta(minutes=15)
 CHAIN_BUILD_FAILED = "chain-build-failed"
 CHAIN_NO_DIGEST = "chain-no-digest-pr"
 CHAIN_KEYS = {CHAIN_BUILD_FAILED: "chain-build", CHAIN_NO_DIGEST: "chain-digest"}
+# Its key as `_keyed_pr` reads it: superseded once a digest PR carries the merge (homelab#4140).
+CHAIN_KEY = re.compile(r"(chain-build|chain-digest):([^:/#]+):(\d+)")
 # The operator's `decision` items on a PR (homelab#4095), the action's `why` and the first part
 # of its key: `<why>:<repo>:<pr>`, and `:<revert>` after a reverted version (the board's keys
 # take no `#` or `/`). Written once a key; superseded when the fact goes away (`_gone`).
@@ -283,18 +287,19 @@ CLOSE_IT = "Close it: close the PR on GitHub. Closing this item wakes assess on 
 
 def _keyed_pr(key: str) -> tuple[str, int] | None:
     """The PR a decision's key names, as (the repo's last name part, number): a block's
-    (`BLOCK_KEY`) or one of the decisions of homelab#4095 (`PR_DECISION_KEY`)."""
+    (`BLOCK_KEY`), one of the decisions of homelab#4095 (`PR_DECISION_KEY`) or a chained
+    merge's (`CHAIN_KEY`, #3978)."""
     block = BLOCK_KEY.fullmatch(key)
     if block is not None:
         return block.group(1), int(block.group(2))
-    other = PR_DECISION_KEY.fullmatch(key)
+    other = PR_DECISION_KEY.fullmatch(key) or CHAIN_KEY.fullmatch(key)
     return (other.group(2), int(other.group(3))) if other is not None else None
 
 
 def _by_pr(items: list[dict[str, Any]], repos: Sequence[str] = ()) -> dict[tuple[str, int], list[dict[str, Any]]]:
     """The items on each PR, by (repo, number). The reconciler's decisions on a PR (a block's,
-    #3458, and those of homelab#4095) name it by their key alone (`_keyed_pr`), whose repo is
-    the last part of one of `repos`' names."""
+    #3458, those of homelab#4095 and a chained merge's, #3978) name it by their key alone
+    (`_keyed_pr`), whose repo is the last part of one of `repos`' names."""
     found: dict[tuple[str, int], list[dict[str, Any]]] = {}
     names = {name.split("/")[-1]: name for name in repos}
     for item in items:
@@ -326,6 +331,19 @@ def _pr_decisions(items: list[dict[str, Any]], *whys: str) -> list[dict[str, Any
         if item.get("kind") == "decision" and keyed is not None and keyed.group(1) in whys and item.get("open") and item.get("held_by") == RECONCILER:
             found.append(item)
     return found
+
+
+def _chain_decisions(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The open decisions on a chained merge (`CHAIN_KEY`, #3978) the reconciler holds: an item
+    a run or the operator holds is never closed here."""
+    return [
+        item
+        for item in items
+        if item.get("kind") == "decision"
+        and CHAIN_KEY.fullmatch(item.get("key") or "")
+        and item.get("open")
+        and item.get("held_by") == RECONCILER
+    ]
 
 
 def _pr_question(pr: PullRequest, why: str, cfg: Config, *, rounds: int = 0, cause: str | None = None) -> dict[str, Any]:
@@ -1501,7 +1519,14 @@ def _decide_done(
         if pr.author in cfg.trusted_authors and not pr.from_fork:
             actions += _pr_decision(pr, CLOSED_UNMERGED, cfg, known_keys)
         return actions
-    if pr.merge_sha is None or pr.merged_at is None or any(item["kind"] == "deploy-check" for item in items):
+    checked = any(item["kind"] == "deploy-check" for item in items)
+    if carriers or checked:
+        # A chained merge's decision (#3978) goes once a digest PR, open or merged, carries
+        # the merge (homelab#4140): the wait it asked about is over. Once the merge's check
+        # is written `chain.read` reads no link for it, so the check is then the carry.
+        for asked in _chain_decisions(items):
+            actions.append(act("supersede", CARRIED, item_id=asked["id"]))
+    if pr.merge_sha is None or pr.merged_at is None or checked:
         return actions
     repo = next(repo for repo in cfg.repos if repo.name == pr.repo)
     item = {"kind": "deploy-check", "repo": pr.repo, "number": pr.number, "merge_sha": pr.merge_sha, "issues": _ticket(pr, cfg)[:10]}
