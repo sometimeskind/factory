@@ -580,8 +580,7 @@ def approve_item(held_by=RECONCILER, **kw):
 
 
 def test_a_green_pr_that_touches_a_code_owned_path_gets_a_pr_approve_item():
-    review, approve = decide([pr(files=OWNED, issues=(101, 102))], [], OWNERS, CFG)
-    assert review.kind == "review"
+    approve = one([pr(files=OWNED, issues=(101, 102))], [passes()])
     assert (approve.kind, approve.why, approve.subject, approve.head) == ("pr-approve", ("code-owned",), "pr", HEAD)
     summary = approve.item.pop("summary")
     assert approve.item == {
@@ -592,20 +591,20 @@ def test_a_green_pr_that_touches_a_code_owned_path_gets_a_pr_approve_item():
 
 
 def test_a_pr_approve_item_without_a_referenced_issue_has_no_ticket():
-    approve = decide([pr(files=OWNED)], [reviewed()], OWNERS, CFG)[0]
+    approve = decide([pr(files=OWNED)], [passes()], OWNERS, CFG)[0]
     assert approve.kind == "pr-approve" and "ticket" not in approve.item
 
 
 def test_a_satellites_pr_approve_item_names_the_issue_in_the_issue_repo():
     owners = {MUSIC: "* @sometimeskind\n"}
-    approve = decide([pr(repo=MUSIC, issues=(101,))], [reviewed(repo=MUSIC)], owners, CFG)[0]
+    approve = decide([pr(repo=MUSIC, issues=(101,))], [passes(repo=MUSIC)], owners, CFG)[0]
     assert approve.item["repo"] == MUSIC and approve.item["ticket"] == {"repo": HOMELAB, "number": 101}
 
 
 def test_the_summary_names_at_most_five_patterns():
     text = "".join(f"/dir{n}/ @sometimeskind\n" for n in range(7))
     files = tuple(f"dir{n}/made-up.yaml" for n in range(7))
-    approve = decide([pr(files=files)], [reviewed()], {HOMELAB: text}, CFG)[0]
+    approve = decide([pr(files=files)], [passes()], {HOMELAB: text}, CFG)[0]
     assert "/dir4/" in approve.item["summary"] and "/dir5/" not in approve.item["summary"] and "and 2 more" in approve.item["summary"]
 
 
@@ -619,7 +618,7 @@ def test_a_repo_without_codeowners_gets_no_pr_approve_item():
 
 
 def test_a_pr_with_more_changed_paths_than_were_read_counts_as_code_owned():
-    approve = decide([pr(files_complete=False)], [reviewed()], OWNERS, CFG)[0]
+    approve = decide([pr(files_complete=False)], [passes()], OWNERS, CFG)[0]
     assert approve.kind == "pr-approve" and "over 100 changed files" in approve.item["summary"]
 
 
@@ -641,7 +640,7 @@ def test_an_untrusted_authors_code_owned_pr_gets_no_pr_approve_item():
 
 
 def test_a_pr_approve_item_is_written_once_while_it_is_open():
-    assert what([pr(files=OWNED)], [reviewed(), approve_item()]) == []
+    assert what([pr(files=OWNED)], [passes(), approve_item()]) == []
 
 
 def test_the_approval_of_the_head_closes_the_reconcilers_item_as_done():
@@ -650,7 +649,7 @@ def test_the_approval_of_the_head_closes_the_reconcilers_item_as_done():
 
 
 def test_a_moved_head_supersedes_the_reconcilers_item_and_writes_the_new_one_after_it():
-    actions = decide([pr(files=OWNED, head_sha=NEW_HEAD)], [reviewed(head_sha=NEW_HEAD), approve_item()], OWNERS, CFG)
+    actions = decide([pr(files=OWNED, head_sha=NEW_HEAD)], [passes(head_sha=NEW_HEAD), approve_item()], OWNERS, CFG)
     assert [(a.kind, a.why, a.item_id) for a in actions] == [("supersede", ("head-moved",), "appr0001"), ("pr-approve", ("code-owned",), None)]
     assert actions[1].item["head_sha"] == NEW_HEAD
 
@@ -679,35 +678,100 @@ def test_a_sessions_pr_approve_item_is_left_alone():
     theirs = approve_item(held_by=SESSION)
     for now in (pr(files=OWNED, approved_by=["sometimeskind"]), pr(files=OWNED, is_draft=True)):
         assert what([now], [theirs]) == []
-    assert what([pr(files=OWNED, head_sha=NEW_HEAD)], [theirs, reviewed(head_sha=NEW_HEAD)]) == []
+    assert what([pr(files=OWNED, head_sha=NEW_HEAD)], [theirs, passes(head_sha=NEW_HEAD)]) == []
     assert what([pr(state="closed", closed_at=NOW, author="someone-else")], [theirs]) == []
     assert kinds([merged(files=OWNED)], [theirs]) == ["deploy-check"]
+    # A review that blocks its head leaves it too (homelab#4168).
+    assert what([pr(files=OWNED)], [theirs, fixable()]) == []
 
 
 def test_a_sessions_pr_approve_item_stands_in_the_new_ones_place():
-    assert what([pr(files=OWNED)], [reviewed(), approve_item(held_by=SESSION)]) == []
+    assert what([pr(files=OWNED)], [passes(), approve_item(held_by=SESSION)]) == []
 
 
 def test_a_rejected_pr_approve_item_is_not_written_again_for_the_same_head():
     rejected = approve_item(is_open=False, resolution="rejected")
-    assert what([pr(files=OWNED)], [reviewed(), rejected]) == []
+    assert what([pr(files=OWNED)], [passes(), rejected]) == []
 
 
 def test_a_rejected_sessions_pr_approve_item_is_not_written_again_either():
     rejected = approve_item(held_by=SESSION, is_open=False, resolution="rejected")
-    assert what([pr(files=OWNED)], [reviewed(), rejected]) == []
+    assert what([pr(files=OWNED)], [passes(), rejected]) == []
 
 
 def test_a_rejected_pr_approve_item_is_written_again_for_a_new_head():
     rejected = approve_item(is_open=False, resolution="rejected")
-    actions = what([pr(files=OWNED, head_sha=NEW_HEAD)], [reviewed(head_sha=NEW_HEAD), rejected])
+    actions = what([pr(files=OWNED, head_sha=NEW_HEAD)], [passes(head_sha=NEW_HEAD), rejected])
     assert actions == [("pr-approve", 12, ("code-owned",))]
 
 
 def test_a_superseded_pr_approve_item_is_written_again_for_the_same_head():
     # Superseded when the PR went back to draft; it is ready again on the same head.
     gone = approve_item(is_open=False, resolution="superseded")
-    assert what([pr(files=OWNED)], [reviewed(), gone]) == [("pr-approve", 12, ("code-owned",))]
+    assert what([pr(files=OWNED)], [passes(), gone]) == [("pr-approve", 12, ("code-owned",))]
+
+
+# The pr-approve item waits for a passing verdict on the head (homelab#4168).
+
+
+def test_a_green_code_owned_pr_with_no_verdict_on_its_head_gets_no_pr_approve_item_yet():
+    # No review yet: the review item alone.
+    assert what([pr(files=OWNED)]) == [("review", 12, ("ready-and-green",))]
+    # Its review open, waiting or held by a run.
+    for held_by in (None, RUN):
+        assert what([pr(files=OWNED)], [pr_item("review", item_id="rev00001", held_by=held_by)]) == []
+    # A review closed without a verdict is none either.
+    assert what([pr(files=OWNED)], [reviewed()]) == []
+
+
+def test_a_review_closed_as_pass_on_the_head_brings_the_pr_approve_item():
+    assert what([pr(files=OWNED)], [passes()]) == [("pr-approve", 12, ("code-owned",))]
+    # A pass on another head counts for nothing on this one.
+    assert what([pr(files=OWNED, head_sha=NEW_HEAD)], [passes()]) == [("review", 12, ("ready-and-green",))]
+
+
+@pytest.mark.parametrize("block", ["fixable", "escalate"])
+def test_a_green_code_owned_pr_whose_review_blocked_its_head_gets_no_pr_approve_item(block):
+    assert what([pr(files=OWNED)], [fixable(block=block)]) == []
+
+
+def test_the_review_closed_last_on_the_head_decides_the_pr_approve_item():
+    earlier = passes(closed_at=NOW - timedelta(hours=3))
+    later = reviewed_item("block", item_id="rev00002", closed_at=NOW - timedelta(hours=1))
+    assert what([pr(files=OWNED)], [earlier, later]) == []
+    passed_later = passes(closed_at=NOW - timedelta(hours=1))
+    blocked_earlier = reviewed_item("block", item_id="rev00002", closed_at=NOW - timedelta(hours=3))
+    assert what([pr(files=OWNED)], [blocked_earlier, passed_later]) == [("pr-approve", 12, ("code-owned",))]
+
+
+@pytest.mark.parametrize("block", ["fixable", "escalate"])
+def test_a_review_that_blocks_the_head_supersedes_the_reconcilers_pr_approve_item(block):
+    assert what([pr(files=OWNED)], [approve_item(), fixable(block=block)]) == [("supersede", 12, ("review-block",))]
+
+
+def test_a_block_on_another_head_leaves_the_pr_approve_item_on_this_one():
+    assert what([pr(files=OWNED)], [passes(), approve_item(), fixable(head_sha=NEW_HEAD)]) == []
+
+
+def test_a_pass_carried_to_the_head_brings_the_pr_approve_item():
+    # A rebase that kept the change keeps its pass (verdicts.carried, #3520).
+    moved = pr(files=OWNED, head_sha=NEW_HEAD, patch_ids={HEAD: "p1", NEW_HEAD: "p1"})
+    assert what([moved], [passes()]) == [("pr-approve", 12, ("code-owned",))]
+
+
+def test_a_mechanical_verdict_brings_the_pr_approve_item_at_once():
+    # A handoff PR (verdicts.mechanical) on a code-owned path: no review run, and the item at once.
+    owners = {HOMELAB: "/work/ @sometimeskind\n"}
+    docs = pr(author=HANDOFF, head_ref="docs/agent-20261130T141204Z", files=("work/3001-backlog-loop.md",))
+    assert [(a.kind, a.why) for a in decide([docs], [], owners, CFG)] == [("pr-approve", ("code-owned",))]
+
+
+def test_with_every_pr_approved_the_pr_approve_item_waits_for_the_pass_too():
+    plain = pr(files=("kubernetes/made-up/app.yaml",))
+    assert what([plain], [], EVERY_PR) == [("review", 12, ("ready-and-green",))]
+    assert what([plain], [fixable()], EVERY_PR) == []
+    assert what([plain], [approve_item(), fixable()], EVERY_PR) == [("supersede", 12, ("review-block",))]
+    assert what([plain], [passes()], EVERY_PR) == [("pr-approve", 12, ("every-pr",))]
 
 
 # --- deploy-check ---
@@ -1021,7 +1085,9 @@ def test_a_merge_closes_the_open_items_before_it_writes_the_deploy_check():
 def test_an_open_prs_closes_come_before_its_writes():
     items = [pr_item("review", item_id="rev00001"), pr_item("work", item_id="work0001", cause="conflict"), approve_item()]
     now = pr(author=APP, head_ref="fix/loop-101", head_sha=NEW_HEAD, files=OWNED)
-    assert kinds([now], items) == ["supersede", "supersede", "supersede", "review", "pr-approve"]
+    assert kinds([now], items) == ["supersede", "supersede", "supersede", "review"]
+    # Once the review passed on the new head, its pr-approve item follows.
+    assert kinds([now], [*items, passes(head_sha=NEW_HEAD)]) == ["supersede", "supersede", "supersede", "pr-approve"]
 
 
 def test_the_deploy_checks_written_closed_come_after_the_open_ones():
@@ -1426,14 +1492,13 @@ EVERY_PR = dataclasses.replace(MERGING, approve_every_pr=True)
 
 
 def test_with_every_pr_approved_a_pr_on_no_code_owned_path_gets_a_pr_approve_item():
-    review, approve = decide([pr(files=("kubernetes/made-up/app.yaml",), issues=(101,))], [], OWNERS, EVERY_PR)
-    assert review.kind == "review"
+    (approve,) = decide([pr(files=("kubernetes/made-up/app.yaml",), issues=(101,))], [passes()], OWNERS, EVERY_PR)
     assert (approve.kind, approve.why) == ("pr-approve", ("every-pr",))
     assert "alert state and Loki" in approve.item["summary"] and approve.item["ticket"] == {"repo": HOMELAB, "number": 101}
 
 
 def test_with_every_pr_approved_a_code_owned_pr_still_names_its_paths():
-    approve = decide([pr(files=OWNED)], [reviewed()], OWNERS, EVERY_PR)[0]
+    approve = decide([pr(files=OWNED)], [passes()], OWNERS, EVERY_PR)[0]
     assert approve.why == ("code-owned",) and "/kubernetes/apps/" in approve.item["summary"]
 
 
@@ -1456,7 +1521,8 @@ class Asked:
 
 
 def test_every_pr_approve_item_written_asks_the_operator_for_a_review():
-    actions = decide([pr(number=12, files=OWNED), pr(number=13, files=("docs/a-note.md",))], [], OWNERS, EVERY_PR)
+    reviews = [passes(), passes(number=13, item_id="rev00013")]
+    actions = decide([pr(number=12, files=OWNED), pr(number=13, files=("docs/a-note.md",))], reviews, OWNERS, EVERY_PR)
     github = Asked()
     assert request_reviews(actions, github, "sometimeskind", write=True) == (2, [])
     assert github.asked == [(HOMELAB, 12, "sometimeskind"), (HOMELAB, 13, "sometimeskind")]
@@ -1471,7 +1537,8 @@ def test_no_review_is_asked_for_without_a_pr_approve_item_or_in_a_dry_run():
 
 
 def test_a_refused_review_request_is_an_error_and_the_rest_are_asked():
-    actions = decide([pr(number=12, files=OWNED), pr(number=13, files=OWNED)], [], OWNERS, CFG)
+    reviews = [passes(), passes(number=13, item_id="rev00013")]
+    actions = decide([pr(number=12, files=OWNED), pr(number=13, files=OWNED)], reviews, OWNERS, CFG)
     github = Asked(refuse={12})
     asked, errors = request_reviews(actions, github, "sometimeskind", write=True)
     assert asked == 1 and github.asked == [(HOMELAB, 13, "sometimeskind")]
@@ -1587,7 +1654,7 @@ def test_a_repos_own_every_pr_holds_a_passed_pr_with_no_codeowners_until_approve
 
 
 def test_a_repos_own_every_pr_writes_a_pr_approve_item_that_names_the_repo():
-    _review, approve = decide([pr(files=("kubernetes/made-up/app.yaml",), issues=(101,))], [], {}, repo_every_pr(HOMELAB))
+    (approve,) = decide([pr(files=("kubernetes/made-up/app.yaml",), issues=(101,))], [passes()], {}, repo_every_pr(HOMELAB))
     assert (approve.kind, approve.why) == ("pr-approve", ("every-pr",))
     assert f"Every PR in {HOMELAB}" in approve.item["summary"] and "Loki" not in approve.item["summary"]
 
