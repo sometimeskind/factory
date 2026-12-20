@@ -149,6 +149,10 @@ class FakeRunBoard:
 
     async def my_issue_items(self):
         self._call("my_issue_items")
+        # factory-board's rule (`server.py`, `my_issue_items`): an item with no subject, such
+        # as one about a bug seen in passing, has no issue to read (homelab#4143).
+        if self.item.get("subject") is None:
+            raise RuntimeError(f"Error calling tool 'my_issue_items': item {self.item['id']} has no subject")
         return ISSUE_ITEMS if self.issue_items is None else self.issue_items
 
     async def write_work_item(self, work):
@@ -1292,7 +1296,9 @@ BUG_SEEN_ITEM = {
     "id": "ass00002",
     "kind": "assess",
     "urgent": False,
-    "subject": "bug-seen wrk00042",
+    # As the board shows it: an item about a bug seen has no subject, its key names it.
+    "subject": None,
+    "key": "bug-seen:wrk00042:1",
     "fields": {
         "kind": "assess", "issue": None, "pr": None, "alert": None, "note": None, "reasons": ["bug-seen"],
         "bug_seen": {
@@ -1312,10 +1318,12 @@ def test_a_bug_seen_item_reaches_the_role_s_kit_and_its_none_close_checks(tmp_pa
     sudo, log, queue = assess(tmp_path, definition, {"result.json": result}, item=BUG_SEEN_ITEM)
     kit = untar(sudo.calls[0][1])
     assert json.loads(kit["item.json"]) == BUG_SEEN_ITEM and "issues" not in kit
+    # The board refuses my_issue_items on an item with no subject (homelab#4143): not asked.
+    assert "issue-items.json" not in kit
     (tmp_path / "result.schema.json").write_bytes(kit["check/result.schema.json"])
     assert result_check.check(result, result_check.load_schema(tmp_path / "result.schema.json")) == []
-    assert log[:2] == [("my_item",), ("my_issue_items",)]
-    assert log[2:] == [("close_my_item", result["close"])] and queue.releases == []
+    assert log[:1] == [("my_item",)]
+    assert log[1:] == [("close_my_item", result["close"])] and queue.releases == []
     assert run_line(capsys.readouterr().out)["outcome"] == "closed"
 
 
@@ -1324,10 +1332,12 @@ def test_a_bug_seen_run_s_operator_items_get_a_key_from_the_entry_s_item(tmp_pat
     creates = [{"item": PAGE_DECISION, "as": "items"}, {"item": PAGE_DECISION, "as": "items"}]
     result = {"close": {**ASSESS_CLOSE, "done_when": [], "rubric": NOT_APPLICABLE, "outcome": "operator"}, "create": creates}
     _, log, _ = assess(tmp_path, definition, {"result.json": result}, item=BUG_SEEN_ITEM)
-    assert log[2:4] == [("create_item", "decision", "bug-seen:wrk00042:operator"), ("create_item", "decision", "bug-seen:wrk00042:operator-2")]
+    assert log[1:3] == [("create_item", "decision", "bug-seen:wrk00042:1:operator"), ("create_item", "decision", "bug-seen:wrk00042:1:operator-2")]
+    # With no key from the board, the closed item names it.
+    assert runner_module.page_key({**BUG_SEEN_ITEM, "key": None}) == "bug-seen:wrk00042"
     # A key the board gave the item is the one used.
     assert runner_module.page_key({**BUG_SEEN_ITEM, "key": "bug-seen:abc"}) == "bug-seen:abc"
-    assert runner_module.page_key({**BUG_SEEN_ITEM, "fields": {**BUG_SEEN_ITEM["fields"], "bug_seen": {"item": "not an id"}}}) is None
+    assert runner_module.page_key({**BUG_SEEN_ITEM, "key": None, "fields": {**BUG_SEEN_ITEM["fields"], "bug_seen": {"item": "not an id"}}}) is None
     assert runner_module.page_key(ASSESS_ITEM) is None and runner_module.page_key(ALERT_ITEM) == PAGE
 
 
