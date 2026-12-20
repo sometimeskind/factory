@@ -1,5 +1,5 @@
-"""The run's result file and its check (result_check.py), against the committed schema files
-in factory/results/, which refresh.py writes from the board's models."""
+"""The run's result file and its check (result_check.py), against the fixture schemas in
+tests/results/: copies of what the board's `result_schemas` answers (homelab#4166)."""
 
 import copy
 import json
@@ -8,10 +8,11 @@ import sys
 from pathlib import Path
 
 import pytest
+from helpers_factory import RESULTS
 
 from factory.orchestrator import result_check
 
-RESULTS = Path(__file__).resolve().parents[2] / "results"
+DEFINITION = Path(__file__).resolve().parents[2]
 CHECK = Path(result_check.__file__)
 TICKET = {"repo": "sometimeskind/homelab", "number": 3001}
 HEALTHY = {
@@ -43,9 +44,13 @@ def schema(stage="deploy-check"):
     return result_check.load_schema(RESULTS / f"{stage}.json")
 
 
-def test_every_stage_the_board_has_a_result_for_has_a_schema_file_with_its_source():
+def test_every_role_s_stage_has_a_fixture_schema_with_its_source():
     files = sorted(path.stem for path in RESULTS.glob("*.json"))
-    assert files == ["assess", "deploy-check", "incident", "plan", "review", "work"]
+    roles = sorted(path.name for path in (DEFINITION / "roles").iterdir() if path.is_dir())
+    assert files == roles == ["assess", "deploy-check", "plan", "review", "work"]
+    # Each is a stage's answer, as the board serves it: the runner parses it the same way.
+    for stage in files:
+        assert result_check.parse_schema(json.loads((RESULTS / f"{stage}.json").read_text()), stage, stage)["stage"] == stage
     data = json.loads((RESULTS / "deploy-check.json").read_text())
     assert data["board"]["repo"] == "sometimeskind/factory-board" and len(data["board"]["commit"]) == 40
     assert set(data["creates"]) == {"decision"} and data["releases"] == {"not-live": {"not_before": True}}
@@ -299,7 +304,7 @@ def test_a_probe_row_without_its_probe_is_refused_whatever_the_outcome(outcome, 
 def test_the_assess_roles_work_example_checks_and_gives_each_row_a_kind():
     """homelab#3678: the `work` close the assess role shows is one the board takes, with a
     kind on every done-when row and a probe on each `probe` row, and step 3 says how."""
-    text = (RESULTS.parent / "roles" / "assess" / "AGENTS.md").read_text()
+    text = (DEFINITION / "roles" / "assess" / "AGENTS.md").read_text()
     section = text.split("\n## The result\n", 1)[1]
     example = json.loads(section.split("```json\n", 1)[1].split("\n```", 1)[0])
     assert example["close"]["outcome"] == "work"
@@ -382,7 +387,7 @@ def test_head_sha_or_more_on_a_work_close_that_is_not_ready_is_refused(outcome, 
 
 def test_the_work_roles_result_section_keeps_head_sha_and_more_to_ready():
     """homelab#3921: the role says so where it shows the shapes."""
-    text = (RESULTS.parent / "roles" / "work" / "AGENTS.md").read_text()
+    text = (DEFINITION / "roles" / "work" / "AGENTS.md").read_text()
     section = " ".join(text.split("\n## The result\n", 1)[1].split())
     assert "`head_sha` and `more` belong to `ready` only" in section
 

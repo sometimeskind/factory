@@ -672,6 +672,8 @@ async def _main(args: argparse.Namespace) -> int:
         mint=tokens.gh_app_token,
         critical_namespaces=lambda: runner.critical_namespaces(),
         sha=os.environ.get("FACTORY_SHA", "unknown"),
+        # Read in `dispatch`, while `queue` is open: a shadow starts in the same connection.
+        result_schemas=queue.result_schemas,
     )
     runner = SystemdRunner(
         cfg,
@@ -688,6 +690,10 @@ async def _main(args: argparse.Namespace) -> int:
         pr_merge=pr_merge,
         usage_probe=probe,
         on_review=shadows.queue,
+        # The stage's result schema for a run's kit (homelab#4166), with the dispatcher's
+        # token: `_start` calls the runner while `queue` is open, after the claim, so a board
+        # that refuses releases the claim as `start-failed`.
+        result_schemas=queue.result_schemas,
     )
     starter = Starter(
         runner,

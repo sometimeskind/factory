@@ -4,12 +4,10 @@ the directory goes when the issue is closed."""
 
 import asyncio
 import json
-import shutil
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 
 import pytest
-from helpers_factory import HOMELAB, STAGES, config
+from helpers_factory import HOMELAB, STAGES, FakeSchemas, config
 from test_factory_runner import (
     EXITED,
     GH_TOKEN,
@@ -29,8 +27,7 @@ from factory.orchestrator.runner import Run, RunnerError, SystemdRunner
 from factory.orchestrator.secret import Secret
 from factory.orchestrator.tokens import GitHubToken
 
-RESULTS = Path(__file__).resolve().parents[2] / "results"
-WIDGETS = "sometimeskind/widgets"
+WIDGETS ="sometimeskind/widgets"
 FIRST, SECOND, THIRD = (f"work-20261129T12000{n}Z-abc12{n}" for n in (1, 2, 3))
 ON_ISSUE = {"id": "wrk00001", "kind": "work", "fields": {"kind": "work", "issue": {"repo": HOMELAB, "number": 41}, "repo": WIDGETS, "files": ["a.txt"], "pull_requests": 2}}
 ON_PR = {"id": "wrk00002", "kind": "work", "fields": {"kind": "work", "repo": WIDGETS, "number": 7, "head_sha": "a" * 40, "cause": "review-blocked"}}
@@ -44,8 +41,6 @@ def definition(tmp_path):
     role.mkdir(parents=True)
     (role / "AGENTS.md").write_text("You do the work.\n")
     (role / "settings.json").write_text(json.dumps({"model": "opus"}))
-    (root / "results").mkdir()
-    shutil.copy(RESULTS / "work.json", root / "results" / "work.json")
     return root
 
 
@@ -68,6 +63,7 @@ class World:
             sha="abc1234",
             issue_closed=lambda repo, number: self.closed.get((repo, number)),
             pr_branch=lambda repo, number: self.branches.get((repo, number)),
+            result_schemas=FakeSchemas(),
         )
 
     def start(self, run_id, item=ON_ISSUE):

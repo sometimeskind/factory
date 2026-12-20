@@ -18,10 +18,15 @@ and the run's record keeps the one it started with, which its end is read by.
    agent's environment), and the file is deleted once the start returns. Not
    `--setenv`/`Environment=` or `SetCredential=`: unit properties are world-readable
    (`systemctl show`, D-Bus).
-3. Write the run's record, `~/.local/state/factory/runs/<run>.json`: the manifest (run, item,
-   stage, seat, start, cap, session).
+3. Read the stage's result schema from the running board, with the dispatcher's token
+   (`result_schemas`, homelab#4166): what the run's result may hold. A board that can't be
+   reached or refuses the call fails the start, as a failed claim does: the run doesn't start.
+   Write the run's record, `~/.local/state/factory/runs/<run>.json`: the manifest (run, item,
+   stage, seat, start, cap, session) and that schema (`result_schema`), which the check before
+   the submit reads, so the run is checked against the copy it was given and nothing is
+   fetched again.
 4. Pack the kit (the manifest, the item, the harness's command line, the role, the system
-   prompt, the result check and its schema, for a review run the text of the issues its
+   prompt, the result check and the schema of step 3, for a review run the text of the issues its
    PR references, read here with `core`'s `gh`, and for a deploy check why its release is
    refused, from the merged PR as `gh` reads it, #3657; for an assess run the probes of its
    issue's latest closed `work` item with its PR's merge time, #3680) and hand it on stdin to
@@ -96,7 +101,7 @@ import subprocess
 import tarfile
 import tomllib
 import uuid
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -277,6 +282,9 @@ class UnitState:
 Sudo = Callable[[list[str], bytes | None], bytes]
 Show = Callable[[str], UnitState]
 OpenRunBoard = Callable[[Secret], RunBoard]
+# A stage's result schema as the running board serves it (the dispatcher's `result_schemas`,
+# homelab#4166). The tick's own connection: called only while it is open, at a start.
+ResultSchemas = Callable[[str], Awaitable[dict[str, Any]]]
 # The issue files for an item's kit (a review item's PR), or None for a stage that gets none.
 IssueFiles = Callable[[dict[str, Any]], dict[str, bytes] | None]
 # Whether an issue is closed, read as `core`: True, False, or None when GitHub did not say.
@@ -748,7 +756,7 @@ def kit(
     item: dict[str, Any],
     agent: dict[str, Any],
     role: Path,
-    schema: Path,
+    schema: dict[str, Any],
     issues: dict[str, bytes] | None = None,
     issue_items: dict[str, Any] | None = None,
     mcp: dict[str, Any] | None = None,
@@ -759,7 +767,8 @@ def kit(
 ) -> bytes:
     """The files a run starts from, as a tar for the wrapper's stdin. They are unpacked into
     the run's `kit/`, which the unit mounts read-only, so the agent can't change its own
-    role, settings or check. `issues` is for a stage that reads the issue's text (review):
+    role, settings or check. `schema` is the stage's result schema as the board served it, as
+    `check/result.schema.json`. `issues` is for a stage that reads the issue's text (review):
     its `issues/` directory is there even when it is empty, so "no issue" is not a guess.
     `issue_items` is for an assess or a plan run: the board's `my_issue_items` as
     `issue-items.json`.
@@ -793,7 +802,7 @@ def kit(
         _add(archive, "check/result_check.py", Path(result_check.__file__).read_bytes())
         # A run's only way to git: the roles allow this script and deny `git` (#3229).
         _add(archive, "check/git_read.py", Path(git_read.__file__).read_bytes())
-        _add(archive, "check/result.schema.json", schema.read_bytes())
+        _add(archive, "check/result.schema.json", (json.dumps(schema, indent=2, sort_keys=True) + "\n").encode())
         if refused is not None:
             _add(archive, f"check/{result_check.RELEASE_FILE}", json.dumps({"refused": refused}, indent=1).encode())
         # The role's hooks: what the run read, and what it may write out (#3275).
@@ -880,7 +889,11 @@ class SystemdRunner:
         on_review: OnReview | None = None,
         grafana_counts: Path = GRAFANA_COUNTS,
         grafana_policy: Path = GRAFANA_POLICY,
+        result_schemas: ResultSchemas | None = None,
     ) -> None:
+        # The stage's result schema from the running board, at a start (homelab#4166). None
+        # starts nothing: no run is given a schema the board did not serve.
+        self._result_schemas = result_schemas
         self._grafana_counts = grafana_counts
         self._grafana_policy = grafana_policy
         # Told of every review the board took the close of (shadow.py, #3410).
@@ -952,22 +965,30 @@ class SystemdRunner:
         if problem:
             raise RunnerError(f"the {stage} role can't run on {harness.NAME}: {problem}")
 
-    def _paths(self, stage: str) -> tuple[Path, Path]:
+    def _role(self, stage: str) -> Path:
         """The stage's role directory (factory/roles/<stage>: one role per stage until
-        stage.toml names one) and its result schema."""
+        stage.toml names one)."""
         role = self._definition / "roles" / stage
-        schema = self._definition / "results" / f"{stage}.json"
         needed = ("AGENTS.md", self._stage_harness(stage).ROLE_SETTINGS)
-        missing = [str(path) for path in [*(role / name for name in needed), schema] if not path.is_file()]
+        missing = [str(path) for path in (role / name for name in needed) if not path.is_file()]
         if missing:
             raise RunnerError(f"the {stage} stage has no {', '.join(missing)}")
-        return role, schema
+        return role
+
+    async def _result_schema(self, stage: str) -> dict[str, Any]:
+        """The stage's result schema as the running board serves it now (homelab#4166),
+        checked as the run's own check reads it. Raises when there is no board to ask, the
+        board refuses or can't be reached, or its answer is not the stage's schema: the run
+        is then not started."""
+        if self._result_schemas is None:
+            raise RunnerError(f"no board to read the {stage} stage's result schema from")
+        return result_check.parse_schema(await self._result_schemas(stage), "the board's result_schemas", stage)
 
     async def start(self, run: Run) -> None:
         stage = run.item["kind"]
         if not RUN_ID.fullmatch(run.run_id) or not run.run_id.startswith(f"{stage}-"):
             raise RunnerError(f"{run.run_id} is not a run ID of the {stage} stage")
-        role, schema = self._paths(stage)
+        role = self._role(stage)
         self._role_problem(stage, role)
         async with self._open_board(run.run_token) as board:
             item = await board.my_item()
@@ -983,6 +1004,9 @@ class SystemdRunner:
             # The reconciler supersedes the ticket's items and asks the operator; one listed
             # before it did is released, as a failed start, and goes no further.
             raise RunnerError(f"the ticket on {ticket['issue']['repo']}#{ticket['issue']['number']} is at its cap")
+        # What the run's result may hold, from the running board (homelab#4166): in the kit,
+        # and in the record for the check before the submit.
+        schema = await self._result_schema(stage)
         # A ticket with a parked directory starts there: with its session, or with a new one
         # when its last run named none (#3242) or the ticket is in the `handoff` arm
         # (homelab#3693).
@@ -998,7 +1022,9 @@ class SystemdRunner:
                 tickets.keep(self._tickets, ticket)
         await self._start_in(run, item, issue_items, role, schema, None if ticket is None else ticket)
 
-    async def _start_in(self, run: Run, item: dict[str, Any], issue_items: Any, role: Path, schema: Path, ticket: dict[str, Any] | None) -> None:
+    async def _start_in(
+        self, run: Run, item: dict[str, Any], issue_items: Any, role: Path, schema: dict[str, Any], ticket: dict[str, Any] | None
+    ) -> None:
         """Start the run: in its ticket's parked directory when the ticket has one, with the
         ticket's session when it has one and the ticket's arm is `resume` (homelab#3693), else
         with a new one; or in a directory of its own with a new session."""
@@ -1126,7 +1152,9 @@ class SystemdRunner:
             # An alert-born or a bug-seen item's key, for the keys of the operator items it
             # writes (#3700, homelab#3983).
             page = {} if page_key(item) is None else {"page_key": page_key(item)}
-            _write_whole(self._records / f"{run.run_id}.json", manifest | start | whose | reviewed | release | page)
+            # The schema the kit has, for the check before the submit (homelab#4166).
+            checked = {"result_schema": schema}
+            _write_whole(self._records / f"{run.run_id}.json", manifest | start | whose | reviewed | release | page | checked)
             has_token = "yes" if run.github_token is not None else "no"
             parked = [home] if home else []
             await asyncio.to_thread(self._sudo, ["start", run.run_id, str(run.cap_minutes), has_token, *parked], packed)
@@ -1556,6 +1584,18 @@ class SystemdRunner:
         if session:
             record["session_id"] = fields["session"] = session
 
+    async def _recorded_schema(self, record: dict[str, Any], board: DispatcherBoard) -> dict[str, Any]:
+        """The result schema the run's kit was given, from its record (homelab#4166): the
+        check before the submit uses that copy, not the board's answer now. A record written
+        before the record kept one (a run going when this change was deployed) has none, and
+        no committed copy is left to read: that run alone is checked against the board's
+        schema now, read once here."""
+        stage = record["stage"]
+        recorded = record.get("result_schema")
+        if recorded is None:
+            recorded = await board.result_schemas(stage)
+        return result_check.parse_schema(recorded, f"the result schema of {record['run_id']}", stage)
+
     async def _handle(self, record: dict[str, Any], state: UnitState, board: DispatcherBoard) -> dict[str, Any]:
         run_id, item_id = record["run_id"], record["item_id"]
         harness = self._record_harness(record)
@@ -1614,7 +1654,7 @@ class SystemdRunner:
                 fields["released"] = await self._release(board, item_id, REFUSED)
             return fields
         data = _json(files["result.json"])
-        schema = result_check.load_schema(self._paths(record["stage"])[1])
+        schema = await self._recorded_schema(record, board)
         problems = ["result.json: not JSON"] if data is None else result_check.check(data, schema)
         if problems:
             _line(event="error", error=json.dumps(f"run {run_id}: result refused here: {'; '.join(problems)[:300]}"))

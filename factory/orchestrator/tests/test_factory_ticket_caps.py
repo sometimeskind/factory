@@ -126,14 +126,10 @@ def test_the_runner_refuses_to_start_a_capped_ticket(tmp_path, item):
 
 def _definition(tmp_path):
     import json
-    import shutil
-    from pathlib import Path
 
     root = tmp_path / "factory"
     role = root / "roles" / "work"
     role.mkdir(parents=True)
     (role / "AGENTS.md").write_text("You do the work.\n")
     (role / "settings.json").write_text(json.dumps({"model": "opus"}))
-    (root / "results").mkdir()
-    shutil.copy(Path(__file__).resolve().parents[2] / "results" / "work.json", root / "results" / "work.json")
     return root

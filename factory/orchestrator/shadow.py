@@ -27,13 +27,17 @@ and the Grafana gate treat it as one. The kit is the review role's, with the arm
 model, `kubectl` false and the Grafana gate only for an arm with `grafana` (never agy: the
 config refuses it, and the wrapper refuses an agy kit with an `mcp.json`). Its prompt says it is
 a shadow run and must write nothing to GitHub. Its GitHub token is the stage's, narrowed to read
-only (READ_ONLY): a comment it tried anyway is refused by GitHub, whatever the role allows.
+only (READ_ONLY): a comment it tried anyway is refused by GitHub, whatever the role allows. Its
+result schema is the review stage's as the running board serves it at the start (the
+dispatcher's `result_schemas`, homelab#4166), in the kit and in the shadow run's record; a
+board that can't be reached or refuses fails the start.
 
 **Ended** (`step`): once the unit is over, its files are collected (`factory-run collect`) and
 the end of its harness.out (`factory-run out`, the transcript), and kept in
 `shadow/results/<owner>_<repo>-<pr>-<head 12>/<arm>/`: `result.json` as the run wrote it,
 `comment.md` (the comment it would have posted), `harness.out`, and `run.json` (how it ended, its model, minutes and cost, whether the result
-checks against the review schema). Then the run is removed (`factory-run remove`, which keeps a
+checks against the review schema its record kept from the start: `unchecked` for a record
+from before it kept one). Then the run is removed (`factory-run remove`, which keeps a
 Claude run's transcripts as for any run). One `event=shadow` line per queue, start and end.
 
 The results are kept until the comparison on #3410 is done: nothing here deletes them.
@@ -60,6 +64,7 @@ from .runner import (
     RUN_ID,
     CollectRefused,
     IssueFiles,
+    ResultSchemas,
     RunnerError,
     Show,
     Sudo,
@@ -123,8 +128,11 @@ class ShadowRunner:
         mint: tokens.Mint,
         critical_namespaces: Callable[[], list[str]],
         sha: str = "unknown",
+        result_schemas: ResultSchemas | None = None,
     ) -> None:
         self._cfg = cfg
+        # The review stage's result schema from the running board, at a start (homelab#4166).
+        self._result_schemas = result_schemas
         self._dir = state_dir / DIR
         self._records = self._dir / "runs"
         self._results = self._dir / "results"
@@ -267,13 +275,19 @@ class ShadowRunner:
         self._keep_queue(kept)
         return chosen
 
-    def _paths(self, harness: Any) -> tuple[Path, Path]:
+    def _role(self, harness: Any) -> Path:
         role = self._definition / "roles" / STAGE
-        schema = self._definition / "results" / f"{STAGE}.json"
-        missing = [str(path) for path in (role / "AGENTS.md", role / harness.ROLE_SETTINGS, schema) if not path.is_file()]
+        missing = [str(path) for path in (role / "AGENTS.md", role / harness.ROLE_SETTINGS) if not path.is_file()]
         if missing:
             raise RunnerError(f"no {', '.join(missing)}")
-        return role, schema
+        return role
+
+    async def _schema(self) -> dict[str, Any]:
+        """The review stage's result schema as the running board serves it now (homelab#4166),
+        checked as the run's own check reads it. Raises when there is none to be had."""
+        if self._result_schemas is None:
+            raise RunnerError(f"no board to read the {STAGE} stage's result schema from")
+        return result_check.parse_schema(await self._result_schemas(STAGE), "the board's result_schemas", STAGE)
 
     async def _start(self, entry: dict[str, Any], now: datetime) -> None:
         arm = next(arm for arm in self.arms if arm.name == entry["arm"])
@@ -281,7 +295,8 @@ class ShadowRunner:
         stage = self._cfg.stages[STAGE]
         assert stage.token is not None
         item = entry["item"]
-        role, schema = self._paths(harness)
+        role = self._role(harness)
+        schema = await self._schema()
         run_id = new_run_id(now)
         run_dir = f"{FACTORY_RUNS}/{run_id}"
         narrowed = dataclasses.replace(stage, token=TokenSpec(stage.token.repos, READ_ONLY))
@@ -316,7 +331,8 @@ class ShadowRunner:
         agent = {"harness": harness.NAME, "argv": harness.argv(job)}
         issues = await asyncio.to_thread(self._issue_files, item)
         packed = kit(manifest, item, agent, role, schema, issues, None, GRAFANA_MCP if arm.grafana else None, self._critical_namespaces())
-        record = manifest | {"review": entry["review"], "key": entry["key"]}
+        # The schema the kit has, for the check at the end (homelab#4166).
+        record = manifest | {"review": entry["review"], "key": entry["key"], "result_schema": schema}
         secrets_dir = self._secrets / run_id
         token_file = secrets_dir / "github-token"
         try:
@@ -369,8 +385,12 @@ class ShadowRunner:
                 fields["outcome"] = "usage-limit" if end.outcome == "usage-limit" else "no-result"
             elif data is None:
                 fields["outcome"] = "invalid"
+            elif record.get("result_schema") is None:
+                # A shadow run started before its record kept the schema: no copy is left to
+                # check it against, and a shadow's result is a measure, not a submit.
+                fields["outcome"] = "unchecked"
             else:
-                schema = result_check.load_schema(self._paths(harness)[1])
+                schema = result_check.parse_schema(record["result_schema"], f"the result schema of {run_id}", STAGE)
                 problems = result_check.check(data, schema)
                 fields["outcome"] = "invalid" if problems else "reviewed"
                 close = data.get("close") if isinstance(data, dict) else None

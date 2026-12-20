@@ -5,13 +5,12 @@ fallback works on the dependency model as it does on the role's."""
 import asyncio
 import dataclasses
 import json
-import shutil
 import subprocess
 import tomllib
 from pathlib import Path
 
 import pytest
-from helpers_factory import HOMELAB, STAGES, config
+from helpers_factory import HOMELAB, STAGES, FakeSchemas, config
 from test_factory_runner import GH_TOKEN, RUN_TOKEN, FakeRunBoard, FakeSudo, untar
 
 from factory.orchestrator.config import ConfigError, Seat, _stage
@@ -40,8 +39,6 @@ def definition(tmp_path):
     role.mkdir(parents=True)
     (role / "AGENTS.md").write_text("You review a pull request.\n")
     (role / "settings.json").write_text(json.dumps({"model": OWN}))
-    (root / "results").mkdir()
-    shutil.copy(FACTORY / "results" / "review.json", root / "results" / "review.json")
     return root
 
 
@@ -58,6 +55,7 @@ class World:
             sudo=self.sudo,
             sha="abc1234",
             pr_author=lambda repo, number: self.asked.append((repo, number)) or author,
+            result_schemas=FakeSchemas(),
         )
 
     def start(self):

@@ -4,6 +4,7 @@ settings keep the limits every stage starts with."""
 import json
 
 import pytest
+from helpers_factory import RESULTS
 
 from factory.orchestrator import agy, claude_bg, config, result_check, runner
 
@@ -39,7 +40,10 @@ def test_a_role_has_what_the_runner_packs(role):
     assert role in config.load().stages
     for name in runner.ROLE_FILES:
         assert (DEFINITION / "roles" / role / name).read_text().strip()
-    assert (DEFINITION / "results" / f"{role}.json").is_file()
+    # The run's schema is the board's (homelab#4166): no committed copy is packed, and the
+    # tests hold one of each role's stage for the checks below.
+    assert not (DEFINITION / "results").exists()
+    assert (RESULTS / f"{role}.json").is_file()
     assert not [path for path in (DEFINITION / "roles" / role).rglob("*") if path.is_symlink()]
 
 
@@ -182,7 +186,7 @@ def test_plan_runs_on_opus_and_writes_its_issue_s_order_list_through_its_script_
     assert "python3 kit/role/order.py append --issue <number> --file order.md" in text
     assert "`(after 2)`" in text and "`## Order`" in text and "Run it once" in text
     # The two closes the board takes, each shown, the decision named by `as`.
-    schema = json.loads((DEFINITION / "results" / "plan.json").read_text())["close"]
+    schema = json.loads((RESULTS / "plan.json").read_text())["close"]
     assert schema["$defs"]["PlanOutcome"]["enum"] == ["planned", "operator"]
     assert '"outcome": "planned"' in text and '"outcome": "operator"' in text and '"as": "decision"' in text
 
@@ -252,8 +256,8 @@ def test_a_role_says_how_a_run_names_what_it_did_not_have(role):
     """Roles start with few tools; `wanted` in the close is how the operator learns which
     one a run needed. Every capability the board lists is explained to the agent."""
     text = (DEFINITION / "roles" / role / "AGENTS.md").read_text()
-    schema = json.loads((DEFINITION / "results" / f"{role}.json").read_text())
-    want = schema["close"]["$defs"]["Want"]["properties"]
+    schema = json.loads((RESULTS / f"{role}.json").read_text())
+    want =schema["close"]["$defs"]["Want"]["properties"]
     capabilities = schema["close"]["$defs"]["Capability"]["enum"]
     assert set(want) == {"capability", "effect", "why"} and schema["close"]["$defs"]["WantEffect"]["enum"] == ["blocked", "slower"]
     assert "## What you did not have" in text
@@ -267,7 +271,7 @@ def test_a_role_says_how_a_run_names_what_cost_it(role):
     the board lists, `where` as a pointer and never a quote, `why` under `wanted`'s rule, and
     what it is not."""
     text = (DEFINITION / "roles" / role / "AGENTS.md").read_text()
-    schema = json.loads((DEFINITION / "results" / f"{role}.json").read_text())["close"]
+    schema = json.loads((RESULTS / f"{role}.json").read_text())["close"]
     defs = schema["$defs"]
     assert "friction" in schema["properties"] and set(defs["Friction"]["properties"]) == {"kind", "where", "cost", "why"}
     heading = "\n## What cost you time\n"
@@ -455,7 +459,7 @@ def test_assess_asks_before_it_closes_an_issue_as_not_planned():
     close = text.split("### Closing as not planned", 1)[1].split("\n## ", 1)[0]
     assert "python3 kit/role/issue.py close --not-planned --file comment.md" in close
     assert "`not_planned`" in close and "never close it as completed instead" in close
-    schema = json.loads((DEFINITION / "results" / "assess.json").read_text())
+    schema = json.loads((RESULTS / "assess.json").read_text())
     assert "not_planned" in schema["close"]["properties"]
 
 
@@ -552,8 +556,8 @@ def test_assess_hands_an_issue_too_large_for_work_to_the_plan_stage():
     assert "Write one `session` item to link it by hand" in parent
     # The hand-over names each reason the board takes, and what still goes to a session.
     handing = " ".join(text.split("\n## Handing an issue to the plan stage\n", 1)[1].split("\n## ", 1)[0].split())
-    schema = result_check.load_schema(DEFINITION / "results" / "assess.json")
-    planning = schema["close"]["$defs"]["Planning"]
+    schema = result_check.load_schema(RESULTS / "assess.json")
+    planning =schema["close"]["$defs"]["Planning"]
     assert all(f"- `{name}`:" in handing for name in planning["properties"])
     assert all(f"`{why}`" in handing for why in schema["close"]["$defs"]["PlanWhy"]["enum"])
     for kept in ("a work doc", "`.claude/`", "`.github/workflows/`", "a first step that is the operator's", "`located` still failing", "a sub-issue whose link was refused"):

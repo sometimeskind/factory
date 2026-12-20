@@ -3,6 +3,7 @@ shadow run at a time with a read-only token and no board, what is kept when one 
 gating in the tick. Against fakes for the wrapper, the unit's state and the token call."""
 
 import asyncio
+import copy
 import dataclasses
 import io
 import json
@@ -12,7 +13,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
-from helpers_factory import HOMELAB, STAGES, config
+from helpers_factory import HOMELAB, STAGES, FakeSchemas, config, result_schema
 
 from factory.orchestrator import __main__ as main_module
 from factory.orchestrator import config as config_module
@@ -103,7 +104,7 @@ def cfg_with(*arms):
     return config(stages={**STAGES, "review": dataclasses.replace(STAGES["review"], shadows=tuple(arms))})
 
 
-def shadow(tmp_path, *arms, sudo=None, state=EXITED, mint=None):
+def shadow(tmp_path, *arms, sudo=None, state=EXITED, mint=None, schemas=None):
     runner = ShadowRunner(
         cfg_with(*arms),
         state_dir=tmp_path / "state",
@@ -115,6 +116,7 @@ def shadow(tmp_path, *arms, sudo=None, state=EXITED, mint=None):
         mint=mint or FakeMint(),
         critical_namespaces=lambda: ["mail"],
         sha="abc1234",
+        result_schemas=FakeSchemas() if schemas is None else schemas,
     )
     return runner
 
@@ -270,6 +272,7 @@ def test_the_runner_tells_of_a_review_the_board_closed_with_the_item_it_read(tmp
         sudo=FakeSudo({"result.json": result, "harness.tail": b""}),
         show=lambda run_id: EXITED,
         on_review=lambda record, fields: heard.append((record, fields)),
+        result_schemas=FakeSchemas(),
     )
     asyncio.run(runner.start(Run(ITEM, "review-20261209T110000Z-aaa111", Secret("run-token"), Seat("dublin", "normal"), None, 40)))
     asyncio.run(runner.finish(FakeDispatcher()))
@@ -287,6 +290,7 @@ def test_a_review_stage_without_arms_keeps_no_item_in_its_record(tmp_path):
     runner = SystemdRunner(
         config(), state_dir=tmp_path / "state", runtime_dir=tmp_path / "runtime", definition_dir=FACTORY,
         open_board=lambda token: FakeRunBoard(ITEM), sudo=FakeSudo(), show=lambda run_id: RUNNING,
+        result_schemas=FakeSchemas(),
     )
     asyncio.run(runner.start(Run(ITEM, "review-20261209T110000Z-aaa111", Secret("run-token"), Seat("dublin", "normal"), None, 40)))
     (record,) = runner.records()
@@ -378,6 +382,67 @@ def test_a_start_that_fails_is_not_retried_and_leaves_no_record_or_token(tmp_pat
     assert runner.records() == [] and json.loads((tmp_path / "state" / "shadow" / "queue.json").read_text()) == []
     assert not any((tmp_path / "runtime" / "runs").rglob("github-token"))
     assert lines(capsys.readouterr().out)[-1]["does"] == "start-failed"
+
+
+# --- the review schema, from the board at the start (homelab#4166) ---
+
+
+def served_review(**close):
+    """The review schema as a board at another commit serves it, its summary's properties
+    changed by `close`."""
+    schema = copy.deepcopy(result_schema("review"))
+    schema["board"]["commit"] = "e" * 40
+    schema["close"]["properties"]["summary"] |= close
+    return schema
+
+
+def test_a_shadow_run_s_kit_has_the_review_schema_the_board_served_and_its_record_keeps_it(tmp_path):
+    sudo, served = FakeSudo(), served_review()
+    schemas = FakeSchemas(served={"review": served})
+    runner = queued(tmp_path, NEON, sudo=sudo, schemas=schemas)
+    assert step(runner) == 0
+    assert schemas.asked == ["review"]
+    assert json.loads(sudo.kit()["check/result.schema.json"]) == served
+    (record,) = runner.records()
+    assert record["result_schema"] == served
+
+
+def test_a_board_that_refuses_the_schema_fails_the_shadow_start(tmp_path, capsys):
+    sudo = FakeSudo()
+    runner = queued(tmp_path, NEON, sudo=sudo, schemas=FakeSchemas(refuse="Error calling tool 'result_schemas': refused"))
+    assert step(runner) == 1
+    # The entry is gone, as for any failed start, and nothing was started or kept.
+    assert sudo.commands() == [] and runner.records() == []
+    assert json.loads((tmp_path / "state" / "shadow" / "queue.json").read_text()) == []
+    assert lines(capsys.readouterr().out)[-1]["does"] == "start-failed"
+
+
+def test_a_shadow_result_is_checked_against_the_schema_its_record_kept(tmp_path, capsys):
+    # The schema the run was given takes no summary over two characters; the board's now
+    # (the fixture) would take CLOSE's. The end reads the record's copy and asks no board.
+    schemas = FakeSchemas(served={"review": served_review(maxLength=2)})
+    states = {"now": RUNNING}
+    sudo = FakeSudo({"result.json": {"close": CLOSE}, "harness.tail": agy_tail()})
+    runner = queued(tmp_path, NEON, sudo=sudo, state=lambda run_id: states["now"], schemas=schemas)
+    step(runner)
+    states["now"] = EXITED
+    assert step(runner, may_start=False, now=NOW + timedelta(minutes=12)) == 0
+    assert lines(capsys.readouterr().out)[-1]["outcome"] == "invalid" and schemas.asked == ["review"]
+
+
+def test_a_shadow_record_from_before_the_schema_was_kept_is_unchecked(tmp_path, capsys):
+    states = {"now": RUNNING}
+    sudo = FakeSudo({"result.json": {"close": CLOSE}, "harness.tail": agy_tail()})
+    runner = queued(tmp_path, NEON, sudo=sudo, state=lambda run_id: states["now"])
+    step(runner)
+    (path,) = (tmp_path / "state" / "shadow" / "runs").glob("*.json")
+    record = json.loads(path.read_text())
+    del record["result_schema"]
+    path.write_text(json.dumps(record))
+    states["now"] = EXITED
+    assert step(runner, may_start=False, now=NOW + timedelta(minutes=12)) == 0
+    assert lines(capsys.readouterr().out)[-1]["outcome"] == "unchecked"
+    assert (tmp_path / "state" / "shadow" / "results" / KEY / "neon" / "result.json").exists()
 
 
 # --- the end ---
