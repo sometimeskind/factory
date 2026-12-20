@@ -72,7 +72,15 @@ with `issue.py file --parent`, the assess role's "A parent with an Order list", 
 close it: the read asks for
 each sub-issue's state and close time in the same query, and "began" is the assessment's
 newest claim (its close when the board lists none), so no state is kept for it. A parent
-never assessed gets `new`; a closed, parked or untrusted one gets nothing. A closed issue
+never assessed gets `new`; a closed, parked or untrusted one gets nothing. A dated assess
+item whose wait named facts (`waits_on`, homelab#4176) is woken with the reason
+`waited-fact`, due at once, when an issue it names is closed (`issue-closed`) or a PR it
+names is merged (`pr-merged`), the facts in its `woken_by` (`reconciler.decide_waits`); a
+fact its `woken_by` has wakes nothing again, an item a run holds is left alone, and the
+board wakes `pr-live` and `item-closed` itself. A fact the pass's read lacks (closed or
+merged before the window, or an issue of a repo whose issues are not read) costs one `gh`
+request a pass while it waits; one on a repo the reconciler does not read, or that GitHub
+does not answer, wakes nothing, and the item's date stays the fallback. A closed issue
 gets no assess item (#3750): the assess role's own rule gives it the outcome `none`. An
 unclaimed, non-urgent assess item on it, whoever wrote it (the board's wakes included), is
 closed as superseded with the cause `closed`; an urgent one (an unhealthy deploy check's

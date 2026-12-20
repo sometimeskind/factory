@@ -1024,6 +1024,28 @@ class GitHub:
         digest PR's new pins are (chain.py, #3978). None when GitHub did not answer."""
         return self._pr_files(repo, number)
 
+    def fact_true(self, fact: str, repo: str, number: int) -> bool | None:
+        """Whether a wait's GitHub fact is true now (homelab#4176), asked for now: for
+        `issue-closed` the issue is closed, for `pr-merged` the PR is merged. One request, for
+        a fact the repo's read does not settle (reconciler.wait_facts_to_read). None when
+        GitHub did not say, and for any other fact."""
+        if fact == "issue-closed":
+            args, states = ["issue", "view", str(number), "--repo", repo, "--json", "state"], {"CLOSED": True, "OPEN": False}
+        elif fact == "pr-merged":
+            args, states = ["pr", "view", str(number), "--repo", repo, "--json", "state"], {"MERGED": True, "OPEN": False, "CLOSED": False}
+        else:
+            return None
+        done = self._run(args)
+        if done.returncode != 0:
+            return None
+        with self._lock:
+            self.rest_calls += 1
+        try:
+            state = json.loads(done.stdout).get("state")
+        except (ValueError, AttributeError):
+            return None
+        return states.get(str(state).upper())
+
     def write_verdict(self, repo: str, sha: str, state: str, description: str, url: str | None = None) -> None:
         """Write the `pipeline/review` status on the commit, as whoever `gh` is: on pilot the
         App (`core`), the only identity that holds statuses: write. A status is on a commit,

@@ -1945,3 +1945,39 @@ def test_a_merged_pr_is_read_as_gh_gives_it(code, out, read):
     merge = github.pr_merge(HOMELAB, 3442, run)
     assert (None if merge is None else (merge.merged_at, merge.files, merge.files_complete)) == read
     assert calls == [["pr", "view", "3442", "--repo", HOMELAB, "--json", "mergedAt,files,changedFiles"]]
+
+
+# ---- a wait's GitHub fact (homelab#4176) ----
+
+
+@pytest.mark.parametrize(
+    ("fact", "out", "true"),
+    [
+        ("issue-closed", '{"state": "CLOSED"}', True),
+        ("issue-closed", '{"state": "OPEN"}', False),
+        ("pr-merged", '{"state": "MERGED"}', True),
+        ("pr-merged", '{"state": "OPEN"}', False),
+        # Closed unmerged: the merge never came.
+        ("pr-merged", '{"state": "CLOSED"}', False),
+        ("issue-closed", '{"state": "SOMETHING"}', None),
+        ("issue-closed", "not json", None),
+    ],
+)
+def test_a_waits_fact_is_read_from_the_issue_or_the_prs_state(tmp_path, fact, out, true):
+    gh = OneAnswerGh(out)
+    hub = GitHub(tmp_path / "cache.json", gh)
+    assert hub.fact_true(fact, MUSIC, 7) is true
+    verb = "issue" if fact == "issue-closed" else "pr"
+    assert gh.calls == [[verb, "view", "7", "--repo", MUSIC, "--json", "state"]]
+    assert hub.rest_calls == 1
+
+
+def test_a_waits_fact_github_does_not_answer_is_none(tmp_path):
+    assert GitHub(tmp_path / "cache.json", OneAnswerGh(returncode=1)).fact_true("pr-merged", MUSIC, 7) is None
+
+
+def test_the_boards_own_facts_are_not_asked_for(tmp_path):
+    gh = OneAnswerGh('{"state": "MERGED"}')
+    hub = GitHub(tmp_path / "cache.json", gh)
+    assert hub.fact_true("pr-live", MUSIC, 7) is None and hub.fact_true("item-closed", MUSIC, 7) is None
+    assert gh.calls == []
