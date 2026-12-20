@@ -591,7 +591,7 @@ def test_assess_takes_a_bug_seen_wake():
     reasons = have.split("`reasons` says why it is assessed now (", 1)[1].split(")", 1)[0]
     assert [reason.strip(" `") for reason in reasons.split(",")] == [
         "new", "changed", "reopened", "operator-items-closed", "deploy-checks-closed", "dated", "alert",
-        "orphaned", "sub-issue-closed", "bug-seen",
+        "orphaned", "sub-issue-closed", "bug-seen", "waited-fact",
     ]
     assert "`fields.bug_seen` and no issue is about a bug seen in passing ([below](#an-item-about-a-bug-seen-in-passing))" in have
     section = " ".join(text.split("## An item about a bug seen in passing", 1)[1].split("\n## ", 1)[0].split())
@@ -610,6 +610,24 @@ def test_assess_takes_a_bug_seen_wake():
     assert "with **no `ticket`**, as for a page" in section and "The outcome is `operator`" in section
     assert "`done_when` is empty and every rubric check is `not-applicable`" in section
     assert "no severity of its own" in section
+
+
+def test_assess_names_the_facts_a_wait_waits_for():
+    """homelab#4176: a wait for an issue's close, a PR's merge or deploy, or a board item's
+    close names the fact in `on`, so it is woken when the fact is true; a wait for time to
+    pass stays date-only, and `not_before` stays the fallback."""
+    text = (DEFINITION / "roles" / "assess" / "AGENTS.md").read_text()
+    steps = text.split("## Steps", 1)[1].split("\n## ", 1)[0]
+    waiting = " ".join(steps.split("8. **Is it only waiting?**", 1)[1].split("\n9. ", 1)[0].split())
+    for fact in ("`issue-closed`", "`pr-merged`", "`pr-live`", "`item-closed`"):
+        assert fact in waiting
+    assert "`not_before` stays, as the latest date to look again" in waiting
+    assert "A wait for time to pass (a soak, a week of runs, a renewal) names no fact: keep it date-only" in waiting
+    result = " ".join(text.split("\n## The result\n", 1)[1].split())
+    assert '`{"fact": "issue-closed", "repo": "<owner/repo>", "number": <n>}`' in result
+    assert '`{"fact": "item-closed", "id": "<item ID>"}`' in result
+    have = " ".join(text.split("## What you have", 1)[1].split("\n## ", 1)[0].split())
+    assert "with `waited-fact`, `fields.woken_by` names those that came true" in have
 
 
 def test_a_helm_sourced_application_is_live_by_its_chart():

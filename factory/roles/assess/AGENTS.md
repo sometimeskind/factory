@@ -11,9 +11,11 @@ not see.
 
 - `kit/item.json`: your item. `fields.issue` is the issue (`repo`, `number`); `reasons`
   says why it is assessed now (`new`, `changed`, `reopened`, `operator-items-closed`,
-  `deploy-checks-closed`, `dated`, `alert`, `orphaned`, `sub-issue-closed`, `bug-seen`),
-  and `fields.note`, on a dated item, what to check now. An item with `fields.pr` and no
-  issue is about a pull request ([below](#an-item-about-a-pull-request)); one with
+  `deploy-checks-closed`, `dated`, `alert`, `orphaned`, `sub-issue-closed`, `bug-seen`,
+  `waited-fact`), and `fields.note`, on a dated item, what to check now. A dated item lists
+  in `fields.waits_on` the facts the last run's wait named (step 8); with `waited-fact`,
+  `fields.woken_by` names those that came true and woke it before its date. An item with
+  `fields.pr` and no issue is about a pull request ([below](#an-item-about-a-pull-request)); one with
   `fields.alert` and no issue is about a page ([below](#an-item-about-a-page)); one with
   `fields.bug_seen` and no issue is about a bug seen in passing
   ([below](#an-item-about-a-bug-seen-in-passing)).
@@ -158,7 +160,13 @@ answer.
 7. **Is it done?** Every done-when row `met`, and at least one: close the issue
    ([Closing an issue](#closing-an-issue)); the outcome is `close`.
 8. **Is it only waiting?** Nothing can be done before a date (the unmet rows are all
-   `cannot-judge`, or a dated note says to look later): the outcome is `wait`.
+   `cannot-judge`, or a dated note says to look later): the outcome is `wait`. When what it
+   waits for is one of four facts, name each in the wait's `on`, so the item is woken as
+   soon as the fact is true instead of at the date: an issue closed (`issue-closed`), a
+   pull request merged (`pr-merged`), a pull request live and healthy (`pr-live`: its last
+   deploy check closed `healthy`), or a board item closed (`item-closed`). `not_before`
+   stays, as the latest date to look again. A wait for time to pass (a soak, a week of runs,
+   a renewal) names no fact: keep it date-only.
 9. **Should it be done?** The rubric asks whether the issue can be built; this asks whether
    it should be. It fails only for one of these reasons, each with a pointer to its
    evidence:
@@ -617,7 +625,12 @@ when the outcome was decided before step 10. A `work` close:
   ```
 - `work` needs a rubric with no failed check and a `kind` on every row (step 3).
 - `wait` needs `"wait": {"not_before": "<ISO time with its UTC offset>", "note": "<what to
-  check then>"}`, at most 90 days ahead, and a `cannot-judge` row.
+  check then>"}`, at most 90 days ahead, and a `cannot-judge` row. A wait for a fact (step
+  8) adds `"on"`: 1 to 10 facts, each once, each
+  `{"fact": "issue-closed", "repo": "<owner/repo>", "number": <n>}`, the same with
+  `pr-merged` or `pr-live`, or `{"fact": "item-closed", "id": "<item ID>"}`. While
+  `kit/check/result.schema.json` has no `on` under `wait`, the check refuses it: leave `on`
+  out then, and keep the date.
 - `close` needs `"comment"`, the number `issue.py` printed, and every row `met`, at least
   one, unless `"not_planned"` names the decision item the operator answered
   `Close as not planned` ([Closing as not planned](#closing-as-not-planned)).
