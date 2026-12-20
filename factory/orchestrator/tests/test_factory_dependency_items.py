@@ -316,10 +316,93 @@ def test_a_new_head_gets_its_own_decision_and_the_old_one_goes():
     assert found == [("supersede", 12, ("head-moved",)), ("block-decision", 12, ("review-block",))]
 
 
-def test_a_decision_someone_else_holds_is_left_alone():
+def test_an_open_decision_the_operator_holds_is_superseded_when_the_head_moves():
+    # homelab#4181: the board gives a decision to the operator, so it is held by them, not the
+    # reconciler. The new head's block writes the one open decision.
     old = block_decision(held_by="human:tom")
     block = reviewed_item("block", item_id="rev00012", head_sha=NEW_HEAD)
+    found = what([bump(verdict="failure", head_sha=NEW_HEAD)], [old, block])
+    assert found == [("supersede", 12, ("head-moved",)), ("block-decision", 12, ("review-block",))]
+    # The same while the new head waits for its review: the old head's decision goes.
+    assert what([bump(head_sha=NEW_HEAD)], [old]) == [("supersede", 12, ("head-moved",)), ("review", 12, ("dependency",))]
+
+
+def test_a_decision_a_run_holds_is_left_alone():
+    old = block_decision(held_by="run:review-1")
+    block = reviewed_item("block", item_id="rev00012", head_sha=NEW_HEAD)
     assert what([bump(verdict="failure", head_sha=NEW_HEAD)], [old, block]) == [("block-decision", 12, ("review-block",))]
+
+
+# homelab#4181: Fix first and Close hold for the PR, on whichever head they were answered;
+# Merge anyway holds for its own head alone.
+
+THIRD_HEAD = "d" * 40
+
+
+def fix_first_assess(head=HEAD, *, is_open=True):
+    """The assess item Fix first wrote on #12, its note naming the head the review blocked."""
+    item = {
+        "id": "ass00012", "kind": "assess", "subject": f"pr {HOMELAB}#12", "open": is_open, "held_by": None,
+        "fields": {
+            "kind": "assess", "issue": None, "pr": {"repo": HOMELAB, "number": 12},
+            "note": f"The review blocked {head[:12]} and the operator answered Fix first.",
+        },
+    }
+    if not is_open:
+        item |= {"closed_at": (NOW - timedelta(minutes=10)).isoformat(), "resolution": "done", "result": None}
+    return item
+
+
+def test_fix_first_on_an_earlier_head_writes_the_assess_item_and_no_review_on_the_new_head():
+    # The bot moved the head before the pass that read the answer: the answer still holds.
+    block = reviewed_item("block", 12, item_id="rev00012", summary="Release 1.2 renames an option our values still set.")
+    answered = block_decision(is_open=False, option=FIX_FIRST)
+    (action,) = actions([bump(12, head_sha=NEW_HEAD)], [block, answered])
+    assert (action.kind, action.number, action.why) == ("assess-pr", 12, ("fix-first",))
+    assert action.item["kind"] == "assess" and action.item["pr"] == {"repo": HOMELAB, "number": 12}
+    note = action.item["note"]
+    assert f" {HEAD[:12]} " in f" {note} " and "Release 1.2 renames an option" in note and len(note) <= 500
+
+
+def test_fix_first_on_an_earlier_head_writes_no_block_decision_on_the_new_head():
+    # A review that blocked the new head before the answer was read: the one assess item, and
+    # no second decision.
+    block = reviewed_item("block", 12, item_id="rev00012")
+    again = reviewed_item("block", 12, item_id="rev00013", head_sha=NEW_HEAD)
+    answered = block_decision(is_open=False, option=FIX_FIRST)
+    found = what([bump(12, head_sha=NEW_HEAD, verdict="failure"), bump(13)], [block, again, answered])
+    assert found == [("assess-pr", 12, ("fix-first",)), ("review", 13, ("dependency",))]
+
+
+@pytest.mark.parametrize("is_open", [True, False], ids=["open", "closed"])
+def test_fix_first_writes_its_assess_item_once_a_pr(is_open):
+    # Written on the old head: nothing more on any head the bot moves to while the fix is in
+    # flight (its assess item open, then the issue it filed).
+    block = reviewed_item("block", 12, item_id="rev00012")
+    again = reviewed_item("block", 12, item_id="rev00013", head_sha=NEW_HEAD)
+    items = [block, again, block_decision(is_open=False, option=FIX_FIRST), fix_first_assess(is_open=is_open)]
+    fixing = frozenset() if is_open else FIXING
+    assert decide([bump(12, head_sha=NEW_HEAD, verdict="failure")], items, OWNERS, CFG, fixing=fixing) == []
+    assert decide([bump(12, head_sha=THIRD_HEAD)], items, OWNERS, CFG, fixing=fixing) == []
+
+
+def test_close_on_an_earlier_head_writes_nothing_more_for_the_pr():
+    block = reviewed_item("block", 12, item_id="rev00012")
+    answered = block_decision(is_open=False, option=CLOSE)
+    assert what([bump(12, head_sha=NEW_HEAD), bump(13)], [block, answered]) == [("review", 13, ("dependency",))]
+    again = reviewed_item("block", 12, item_id="rev00013", head_sha=NEW_HEAD)
+    assert what([bump(12, head_sha=NEW_HEAD, verdict="failure")], [block, again, answered]) == []
+
+
+def test_merge_anyway_on_an_earlier_head_writes_no_pr_approve_item_for_the_new_head():
+    # It ends in an approval of one commit: the new head is reviewed, and a block there is
+    # asked about again.
+    block = reviewed_item("block", 12, item_id="rev00012")
+    answered = block_decision(is_open=False, option=MERGE_ANYWAY)
+    assert what([bump(12, head_sha=NEW_HEAD)], [block, answered]) == [("review", 12, ("dependency",))]
+    again = reviewed_item("block", 12, item_id="rev00013", head_sha=NEW_HEAD)
+    found = what([bump(12, head_sha=NEW_HEAD, verdict="failure")], [block, again, answered])
+    assert found == [("block-decision", 12, ("review-block",))]
 
 
 def test_the_operators_approval_closes_the_open_decision():
