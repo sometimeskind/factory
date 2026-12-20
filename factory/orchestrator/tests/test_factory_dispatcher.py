@@ -773,7 +773,10 @@ def test_three_failed_starts_in_a_row_back_an_item_off_for_an_hour_then_longer(t
 
 
 def test_a_start_that_succeeds_or_a_new_hash_resets_the_count(tmp_path):
-    from factory.orchestrator.dispatcher import clear_start_failures, record_start_failure
+    from factory.orchestrator.dispatcher import (
+        clear_start_failures,
+        record_start_failure,
+    )
 
     path = tmp_path / "start-failures.json"
     for minutes in range(3):
@@ -797,7 +800,10 @@ def test_a_start_that_succeeds_or_a_new_hash_resets_the_count(tmp_path):
 
 
 def test_a_start_failures_file_that_cannot_be_read_holds_nothing(tmp_path):
-    from factory.orchestrator.dispatcher import clear_start_failures, record_start_failure
+    from factory.orchestrator.dispatcher import (
+        clear_start_failures,
+        record_start_failure,
+    )
 
     path = tmp_path / "start-failures.json"
     for broken in ("not json", json.dumps(["ass00001"]), json.dumps({"ass00001": {"failures": "three"}})):
