@@ -1714,6 +1714,56 @@ def test_a_build_not_read_or_still_running_waits_however_long():
     assert chained([late], builds={SOURCE: BUILDING}) == []
 
 
+CHAIN_DECISION_KEYS = ["chain-digest:music-pipeline:7", "chain-build:music-pipeline:7"]
+
+
+def closes(actions):
+    """(kind, item ID, why) of each action."""
+    return [(action.kind, action.item_id, action.why) for action in actions]
+
+
+@pytest.mark.parametrize("key", CHAIN_DECISION_KEYS)
+@pytest.mark.parametrize("carrying", ["open", "merged, its check open", "merged, its check not written"])
+def test_a_chain_decision_is_superseded_once_a_digest_pr_carries_the_merge(key, carrying):
+    # Renovate's digest PR came after the decision (homelab#4140): the wait it asked about is
+    # over, and the merge's check now waits for that PR's, as any carried merge's.
+    late = satellite(merged_at=NOW - timedelta(hours=5))
+    carrier = digest_pr(state="open") if carrying == "open" else digest_pr()
+    items = [decision_item(key)] + ([pr_item("deploy-check", 30, item_id="chk00030")] if carrying == "merged, its check open" else [])
+    assert closes(chained([late, carrier], items, carriers={SOURCE: ((HOMELAB, 30),)})) == [("supersede", "dec00001", ("carried",))]
+
+
+@pytest.mark.parametrize("key", CHAIN_DECISION_KEYS)
+def test_a_chain_decision_is_superseded_before_the_carried_check_is_written(key):
+    late = satellite(merged_at=NOW - timedelta(hours=5))
+    found = chained([late, digest_pr()], [decision_item(key), closed_check("healthy")], carriers={SOURCE: ((HOMELAB, 30),)})
+    assert [(action.kind, action.item_id, action.closed_as) for action in found] == [
+        ("supersede", "dec00001", None),
+        ("deploy-check", None, "healthy"),
+    ]
+
+
+@pytest.mark.parametrize("key", CHAIN_DECISION_KEYS)
+def test_a_chain_decision_left_open_after_the_merges_check_was_written_is_superseded(key):
+    # `chain.read` reads no link once the merge's check is written: the check is the carry.
+    late = satellite(merged_at=NOW - timedelta(hours=5))
+    check = pr_item("deploy-check", 7, repo=MUSIC, item_id="chk00007", is_open=False, merge_sha=MERGE)
+    assert closes(chained([late], [decision_item(key), check])) == [("supersede", "dec00001", ("carried",))]
+
+
+@pytest.mark.parametrize("key", CHAIN_DECISION_KEYS)
+def test_a_chain_decision_stays_while_no_digest_pr_carries_the_merge(key):
+    late = satellite(merged_at=NOW - timedelta(hours=5))
+    build = BUILD_FAILED if key.startswith("chain-build") else BUILT
+    assert chained([late], [decision_item(key)], builds={SOURCE: build}) == []
+
+
+@pytest.mark.parametrize("decision", [decision_item(CHAIN_DECISION_KEYS[0], is_open=False), decision_item(CHAIN_DECISION_KEYS[0], held_by="human:tom")])
+def test_a_chain_decision_answered_or_held_by_another_is_left_alone(decision):
+    late = satellite(merged_at=NOW - timedelta(hours=5))
+    assert chained([late, digest_pr(state="open")], [decision], carriers={SOURCE: ((HOMELAB, 30),)}) == []
+
+
 def test_a_homelab_pr_that_changes_a_chained_images_docker_dir_is_chained_as_a_whole():
     change = merged(12, files=("docker/goimapnotify/Dockerfile", "kubernetes/goimapnotify/goimapnotify.yaml"), issues=(101,))
     assert chained([change], repo=HOMELAB) == []
