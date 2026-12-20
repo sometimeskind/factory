@@ -103,8 +103,9 @@ The rules (docs/how-it-works.md, "Rules that hold across the stages"; docs/READM
   head: ready, by a trusted author or a dependency bot and not from a fork, green, without a
   conflict, with `pipeline/review` `success` on the head and a review the board closed as
   `pass` there (a digest-only dependency PR, `verdicts.dependency_digests`, needs none where
-  no review closed on the head, and on a dependency PR the operator's approval of the head
-  stands in for it, #3737), in a repo with `merge = true`, with the operator's approval
+  no review closed on the head, and on any PR the operator's approval of the head stands in
+  for it and overrides a review's block there, #3737, homelab#4152), in a repo with
+  `merge = true`, with the operator's approval
   of the head when the diff touches a code-owned path, `[merge] approve_every_pr` is set or the repo's entry sets it,
   or when a bot's bump that is not digest-only is a major or held by `manual-review`
   (`dependencies.operator_approves`), and with nothing of the operator's open on the PR; a
@@ -735,13 +736,13 @@ def merge_block(pr: PullRequest, items: list[dict[str, Any]], owners: str, cfg: 
     # where no review closed on it, the head has to be a digest-only dependency PR: the rule
     # recomputed from this read is the record behind the verdict writer's success. A review
     # that closed on the head counts over the rule, as it does for the writer.
-    # On a bot's PR the operator's approval of the head overrides a review's block (#3001,
-    # "A block on a bot PR is never a continuation item"), and where no review closed on the
-    # head it is the head's record (#3737): the approval is the verdict, as it is for the
-    # status (`verdicts.mechanical`). Anyone else's PR still needs its review to have run.
+    # On any PR the operator's approval of the head overrides a review's block, and where no
+    # review closed on the head it is the head's record (#3737 for a bot's PR, homelab#4152
+    # for every other): the approval is the verdict, as it is for the status
+    # (`verdicts.mechanical`), so the status and the merge agree.
     # A pass a rebase kept counts as the head's own (verdicts.carried, #3520).
     record = verdicts.reviewed(items, pr.repo, pr.number, pr.head_sha, carry=pr)
-    overridden = bot and cfg.operator in pr.approved_by
+    overridden = cfg.operator in pr.approved_by
     if (record is None and not digests and not overridden) or (
         record is not None and record["result"]["verdict"] != "pass" and not overridden
     ):

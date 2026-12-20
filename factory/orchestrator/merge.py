@@ -8,8 +8,8 @@ one. This step takes the open ones, oldest first, and for each:
    up to `full_read_minutes` old;
 2. asks `merge_block` again on that read, with the item's head: the PR is open and its head
    is the item's commit, it is ready, green and without a conflict, `pipeline/review` is
-   `success` on the head and the board holds the review that passed it (on a dependency
-   bot's PR, the operator's approval of the head stands in for it, #3737), a code-owned diff
+   `success` on the head and the board holds the review that passed it (on any PR, the
+   operator's approval of the head stands in for it, #3737, homelab#4152), a code-owned diff
    has the operator's approval of the head, and nothing of the operator's is open on the PR.
    A conflict GitHub has not computed yet waits for the next tick;
 3. merges with `gh pr merge --squash --match-head-commit <the item's head>`, as whoever
