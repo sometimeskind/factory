@@ -62,6 +62,21 @@ assess keeps leaving the issue with nothing open. It is written under the key
 `orphaned-limit:<repo>:<issue>`, once while the board lists that key (homelab#4095), and
 superseded when the issue is closed or an assess run closes on it after the item was written
 (`_orphan_decisions_gone`). The reconciler reads no answer: its close wakes assess.
+
+A wait's GitHub facts (`decide_waits`, homelab#4176): an assess run that waits names the facts
+it waits for in its `wait.on`, and the board keeps them on the dated assess item as `waits_on`.
+The board wakes `item-closed` and `pr-live` itself; `issue-closed` and `pr-merged` are on GitHub
+and so the reconciler's. Each pass looks at every open assess item no run holds and that this
+pass does not close: each of its `issue-closed` facts whose issue is closed, and each
+`pr-merged` fact whose PR is merged, that its `woken_by` does not name yet, wakes it with the
+reason `waited-fact` and the facts in the item's `woken_by` (the board's `write_stage_item`),
+due at once. The check is on state, so a fact true before the wait was written is caught on
+the next pass, and one the item's `woken_by` names already wakes nothing again. A fact is
+settled from the pass's own read when it has the issue or the PR; otherwise from one GitHub
+request of its own a pass (`wait_facts_to_read`, `read_wait_facts`): an issue closed or a PR
+merged before the read's window, an issue of a repo whose issues are not read. A fact on a
+repo the reconciler does not read, or one GitHub did not answer, wakes nothing and fails
+nothing: the item's `not_before` stays the fallback.
 """
 
 import re
@@ -105,6 +120,14 @@ _REVISED = re.compile(r"(?:\r?\n){2}Intent revised [0-9]{4}-[0-9]{2}-[0-9]{2}: [
 ORPHANED_LIMIT = "orphaned-limit"
 ORPHAN_KEY = re.compile(r"orphaned-limit:([^:/#]+):(\d+)")
 ASSESSED = "assessed"
+# Why a dated assess item is woken before its date: a fact its wait names came true
+# (homelab#4176). The board takes it only with the facts in the item's `woken_by`.
+WAITED_FACT = "waited-fact"
+# The facts a wait may name that GitHub shows, and so the reconciler wakes. The board wakes
+# the other two (`item-closed`, `pr-live`) and refuses them from the reconciler.
+GITHUB_FACTS = frozenset({"issue-closed", "pr-merged"})
+# A wait's fact as the reconciler keys it: (fact, repo, number).
+Fact = tuple[str, str, int]
 
 
 @dataclass(frozen=True)
@@ -129,6 +152,8 @@ class Action:
     # PR closed unmerged, a reverted version; pull_requests.py), and "orphan-decision": the
     # operator's `decision` on an issue at the orphaned sweep's limit; each under its
     # `item_key`, once a key (homelab#4095).
+    # "wake": a dated assess item woken by a fact its wait names (`decide_waits`,
+    # homelab#4176); its `item` is the assess item with the facts in `woken_by`.
     kind: str
     repo: str
     number: int
@@ -497,6 +522,128 @@ def _orphan_question(issue: Issue, streak: int, cfg: Config) -> dict[str, Any]:
     }
 
 
+def _fact(raw: Any) -> Fact | None:
+    """A wait's fact the reconciler wakes, as (fact, repo, number); None for the board's own
+    facts and for anything not in the board's shape."""
+    if not isinstance(raw, dict) or raw.get("fact") not in GITHUB_FACTS:
+        return None
+    repo, number = raw.get("repo"), raw.get("number")
+    if not isinstance(repo, str) or type(number) is not int:
+        return None
+    return (raw["fact"], repo, number)
+
+
+def _pending_facts(item: dict[str, Any]) -> list[Fact]:
+    """The GitHub facts the item's `waits_on` names and its `woken_by` does not, each once,
+    in the wait's order: those already woken it for wake nothing again."""
+    fields = item.get("fields") or {}
+    waits, woken = fields.get("waits_on"), fields.get("woken_by")
+    if not isinstance(waits, list):
+        return []
+    had = {_fact(raw) for raw in woken} if isinstance(woken, list) else set()
+    found: list[Fact] = []
+    for raw in waits:
+        fact = _fact(raw)
+        if fact is not None and fact not in had and fact not in found:
+            found.append(fact)
+    return found
+
+
+def _waiting(pipeline_items: list[dict[str, Any]], decided: Sequence[Action]) -> list[tuple[dict[str, Any], list[Fact]]]:
+    """The open assess items no run holds, with the GitHub facts they still wait for, leaving
+    out an item this pass closes (`decided`'s supersede and done: a parked or closed issue's)."""
+    closing = {action.item_id for action in decided if action.kind in ("supersede", "done")}
+    found = []
+    for item in pipeline_items:
+        if item.get("kind") != "assess" or not item.get("open") or item.get("held_by") is not None:
+            continue
+        fields = item.get("fields") or {}
+        if item.get("id") in closing or not (fields.get("issue") or fields.get("pr")):
+            continue
+        pending = _pending_facts(item)
+        if pending:
+            found.append((item, pending))
+    return found
+
+
+def _settled(fact: Fact, issues: dict[tuple[str, int], Issue], prs: dict[tuple[str, int], PullRequest]) -> bool | None:
+    """Whether the fact is true by the pass's own read, or None when the read does not have
+    its issue or PR: closed or merged before the window, or of a repo whose issues it skips."""
+    kind, repo, number = fact
+    if kind == "issue-closed":
+        found = issues.get((repo, number))
+        return None if found is None else not found.is_open
+    pr = prs.get((repo, number))
+    return None if pr is None else pr.state == "merged"
+
+
+def wait_facts_to_read(
+    issues: list[Issue], prs: Sequence[PullRequest], pipeline_items: list[dict[str, Any]], decided: Sequence[Action], cfg: Config
+) -> list[Fact]:
+    """The GitHub facts waiting items name that the pass's read does not settle, on a repo the
+    reconciler reads (`cfg.repos`), each once and in order: `read_wait_facts` asks GitHub."""
+    read_repos = {repo.name for repo in cfg.repos}
+    by_issue = {(issue.repo, issue.number): issue for issue in issues}
+    by_pr = {(pr.repo, pr.number): pr for pr in prs}
+    found: set[Fact] = set()
+    for _, pending in _waiting(pipeline_items, decided):
+        found |= {fact for fact in pending if fact[1] in read_repos and _settled(fact, by_issue, by_pr) is None}
+    return sorted(found)
+
+
+def read_wait_facts(github: Any, facts: Sequence[Fact]) -> dict[Fact, bool | None]:
+    """Each fact as GitHub says it is now (`GitHub.fact_true`, one request a fact): None when
+    GitHub did not answer, which wakes nothing and fails nothing."""
+    found: dict[Fact, bool | None] = {}
+    for fact in facts:
+        try:
+            found[fact] = github.fact_true(*fact)
+        except Exception:  # noqa: BLE001 - an unread fact waits for the next pass or the date
+            found[fact] = None
+    return found
+
+
+def decide_waits(
+    issues: list[Issue],
+    prs: Sequence[PullRequest],
+    pipeline_items: list[dict[str, Any]],
+    decided: Sequence[Action],
+    cfg: Config,
+    read: dict[Fact, bool | None] | None = None,
+) -> list[Action]:
+    """Wake each waiting assess item whose GitHub facts came true (homelab#4176): one `wake`
+    action an item, with every fact of it true now and not in its `woken_by` yet. A fact is
+    settled from the pass's read, else from `read` (`read_wait_facts`); one on a repo the
+    reconciler does not read, or that neither settles, wakes nothing."""
+    read = read or {}
+    read_repos = {repo.name for repo in cfg.repos}
+    by_issue = {(issue.repo, issue.number): issue for issue in issues}
+    by_pr = {(pr.repo, pr.number): pr for pr in prs}
+    actions = []
+    for item, pending in _waiting(pipeline_items, decided):
+        fired = []
+        for fact in pending:
+            if fact[1] not in read_repos:
+                continue
+            true = _settled(fact, by_issue, by_pr)
+            if true is None:
+                true = read.get(fact)
+            if true:
+                fired.append(fact)
+        if not fired:
+            continue
+        fields = item.get("fields") or {}
+        subject = "issue" if fields.get("issue") else "pr"
+        ticket = fields[subject]
+        woken = {
+            "kind": "assess",
+            subject: {"repo": ticket["repo"], "number": ticket["number"]},
+            "woken_by": [{"fact": kind, "repo": repo, "number": number} for kind, repo, number in fired],
+        }
+        actions.append(Action("wake", ticket["repo"], ticket["number"], (WAITED_FACT,), subject=subject, item=woken))
+    return actions
+
+
 async def apply(actions: list[Action], board: Board, *, write: bool) -> tuple[int, list[str]]:
     """Carry the actions out. Returns how many were written and the errors; one failed write
     does not stop the rest, and the next tick tries it again."""
@@ -526,6 +673,9 @@ async def apply(actions: list[Action], board: Board, *, write: bool) -> tuple[in
                     urgent=action.urgent,
                     carried_by=action.carried_by,
                 )
+            elif action.kind == "wake":
+                # Due at once: the board merges it into the open item, and the earlier date wins.
+                await board.write_stage_item(action.item, None, list(action.why))
             elif action.kind == "pr-approve":
                 await board.write_operator_item(action.item)
             elif action.kind in ("session", "block-decision", "chain-decision", "pr-decision", "orphan-decision"):

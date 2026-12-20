@@ -611,6 +611,53 @@ def test_the_sweep_leaves_an_issue_the_operator_holds_an_item_on(tmp_path):
     assert board.operator_reads == 1 and board.writes == []
 
 
+# --- a wait's GitHub facts (homelab#4176) ---
+
+
+class Facts(FakeGitHub):
+    """Answers a wait's fact the read lacks from `answers` (None: GitHub said nothing), and
+    keeps the facts asked for."""
+
+    def __init__(self, issues, answers=None):
+        super().__init__(issues)
+        self.answers, self.facts = answers or {}, []
+
+    def fact_true(self, fact, repo, number):
+        self.facts.append((fact, repo, number))
+        return self.answers.get((fact, repo, number))
+
+
+def waiting_board(*facts):
+    """Issue 101 was assessed under its current hash, and its run waits for `facts`."""
+    item = assess_item(101, item_id="dat00001", reasons=["dated"])
+    item["fields"]["waits_on"] = list(facts)
+    return FakeBoard(pipeline=[item], assessments=[assess_item(101, is_open=False, input_hash=issue_hash(issue(101), "parked"))])
+
+
+def woken(*facts):
+    return ({"kind": "assess", "issue": {"repo": HOMELAB, "number": 101}, "woken_by": list(facts)}, None, ["waited-fact"], None)
+
+
+def test_a_closed_issue_the_read_has_wakes_its_wait(tmp_path, capsys):
+    fact = {"fact": "issue-closed", "repo": HOMELAB, "number": 150}
+    board = waiting_board(fact)
+    github = Facts([issue(101), issue(150, is_open=False, closed_at=NOW - timedelta(hours=1))])
+    assert asyncio.run(tick(config("write"), github, board, NOW, tmp_path / "seen.json")) == 0
+    assert board.writes == [woken(fact)] and github.facts == []
+    assert f"does=write kind=wake issue={HOMELAB}#101 why=waited-fact" in capsys.readouterr().out
+
+
+def test_a_fact_the_read_lacks_is_asked_for_and_wakes_only_on_githubs_yes(tmp_path):
+    fact = {"fact": "pr-merged", "repo": MUSIC, "number": 9}
+    board = waiting_board(fact)
+    silent = Facts([issue(101)])
+    assert asyncio.run(tick(config("write"), silent, board, NOW, tmp_path / "seen.json")) == 0
+    assert silent.facts == [("pr-merged", MUSIC, 9)] and board.writes == []
+    merged_now = Facts([issue(101)], answers={("pr-merged", MUSIC, 9): True})
+    assert asyncio.run(tick(config("write"), merged_now, board, NOW, tmp_path / "seen.json")) == 0
+    assert board.writes == [woken(fact)]
+
+
 def test_the_operators_decision_on_a_waiting_deploy_check_lets_the_next_bump_merge(tmp_path):
     # #3413: the board's decision on #11's deploy check, 7 hours old, is on the operator's
     # list only; the PR side reads it from there and #12, passed, gets its merge item.

@@ -28,8 +28,11 @@ from factory.orchestrator.reconciler import (
     apply,
     decide,
     decide_orphans,
+    decide_waits,
     issue_hash,
+    read_wait_facts,
     revised_from,
+    wait_facts_to_read,
 )
 
 CFG = config()
@@ -1088,3 +1091,177 @@ def test_an_issue_a_waiting_chained_merge_references_is_no_orphan():
     waiting = merged(7, repo=MUSIC, issues=(101,))
     assert decide_orphans([issue(101)], [waiting], [], [assessed(issue(101))], [], [], CFG, chained=[waiting]) == []
     assert why(sweep([issue(101)], prs=[waiting])) == [("assess", 101, ("orphaned",))]
+
+
+# --- a wait's GitHub facts (homelab#4176) ---
+# The board keeps the facts an assess run's wait named on the dated item, as `waits_on`. The
+# reconciler wakes it with `waited-fact` when an issue it names is closed or a PR it names is
+# merged, the facts in the item's `woken_by`.
+
+ELSEWHERE = "someone/elsewhere"
+
+
+def closed_fact(number, repo=HOMELAB):
+    return {"fact": "issue-closed", "repo": repo, "number": number}
+
+
+def merged_fact(number, repo=HOMELAB):
+    return {"fact": "pr-merged", "repo": repo, "number": number}
+
+
+def dated(number, *facts, woken=(), **kw):
+    """A dated assess item as the board writes it from a wait with `on`."""
+    kw.setdefault("item_id", "dat00001")
+    item = assess_item(number, reasons=["dated"], **kw)
+    item["fields"]["waits_on"] = list(facts)
+    if woken:
+        item["fields"]["woken_by"] = list(woken)
+    return item
+
+
+def wakes(actions):
+    return [(action.kind, action.number, action.why, action.item["woken_by"]) for action in actions]
+
+
+def closed_issue(number, hours_ago=1):
+    return issue(number, is_open=False, closed_at=NOW - timedelta(hours=hours_ago))
+
+
+def test_a_dated_item_is_woken_when_the_issue_it_waits_for_is_closed():
+    item = dated(101, closed_fact(150))
+    (action,) = decide_waits([issue(101), closed_issue(150)], [], [item], [], CFG)
+    assert (action.kind, action.repo, action.number, action.why, action.subject) == ("wake", HOMELAB, 101, ("waited-fact",), "issue")
+    assert action.item == {"kind": "assess", "issue": {"repo": HOMELAB, "number": 101}, "woken_by": [closed_fact(150)]}
+    # Due at once, and it closes nothing.
+    assert action.not_before is None and action.item_id is None
+
+
+def test_a_dated_item_is_woken_when_the_pr_it_waits_for_is_merged():
+    item = dated(101, merged_fact(7, MUSIC))
+    assert wakes(decide_waits([issue(101)], [merged(7, repo=MUSIC)], [item], [], CFG)) == [
+        ("wake", 101, ("waited-fact",), [merged_fact(7, MUSIC)]),
+    ]
+
+
+def test_a_fact_not_yet_true_wakes_nothing_and_asks_github_nothing():
+    issues = [issue(101), issue(150)]
+    # Open, or closed without its merge: the read settles each.
+    prs = [pr(7, repo=MUSIC), pr(8, repo=MUSIC, state="closed", closed_at=NOW - timedelta(hours=1))]
+    item = dated(101, closed_fact(150), merged_fact(7, MUSIC), merged_fact(8, MUSIC))
+    assert decide_waits(issues, prs, [item], [], CFG) == []
+    assert wait_facts_to_read(issues, prs, [item], [], CFG) == []
+
+
+def test_the_facts_true_now_wake_the_item_once_and_are_all_named():
+    issues = [issue(101), closed_issue(150), issue(151)]
+    item = dated(101, closed_fact(150), closed_fact(151), merged_fact(12))
+    assert wakes(decide_waits(issues, [merged(12)], [item], [], CFG)) == [
+        ("wake", 101, ("waited-fact",), [closed_fact(150), merged_fact(12)]),
+    ]
+
+
+def test_a_fact_true_before_the_wait_was_written_is_caught_at_the_first_pass():
+    # The check is on state: an issue closed a day before, inside the window, is in the read.
+    item = dated(101, closed_fact(150))
+    assert wakes(decide_waits([issue(101), closed_issue(150, hours_ago=24)], [], [item], [], CFG)) == [
+        ("wake", 101, ("waited-fact",), [closed_fact(150)]),
+    ]
+    # Closed or merged before the window: the read has neither, so each is asked for on its own.
+    item = dated(101, closed_fact(140), merged_fact(9, MUSIC))
+    unread = wait_facts_to_read([issue(101)], [], [item], [], CFG)
+    assert unread == [("issue-closed", HOMELAB, 140), ("pr-merged", MUSIC, 9)]
+    read = {("issue-closed", HOMELAB, 140): True, ("pr-merged", MUSIC, 9): True}
+    assert wakes(decide_waits([issue(101)], [], [item], [], CFG, read)) == [
+        ("wake", 101, ("waited-fact",), [closed_fact(140), merged_fact(9, MUSIC)]),
+    ]
+
+
+def test_each_fact_the_read_lacks_is_asked_for_once():
+    asked = []
+
+    class Answering:
+        def fact_true(self, fact, repo, number):
+            asked.append((fact, repo, number))
+            return fact == "pr-merged"
+
+    facts = [("issue-closed", HOMELAB, 140), ("pr-merged", MUSIC, 9)]
+    assert read_wait_facts(Answering(), facts) == {facts[0]: False, facts[1]: True}
+    assert asked == facts
+    # Two items waiting for the same fact ask once.
+    one, two = dated(101, closed_fact(140)), dated(102, closed_fact(140), item_id="dat00002")
+    assert wait_facts_to_read([issue(101), issue(102)], [], [one, two], [], CFG) == [("issue-closed", HOMELAB, 140)]
+
+
+def test_a_fact_github_did_not_answer_wakes_nothing_and_fails_nothing():
+    item = dated(101, closed_fact(140))
+    assert decide_waits([issue(101)], [], [item], [], CFG, {("issue-closed", HOMELAB, 140): None}) == []
+    assert decide_waits([issue(101)], [], [item], [], CFG) == []
+
+    class Refusing:
+        def fact_true(self, fact, repo, number):
+            raise RuntimeError("gh: HTTP 502")
+
+    assert read_wait_facts(Refusing(), [("issue-closed", HOMELAB, 140)]) == {("issue-closed", HOMELAB, 140): None}
+
+
+def test_an_item_a_run_holds_is_left_alone():
+    item = dated(101, closed_fact(150), closed_fact(140), held_by="run:assess-20261220T000000Z-abcdef")
+    issues = [issue(101), closed_issue(150)]
+    assert decide_waits(issues, [], [item], [], CFG, {("issue-closed", HOMELAB, 140): True}) == []
+    assert wait_facts_to_read(issues, [], [item], [], CFG) == []
+
+
+def test_a_fact_on_a_repo_the_reconciler_does_not_read_wakes_nothing():
+    item = dated(101, closed_fact(5, ELSEWHERE), merged_fact(6, ELSEWHERE))
+    assert wait_facts_to_read([issue(101)], [], [item], [], CFG) == []
+    # Not even with an answer for it.
+    read = {("issue-closed", ELSEWHERE, 5): True, ("pr-merged", ELSEWHERE, 6): True}
+    assert decide_waits([issue(101)], [], [item], [], CFG, read) == []
+
+
+def test_an_item_is_woken_once_for_a_fact():
+    issues = [issue(101), closed_issue(150), closed_issue(151)]
+    # The board kept the first wake's fact in `woken_by`: it wakes nothing again.
+    once = dated(101, closed_fact(150), woken=[closed_fact(150)])
+    assert decide_waits(issues, [], [once], [], CFG) == []
+    assert wait_facts_to_read(issues, [], [once], [], CFG) == []
+    # A second fact true since wakes it with that fact alone.
+    second = dated(101, closed_fact(150), closed_fact(151), woken=[closed_fact(150)])
+    assert wakes(decide_waits(issues, [], [second], [], CFG)) == [("wake", 101, ("waited-fact",), [closed_fact(151)])]
+
+
+def test_the_boards_own_facts_are_left_to_the_board():
+    item = dated(101, {"fact": "pr-live", "repo": HOMELAB, "number": 12}, {"fact": "item-closed", "id": "abcdefgh"})
+    assert decide_waits([issue(101)], [merged(12)], [item], [], CFG) == []
+    assert wait_facts_to_read([issue(101)], [merged(12)], [item], [], CFG) == []
+
+
+def test_an_item_with_no_facts_or_facts_out_of_shape_wakes_nothing():
+    plain = assess_item(101, reasons=["dated"])
+    odd = dated(102, {"fact": "issue-closed", "repo": HOMELAB}, {"fact": "issue-closed", "repo": HOMELAB, "number": "150"}, "issue-closed", item_id="dat00002")
+    issues = [issue(101), issue(102), closed_issue(150)]
+    assert decide_waits(issues, [], [plain, odd], [], CFG) == []
+    assert wait_facts_to_read(issues, [], [plain, odd], [], CFG) == []
+
+
+def test_an_item_the_pass_closes_is_not_woken():
+    # A closed issue's dated item is superseded in the same pass: a wake would open a new one.
+    item = dated(101, closed_fact(101))
+    decided = decide([closed_issue(101)], [item], [], CFG, NOW)
+    assert why(decided) == [("supersede", 101, ("closed",))]
+    assert decide_waits([closed_issue(101)], [], [item], decided, CFG) == []
+
+
+def test_a_wait_on_an_item_about_a_pr_wakes_it_on_the_pr():
+    item = pr_assess_item(202)
+    item["fields"]["waits_on"] = [merged_fact(12)]
+    (action,) = decide_waits([], [merged(12)], [item], [], CFG)
+    assert (action.kind, action.subject, action.repo, action.number) == ("wake", "pr", HOMELAB, 202)
+    assert action.item == {"kind": "assess", "pr": {"repo": HOMELAB, "number": 202}, "woken_by": [merged_fact(12)]}
+
+
+def test_apply_writes_a_wake_due_at_once_with_its_facts():
+    board = FakeBoard()
+    item = {"kind": "assess", "issue": {"repo": HOMELAB, "number": 101}, "woken_by": [closed_fact(150)]}
+    assert asyncio.run(apply([Action("wake", HOMELAB, 101, ("waited-fact",), item=item)], board, write=True)) == (1, [])
+    assert board.writes == [(item, None, ["waited-fact"], None)]

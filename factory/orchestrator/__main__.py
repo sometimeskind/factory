@@ -72,7 +72,7 @@ from .github import (
     pr_lines,
     pr_merge,
 )
-from .reconciler import Action, apply, decide, decide_orphans, issue_hash, revised_from
+from .reconciler import Action, apply, decide, decide_orphans, decide_waits, issue_hash, read_wait_facts, revised_from, wait_facts_to_read
 from .runner import START_FAILED, Run, Runner, SystemdRunner, show_unit, sudo_wrapper
 from .shadow import IDLE_GATES, ShadowRunner
 
@@ -476,6 +476,12 @@ async def tick(
     # the orphaned sweep reads them too.
     operator_items = await board.list_operator_items()
     actions += decide(issues, items, assessments, cfg, now, cut=cut, prs=prs, operator_items=operator_items)
+    # A dated assess item's wait on an issue's close or a PR's merge (homelab#4176): a fact the
+    # read does not hold is asked for on its own, off the event loop; one GitHub does not
+    # answer wakes nothing, and the item's date stays the fallback.
+    unread = wait_facts_to_read(issues, prs, items, actions, cfg)
+    facts = await asyncio.to_thread(read_wait_facts, github, unread) if unread else {}
+    actions += decide_waits(issues, prs, items, actions, cfg, facts)
     held = frozenset(dependencies.holds(issues, cfg.trusted_authors))
     # The open bumps whose fix's issue is open get no new review or block decision (#3458).
     fixing = frozenset(dependencies.fixing(issues, cfg.trusted_authors))
