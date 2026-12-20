@@ -972,7 +972,10 @@ class SystemdRunner:
         async with self._open_board(run.run_token) as board:
             item = await board.my_item()
             # An assess or a plan run reads what was done about its issue, and never sees the board.
-            issue_items = await board.my_issue_items() if stage in READS_ISSUE_ITEMS else None
+            # An item with no subject (a bug seen in passing) has nothing to read: the board
+            # refuses my_issue_items for it, and its kit has no `issue-items.json` (homelab#4143).
+            reads = stage in READS_ISSUE_ITEMS and run.item.get("subject") is not None
+            issue_items = await board.my_issue_items() if reads else None
         if item.get("id") != run.item["id"]:
             raise RunnerError(f"my_item answered {item.get('id')}, not {run.item['id']}")
         ticket = tickets.of(self._tickets, run.item)
