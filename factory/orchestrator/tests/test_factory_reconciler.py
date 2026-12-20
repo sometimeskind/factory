@@ -1204,7 +1204,7 @@ def test_a_fact_github_did_not_answer_wakes_nothing_and_fails_nothing():
     assert read_wait_facts(Refusing(), [("issue-closed", HOMELAB, 140)]) == {("issue-closed", HOMELAB, 140): None}
 
 
-def test_an_item_a_run_holds_is_left_alone():
+def test_a_waiting_item_a_run_holds_is_left_alone():
     item = dated(101, closed_fact(150), closed_fact(140), held_by="run:assess-20261220T000000Z-abcdef")
     issues = [issue(101), closed_issue(150)]
     assert decide_waits(issues, [], [item], [], CFG, {("issue-closed", HOMELAB, 140): True}) == []

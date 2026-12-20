@@ -72,7 +72,17 @@ from .github import (
     pr_lines,
     pr_merge,
 )
-from .reconciler import Action, apply, decide, decide_orphans, decide_waits, issue_hash, read_wait_facts, revised_from, wait_facts_to_read
+from .reconciler import (
+    Action,
+    apply,
+    decide,
+    decide_orphans,
+    decide_waits,
+    issue_hash,
+    read_wait_facts,
+    revised_from,
+    wait_facts_to_read,
+)
 from .runner import START_FAILED, Run, Runner, SystemdRunner, show_unit, sudo_wrapper
 from .shadow import IDLE_GATES, ShadowRunner
 
