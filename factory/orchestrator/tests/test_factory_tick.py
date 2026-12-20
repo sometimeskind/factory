@@ -30,7 +30,7 @@ from factory.orchestrator import usage
 from factory.orchestrator.__main__ import Starter, dispatch, tick
 from factory.orchestrator.board import Claimed, NoBoard, NotClaimed, TokenCache
 from factory.orchestrator.config import Chain, ChainImage, Seat
-from factory.orchestrator.dispatcher import Gates
+from factory.orchestrator.dispatcher import Gates, read_gates
 from factory.orchestrator.github import GitHubError, Read
 from factory.orchestrator.reconciler import issue_hash
 from factory.orchestrator.secret import Secret
@@ -1245,16 +1245,68 @@ def test_a_start_that_cannot_be_counted_is_released(tmp_path, capsys):
     assert "outcome=record-failed" in capsys.readouterr().out
 
 
+CONTINUATION = {
+    "id": "wrk00001", "kind": "work", "urgent": False, "open": True, "held_by": None, "subject": f"pr {MUSIC}#12",
+    "fields": {"kind": "work", "repo": MUSIC, "number": 12, "head_sha": HEAD, "cause": "conflict"},
+}
+
+
 def test_a_work_run_gets_a_token_for_its_one_repo(tmp_path):
-    work = {
-        "id": "wrk00001", "kind": "work", "urgent": False, "open": True, "held_by": None, "subject": f"pr {MUSIC}#12",
-        "fields": {"kind": "work", "repo": MUSIC, "number": 12, "head_sha": HEAD, "cause": "conflict"},
-    }
+    work = CONTINUATION
     requests = []
     status, runner = run_mode(tmp_path, FakeQueue([work]), requests=requests)
     assert status == 0 and requests[0]["repositories"] == ["music-pipeline"]
     assert requests[0]["permissions"] == {"contents": "write", "pull_requests": "write", "actions": "read"}
     assert runner.runs[0].cap_minutes == 180 and runner.runs[0].seat == Seat("oslo", "normal")
+
+
+# --- homelab#4154: an item whose start keeps failing backs off ---
+
+
+def ticked(tmp_path, queue, runner, now):
+    """A run-mode tick at `now`, with the gates read from the state directory as `_main`
+    reads them. Returns the status."""
+    state = tmp_path / "state"
+    gates = read_gates(config(), state, tmp_path, now, tmp_path / "missing")
+    starter = Starter(runner, state / "starts.json", fake_mint([]))
+    cfg = config("write", dispatcher_mode="run")
+    return asyncio.run(
+        tick(cfg, FakeGitHub(ISSUES), FakeBoard(), now, tmp_path / "seen.json", dispatcher_board=queue, gates=gates, starter=starter)
+    )
+
+
+def test_an_item_whose_start_failed_three_times_in_a_row_backs_off_while_the_one_behind_it_starts(tmp_path, capsys):
+    queue = FakeQueue([queued_assess(), CONTINUATION])
+    failing = FakeRunner(fail="systemd-run refused")
+    for minutes in range(3):
+        assert ticked(tmp_path, queue, failing, NOW + timedelta(minutes=minutes)) == 1
+    assert [claim["item"] for claim in queue.claims] == ["ass00001"] * 3
+    capsys.readouterr()
+    runner = FakeRunner()
+    assert ticked(tmp_path, queue, runner, NOW + timedelta(minutes=3)) == 0
+    (line,) = dispatch_lines(capsys.readouterr().out)
+    assert "does=start item=wrk00001" in line and "skipped=ass00001:start-backoff" in line
+    assert [run.item["id"] for run in runner.runs] == ["wrk00001"]
+    # Its hour after the third failure is over: it is decided on again.
+    runner = FakeRunner()
+    assert ticked(tmp_path, queue, runner, NOW + timedelta(hours=1, minutes=2)) == 0
+    assert [run.item["id"] for run in runner.runs] == ["ass00001"]
+
+
+def test_a_start_that_succeeds_resets_the_count_of_failed_starts(tmp_path):
+    queue = FakeQueue([queued_assess(), CONTINUATION])
+    failing = FakeRunner(fail="systemd-run refused")
+    ticked(tmp_path, queue, failing, NOW)
+    ticked(tmp_path, queue, failing, NOW + timedelta(minutes=1))
+    started = FakeRunner()
+    assert ticked(tmp_path, queue, started, NOW + timedelta(minutes=2)) == 0
+    assert [run.item["id"] for run in started.runs] == ["ass00001"]
+    ticked(tmp_path, queue, failing, NOW + timedelta(minutes=3))
+    ticked(tmp_path, queue, failing, NOW + timedelta(minutes=4))
+    # Four failures, but two in a row since the start that succeeded: no back-off.
+    runner = FakeRunner()
+    assert ticked(tmp_path, queue, runner, NOW + timedelta(minutes=5)) == 0
+    assert [run.item["id"] for run in runner.runs] == ["ass00001"]
 
 
 def test_the_run_mode_without_a_runner_claims_nothing(tmp_path, capsys):
