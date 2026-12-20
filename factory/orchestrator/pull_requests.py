@@ -33,11 +33,18 @@ The rules (docs/how-it-works.md, "Rules that hold across the stages"; docs/READM
   major, held by `manual-review` or on a code-owned path, with the review's summary;
   a digest-only one on a code-owned path at its start. **A blocked head** (#3458) gets a
   `decision` instead (`block-decision`, keyed `dependency-block:<repo>:<pr>:<head>`), the
-  block's reason first, with three options: Fix first writes one `assess` item on the PR
-  (`_fix_first`, its note naming the head and the block) and no work item; Merge anyway
-  writes the pr-approve item; Close is the operator's own. It holds no other bump (#4038).
-  It is done on the operator's approval of its head and superseded when the head moves or
-  the PR closes or merges. A head the bot rebased without
+  block's reason first, with three options. Fix first and Close hold for the PR, on
+  whichever head they were answered (homelab#4181: the bot moves the head on each trunk
+  merge): Fix first writes one `assess` item on the PR (`_fix_first`, its note naming the
+  head the review blocked and the block, `_fix_first_due`) and no work item, and from the
+  answer on the PR is `_fixing`, so a head the bot moves to gets no review and no block
+  decision; after Close (the operator's own) nothing more is written for the PR unless the
+  operator approves its head. Merge anyway holds per head, since it ends in an approval of
+  one commit: it writes that head's pr-approve item, and a new head is reviewed again. It
+  holds no other bump (#4038). It is done on the operator's approval of its head (while the
+  reconciler holds it) and superseded when the head moves, whoever holds it but a run (the
+  board gives it to the operator), or, while the reconciler holds it, when the PR closes or
+  merges. A head the bot rebased without
   changing the diff takes the pass of the review before (`verdicts.carried`, #3520): it
   gets no new review and goes on as if the review had closed on it. The
   operator's approval overrides a
@@ -509,6 +516,45 @@ def _block_decision(items: list[dict[str, Any]], pr: PullRequest) -> dict[str, A
     return next((item for item in found if item.get("open")), found[0] if found else None)
 
 
+def _block_head(decision: dict[str, Any]) -> str:
+    """The 12 characters of the head a block decision is on, from its key (`BLOCK_KEY`)."""
+    keyed = BLOCK_KEY.fullmatch(decision.get("key") or "")
+    return keyed.group(3) if keyed is not None else ""
+
+
+def _held_by_a_run(item: dict[str, Any]) -> bool:
+    return str(item.get("held_by") or "").startswith("run:")
+
+
+def _answered_for_the_pr(items: list[dict[str, Any]], label: str) -> list[dict[str, Any]]:
+    """The block decisions on the PR, on any head, the operator answered with this label, the
+    last closed first. Fix first and Close hold for the PR, whichever head they were answered
+    on (homelab#4181); Merge anyway is read on the head's own decision alone."""
+    found = [item for item in _block_decisions(items) if _block_answer(item) == label]
+    return sorted(found, key=lambda item: str(item.get("closed_at") or ""), reverse=True)
+
+
+def _fix_first_due(items: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """The block decision on the PR, on any head, answered Fix first, whose `assess` item is
+    not written yet (no assess item on the PR, open or closed, names its head:
+    `_assessed_head`), or None. Once an answer: a head the bot moves to writes none again."""
+    return next((item for item in _answered_for_the_pr(items, FIX_FIRST) if not _assessed_head(items, _block_head(item))), None)
+
+
+def _block_on(items: list[dict[str, Any]], head: str) -> dict[str, Any] | None:
+    """The review the board closed last as a block on the PR's head that starts with these
+    12 characters, or None (it aged out of the item lookback)."""
+    found = [
+        item
+        for item in items
+        if item.get("kind") == "review"
+        and not item.get("open")
+        and str((item.get("fields") or {}).get("head_sha") or "")[:12] == head
+        and (item.get("result") or {}).get("verdict") == "block"
+    ]
+    return max(found, key=lambda item: str(item.get("closed_at") or ""), default=None)
+
+
 def _block_answer(decision: dict[str, Any] | None) -> str | None:
     """The option the operator picked on a closed block decision, by its label (`FIX_FIRST`,
     `MERGE_ANYWAY`, `CLOSE`), or None: open, closed without an answer, or an answer that is
@@ -548,12 +594,15 @@ def _block_question(pr: PullRequest, record: dict[str, Any], cfg: Config) -> dic
     return item
 
 
-def _fix_first(pr: PullRequest, record: dict[str, Any]) -> dict[str, Any]:
+def _fix_first(pr: PullRequest, head: str, record: dict[str, Any] | None) -> dict[str, Any]:
     """The assess item a block's Fix first writes on the PR (#3458), as the red-CI clock's: its
-    note names the head (which settles it, `_assessed_head`) and carries the block's reason."""
+    note names the head the review blocked (which settles the answer, `_assessed_head`), which
+    may be one the bot has since moved from (homelab#4181), and carries the block's reason
+    (`record`, the review that blocked it, when the board still lists it)."""
+    said = _block_said(record) if record is not None else "its comment on the PR says why."
     note = _single_line(
-        f"The review blocked {pr.head_sha[:12]} and the operator answered Fix first: file the issue for the fix, "
-        f"which the factory's own PR ships with the bump. The block: {_block_said(record)}",
+        f"The review blocked {head} and the operator answered Fix first: file the issue for the fix, "
+        f"which the factory's own PR ships with the bump. The block: {said}",
         500,
     )
     return {"kind": "assess", "pr": {"repo": pr.repo, "number": pr.number}, "note": note}
@@ -963,9 +1012,11 @@ def _may_start(pr: PullRequest, items: list[dict[str, Any]], cfg: Config, repo: 
 
 def _fixing(pr: PullRequest, items: list[dict[str, Any]], fixing: frozenset[tuple[str, int]]) -> bool:
     """The open dependency PR's fix is in flight (#3458): an open issue was filed for it
-    (`dependencies.fixing`), or an `assess` item on it is still open (a block's Fix first, or
-    the red-CI clock's, before assess files the issue)."""
-    return (pr.repo, pr.number) in fixing or _open(items, "assess") is not None
+    (`dependencies.fixing`), an `assess` item on it is still open (a block's Fix first, or
+    the red-CI clock's, before assess files the issue), or a block on any of its heads was
+    answered Fix first and its assess item is not written yet (`_fix_first_due`,
+    homelab#4181: the pass that reads the answer writes it)."""
+    return (pr.repo, pr.number) in fixing or _open(items, "assess") is not None or _fix_first_due(items) is not None
 
 
 def _starts(
@@ -1142,9 +1193,11 @@ def _bot_writes(
     item when its head needs the operator (`_bot_approval`), as soon as a review closed on it
     or, digest-only, when it may start (#4038: no lane), except that a head the review
     blocked gets a `decision` first (`_block_question`, #3458) and its pr-approve item only
-    once the operator answers Merge anyway, and an `assess` item on the PR once they answer
-    Fix first (`_fix_first`); and its `merge` item when `merge_block` lets it, which the
-    caller keeps only for the oldest such bump of a repo whose merge lane is free
+    once the operator answers Merge anyway on that head, and an `assess` item on the PR once
+    they answer Fix first on any of its heads (`_fix_first`, homelab#4181), and nothing at all
+    once they answer Close on any of them, unless they approve its head; and its `merge` item
+    when `merge_block` lets it, which the caller keeps only for the oldest such bump of a repo
+    whose merge lane is free
     (`_one_merge_a_repo`). `fixing`: its fix is in flight (`_fixing`, #3458), so no review, no
     block decision and, unless the operator approved its head, no merge item is written for it."""
 
@@ -1163,6 +1216,10 @@ def _bot_writes(
         # It puts back a version a recent revert took out: the operator decides, and their
         # approval on GitHub is the answer that lets it go on (homelab#4095: once a revert).
         return _pr_decision(pr, REVERTED_VERSION, cfg, known_keys)
+    if cfg.operator not in pr.approved_by and _answered_for_the_pr(items, CLOSE):
+        # Close holds for the PR, whichever head it was answered on (homelab#4181): nothing
+        # more for it. The operator's approval of its head still overrides the block.
+        return []
     actions = []
     if _rebase(pr, now, rebased or {}):
         # A write to GitHub, by `ask_rebases`: the base it asks at is kept, once a base SHA.
@@ -1183,13 +1240,16 @@ def _bot_writes(
         for item in items
     )
     # A block asks the operator what to do about it (#3458): a `decision` once a head, and
-    # its pr-approve item only once they answer Merge anyway.
+    # its pr-approve item only once they answer Merge anyway on that head.
     blocked = _blocked(items, pr)
     decision = _block_decision(items, pr)
     answer = _block_answer(decision)
-    if blocked is not None and answer == FIX_FIRST and not _assessed_head(items, pr.head_sha):
-        # Assess files the fix's issue; nothing goes to the bot's branch, so no work item.
-        actions.append(act("assess-pr", "fix-first", item=_fix_first(pr, blocked)))
+    due = _fix_first_due(items)
+    if due is not None:
+        # Fix first on any head of the PR (homelab#4181), once an answer: assess files the
+        # fix's issue; nothing goes to the bot's branch, so no work item.
+        head = _block_head(due)
+        actions.append(act("assess-pr", "fix-first", item=_fix_first(pr, head, _block_on(items, head))))
     asks = going and pr.checks == "green" and not approved and approve is None and not rejected
     if asks and blocked is not None and answer != MERGE_ANYWAY:
         # None while the fix is in flight: a head the bot moved meanwhile has the same fault.
@@ -1289,12 +1349,13 @@ def _decide_open(
             approve = None
     for asked in _block_decisions(items):
         # A block's decision (#3458), as its pr-approve item: done on the approval of its head,
-        # superseded when the head moves. One a draft keeps: its answer still holds.
-        if not asked.get("open") or asked.get("held_by") != RECONCILER:
+        # superseded when the head moves, whoever holds it but a run (homelab#4181: the board
+        # gives it to the operator), so a PR has one open. One a draft keeps: its answer still holds.
+        if not asked.get("open") or _held_by_a_run(asked):
             continue
         if asked.get("key") != _block_key(pr):
             actions.append(act("supersede", "head-moved", item_id=asked["id"]))
-        elif approved:
+        elif approved and asked.get("held_by") == RECONCILER:
             actions.append(act("done", "approved", item_id=asked["id"]))
     # The decisions of homelab#4095 whose fact went away on an open PR: it was reopened, or
     # the operator approved the version a revert took out.
