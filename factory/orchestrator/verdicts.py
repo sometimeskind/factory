@@ -149,7 +149,9 @@ def mechanical(pr: PullRequest, cfg: Config) -> str | None:
     """The description of a success no review run is needed for, or None (#3325).
 
     - The operator approved the head (the read keeps only approvals of the head): that
-      overrides a review's block, as the design's table has it.
+      overrides a review's block on any PR, as the design's table has it, and
+      `pull_requests.merge_block` takes the same approval as the head's record, so the
+      status and the merge agree (homelab#4152).
     - The Docs index workflow's PR, told by its author, its branch and every one of its
       files (a PR whose files were not all read, or that renames or copies one, gets nothing).
     - A handoff PR from `agent-docs-pr.sh` (#3469), told the same way: the handoff App, a
