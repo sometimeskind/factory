@@ -102,6 +102,70 @@ def test_the_issue_s_next_pull_request_begins_the_branch_again_once(run_dir, cap
     assert call(run_dir, ["start"], item=after) == 0 and git(clone, "rev-parse", "HEAD") == kept
 
 
+def commit_on_the_branch(run_dir, text):
+    """A change to a.txt committed on the run's branch, as the run makes it."""
+    (run_dir / "repos" / "widgets" / "a.txt").write_text(text)
+    (run_dir / "message.txt").write_text("fix\n")
+    assert call(run_dir, ["add", "a.txt"]) == 0
+    assert call(run_dir, ["commit", "--file", str(run_dir / "message.txt")]) == 0
+    return git(run_dir / "repos" / "widgets", "rev-parse", "HEAD")
+
+
+def pushed_from_elsewhere(run_dir):
+    """A commit pushed to the remote branch by someone else (another run, a review), which
+    this directory's clone has not fetched."""
+    remote, other = run_dir.parent / "remote.git", run_dir.parent / "elsewhere"
+    git(run_dir.parent, "clone", "-q", "--branch", "fix/loop-41", str(remote), str(other))
+    (other / "b.txt").write_text("elsewhere\n")
+    git(other, "add", "b.txt")
+    git(other, "commit", "-q", "-m", "elsewhere")
+    git(other, "push", "-q", "origin", "fix/loop-41")
+    return git(remote, "rev-parse", "fix/loop-41")
+
+
+def test_start_fast_forwards_a_local_branch_that_is_behind_the_remote(run_dir, capsys):
+    clone, remote = run_dir / "repos" / "widgets", run_dir.parent / "remote.git"
+    assert call(run_dir, ["start"]) == 0
+    commit_on_the_branch(run_dir, "first\n")
+    assert call(run_dir, ["push"]) == 0
+    theirs = pushed_from_elsewhere(run_dir)
+    capsys.readouterr()
+    assert call(run_dir, ["start"]) == 0
+    assert "fast-forwarded to origin/fix/loop-41" in capsys.readouterr().out
+    assert git(clone, "rev-parse", "HEAD") == theirs
+    # The run can push what it commits next.
+    ours = commit_on_the_branch(run_dir, "second\n")
+    assert call(run_dir, ["push"]) == 0, capsys.readouterr().err
+    assert git(remote, "rev-parse", "fix/loop-41") == ours
+
+
+def test_start_keeps_a_local_branch_that_is_ahead_of_the_remote(run_dir, capsys):
+    clone, remote = run_dir / "repos" / "widgets", run_dir.parent / "remote.git"
+    assert call(run_dir, ["start"]) == 0
+    pushed = commit_on_the_branch(run_dir, "first\n")
+    assert call(run_dir, ["push"]) == 0
+    kept = commit_on_the_branch(run_dir, "second\n")
+    capsys.readouterr()
+    assert call(run_dir, ["start"]) == 0
+    assert "as this directory had it" in capsys.readouterr().out
+    assert git(clone, "rev-parse", "HEAD") == kept
+    assert git(remote, "rev-parse", "fix/loop-41") == pushed
+
+
+def test_start_keeps_a_local_branch_that_has_diverged_and_says_so(run_dir, capsys):
+    clone = run_dir / "repos" / "widgets"
+    assert call(run_dir, ["start"]) == 0
+    commit_on_the_branch(run_dir, "first\n")
+    assert call(run_dir, ["push"]) == 0
+    theirs = pushed_from_elsewhere(run_dir)
+    kept = commit_on_the_branch(run_dir, "second\n")
+    capsys.readouterr()
+    assert call(run_dir, ["start"]) == 0
+    assert "diverged from origin/fix/loop-41" in capsys.readouterr().out
+    assert git(clone, "rev-parse", "HEAD") == kept
+    assert git(clone, "rev-parse", "origin/fix/loop-41") == theirs
+
+
 def test_a_continuation_item_s_branch_is_the_pull_request_s(run_dir, capsys):
     remote = run_dir.parent / "remote.git"
     git(remote, "branch", "fix/loop-41", "trunk")
