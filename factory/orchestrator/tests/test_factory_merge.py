@@ -177,6 +177,17 @@ def test_a_dependency_pr_the_operator_approved_is_merged_without_a_review():
     assert github.merges == [(HOMELAB, 12, HEAD)]
 
 
+def test_a_trusted_authors_pr_the_operator_approved_is_merged_over_its_reviews_block():
+    # homelab#4152: the approval of the head overrides the review's block on any PR.
+    github = FakeMerges(passed(approved_by=["sometimeskind"]))
+    items = [reviewed_item("block", item_id="rev00012"), pr_item("merge", item_id="mrg00012")]
+    assert step(github, items)[0] == [("merged", 12, "")]
+    assert github.merges == [(HOMELAB, 12, HEAD)]
+    # The approval dismissed by the fresh read: the block stands.
+    github = FakeMerges(passed())
+    assert step(github, items)[0] == [("skip", 12, "no-review-record")] and github.merges == []
+
+
 @pytest.mark.parametrize(
     ("change", "why"),
     [({"approved_by": frozenset()}, "no-review-record"), ({"conflicting": True}, "conflict"), ({"files": ("talos/variables.tf",)}, "dependency-session")],

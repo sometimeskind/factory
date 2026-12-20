@@ -26,7 +26,7 @@ from helpers_factory import (
     work_item,
 )
 
-from factory.orchestrator import chain
+from factory.orchestrator import chain, verdicts
 from factory.orchestrator.config import Chain, ChainImage, Repo
 from factory.orchestrator.github import BUILD_FAILED, BUILDING, BUILT, NO_BUILD
 from factory.orchestrator.pull_requests import (
@@ -1274,9 +1274,30 @@ def test_the_operators_approval_of_a_bots_head_is_its_record_without_a_review(bu
         assert merge_block(dataclasses.replace(approved, **change), [], "", MERGING) == why
 
 
-def test_the_operators_approval_is_no_record_on_a_trusted_authors_pr():
-    # Only a bot's PR merges on the approval alone: anyone else's still needs its review.
-    assert merge_block(passed(approved_by=["sometimeskind"]), [], "", MERGING) == "no-review-record"
+def test_the_operators_approval_is_the_record_on_a_trusted_authors_pr():
+    # homelab#4152: on any PR the approval of the head is its record, as it is for the status
+    # (`verdicts.mechanical`), whether no review closed there or one blocked it.
+    approved = passed(approved_by=["sometimeskind"])
+    assert merge_block(approved, [], "", MERGING) is None
+    assert merge_block(approved, [reviewed_item("block", item_id="rev00000")], "", MERGING) is None
+    # Someone else's approval is none, and a block on another head is not this head's record.
+    assert merge_block(passed(approved_by=["someone-else"]), [reviewed_item("block", item_id="rev00000")], "", MERGING) == "no-review-record"
+    # Every other condition still holds.
+    for change, why in (({"conflicting": True}, "conflict"), ({"checks": "pending"}, "checks-pending"), ({"verdict": None}, "no-verdict")):
+        assert merge_block(dataclasses.replace(approved, **change), [], "", MERGING) == why
+
+
+def test_an_approved_head_whose_review_blocked_gets_its_success_and_its_merge_item():
+    # homelab#4152: the operator approved the head of a trusted author's PR, and its review then
+    # closed there as a fixable block. The verdict writer writes the approval's success over
+    # the block, and the reconciler writes the merge item: the status and the merge agree.
+    block = reviewed_item("block", item_id="rev00000")
+    approved = passed(verdict="failure", approved_by=["sometimeskind"])
+    (status,) = verdicts.decide([approved], [block], MERGING)
+    assert (status.kind, status.why) == ("verdict", ("success",))
+    assert status.item["description"] == verdicts.approval_description(HEAD)
+    shown = dataclasses.replace(approved, verdict="success")
+    assert what([shown], [block], MERGING) == [("merge", 12, ("passed-and-green",))]
 
 
 @pytest.mark.parametrize("path", ["talos/variables.tf", "hetzner/variables.tf", "helm/cilium-values.yaml"])
