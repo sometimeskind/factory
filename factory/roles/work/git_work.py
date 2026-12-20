@@ -8,7 +8,9 @@ script, which changes the one clone the run's item names and pushes one branch:
     python3 kit/role/git_work.py start
         Fetch, and put the clone on the run's branch: the pull request's branch for a
         continuation item, `fix/loop-<issue>` for an issue's item (from the remote branch
-        when it is there, else from the default branch). Prints the branch and its base.
+        when it is there, else from the default branch). A local branch the directory
+        already has is kept, fast-forwarded when it is only behind the remote branch.
+        Prints the branch and its base, and when the two branches have diverged.
     python3 kit/role/git_work.py status
     python3 kit/role/git_work.py diff [--staged]
     python3 kit/role/git_work.py add <path>…        (with what was deleted under a path)
@@ -217,6 +219,10 @@ def _positive(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
+def _is_ancestor(work: Work, older: str, newer: str) -> bool:
+    return work.git("merge-base", "--is-ancestor", older, newer, check=False).returncode == 0
+
+
 def start(work: Work) -> str:
     branch = work.its_branch()
     work.git("fetch", "--quiet", "--prune", "origin")
@@ -232,8 +238,21 @@ def start(work: Work) -> str:
         mark.write_text(f"{work.follows}\n")
         return f"branch {branch} (begun again from origin/{default}, after #{work.follows}), default branch {default}"
     if local:
-        # A resumed run: the branch is as the agent left it.
+        # A resumed run: the branch is as the agent left it, unless another run or a review
+        # pushed to the remote branch since and the local one is only behind it (#4151):
+        # then it is fast-forwarded, or the run's next push would be refused. A local branch
+        # that has diverged keeps its commits, and the line says so.
         work.git("switch", "--quiet", branch)
+        if remote:
+            ours = work.git("rev-parse", "--verify", f"refs/heads/{branch}").stdout.strip()
+            theirs = work.git("rev-parse", "--verify", f"refs/remotes/origin/{branch}").stdout.strip()
+            if ours != theirs and _is_ancestor(work, f"refs/heads/{branch}", f"refs/remotes/origin/{branch}"):
+                done = work.git("merge", "--quiet", "--ff-only", "--no-verify", f"refs/remotes/origin/{branch}", check=False)
+                if done.returncode == 0:
+                    return f"branch {branch} (as this directory had it, fast-forwarded to origin/{branch}), default branch {default}"
+                return f"branch {branch} (as this directory had it, behind origin/{branch} and not fast-forwarded: {(done.stderr or done.stdout).strip()[:300]}), default branch {default}"
+            if ours != theirs and not _is_ancestor(work, f"refs/remotes/origin/{branch}", f"refs/heads/{branch}"):
+                return f"branch {branch} (as this directory had it, diverged from origin/{branch}: left as it was, and a push is refused until the two are merged), default branch {default}"
         return f"branch {branch} (as this directory had it), default branch {default}"
     if remote:
         work.git("switch", "--quiet", "--create", branch, "--track", f"origin/{branch}")
