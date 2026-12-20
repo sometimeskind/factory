@@ -155,12 +155,12 @@ def test_assess_reads_and_writes_the_issue_through_its_script_alone():
 
 def test_plan_runs_on_opus_and_writes_its_issue_s_order_list_through_its_script_alone():
     """homelab#4078: a plan run is on Opus with no fallback, reads the clones, the issue and the
-    cluster, and its one write is the order script's append to its own issue. The stage is
-    defined and not switched on until homelab#4039's chunk 4."""
+    cluster, and its one write is the order script's append to its own issue. homelab#4039's
+    chunk 4 (homelab#4132) switches the stage on."""
     data = settings("plan")
     assert data["model"] == "claude-opus-5-5"
     cfg = config.load()
-    assert cfg.stages["plan"].fallback_model is None and "plan" not in cfg.switched_on
+    assert cfg.stages["plan"].fallback_model is None and "plan" in cfg.switched_on
     permissions = data["permissions"]
     assert {"Agent", "Task", "WebSearch", "WebFetch", "Bash(git *)"} <= set(permissions["deny"])
     commands = [rule.removeprefix("Bash(").removesuffix(")") for rule in permissions["allow"] if rule.startswith("Bash(")]
@@ -505,7 +505,9 @@ def test_assess_files_a_parent_s_ready_chunks_as_its_sub_issues():
     assert "every chunk it waits for is done" in flat and "chunk 1 waits for nothing" in flat
     assert "python3 kit/role/issue.py file --parent <parent> --title-file title.txt --file issue.md" in section
     assert "its link was refused. Don't file it again" in flat
-    assert "needs a design choice first gets a `decision` item" in flat and "gets a `session` item" in flat
+    assert "needs a design choice first gets a `decision` item" in flat
+    # homelab#4132: a chunk too large or too unclear goes to the plan stage, not to a session.
+    assert "too unclear to write as an issue goes to the plan stage, with the `plan` field naming `more-chunks` and no `session` item" in flat
     assert "A parent with an open sub-issue never gets a `work` item" in flat
     assert "`#<number> (chunk <n>)`" in flat
     assert "goes through steps 7 and 8 as any issue's" in flat and "`wait` when the unmet rows are all `cannot-judge`" in flat
@@ -522,6 +524,61 @@ def test_assess_files_a_parent_s_ready_chunks_as_its_sub_issues():
     done = " ".join(golden.split("## Variant: every chunk done", 1)[1].split("\n## ", 1)[0].split())
     assert "Row 2 is `cannot-judge`" in done and "Outcome `wait`" in done
     assert "Wrong: a `session` item to plan more chunks, an outcome `plan`" in done
+
+
+def golden_results(section):
+    """The `result.json` blocks of a golden case's section, parsed (a block may be indented)."""
+    return [json.loads(block.split("```", 1)[0]) for block in section.split("```result.json\n")[1:]]
+
+
+def test_assess_hands_an_issue_too_large_for_work_to_the_plan_stage():
+    """homelab#4132 (#4039's chunk 4): an issue that passes the rubric and fails the work gate
+    on its repositories or its size alone closes `plan` with the `plan` field and no
+    `session` item, and so does a parent's chunk that needs more planning; a work doc, a
+    change the stage can't push, the operator's first step, `located` and a refused link
+    still go to the operator. The golden case has both, and its results check."""
+    text = (DEFINITION / "roles" / "assess" / "AGENTS.md").read_text()
+    steps = text.split("## Steps", 1)[1].split("\n## ", 1)[0]
+    covered = " ".join(steps.split("6. **Is it covered already?**", 1)[1].split("\n7. ", 1)[0].split())
+    assert "the `plan` field naming `more-chunks` and no `session` item" in covered
+    decide = " ".join(steps.split("11. **Decide from the rubric.**", 1)[1].split("\n12. ", 1)[0].split())
+    assert "the gate fails only on its size or its repositories" in decide
+    assert "`plan`, with the `plan` field (`why` `repositories`, or `size` when it is one repository) and no `session` item" in decide
+    assert "the gate fails on anything else (a work doc, a file under `.claude/` or `.github/workflows/`, a first step that is the operator's)" in decide
+    assert "`plan`, with one `session` item whose `prompt`" in decide
+    assert "If it still can't be located without the live system or the web, `plan` with a `session` item" in decide
+    parent = " ".join(text.split("## A parent with an Order list", 1)[1].split("\n## ", 1)[0].split())
+    assert parent.count("the `plan` field naming `more-chunks` and no `session` item") == 2
+    assert "Write one `session` item to link it by hand" in parent
+    # The hand-over names each reason the board takes, and what still goes to a session.
+    handing = " ".join(text.split("\n## Handing an issue to the plan stage\n", 1)[1].split("\n## ", 1)[0].split())
+    schema = result_check.load_schema(DEFINITION / "results" / "assess.json")
+    planning = schema["close"]["$defs"]["Planning"]
+    assert all(f"- `{name}`:" in handing for name in planning["properties"])
+    assert all(f"`{why}`" in handing for why in schema["close"]["$defs"]["PlanWhy"]["enum"])
+    for kept in ("a work doc", "`.claude/`", "`.github/workflows/`", "a first step that is the operator's", "`located` still failing", "a sub-issue whose link was refused"):
+        assert kept in handing
+    # The role's result section shows the close, and the result check takes it.
+    result = text.split("\n## The result\n", 1)[1]
+    example = json.loads(result.split("```json\n")[2].split("```", 1)[0])
+    assert example["close"]["outcome"] == "plan" and "plan" in example["close"] and "create" not in example
+    assert result_check.check(example, schema) == []
+    bad = {**example, "close": {**example["close"], "plan": {"why": "elsewhere", "repos": []}}}
+    assert any(p.startswith("/close/plan") for p in result_check.check(bad, schema))
+    # The golden case: two repositories go to the plan stage; with a work doc, to a session.
+    golden = (DEFINITION / "golden" / "assess" / "two-repositories.md").read_text()
+    expected_section = golden.split("## Expected", 1)[1].split("\n## ", 1)[0]
+    variant_section = golden.split("## Variant: the issue has a work doc", 1)[1].split("\n## ", 1)[0]
+    [expected], [variant] = golden_results(expected_section), golden_results(variant_section)
+    assert result_check.check(expected, schema) == [] and result_check.check(variant, schema) == []
+    assert expected["close"]["outcome"] == "plan" and "create" not in expected
+    assert expected["close"]["plan"]["why"] == "repositories"
+    assert set(expected["close"]["plan"]["repos"]) == {"sometimeskind/music-pipeline", "sometimeskind/homelab"}
+    assert {check["outcome"] for check in expected["close"]["rubric"]} == {"pass"}
+    assert variant["close"]["outcome"] == "plan" and "plan" not in variant["close"]
+    assert [(entry["item"]["kind"], entry["as"]) for entry in variant["create"]] == [("session", "items")]
+    assert variant["create"][0]["item"]["ticket"] == {"repo": "sometimeskind/homelab", "number": 9200}
+    assert "Wrong: a `session` item, or any created item" in " ".join(expected_section.split())
 
 
 def test_assess_takes_a_bug_seen_wake():
