@@ -1521,7 +1521,7 @@ class Asked:
 
 
 def test_every_pr_approve_item_written_asks_the_operator_for_a_review():
-    reviews = [passes(), passes(number=13, item_id="rev00013")]
+    reviews = [passes(), reviewed_item("pass", 13, item_id="rev00013")]
     actions = decide([pr(number=12, files=OWNED), pr(number=13, files=("docs/a-note.md",))], reviews, OWNERS, EVERY_PR)
     github = Asked()
     assert request_reviews(actions, github, "sometimeskind", write=True) == (2, [])
@@ -1537,7 +1537,7 @@ def test_no_review_is_asked_for_without_a_pr_approve_item_or_in_a_dry_run():
 
 
 def test_a_refused_review_request_is_an_error_and_the_rest_are_asked():
-    reviews = [passes(), passes(number=13, item_id="rev00013")]
+    reviews = [passes(), reviewed_item("pass", 13, item_id="rev00013")]
     actions = decide([pr(number=12, files=OWNED), pr(number=13, files=OWNED)], reviews, OWNERS, CFG)
     github = Asked(refuse={12})
     asked, errors = request_reviews(actions, github, "sometimeskind", write=True)
