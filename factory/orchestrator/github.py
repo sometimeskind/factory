@@ -37,6 +37,15 @@ here (chain.py's `read` keeps what can't change): whether one commit includes an
 (`includes`), how the build of a merge commit went (`build`), and a digest PR's files with
 their patches (`pr_files`).
 
+A repo whose issues are read has its branches read too, at each full read (homelab#4202):
+every branch with its tip, by REST, a hundred a request; and for each branch named for an
+open issue (`NAMED_BRANCH`) that no open PR has as its head, the heads of the closed and
+merged PRs from it, one request a branch. That is what scripts/backlog-queue.py's
+`claim_branches` reads to tell a branch that claims an issue from a leftover. Nothing here
+applies the rule. A failed request is a note on the read, and the rest of the read stands.
+Between full reads the branches are the cache's, like the rest: a push to a branch without
+a PR moves no probe, so `full_read` bounds how late it is seen.
+
 The tick reads the repos side by side, one thread a repo, so `read` may run in several
 threads at once: the counters and the cache file are changed under a lock.
 """
@@ -57,8 +66,9 @@ from .config import Repo
 
 # Bumped when the query's shape changes, or the cache's (11: each patch ID kept with its base
 # and read again under `patch_id`'s rule of #3541; 12: an issue's `editor`, #3843; 13: the
-# base's tip and the check runs' starts, #3539), so an older cache is read again in full.
-CACHE_VERSION = 13
+# base's tip and the check runs' starts, #3539; 14: the branches, homelab#4202), so an older
+# cache is read again in full.
+CACHE_VERSION = 14
 # The orchestrator's own verdict (build step 4) is not a CI check.
 VERDICT_CONTEXT = "pipeline/review"
 # GitHub's limit on a commit status's description.
@@ -203,6 +213,13 @@ RERUN_CONCLUSIONS = ("failure", "timed_out")
 _KEYWORD = r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|refs?)\b:?\s+"
 _CODE = re.compile(r"```.*?```|~~~.*?~~~|`[^`\n]*`", re.DOTALL)
 
+# A branch named for an issue, `<letters>/<N>-...`: scripts/backlog-queue.py's NAMED_BRANCH
+# (homelab#4202). Keep the two in step.
+NAMED_BRANCH = re.compile(r"^[A-Za-z]+/(\d+)-")
+# The branches are listed a hundred a request, at most this many requests a full read: past
+# that the rest are left out, and the read says so.
+BRANCH_PAGES = 10
+
 Run = Callable[[list[str]], subprocess.CompletedProcess]
 
 
@@ -324,6 +341,22 @@ class PullRequest:
     patch_bases: tuple[tuple[str, str], ...] = ()
 
 
+@dataclass(frozen=True)
+class Branch:
+    """A branch of a repo whose issues are read, as its last full read saw it (homelab#4202)."""
+
+    name: str
+    # The commit at its tip.
+    sha: str
+    # The issue its name is for (`NAMED_BRANCH`), open or not; None for a name of another shape.
+    issue: int | None = None
+    # The head SHAs of the PRs from it GitHub lists as closed, merged ones included: read only
+    # for a branch that could claim an open issue (named for one, and no open PR, a fork's
+    # included, has a head of its name). None for any other branch, and when that request
+    # failed (the read has a note then).
+    closed_heads: tuple[str, ...] | None = None
+
+
 # A read's note when its closed issues are cut: an issue missing from it may still be
 # inside the window (reconciler.decide's `cut`, #3238).
 CLOSED_CUT = "over 100 closed issues in the window: the oldest are left out"
@@ -338,6 +371,9 @@ class Read:
     prs: list[PullRequest] = field(default_factory=list)
     # The repo's .github/CODEOWNERS on its default branch, "" when it has none.
     codeowners: str = ""
+    # The repo's branches (homelab#4202), for a repo whose issues are read. None for any other
+    # repo, and when the list could not be read (the read has a note then).
+    branches: tuple[Branch, ...] | None = None
 
 
 def _run(args: list[str]) -> subprocess.CompletedProcess:
@@ -726,6 +762,12 @@ def _with_patch_ids(pr: PullRequest, heads: dict, unread: bool) -> PullRequest:
     )
 
 
+def _branch(entry: dict) -> Branch:
+    """A branch as `GitHub._branches` keeps it in the cache."""
+    closed = entry.get("closedHeads")
+    return Branch(entry["name"], entry["sha"], entry.get("issue"), None if closed is None else tuple(closed))
+
+
 def version_lines(files: list[dict]) -> list[list[str]]:
     """The lines a diff adds that name a version, as sorted [path, line] pairs, with every
     image digest taken out and the whitespace collapsed: a version put back with a new
@@ -931,6 +973,8 @@ class GitHub:
                 repo.name, data["open_prs"], (cached or {}).get("data", {}).get("patchIds") or {}, reviewed_heads or {}
             )
             data["reverts"] = self._reverts(repo.name, data["open_prs"], now, (cached or {}).get("data", {}).get("reverts"))
+            if repo.issues:
+                data["branches"] = self._branches(repo.name, data["open"], data["open_prs"], data["notes"])
             with self._lock:
                 self._cache[repo.name] = {"v": CACHE_VERSION, "read_at": now.isoformat(), "etags": etags, "data": data}
                 self._save()
@@ -949,12 +993,14 @@ class GitHub:
             # The cache may be older than the window's edge: cut it here, at every read.
             if (pr.merged_at or pr.closed_at or since) >= since:
                 prs.append(pr)
+        branches = data.get("branches")
         return Read(
             [_issue(repo.name, node, data["docs"]) for node in data["open"] + data["closed"]],
             source,
             data["notes"],
             prs,
             data["codeowners"],
+            branches=None if branches is None else tuple(_branch(entry) for entry in branches),
         )
 
     def verdict(self, repo: str, sha: str) -> tuple[str, str] | None:
@@ -1381,6 +1427,86 @@ class GitHub:
         with self._lock:
             self.rest_calls += 1
         return files if isinstance(files, list) else None
+
+    def _branches(self, repo: str, open_issues: list[dict], open_prs: list[dict], notes: list[str]) -> list[dict] | None:
+        """The repo's branches as the cache keeps them (`_branch`): each one's name, tip and the
+        issue it is named for, and, for a branch that could claim an open issue, the heads of
+        the closed PRs from it. The list is asked for a hundred a request, at most
+        `BRANCH_PAGES`; then the closed PRs of each such branch, one request a branch, a few
+        side by side. No other branch costs a request. A failed request is a note in `notes`:
+        None when it was the list's, and a branch without its closed heads otherwise."""
+        listed: list[dict] = []
+        for page in range(1, BRANCH_PAGES + 1):
+            done = self._run(["api", f"repos/{repo}/branches?per_page=100&page={page}"])
+            if done.returncode != 0:
+                notes.append(f"the branches were not read: {done.stderr.strip()[:200]}")
+                return None
+            try:
+                found = json.loads(done.stdout)
+            except ValueError:
+                found = None
+            if not isinstance(found, list) or not all(
+                isinstance(entry, dict)
+                and isinstance(entry.get("name"), str)
+                and isinstance((entry.get("commit") or {}).get("sha"), str)
+                for entry in found
+            ):
+                notes.append("the branches were not read: GitHub's answer is not a list of branches")
+                return None
+            with self._lock:
+                self.rest_calls += 1
+            listed += found
+            if len(found) < 100:
+                break
+        else:
+            notes.append(f"{100 * BRANCH_PAGES} branches or more: any past them are left out")
+        is_open = {node["number"] for node in open_issues}
+        # Every open PR's head by name, a fork's included, as the script's `fetch_repo` has them.
+        heads = {node["headRefName"] for node in open_prs}
+        branches = []
+        for entry in listed:
+            named = NAMED_BRANCH.match(entry["name"])
+            branches.append(
+                {
+                    "name": entry["name"],
+                    "sha": entry["commit"]["sha"],
+                    "issue": int(named.group(1)) if named else None,
+                    "closedHeads": None,
+                }
+            )
+        asked = [branch for branch in branches if branch["issue"] in is_open and branch["name"] not in heads]
+        with ThreadPoolExecutor(max_workers=DIGEST_WORKERS) as pool:
+            found_heads = list(pool.map(lambda branch: self._closed_heads(repo, branch["name"]), asked))
+        for branch, closed in zip(asked, found_heads, strict=True):
+            if closed is None:
+                notes.append(f"branch {branch['name']}: its closed PRs were not read")
+            else:
+                branch["closedHeads"] = closed
+        return branches
+
+    def _closed_heads(self, repo: str, branch: str) -> list[str] | None:
+        """The head SHAs of the PRs from this repo's `branch` that GitHub lists as closed, merged
+        ones included, sorted; the newest hundred. None when GitHub did not answer."""
+        owner = repo.split("/")[0]
+        ref = urllib.parse.quote(f"{owner}:{branch}", safe="")
+        done = self._run(["api", f"repos/{repo}/pulls?state=closed&head={ref}&per_page=100"])
+        if done.returncode != 0:
+            return None
+        try:
+            found = json.loads(done.stdout)
+        except ValueError:
+            return None
+        if not isinstance(found, list):
+            return None
+        with self._lock:
+            self.rest_calls += 1
+        shas = set()
+        for pr in found:
+            head = pr.get("head") if isinstance(pr, dict) else None
+            sha = head.get("sha") if isinstance(head, dict) else None
+            if isinstance(sha, str):
+                shas.add(sha)
+        return sorted(shas)
 
     def _pushed_by(self, repo: str, branch: str, head: str) -> str | None:
         """Who pushed the branch's newest change, when that change set it to `head`: GitHub's
