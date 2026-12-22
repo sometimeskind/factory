@@ -81,11 +81,11 @@ run "render" {
   assert {
     condition = (
       [for d in split("\n---\n", data.talos_machine_configuration.this.machine_configuration) : yamldecode(d) if try(yamldecode(d).kind, "") == "UnattendedInstallConfig"][0].installer.image == "factory.talos.dev/metal-installer/aabbccdd11223344:v1.14.8" &&
-      [for d in split("\n---\n", data.talos_machine_configuration.this.machine_configuration) : yamldecode(d) if try(yamldecode(d).kind, "") == "UnattendedInstallConfig"][0].provisioning.diskSelector.match == "disk.dev_path == \"/dev/nvme0n1\"" &&
+      [for d in split("\n---\n", data.talos_machine_configuration.this.machine_configuration) : yamldecode(d) if try(yamldecode(d).kind, "") == "UnattendedInstallConfig"][0].provisioning.diskSelector.match == "disk.wwid == \"naa.53a5a270090c1292\"" &&
       [for d in split("\n---\n", data.talos_machine_configuration.this.machine_configuration) : yamldecode(d) if try(yamldecode(d).kind, "") == "HostnameConfig"][0].hostname == "silhouette" &&
       [for d in split("\n---\n", data.talos_machine_configuration.this.machine_configuration) : yamldecode(d) if try(yamldecode(d).kind, "") == "HostnameConfig"][0].auto == "off"
     )
-    error_message = "The node must install the factory installer onto the NVMe and be named silhouette."
+    error_message = "The node must install the factory installer onto the SSD and be named silhouette."
   }
 
   assert {
@@ -101,9 +101,9 @@ run "render" {
       [for d in split("\n---\n", data.talos_machine_configuration.this.machine_configuration) : yamldecode(d) if try(yamldecode(d).kind, "") == "VolumeConfig" && try(yamldecode(d).name, "") == "EPHEMERAL"][0].provisioning.maxSize == "60GB" &&
       [for d in split("\n---\n", data.talos_machine_configuration.this.machine_configuration) : yamldecode(d) if try(yamldecode(d).kind, "") == "UserVolumeConfig"][0].name == "local-path" &&
       [for d in split("\n---\n", data.talos_machine_configuration.this.machine_configuration) : yamldecode(d) if try(yamldecode(d).kind, "") == "UserVolumeConfig"][0].provisioning.grow == true &&
-      [for d in split("\n---\n", data.talos_machine_configuration.this.machine_configuration) : yamldecode(d) if try(yamldecode(d).kind, "") == "UserVolumeConfig"][0].provisioning.diskSelector.match == "disk.dev_path == \"/dev/nvme0n1\""
+      [for d in split("\n---\n", data.talos_machine_configuration.this.machine_configuration) : yamldecode(d) if try(yamldecode(d).kind, "") == "UserVolumeConfig"][0].provisioning.diskSelector.match == "disk.wwid == \"naa.53a5a270090c1292\""
     )
-    error_message = "The NVMe must be split at install: EPHEMERAL capped at 60GB, the rest the local-path user volume on the same disk."
+    error_message = "The SSD must be split at install: EPHEMERAL capped at 60GB, the rest the local-path user volume on the same disk."
   }
   assert {
     condition = (
