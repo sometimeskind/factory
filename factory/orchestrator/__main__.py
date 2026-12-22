@@ -86,7 +86,15 @@ from .reconciler import (
     revised_from,
     wait_facts_to_read,
 )
-from .runner import RUN_ID, START_FAILED, Run, Runner, SystemdRunner, show_unit, sudo_wrapper
+from .runner import (
+    RUN_ID,
+    START_FAILED,
+    Run,
+    Runner,
+    SystemdRunner,
+    show_unit,
+    sudo_wrapper,
+)
 from .shadow import IDLE_GATES, ShadowRunner
 
 
@@ -305,10 +313,11 @@ def _count(value: object) -> bool:
 def seat_counts(data: object) -> dict[str, object]:
     """A seat's counts from `factory-run progress`'s JSON, as the board's `SeatStatus` takes
     them: `turns`, `tool_calls` (by tool name) and `last_event_age_seconds` when it says one.
-    Anything else the answer holds is not sent. Raises ValueError for an answer outside the
-    board's rules; the message names the field only, never a value from the run's stream."""
+    Anything else the answer holds is not sent. Raises TypeError for an answer that is not an
+    object, ValueError for one outside the board's rules; the message names the field only,
+    never a value from the run's stream."""
     if not isinstance(data, dict):
-        raise ValueError("not a JSON object")
+        raise TypeError("not a JSON object")
     turns = data.get("turns")
     if not _count(turns):
         raise ValueError("turns is not a count")
