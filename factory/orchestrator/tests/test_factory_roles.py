@@ -162,7 +162,7 @@ def test_plan_runs_on_opus_and_writes_its_issue_s_order_list_through_its_script_
     cluster, and its one write is the order script's append to its own issue. homelab#4039's
     chunk 4 (homelab#4132) switches the stage on."""
     data = settings("plan")
-    assert data["model"] == "claude-opus-5-5"
+    assert data["model"] == "claude-opus-5-6"
     cfg = config.load()
     assert cfg.stages["plan"].fallback_model is None and "plan" in cfg.switched_on
     permissions = data["permissions"]

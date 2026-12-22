@@ -13,7 +13,7 @@ fallback_model = "claude-fable-5-2"
 # The model a review of a Renovate or Dependabot PR starts on, in place of the role's own
 # (#3411): the dependency checklist is close to mechanical. Past its usage limit it moves to
 # fallback_model, which is Fable since #3701 (Opus until then): the stage has one fallback.
-dependency_model = "claude-sonnet-5-5"
+dependency_model = "claude-sonnet-5-6"
 # No small_model (#3429) since #3701: it was Opus, now the role's own model for every PR, so
 # asking GitHub for a PR's size would change nothing.
 
