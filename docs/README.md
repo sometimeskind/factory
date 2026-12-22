@@ -145,6 +145,53 @@ page's are (the assess role's "An item about a bug seen in passing"). The runner
 item into `kit/item.json` as the board gives it. Chunk 5 of homelab#3579 writes the item when
 a run's item closes with such an entry; until it lands nothing does.
 
+**Whether the trail kept its rules** (homelab#3107). `python -m factory.orchestrator
+invariants`, as `core` on pilot, checks three rules over the last 24 hours (`--hours` for
+another window) and writes nothing to GitHub or the board. It reads the board's pipeline
+items with the reconciler's token (`list_pipeline_items`, back to the item lookback before
+the window, and `get_item` for a decision an assess close names) and each repo's merged PRs
+through `gh` (`GitHub.merged`: a GraphQL page per 50 PRs, and a REST request or two per
+merged head for its patch ID and a dependency PR's digest rule). The rules are pure
+functions in `invariants.py`, whose docstring has each one's exemptions:
+
+| Rule | Holds when |
+|------|------------|
+| `merge-reviewed` | Every PR merged in the window, in every repo of `factory.toml` and whoever merged it, has a record behind the head it merged with: a review the board closed as `pass` there, a pass a rebase kept, or a mechanical success (the operator's approval of the head, the Docs index PR, a handoff PR, a digest-only dependency PR). The same rule the tripwire asks of an open PR (`verdicts.behind`) |
+| `close-evidenced` | Every `assess` item closed in the window with the outcome `close` has at least one done-when row, every row `met` and with evidence; or names in `not_planned` a decision on the same subject that the operator answered |
+| `closer-held` | Every pipeline item closed in the window was closed by its holder, by the operator, or by one of the closers the board's code lets close an item it does not hold (the reconciler's fact closes and supersedes, the gateway's run, the board's own stale, resolved and folded closes) |
+
+It prints one `event=invariant` line per violation (`rule=`, `subject=` as `owner/repo#n` or
+an item's ID, `why=`, and the facts: a head, an author, a closer; never a title), one
+`event=unchecked` line per subject a rule could not judge, one `event=unread` line per source
+that could not be read, one `event=rule` line per rule (`checked=`, `seen=`, `passed=`,
+`violations=`, `unknown=`) and a last `event=invariants` line with `result=` and the window.
+The same goes into a JSON report, `~/.local/state/factory/invariants.json` (`--report
+<file>` for another place): `result`, `exit_code`, `since`, `until`, `repos`, `unread` and
+each rule's counts and findings. So a window in which nothing merged or closed reads
+`seen=0`, and is told apart from a check that read nothing (`checked=no`).
+
+| Exit code | Means |
+|-----------|-------|
+| 0 | No rule was broken, and everything in the window was read and judged |
+| 1 | A rule was broken, whatever else could not be checked |
+| 3 | No rule was seen broken, and something could not be checked: an unknown, an unread source, or the command itself failed (`event=failed`) |
+
+**What it can't check yet.** `closer-held` needs who closed an item. The board records it
+(`items.closed_by`, factory-board's migration 0026) and shows it only in `factory_history`,
+the history gate's tool; the item view that `list_pipeline_items` answers leaves it out. So
+today every closed item is `unknown` (`why=no-closer`) and the command exits 3 on any window
+in which an item closed. It needs `closed_by` in factory-board's item view. And
+`list_pipeline_items` lists the stages' items, the pr-approve and pr-merge items and the
+operator's items the reconciler wrote: an item a session, a run or the nightly wrote for the
+operator is outside this rule until the board gives the reconciler a read of those. The
+other limits (a review older than the item lookback, a window that reaches back before
+review was switched on, a repo with over 500 PRs changed in the window) are in the module's
+docstring.
+
+```
+cd ~/src/factory && ~/.local/share/factory/venv/bin/python -m factory.orchestrator invariants
+```
+
 ## The factory user
 
 The factory's stage runs (#3001, build step 4) execute as the Unix user `factory`, never as

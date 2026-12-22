@@ -23,6 +23,13 @@ Lines name issues and PRs by number only, never by title, and never show a token
 `capability:effect`, read from the tick's `event=run` lines and the board (wanted_report.py),
 then what cost them (`friction`), by stage and `kind:cost` and by `where`.
 It prints and writes nothing.
+
+`python -m factory.orchestrator invariants`: whether the trail of the last day kept three
+rules (invariants.py, homelab#3107): no PR merged without a review verdict on its merged
+head, no issue closed by an assess `close` without evidence for each done-when row, no item
+closed by an actor that did not hold it. Read-only against GitHub and the board; it prints
+its lines and writes a JSON report on pilot. Exit code 0: every rule held and everything was
+checked; 1: a rule was broken; 3: none was seen broken, and something could not be checked.
 """
 
 import argparse
@@ -43,6 +50,7 @@ from . import (
     chain,
     dependencies,
     dispatcher,
+    invariants,
     pull_requests,
     selfstop,
     ticket_caps,
@@ -888,6 +896,35 @@ async def _wanted(args: argparse.Namespace, board: Board | None = None, now: dat
     return 0
 
 
+async def _invariants(
+    args: argparse.Namespace, board: invariants.Items | None = None, github: invariants.Merged | None = None, now: datetime | None = None
+) -> int:
+    """The `invariants` check over the `--hours` before now: the board's pipeline items with
+    the reconciler's token, each repo's merged PRs through pilot's `gh`, the three rules, the
+    lines, and the JSON report at `--report` (the state directory's `invariants.json`).
+    Returns the report's exit code (invariants.py)."""
+    cfg = config_module.load(args.config)
+    until = now or datetime.now(UTC)
+    since = until - timedelta(hours=args.hours)
+    if github is None:
+        # No cache file: `GitHub.merged` reads none and keeps nothing.
+        github = GitHub(Path(os.devnull))
+    if board is None:
+        board = McpBoard(cfg.board_url, TokenCache(cfg.reconciler_token, _runtime_dir() / "reconciler-token"))
+    try:
+        async with board:
+            trail = await invariants.read(cfg, github, board, since, until)
+    except Exception as exc:  # noqa: BLE001 - a board that refuses the connection is unread
+        trail = invariants.Trail(unread=(f"board: {type(exc).__name__}: {str(exc)[:200]}",))
+    report = invariants.check(trail, cfg, since, until)
+    for line in report.lines():
+        print(line, flush=True)
+    path = args.report or _state_dir() / "invariants.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(report.as_json(), indent=1) + "\n")
+    return report.exit_code
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(prog="python -m factory.orchestrator")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -901,14 +938,21 @@ def main() -> int:
     wanted.add_argument("--days", type=float, default=7, help="the window, in days back from now")
     wanted.add_argument("--journal", type=Path, help="read the run lines from this file (- for stdin), not the journal")
     wanted.add_argument("--no-board", action="store_true", help="counts only: no `where` or `why` from the board")
+    checked = sub.add_parser("invariants", help="whether the trail kept its rules: merges, assess closes, closers")
+    checked.add_argument("--config", type=Path, default=config_module.DEFAULT_PATH)
+    checked.add_argument("--hours", type=float, default=24, help="the window, in hours back from now")
+    checked.add_argument("--report", type=Path, help="write the JSON report here, not in the state directory")
+    args = parser.parse_args()
     try:
-        args = parser.parse_args()
         if args.command == "wanted":
             return asyncio.run(_wanted(args))
+        if args.command == "invariants":
+            return asyncio.run(_invariants(args))
         return asyncio.run(_main(args))
     except Exception as exc:  # noqa: BLE001 - one line in the journal, and a failed unit
         _line(event="failed", error=json.dumps(f"{type(exc).__name__}: {str(exc)[:300]}"))
-        return 1
+        # The invariants' 1 says a rule was broken: a check that failed found none.
+        return invariants.UNCHECKED if args.command == "invariants" else 1
 
 
 if __name__ == "__main__":
