@@ -17,7 +17,8 @@ since gh says the same fact in several ways. The reason it gave is for the log.
 One pass asks about at most MAX_ASKS digests, side by side, each for at most TIMEOUT_SECONDS,
 and about one that failed again only after RETRY, so a slow Sigstore costs the tick one timeout.
 A digest never changes what it points at, so one that verified is kept in STATE_FILE and not
-asked again.
+asked again. It stays there for KEEP after it verified, its PR merged or not: the invariants
+check (invariants.py) reads there whether a merged PR's images had verified.
 """
 
 import json
@@ -38,6 +39,9 @@ STATE_FILE = "attestations.json"
 TIMEOUT_SECONDS = 20
 MAX_ASKS = 4
 RETRY = timedelta(minutes=5)
+# How long a verified digest is kept once no open PR pins it: far past any window of the
+# invariants check, and the file stays small.
+KEEP = timedelta(days=90)
 # The operator is asked about a digest that has not verified this long after it was first seen:
 # the attest job runs after the push, and GitHub, ghcr or Sigstore may be down for a while.
 WAIT = timedelta(minutes=30)
@@ -101,7 +105,7 @@ def _time(value: object) -> datetime | None:
 
 
 def _kept(path: Path) -> dict[str, dict]:
-    """The state file by `<image>@<digest>`: `verified`, or `since` and `asked`. One that is
+    """The state file by `<image>@<digest>`: `verified` and when (`at`), or `since` and `asked`. One that is
     missing or can't be read is empty, so everything is asked again."""
     try:
         found = json.loads(path.read_text())
@@ -111,8 +115,8 @@ def _kept(path: Path) -> dict[str, dict]:
 
 
 def attested(path: Path) -> frozenset[str]:
-    """The digests known to verify, as `<image>@<digest>`: what the merge script puts on its own
-    read of a PR."""
+    """The digests known to verify, as `<image>@<digest>`: what the merge script and the
+    invariants check put on their own read of a PR."""
     return frozenset(key for key, entry in _kept(path).items() if entry.get("verified") is True)
 
 
@@ -122,7 +126,7 @@ def read(
     """The PRs with what is known of their images' provenance, a log line's fields for each
     digest asked about, and the errors. Nothing is asked, read or written while no open
     digest-only PR pins an image that needs an attestation. The file keeps this pass's
-    digests only."""
+    digests, and the verified ones of the last KEEP."""
     images = {image.name: image for image in cfg.chain.images if image.workflow_file is not None}
     pins = {
         (pr.repo, pr.number): needed
@@ -131,12 +135,20 @@ def read(
     }
     if not pins:
         return list(prs), [], []
-    kept, state, digests = _kept(path), {}, {}
+    kept, digests = _kept(path), {}
+    state = {
+        key: {"verified": True, "at": at.isoformat()}
+        for key, entry in kept.items()
+        if entry.get("verified") is True and now - (at := _time(entry.get("at")) or now) < KEEP
+    }
     for image, digest in sorted({pin for needed in pins.values() for pin in needed}):
         key = f"{image}@{digest}"
         digests[key] = (image, digest)
         was = kept.get(key, {})
-        state[key] = {"verified": True} if was.get("verified") is True else {
+        if was.get("verified") is True:
+            state[key] = {"verified": True, "at": (_time(was.get("at")) or now).isoformat()}
+            continue
+        state[key] = {
             "since": (_time(was.get("since")) or now).isoformat(),
             "asked": asked.isoformat() if (asked := _time(was.get("asked"))) is not None else None,
         }
@@ -153,7 +165,7 @@ def read(
             answers = list(pool.map(lambda key: _verify(images[digests[key][0]], digests[key][1], cfg.chain.registry, run or _gh), due))
         for key, why in zip(due, answers, strict=True):
             if why is None:
-                state[key] = {"verified": True}
+                state[key] = {"verified": True, "at": now.isoformat()}
             else:
                 state[key]["asked"] = now.isoformat()
             said = {"does": "verified"} if why is None else {"does": "unverified", "why": json.dumps(why)}

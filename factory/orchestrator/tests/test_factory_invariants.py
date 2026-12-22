@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import dataclasses
 import json
+import subprocess
 import sys
 from datetime import timedelta
 
@@ -37,7 +38,8 @@ from test_factory_github import (
 )
 
 from factory.orchestrator import __main__ as command
-from factory.orchestrator import invariants, verdicts
+from factory.orchestrator import attestations, invariants, verdicts
+from factory.orchestrator.config import Chain, ChainImage
 from factory.orchestrator.github import (
     MERGED_PAGES,
     MERGED_QUERY,
@@ -148,7 +150,7 @@ def test_a_dependency_pr_whose_digest_rule_got_no_answer_is_unknown():
 
 
 def test_a_digest_pr_whose_image_needs_an_attestation_is_unknown():
-    # homelab#3152: whether it had verified when it merged is not kept.
+    # homelab#3152: no kept answer says its digest verified.
     digest = "sha256:" + "1" * 64
     bump = merged(author=RENOVATE, digest_only=True, files=("kubernetes/mail/bridge.yaml",))
     ours = dataclasses.replace(bump, image_pins=(("ghcr.io/sometimeskind/made-up:latest", digest),))
@@ -506,6 +508,12 @@ def args(tmp_path, **said):
     return argparse.Namespace(**({"config": command.config_module.DEFAULT_PATH, "hours": 24.0, "report": tmp_path / "out" / "report.json"} | said))
 
 
+@pytest.fixture(autouse=True)
+def _no_state_of_the_box(tmp_path, monkeypatch):
+    # The command reads the kept attestations in the state directory.
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+
+
 def ran(tmp_path, board, github, **said):
     return asyncio.run(command._invariants(args(tmp_path, **said), board=board, github=github, now=NOW))
 
@@ -540,6 +548,30 @@ def test_the_command_exits_1_on_a_violation_and_3_on_what_it_could_not_check(tmp
     assert "event=unchecked rule=closer-held subject=item0001 why=no-closer kind=review resolution=done" in capsys.readouterr().out
     assert ran(tmp_path, FakeBoard([held]), FakeMerged(homelab=GitHubError("HTTP 502"))) == UNCHECKED
     assert ran(tmp_path, FakeBoard([held]), FakeMerged()) == PASS
+
+
+def test_a_merged_digest_pr_is_judged_by_what_the_tick_kept_of_its_image(tmp_path, capsys, monkeypatch):
+    # homelab#3152: the tick saw it verify while it was open, and another PR is open since.
+    digests = ["sha256:" + n * 64 for n in "123"]
+    chain = Chain(images=(ChainImage("made-up", f"{HOMELAB}-made-up", "CI", workflow_file="ci.yml"),))
+    cfg = dataclasses.replace(command.config_module.load(), chain=chain)
+    monkeypatch.setattr(command.config_module, "load", lambda path: cfg)
+
+    def bump(number, digest, state="merged"):
+        found = merged(number, author=RENOVATE, digest_only=True, files=("kubernetes/mail/bridge.yaml",))
+        return dataclasses.replace(found, state=state, image_pins=(("ghcr.io/sometimeskind/made-up:latest", digest),))
+
+    def gh(args):
+        return subprocess.CompletedProcess(args, 0 if digests[0] in args[2] else 1, "", "no")
+
+    path = tmp_path / "state" / "factory" / attestations.STATE_FILE
+    attestations.read([bump(12, digests[0], "open"), bump(13, digests[1], "open")], cfg, path, NOW, run=gh)
+    attestations.read([bump(14, digests[2], "open")], cfg, path, NOW, run=gh)
+    github = FakeMerged(homelab=[bump(12, digests[0]), bump(13, digests[1])])
+    assert ran(tmp_path, FakeBoard(), github) == UNCHECKED
+    out = capsys.readouterr().out
+    assert "event=rule rule=merge-reviewed checked=yes seen=2 passed=1 violations=0 unknown=1" in out
+    assert f"event=unchecked rule=merge-reviewed subject={HOMELAB}#13 why=unverified-image" in out
 
 
 @pytest.mark.parametrize("board", [FakeBoard(fails=True), FakeBoard(refuses=True)], ids=["a-failed-read", "a-refused-connection"])

@@ -37,8 +37,10 @@ out. It checks facts and fields, never an item's or a PR's text.
 
 - `merge-reviewed`: a patch ID GitHub did not give (`patch-ids-unread`: a carried pass can't
   be judged), a dependency PR whose digest rule got no answer (`digests-unread`), a digest-only
-  one that pins an image of ours that needs an attestation (`unverified-image`: the tick keeps
-  its answers for open PRs only, attestations.py, homelab#3152), and every
+  one that pins an image of ours that needs an attestation that
+  no kept answer verifies (`unverified-image`, attestations.py, homelab#3152: it merged before
+  the image needed one, its digest never verified, or the answers were lost. A digest that
+  verified only after the merge counts as verified), and every
   merge while the review stage is not in `switched_on` (`review-off`).
 - `close-evidenced`: an assess item closed as done with no result (`no-result`), and a
   `not_planned` decision the board did not give (`decision-unread`).
@@ -71,7 +73,7 @@ nothing to GitHub or the board.
 
 import asyncio
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any, Protocol
 
@@ -339,7 +341,9 @@ class Items(Protocol):
     async def get_item(self, item_id: str) -> dict[str, Any]: ...
 
 
-async def read(cfg: Config, github: Merged, board: Items, since: datetime, until: datetime) -> Trail:
+async def read(
+    cfg: Config, github: Merged, board: Items, since: datetime, until: datetime, attested: frozenset[str] = frozenset()
+) -> Trail:
     """Read the window's trail: the board first, since GitHub's read asks for the patch IDs
     of the heads the review items name. Three reads, no write. A source that fails is named
     in `unread`, and the rest is still read; without the board GitHub is not asked."""
@@ -364,7 +368,8 @@ async def read(cfg: Config, github: Merged, board: Items, since: datetime, until
         except Exception as exc:  # noqa: BLE001 - GitHub's refusal is the message
             unread.append(f"github {repo.name}: {type(exc).__name__}: {str(exc)[:200]}")
             continue
-        prs += found
+        # The image digests the tick saw verify (`attestations.attested`): the digest rule asks.
+        prs += [replace(pr, attested=attested) for pr in found]
         if not complete:
             unread.append(f"github {repo.name}: over {MERGED_PAGES * 50} PRs changed since the window began")
     return Trail(tuple(prs), items, decisions, tuple(unread))
