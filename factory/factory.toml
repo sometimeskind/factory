@@ -134,6 +134,17 @@ digest_wait_hours = 3
 # for manual review (the operator, 2026-12-09), so a homelab PR that changes only
 # docker/proton-bridge/ is as before. prins.id: built in a repo the factory does not list.
 outside = ["proton-bridge", "prins.id"]
+# Our images whose digest PRs merge without a verified attestation (homelab#3152): a digest-only
+# bump of any other image of ours merges once `gh attestation verify` says its workflow_file built
+# the digest on main (factory/orchestrator/attestations.py). An image of ours listed nowhere is
+# never verified. Take a name out once the digest homelab pins verifies. homelab's own five stay:
+# GitHub attests nothing for a private repo on this plan.
+unattested = [
+  "bridge-monitor", "document-pipeline", "factory-board", "factory-gateway", "meals-mcp",
+  "music-mcp", "music-pipeline", "omada-exporter", "transaction-pipeline",
+  "calendar-sync", "etcd-backup", "goimapnotify", "mail-sync", "proton-bridge",
+  "prins.id",
+]
 
 # The six satellites, by the workflow (its name) whose run on a merge to the default
 # branch builds and pushes the image. One merge in music-pipeline builds two images.
@@ -141,36 +152,43 @@ outside = ["proton-bridge", "prins.id"]
 name = "document-pipeline"
 repo = "sometimeskind/document-pipeline"
 workflow = "CI"
+workflow_file = "ci.yml"
 
 [[chain.images]]
 name = "music-pipeline"
 repo = "sometimeskind/music-pipeline"
 workflow = "CI"
+workflow_file = "service.yml"
 
 [[chain.images]]
 name = "music-mcp"
 repo = "sometimeskind/music-pipeline"
 workflow = "CI"
+workflow_file = "service.yml"
 
 [[chain.images]]
 name = "omada-exporter"
 repo = "sometimeskind/omada-exporter"
 workflow = "Docker"
+workflow_file = "docker.yml"
 
 [[chain.images]]
 name = "bridge-monitor"
 repo = "sometimeskind/bridge-monitor"
 workflow = "CI"
+workflow_file = "ci.yml"
 
 [[chain.images]]
 name = "transaction-pipeline"
 repo = "sometimeskind/transaction-pipeline"
 workflow = "CI"
+workflow_file = "ci.yml"
 
 [[chain.images]]
 name = "meals-mcp"
 repo = "sometimeskind/meals-mcp"
 workflow = "CI"
+workflow_file = "ci.yml"
 
 # The tool gateway (homelab#3241): homelab pins it in kubernetes/factory-gateway/, and
 # Renovate bumps it in a PR of its own, outside the image digests group.
@@ -178,6 +196,7 @@ workflow = "CI"
 name = "factory-gateway"
 repo = "sometimeskind/factory-gateway"
 workflow = "CI"
+workflow_file = "ci.yml"
 
 # The board (homelab#3864): homelab pins it in kubernetes/factory-board/ (the migrate init
 # container and the server, one digest), and Renovate bumps it in a PR of its own, outside the
@@ -186,6 +205,7 @@ workflow = "CI"
 name = "factory-board"
 repo = "sometimeskind/factory-board"
 workflow = "CI"
+workflow_file = "ci.yml"
 
 # Built from homelab's own docker/<image>/ by .github/workflows/<image>.yml. A homelab PR
 # that changes one is chained as a whole: its manifests are live long before, and the digest

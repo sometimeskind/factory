@@ -513,6 +513,13 @@ def test_each_homelab_image_is_built_by_its_own_workflow_on_a_change_under_its_p
         # A change under a deploy path deploys itself.
         (lambda d: chain_entry(d, "mail-sync").update(path="kubernetes/stalwart/"), "needs a path"),
         (lambda d: d["chain"].update(images=["mail-sync"]), "tables"),
+        (lambda d: d["chain"]["unattested"].append("made-up"), "unattested"),
+        (lambda d: d["chain"]["unattested"].append("mail-sync"), "unattested"),
+        (lambda d: d["chain"]["unattested"].append(["mail-sync"]), "unattested"),
+        (lambda d: d["chain"].pop("unattested"), "unattested"),
+        # homelab's images name no workflow_file: exempt, or nothing could merge.
+        (lambda d: d["chain"]["unattested"].remove("mail-sync"), "mail-sync: neither"),
+        (lambda d: chain_entry(d, "meals-mcp").update(workflow_file="../ci.yml"), "file name"),
     ],
 )
 def test_a_wrong_chain_table_is_refused(change, says):

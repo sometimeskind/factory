@@ -774,6 +774,16 @@ def test_a_heads_answer_is_reused_at_the_next_full_read_and_kept_in_the_cache(tm
     assert the_open_pr(cached).digest_only and len(compares(gh)) == 1 and len(gh.graphql_calls()) == 2
 
 
+def test_the_images_a_dependency_pr_pins_are_read_from_its_added_lines_and_kept(tmp_path):
+    # homelab#3152: the new pin only, as the line has it, and again from the cache's answer.
+    gh = bot_pr()
+    gh.compare[HEAD] = compared([DIGEST_SWAP])
+    pinned = (("ghcr.io/sometimeskind/proton-bridge:3.27.2", f"sha256:{NEW_DIGEST}"),)
+    assert the_open_pr(GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW, **KW)).image_pins == pinned
+    again = GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW + timedelta(hours=1), **KW)
+    assert the_open_pr(again).image_pins == pinned and len(compares(gh)) == 1
+
+
 def test_a_cached_read_keeps_the_answer(tmp_path):
     gh = bot_pr()
     gh.compare[HEAD] = compared([DIGEST_SWAP])
@@ -814,7 +824,10 @@ def test_the_merge_scripts_read_compares_an_open_dependency_pr_too(tmp_path):
     gh = FakeGh(answer(one))
     gh.compare[HEAD] = compared([DIGEST_SWAP])
     gh.activity = pushed()
-    assert GitHub(tmp_path / "cache.json", gh).pull_request(HOMELAB, 12, HOMELAB).digest_only
+    found = GitHub(tmp_path / "cache.json", gh).pull_request(HOMELAB, 12, HOMELAB)
+    assert found.digest_only
+    # Its pins too (homelab#3152): the merge check judges them on this read.
+    assert found.image_pins == (("ghcr.io/sometimeskind/proton-bridge:3.27.2", f"sha256:{NEW_DIGEST}"),)
 
 
 # --- patch IDs: a review's pass over a rebase (#3520) ---

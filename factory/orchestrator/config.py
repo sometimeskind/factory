@@ -102,6 +102,7 @@ TERRAFORM_MODULES = frozenset({"talos", "backblaze", "desec", "cloudflare", "tai
 # label is read with ghcr's anonymous pull token (chain.py), so no other registry is taken.
 CHAIN_REGISTRY = re.compile(r"ghcr\.io/[a-z0-9][a-z0-9-]{0,38}")
 # An image's name under the registry's owner, as a repository name in it may be.
+WORKFLOW_FILE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.ya?ml")
 IMAGE_NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,127}")
 # How long the chain may wait for a digest PR, at most: a day, as a deploy check's release.
 DIGEST_WAIT_MAX_HOURS = 24
@@ -121,6 +122,9 @@ class ChainImage:
     # In a repo with deploy_paths only: the path prefix whose change builds the image. A
     # satellite's every merge runs its workflow.
     path: str | None = None
+    # That workflow's file under .github/workflows/, whose attestation a digest needs
+    # (attestations.py, homelab#3152). None only for an image in `unattested`.
+    workflow_file: str | None = None
 
 
 @dataclass(frozen=True)
@@ -134,6 +138,8 @@ class Chain:
     # Images of ours the chain leaves out: a merge that builds only one of them keeps the
     # deploy check it had before the chain.
     outside: tuple[str, ...] = ()
+    # Images of ours whose digest PRs merge without a verified attestation (homelab#3152).
+    unattested: frozenset[str] = frozenset()
     # A merge whose image built and that no digest PR carries after this long gets a
     # `decision` item: the build pushed nothing, or Renovate has not run.
     digest_wait: timedelta = timedelta(hours=3)
@@ -410,7 +416,7 @@ def _chain(table: dict, repos: list[Repo]) -> Chain:
     """[chain] and its [[chain.images]]: each image named once, in the table or outside it,
     built by a listed repo that deploys through another (a satellite) or by one with
     deploy_paths under a path prefix none of those cover (homelab's `docker/<image>/`)."""
-    _take(table, "chain", {"registry": str, "digest_wait_hours": int, "outside": list, "images": list})
+    _take(table, "chain", {"registry": str, "digest_wait_hours": int, "outside": list, "unattested": list, "images": list})
     if not CHAIN_REGISTRY.fullmatch(table["registry"]):
         raise ConfigError("[chain] registry is ghcr.io/<owner>: the revision label is read with ghcr's anonymous token")
     if not 1 <= table["digest_wait_hours"] <= DIGEST_WAIT_MAX_HOURS:
@@ -431,7 +437,8 @@ def _chain(table: dict, repos: list[Repo]) -> Chain:
     for entry in table["images"]:
         if type(entry) is not dict:
             raise ConfigError("[[chain.images]] must be tables")
-        _take(entry, "chain.images", {"name": str, "repo": str, "workflow": str, "path": str}, optional=frozenset({"path"}))
+        keys = {"name": str, "repo": str, "workflow": str, "path": str, "workflow_file": str}
+        _take(entry, "chain.images", keys, optional=frozenset({"path", "workflow_file"}))
         image = name(entry["name"], "chain.images")
         repo = by_name.get(entry["repo"])
         if repo is None:
@@ -447,8 +454,18 @@ def _chain(table: dict, repos: list[Repo]) -> Chain:
         elif path is None or not path.endswith("/") or path.startswith(repo.deploy_paths):
             # Under a deploy path a merge deploys itself: it needs no chain.
             raise ConfigError(f"[[chain.images]] {image} needs a path: a prefix ending in /, under none of {repo.name}'s deploy_paths")
-        images.append(ChainImage(image, repo.name, entry["workflow"], path))
-    return Chain(table["registry"], tuple(images), outside, timedelta(hours=table["digest_wait_hours"]))
+        workflow_file = entry.get("workflow_file")
+        if workflow_file is not None and not WORKFLOW_FILE.fullmatch(workflow_file):
+            raise ConfigError(f"[[chain.images]] {image}: {workflow_file!r} is not a workflow's file name")
+        images.append(ChainImage(image, repo.name, entry["workflow"], path, workflow_file))
+    unattested = frozenset(value for value in table["unattested"] if isinstance(value, str))
+    if len(unattested) != len(table["unattested"]) or not unattested <= seen:
+        raise ConfigError("[chain] unattested names images of [[chain.images]] or outside, each once")
+    # An image that is neither exempt nor verifiable would hold its digest PRs for good.
+    lost = seen - unattested - {image.name for image in images if image.workflow_file is not None}
+    if lost:
+        raise ConfigError(f"[chain] {', '.join(sorted(lost))}: neither in unattested nor with a workflow_file to verify against")
+    return Chain(table["registry"], tuple(images), outside, unattested, timedelta(hours=table["digest_wait_hours"]))
 
 
 def parse(data: dict, stages: dict[str, dict]) -> Config:

@@ -47,6 +47,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from . import (
+    attestations,
     chain,
     dependencies,
     dispatcher,
@@ -548,7 +549,8 @@ async def _merge(
             _line(event="merge", mode=cfg.merge_mode, does="none", gate="paused", items=waiting)
         return 0
     try:
-        outcomes, errors = await merge_module.step(cfg, github, board, items, owners, closing)
+        verified = attestations.attested(seen_path.with_name(attestations.STATE_FILE))
+        outcomes, errors = await merge_module.step(cfg, github, board, items, owners, closing, verified)
     except Exception as exc:  # noqa: BLE001 - one line in the journal, and the tick goes on
         outcomes, errors = [], [f"merge: {type(exc).__name__}: {str(exc)[:200]}"]
     new = {outcome.key for outcome in _new_actions(outcomes, seen_path)}
@@ -620,6 +622,13 @@ async def tick(
         issues += read.issues
         prs += read.prs
         owners[repo.name] = read.codeowners
+    # The provenance of our images a digest PR pins (homelab#3152), before any rule reads the
+    # PRs. `gh` calls, so off the event loop; bounded, and none while no image needs one.
+    prs, checked, attestation_errors = await asyncio.to_thread(
+        attestations.read, prs, cfg, seen_path.with_name(attestations.STATE_FILE), now
+    )
+    for said in checked:
+        _line(event="attestation", **said)
     assessments = []
     for repo in cfg.repos:
         if repo.issues:
@@ -658,7 +667,7 @@ async def tick(
     # nothing in this pass; a state file that can't be written fails it.
     chained = chain.waiting(prs, items, cfg)
     links = await asyncio.to_thread(chain.read, prs, items, cfg, github, seen_path.with_name(chain.CHAIN_FILE)) if chained else chain.Links()
-    read_errors += links.errors
+    read_errors += links.errors + attestation_errors
     actions += pull_requests.decide(
         prs, items, owners, cfg, now=now, held=held, operator_items=operator_items, rerunning=rerunning, answered=answered,
         fixing=fixing, rebased=rebased, links=links,

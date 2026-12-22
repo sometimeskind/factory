@@ -36,7 +36,9 @@ out. It checks facts and fields, never an item's or a PR's text.
 **Unknown is never a pass.** What a rule could not judge is counted as unknown, with why:
 
 - `merge-reviewed`: a patch ID GitHub did not give (`patch-ids-unread`: a carried pass can't
-  be judged), a dependency PR whose digest rule got no answer (`digests-unread`), and every
+  be judged), a dependency PR whose digest rule got no answer (`digests-unread`), a digest-only
+  one that pins an image of ours that needs an attestation (`unverified-image`: the tick keeps
+  its answers for open PRs only, attestations.py, homelab#3152), and every
   merge while the review stage is not in `switched_on` (`review-off`).
 - `close-evidenced`: an assess item closed as done with no result (`no-result`), and a
   `not_planned` decision the board did not give (`decision-unread`).
@@ -73,7 +75,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Protocol
 
-from . import verdicts
+from . import attestations, verdicts
 from .config import Config
 from .github import MERGED_PAGES, PullRequest
 from .reconciler import RECONCILER
@@ -214,6 +216,9 @@ def merges(prs: tuple[PullRequest, ...], items: list[dict[str, Any]], cfg: Confi
             unknown.append(Finding(subject, "digests-unread", facts))
         elif behind is None:
             blocked = verdicts.reviewed(items, pr.repo, pr.number, pr.head_sha) is not None
+            if not blocked and verdicts.dependency_digests(pr) and attestations.unverified(pr, cfg):
+                unknown.append(Finding(subject, "unverified-image", facts))
+                continue
             violations.append(Finding(subject, "review-blocked" if blocked else "no-review-record", facts))
     return Checked("merge-reviewed", seen, tuple(violations), tuple(unknown))
 

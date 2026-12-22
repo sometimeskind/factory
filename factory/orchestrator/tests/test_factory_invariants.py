@@ -147,6 +147,15 @@ def test_a_dependency_pr_whose_digest_rule_got_no_answer_is_unknown():
     assert merges([unsettled], [reviewed_item("pass")]).passed == 1
 
 
+def test_a_digest_pr_whose_image_needs_an_attestation_is_unknown():
+    # homelab#3152: whether it had verified when it merged is not kept.
+    digest = "sha256:" + "1" * 64
+    bump = merged(author=RENOVATE, digest_only=True, files=("kubernetes/mail/bridge.yaml",))
+    ours = dataclasses.replace(bump, image_pins=(("ghcr.io/sometimeskind/made-up:latest", digest),))
+    assert found(merges([ours])) == ([], [(f"{HOMELAB}#12", "unverified-image")])
+    assert merges([dataclasses.replace(bump, image_pins=(("docker.io/library/redis:8", digest),))]).passed == 1
+
+
 def test_while_review_is_off_every_merge_is_unknown():
     off = dataclasses.replace(CFG, switched_on=frozenset({"assess"}))
     checked = merges([merged()], [reviewed_item("pass")], off)
