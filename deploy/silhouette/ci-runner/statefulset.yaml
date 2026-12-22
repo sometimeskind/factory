@@ -7,11 +7,19 @@
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
-  name: ci-runner
+  # runner, not ci-runner as before homelab#4301: volumeClaimTemplates can't be added to a
+  # StatefulSet in place, so the new name has ArgoCD create this one and prune the old one with
+  # its two PVCs.
+  name: runner
   namespace: ci-runner
 spec:
-  serviceName: ci-runner
-  replicas: 1
+  serviceName: runner
+  # Three runners, each registered on its own (silhouette-0 to -2), so three jobs run at once
+  # (homelab#4301). Each job pod requests 2 GB and is held to 6 GB (job-template.yaml): three
+  # at their limit would overcommit the node's 16 GB, accepted until the metrics stack
+  # (homelab#4162) shows the real peaks.
+  replicas: 3
+  podManagementPolicy: Parallel
   selector:
     matchLabels:
       app: ci-runner
@@ -42,8 +50,6 @@ spec:
           value: /home/runner/k8s/index.js
         - name: ACTIONS_RUNNER_CONTAINER_HOOK_TEMPLATE
           value: /scripts/job-template.yaml
-        - name: ACTIONS_RUNNER_CLAIM_NAME
-          value: ci-runner-work
         - name: ACTIONS_RUNNER_REQUIRE_JOB_CONTAINER
           value: "true"
         # One node and a ReadWriteOnce workspace: job pods must land beside the runner.
@@ -71,12 +77,28 @@ spec:
           mountPath: /scripts
           readOnly: true
       volumes:
-      - name: state
-        persistentVolumeClaim:
-          claimName: ci-runner-state
-      - name: work
-        persistentVolumeClaim:
-          claimName: ci-runner-work
       - name: scripts
         configMap:
           name: ci-runner-scripts
+  # Each replica's own pair, kept apart on purpose. state holds the runner and its registration
+  # (.credentials): only that runner pod mounts it. work is the job workspace the hooks mount
+  # into each of that runner's job pods (ACTIONS_RUNNER_CLAIM_NAME, set in start.sh), so nothing
+  # secret may live on it. local-path enforces no size: these keep the three pairs (51 GB)
+  # within the 66 GB local-path volume.
+  volumeClaimTemplates:
+  - metadata:
+      name: state
+    spec:
+      accessModes: ["ReadWriteOnce"]
+      storageClassName: local-path
+      resources:
+        requests:
+          storage: 2Gi
+  - metadata:
+      name: work
+    spec:
+      accessModes: ["ReadWriteOnce"]
+      storageClassName: local-path
+      resources:
+        requests:
+          storage: 15Gi

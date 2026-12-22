@@ -5,7 +5,6 @@ kind: Kustomization
 resources:
 - namespace.yaml
 - rbac.yaml
-- pvc.yaml
 - statefulset.yaml
 configMapGenerator:
 - name: ci-runner-scripts
