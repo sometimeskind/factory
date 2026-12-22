@@ -930,7 +930,8 @@ async def _invariants(
         board = McpBoard(cfg.board_url, TokenCache(cfg.reconciler_token, _runtime_dir() / "reconciler-token"))
     try:
         async with board:
-            trail = await invariants.read(cfg, github, board, since, until)
+            verified = attestations.attested(_state_dir() / attestations.STATE_FILE)
+            trail = await invariants.read(cfg, github, board, since, until, verified)
     except Exception as exc:  # noqa: BLE001 - a board that refuses the connection is unread
         trail = invariants.Trail(unread=(f"board: {type(exc).__name__}: {str(exc)[:200]}",))
     report = invariants.check(trail, cfg, since, until)

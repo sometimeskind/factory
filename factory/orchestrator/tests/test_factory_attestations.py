@@ -140,6 +140,20 @@ def test_a_verified_digest_is_kept_and_a_new_one_is_asked_about(tmp_path):
     assert attestations.unverified(moved, CFG) == ("meals-mcp",)
 
 
+def test_a_verified_digest_is_kept_after_its_pr_merged_for_a_while(tmp_path):
+    path = tmp_path / attestations.STATE_FILE
+    read(tmp_path, bump(MEALS, (f"{OURS}/meals-mcp:latest", D2)), gh=FakeGh(D1))
+    # Its PR gone, another one in the pass: the verified one stays, the unverified one goes.
+    other = bump((f"{OURS}/music-mcp:latest", D2))
+    read(tmp_path, other, gh=FakeGh(D2), now=NOW + timedelta(days=1))
+    assert attestations.attested(path) == {f"meals-mcp@{D1}", f"music-mcp@{D2}"} and len(json.loads(path.read_text())) == 2
+    # Past KEEP it goes, unless an open PR still pins it, which asks nothing again.
+    read(tmp_path, other, now=NOW + attestations.KEEP)
+    assert attestations.attested(path) == {f"music-mcp@{D2}"}
+    read(tmp_path, other, now=NOW + 2 * attestations.KEEP)
+    assert attestations.attested(path) == {f"music-mcp@{D2}"}
+
+
 @pytest.mark.parametrize(
     "found",
     [
@@ -331,4 +345,4 @@ def test_a_tick_verifies_then_writes_the_success(tmp_path, monkeypatch, capsys):
     assert asyncio.run(tick(config(chain=CHAIN), github, FakeBoard(), NOW, tmp_path / "seen.json")) == 0
     assert [status[:3] for status in github.statuses] == [(HOMELAB, HEAD, "success")]
     assert f"event=attestation image=meals-mcp digest={D1} does=verified" in capsys.readouterr().out
-    assert json.loads((tmp_path / attestations.STATE_FILE).read_text()) == {f"meals-mcp@{D1}": {"verified": True}}
+    assert json.loads((tmp_path / attestations.STATE_FILE).read_text()) == {f"meals-mcp@{D1}": {"verified": True, "at": NOW.isoformat()}}
