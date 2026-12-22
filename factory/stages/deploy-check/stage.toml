@@ -15,6 +15,10 @@ kubectl = true
 # server (#3275, docs/pilot/README.md "Grafana in a run").
 grafana = true
 
+# The run can call the tool gateway as itself (homelab#3991): its claim comes with a gateway
+# token, which its unit holds as a credential. The gateway's one tool so far is whoami.
+gateway = true
+
 # Where a run sits while it holds its claim (see stages/assess/stage.toml).
 [[seats]]
 name = "nairobi"

@@ -420,6 +420,17 @@ def test_a_stage_names_its_harness_and_one_without_runs_claude_p():
     assert (cfg.stages["work"].harness, cfg.stages["review"].harness) == ("claude-bg", "claude")
 
 
+def test_a_stage_may_have_the_tool_gateway():
+    stages = copy.deepcopy(raw_stages())
+    stages["review"].pop("gateway", None)
+    stages["work"]["gateway"] = True
+    cfg = parse(stages=stages)
+    assert (cfg.stages["work"].gateway, cfg.stages["review"].gateway) == (True, False)
+    stages["work"]["gateway"] = "yes"
+    with pytest.raises(config.ConfigError, match="gateway"):
+        parse(stages=stages)
+
+
 def test_only_the_committed_work_stage_runs_in_the_background():
     # #3242: the trial is the work stage's alone; the other stages follow only if it holds.
     cfg = config.load()

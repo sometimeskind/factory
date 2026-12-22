@@ -203,6 +203,11 @@ class Stage:
     # How the stage's Claude runs start (#3242): "claude" is `claude -p` (claude_code.py),
     # "claude-bg" a background session, `claude --bg` (claude_bg.py). A harness module's NAME.
     harness: str = "claude"
+    # The run gets the tool gateway as an MCP server (homelab#3991): it signs in there with
+    # the gateway token its claim came with, which the unit holds as a credential
+    # (docs/pilot/README.md in homelab, "Run identity at the tool gateway"). A shadow arm
+    # has no claim and so never gets it.
+    gateway: bool = False
 
 
 @dataclass(frozen=True)
@@ -370,10 +375,11 @@ def _stage(name: str, table: dict) -> Stage:
         {
             "cap_minutes": int, "seats": list, "token": dict, "kubectl": bool, "fallback_model": str, "grafana": bool,
             "dependency_model": str, "small_model": str, "small_lines": int, "shadows": list, "harness": str,
+            "gateway": bool,
         },
         optional=frozenset({
             "token", "kubectl", "fallback_model", "grafana", "dependency_model", "small_model", "small_lines", "shadows",
-            "harness",
+            "harness", "gateway",
         }),
     )
     if table.get("harness", "claude") not in RUN_HARNESSES:
@@ -416,7 +422,7 @@ def _stage(name: str, table: dict) -> Stage:
         name, table["cap_minutes"], tuple(seats), token, table.get("kubectl", False), table.get("fallback_model"),
         table.get("grafana", False), table.get("dependency_model"), table.get("small_model"),
         table.get("small_lines"), _shadows(where, table["shadows"]) if "shadows" in table else (),
-        table.get("harness", "claude"),
+        table.get("harness", "claude"), table.get("gateway", False),
     )
 
 

@@ -230,7 +230,7 @@ async def _start(
         await starter.runner.start(
             Run(
                 item, run_id, claim.token, seat, github_token, decision.cap_minutes, reading, named,
-                decision=answered, read_token=read_token,
+                decision=answered, read_token=read_token, gateway_token=claim.gateway_token,
             )
         )
     except Exception as exc:  # noqa: BLE001 - every failure after the claim releases it
@@ -239,6 +239,7 @@ async def _start(
             claim.token.reveal(),
             None if github_token is None else github_token.token.reveal(),
             None if read_token is None else read_token.token.reveal(),
+            None if claim.gateway_token is None else claim.gateway_token.reveal(),
         )
         try:
             await board.release(item["id"], START_FAILED)

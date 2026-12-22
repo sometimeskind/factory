@@ -187,6 +187,10 @@ GRAFANA_COUNTS = Path("/run/factory-grafana")
 GRAFANA_SOCKET = "/run/factory-grafana-mcp.sock"
 GRAFANA_MCP = {"mcpServers": {"grafana": {"type": "stdio", "command": "/usr/bin/socat",
                                           "args": ["STDIO", f"UNIX-CONNECT:{GRAFANA_SOCKET}"]}}}
+# A stage with `gateway = true` gets the tool gateway beside it (homelab#3991): a stdio
+# bridge the bootstrap installs root-owned, which reads the run's gateway token from the
+# unit's credentials and knows the endpoint itself. Neither is in the kit.
+GATEWAY_MCP = {"gateway": {"type": "stdio", "command": "/usr/local/libexec/factory/bin/gateway-mcp", "args": []}}
 # The critical namespaces, for the egress hooks in the kit: the gate's installed policy
 # (homelab's ucore/factory/, installed by its bootstrap), the one the gate itself reads, so the
 # two can't diverge and the program needs no homelab checkout beside it (#3254).
@@ -272,6 +276,10 @@ class Run:
     # The token the setup clones a repo the run only reads with (`tokens.mint_read`,
     # homelab#4306), or None: the run has no such repo.
     read_token: GitHubToken | None = None
+    # The run's token for the tool gateway, answered once by `claim` beside the board's
+    # (homelab#3991). None from a board that mints none: the run then starts without the
+    # gateway, whatever its stage says.
+    gateway_token: Secret | None = None
 
 
 class Runner(Protocol):
@@ -1172,6 +1180,11 @@ class SystemdRunner:
             manifest["ticket_points_used"] = ticket_caps.used(ticket)
         grafana = self._cfg.stages[stage].grafana
         manifest["grafana"] = grafana
+        # The tool gateway, for a stage that has it and a claim that came with its token.
+        gateway = self._cfg.stages[stage].gateway and run.gateway_token is not None
+        manifest["gateway"] = gateway
+        servers = (GRAFANA_MCP["mcpServers"] if grafana else {}) | (GATEWAY_MCP if gateway else {})
+        mcp = {"mcpServers": servers} if servers else None
         job = claude_code.AgentJob(
             run_dir=run_dir,
             role_dir=f"{run_dir}/kit/role",
@@ -1180,7 +1193,7 @@ class SystemdRunner:
             session_id=session_id or "",
             resume=resume,
             model=None if model == role_model else model,
-            mcp_config=f"{run_dir}/kit/mcp.json" if grafana else None,
+            mcp_config=f"{run_dir}/kit/mcp.json" if mcp else None,
         )
         try:
             agent = {"harness": harness.NAME, "argv": harness.argv(job)}
@@ -1210,11 +1223,12 @@ class SystemdRunner:
         pages = await self._pages(item) if stage == incidents.STAGE else None
         packed = kit(
             manifest, item, agent, role, schema, issues, issue_items,
-            GRAFANA_MCP if grafana else None, self.critical_namespaces(), refused, probes, handoff, pages,
+            mcp, self.critical_namespaces(), refused, probes, handoff, pages,
         )
         secrets = self._secrets / run.run_id
         github = secrets / "github-token"
         github_read = secrets / "github-read-token"
+        gateway_file = secrets / "gateway-token"
         try:
             _write_private(secrets / "board-token", run.run_token.reveal())
             if run.github_token is not None:
@@ -1223,6 +1237,10 @@ class SystemdRunner:
                 if run.github_token is None:
                     raise RunnerError("a read token goes with a run's own token, and this run has none")
                 _write_private(github_read, run.read_token.token.reveal())
+            if gateway and run.gateway_token is not None:
+                # For the unit's LoadCredential=, as the GitHub token: the wrapper loads it
+                # when the file is there, and only the gateway's bridge reads it.
+                _write_private(gateway_file, run.gateway_token.reveal())
             # The record only: the kit's manifest is what the launcher and the run read.
             start = {} if run.usage is None else {"usage_start": usage_module.as_json(run.usage)}
             # The ticket's issue, so the run's end knows whose it is.
@@ -1253,9 +1271,10 @@ class SystemdRunner:
             self._forget(run.run_id)
             raise
         finally:
-            # PID 1 has read it by the time the start returns (Type=exec).
+            # PID 1 has read them by the time the start returns (Type=exec).
             github.unlink(missing_ok=True)
             github_read.unlink(missing_ok=True)
+            gateway_file.unlink(missing_ok=True)
 
     def _renewal_due(self, record: dict[str, Any], now: datetime) -> bool:
         """Whether the record's token ends within RENEW_WITHIN (or has ended: the run may
