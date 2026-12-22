@@ -13,6 +13,7 @@ from helpers_factory import HEAD, HOMELAB, MERGE, MUSIC, NEW_HEAD, NOW, config
 from factory.orchestrator import github
 from factory.orchestrator.github import (
     CACHE_VERSION,
+    PR_FRAGMENTS,
     QUERY,
     Branch,
     GitHub,
@@ -1824,6 +1825,13 @@ def test_an_issues_creation_time_is_read(tmp_path):
     gh = FakeGh(answer(lambda found: found["open"]["nodes"][0].update({"createdAt": "2026-11-20T08:00:00Z"})))
     read = GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW, **KW)
     assert read.issues[0].created_at == datetime(2026, 11, 20, 8, tzinfo=UTC)
+
+
+def test_a_prs_creation_time_is_read_and_is_none_when_github_gives_none(tmp_path):
+    gh = FakeGh(answer(lambda found: found["openPrs"]["nodes"][0].update({"createdAt": "2026-11-20T08:00:00Z"})))
+    assert the_open_pr(GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW, **KW)).created_at == datetime(2026, 11, 20, 8, tzinfo=UTC)
+    assert the_open_pr(GitHub(tmp_path / "older.json", FakeGh()).read(REPO, now=NOW, **KW)).created_at is None
+    assert "createdAt" in PR_FRAGMENTS.split("fragment head")[0]
 
 
 def test_who_edited_an_issues_body_last_is_read_as_its_author_is(tmp_path):
