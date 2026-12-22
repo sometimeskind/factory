@@ -20,7 +20,7 @@ from factory.orchestrator.secret import Secret
 from factory.orchestrator.tokens import GitHubToken
 
 FACTORY = Path(__file__).resolve().parents[2]
-OWN, DEPENDENCY, FALLBACK = "claude-fable-5-2", "claude-sonnet-5-5", "claude-opus-5-5"
+OWN, DEPENDENCY, FALLBACK = "claude-fable-5-2", "claude-sonnet-5-6", "claude-opus-5-6"
 RUN_ID = "review-20261202T130000Z-abc123"
 ITEM = {
     "id": "rvw00001",
@@ -109,7 +109,7 @@ def test_the_review_stage_reviews_dependency_prs_on_sonnet():
     table = tomllib.loads((FACTORY / "stages" / "review" / "stage.toml").read_text())
     assert _stage("review", table).dependency_model == DEPENDENCY
     # The role's own model: Opus since #3701.
-    assert json.loads((FACTORY / "roles" / "review" / "settings.json").read_text())["model"] == "claude-opus-5-5"
+    assert json.loads((FACTORY / "roles" / "review" / "settings.json").read_text())["model"] == "claude-opus-5-6"
 
 
 def answered(code, out):

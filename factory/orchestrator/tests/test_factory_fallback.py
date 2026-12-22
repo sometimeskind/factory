@@ -34,7 +34,7 @@ from factory.orchestrator.secret import Secret
 from factory.orchestrator.tokens import GitHubToken
 
 FACTORY = Path(__file__).resolve().parents[2]
-OWN, FALLBACK = "sonnet", "claude-opus-5-5"
+OWN, FALLBACK = "sonnet", "claude-opus-5-6"
 # A believable reset, relative to the clock the suite runs on: a fixed time passes (#3392).
 RESETS_AT = (datetime.now(UTC) + timedelta(days=1)).replace(minute=0, second=0, microsecond=0)
 RESETS = int(RESETS_AT.timestamp())
@@ -182,7 +182,7 @@ def test_a_fallback_model_is_a_model_id(model):
         _stage("assess", table)
 
 
-@pytest.mark.parametrize(("stage", "model"), [("assess", "claude-sonnet-5-5"), ("review", "claude-opus-5-5")])
+@pytest.mark.parametrize(("stage", "model"), [("assess", "claude-sonnet-5-6"), ("review", "claude-opus-5-6")])
 def test_assess_and_review_fall_back_to_another_model(stage, model):
     # Every assess run starts on Sonnet (#3842, Opus since #3454 until then), and every code
     # review on Opus (#3701).
@@ -193,6 +193,6 @@ def test_assess_and_review_fall_back_to_another_model(stage, model):
 
 def test_a_recheck_model_is_no_longer_a_stage_key():
     # Removed with #3454: every assess run starts on the role's model, dated re-checks too.
-    table = {"cap_minutes": 40, "seats": [{"name": "lisbon", "type": "normal"}], "recheck_model": "claude-opus-5-5"}
+    table = {"cap_minutes": 40, "seats": [{"name": "lisbon", "type": "normal"}], "recheck_model": "claude-opus-5-6"}
     with pytest.raises(ConfigError, match="unknown key"):
         _stage("assess", table)

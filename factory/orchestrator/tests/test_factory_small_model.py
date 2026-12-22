@@ -21,7 +21,7 @@ from factory.orchestrator.secret import Secret
 from factory.orchestrator.tokens import GitHubToken
 
 FACTORY = Path(__file__).resolve().parents[2]
-OWN, DEPENDENCY, SMALL, FALLBACK = "claude-fable-5-2", "claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5"
+OWN, DEPENDENCY, SMALL, FALLBACK = "claude-fable-5-2", "claude-sonnet-5-6", "claude-opus-5-6", "claude-haiku-5-5"
 SMALL_LINES = 100
 RUN_ID = "review-20261203T070000Z-abc123"
 ITEM = {
@@ -151,7 +151,7 @@ def test_the_review_stage_reviews_every_code_pr_on_its_own_model():
     stage = _stage("review", table)
     assert (stage.small_model, stage.small_lines) == (None, None)
     assert stage.dependency_model == DEPENDENCY
-    assert json.loads((FACTORY / "roles" / "review" / "settings.json").read_text())["model"] == "claude-opus-5-5"
+    assert json.loads((FACTORY / "roles" / "review" / "settings.json").read_text())["model"] == "claude-opus-5-6"
 
 
 def answered(code, out):
