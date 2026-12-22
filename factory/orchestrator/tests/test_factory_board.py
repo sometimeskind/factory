@@ -117,6 +117,17 @@ def test_a_run_s_record_is_sent_as_the_tool_s_one_argument():
         asyncio.run(board.report_run(record))
 
 
+def test_the_ticks_status_is_sent_as_the_tool_s_one_argument():
+    # factory-board's `report_status(status: TickStatus)` (homelab#4121).
+    status = {"at": "2026-11-24T12:00:00+00:00", "decision": {"action": "none", "gate": "empty"}}
+    answer = {"status": "stored", "gate_since": "2026-11-24T11:00:00+00:00", "received_at": "2026-11-24T12:00:01+00:00"}
+    board = Calls(answer, RuntimeError("1 validation error for report_status"))
+    assert asyncio.run(board.report_status(status)) == answer
+    assert board.calls == [("report_status", {"status": status})]
+    with pytest.raises(RuntimeError, match="validation error"):
+        asyncio.run(board.report_status(status))
+
+
 class DyingTokenClient:
     """The MCP client as it behaves against the board: a tool's answer is checked against
     the tool's output schema, and a session that has not listed the tools lists them after

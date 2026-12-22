@@ -3,9 +3,10 @@
 import asyncio
 import json
 import os
+import re
 import stat
 import threading
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import pytest
 from helpers_factory import (
@@ -803,10 +804,12 @@ GH_TOKEN = "ghs_s3cretGitHubToken0123456789"
 class FakeQueue:
     """The dispatcher's board: what list_claimable returns, and the claims and releases."""
 
-    def __init__(self, items=(), last_claims=(), running=(), fail=False, refuse=None, release_fails=False):
+    def __init__(self, items=(), last_claims=(), running=(), fail=False, refuse=None, release_fails=False, refuse_status=False):
         self.listing = {"expired": [], "items": list(items), "last_claims": list(last_claims), "running": list(running), "paused": None}
         self.fail, self.entered, self.refuse, self.release_fails = fail, 0, refuse, release_fails
         self.claims, self.releases = [], []
+        # The statuses `report_status` was sent (homelab#4121), and whether the board refuses them.
+        self.statuses, self.refuse_status = [], refuse_status
 
     async def __aenter__(self):
         if self.fail:
@@ -829,6 +832,12 @@ class FakeQueue:
             raise RuntimeError("the board is down")
         self.releases.append((item_id, reason))
         return {"status": "released"}
+
+    async def report_status(self, status):
+        self.statuses.append(status)
+        if self.refuse_status:
+            raise RuntimeError("1 validation error for report_status")
+        return {"status": "stored"}
 
 
 class FakeRunner:
@@ -1477,3 +1486,216 @@ def test_a_back_off_flag_that_can_t_be_read_after_the_collect_holds_the_start(tm
     status, runner = run_mode(tmp_path, queue)
     assert status == 0 and queue.claims == [] and runner.runs == []
     assert "unreadable=usage-backoff" in capsys.readouterr().out
+
+
+# --- the tick's status on the board (homelab#4121) ---
+
+# factory-board's `TickStatus` (kinds.py, factory-board#40), which the tests can't import: CI
+# runs them without the board's package. Every model there forbids unknown fields.
+STATE_NAME = re.compile(r"[a-z][a-z0-9-]{0,39}")
+TOOL_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,99}")
+SEAT_FIELDS = {"seat", "run", "turns", "tool_calls", "last_event_age_seconds"}
+
+
+def _number(value, high):
+    return not isinstance(value, bool) and isinstance(value, (int, float)) and 0 <= value <= high
+
+
+def _aware(text):
+    return datetime.fromisoformat(text).tzinfo is not None
+
+
+def fits_tick_status(status):
+    """Whether `status` is what the board's `TickStatus` takes: its fields and no other, each
+    of its type, within its bounds and patterns. It must also survive the trip as JSON."""
+    assert json.loads(json.dumps(status)) == status
+    assert {"at", "decision"} <= set(status) <= {"at", "usage", "decision", "seats"} and _aware(status["at"])
+    decision = status["decision"]
+    assert {"action"} <= set(decision) <= {"action", "gate", "item"} and STATE_NAME.fullmatch(decision["action"])
+    assert decision.get("gate") is None or STATE_NAME.fullmatch(decision["gate"])
+    assert decision.get("item") is None or re.fullmatch(r"[a-z0-9]{8}", decision["item"])
+    for window in (status.get("usage") or {}).values():
+        assert set(window) <= {"points", "resets_at"} and _number(window["points"], 1000)
+        assert window.get("resets_at") is None or _aware(window["resets_at"])
+    assert set(status.get("usage") or {}) <= {"w5", "w7"}
+    seats = status.get("seats") or []
+    assert len(seats) <= 30 and len({entry["seat"] for entry in seats}) == len(seats)
+    for entry in seats:
+        assert {"seat", "run", "turns"} <= set(entry) <= SEAT_FIELDS
+        assert re.fullmatch(r"[a-z]+(-[a-z]+)*", entry["seat"]) and type(entry["turns"]) is int and 0 <= entry["turns"] <= 1_000_000
+        assert len(entry.get("tool_calls", {})) <= 50
+        assert all(TOOL_NAME.fullmatch(name) and type(n) is int and 0 <= n <= 1_000_000 for name, n in entry.get("tool_calls", {}).items())
+        assert entry.get("last_event_age_seconds") is None or _number(entry["last_event_age_seconds"], 7 * 86400)
+    return True
+
+
+GOING = "work-20261124T115000Z-abc123"
+# A work run going in the urgent seat: the normal seat is free for the queued assess item.
+GOING_CLAIM = {"run": GOING, "item": "wrk00001", "stage": "work", "seat": "lima", "seat_type": "urgent", "urgent": True}
+# What `factory-run progress <run>` prints: a seat's counts as JSON.
+PROGRESS = {"turns": 7, "tool_calls": {"Bash": 4, "mcp__grafana__grafana_execute": 1}, "last_event_age_seconds": 12.5}
+FIVE_HOUR_RESETS = NOW + timedelta(hours=3)
+WEEK_RESETS = NOW + timedelta(days=4)
+
+
+def progress_of(answers, asked):
+    """A stub of the wrapper's `progress` verb: each run's answer, as bytes, JSON, or raised."""
+
+    def progress(run_id):
+        asked.append(run_id)
+        answer = answers[run_id]
+        if isinstance(answer, Exception):
+            raise answer
+        return answer if isinstance(answer, bytes) else json.dumps(answer).encode()
+
+    return progress
+
+
+def status_run(tmp_path, queue, progress, *, reading=None, mode="run", **changes):
+    """A tick whose probe reads `reading` and whose runner's runs answer `progress`."""
+    runner = FakeRunner()
+    starter = Starter(
+        runner,
+        tmp_path / "state" / "starts.json",
+        fake_mint([]),
+        usage_path=tmp_path / "state" / "usage.json",
+        usage_probe=lambda now: reading,
+        progress=progress,
+    )
+    return dispatched(FakeBoard(), queue, tmp_path, starter=starter, mode=mode, **changes), runner
+
+
+def test_a_pass_sends_one_status_with_its_time_reading_decision_and_a_seat_from_progress(tmp_path, capsys):
+    reading = usage.Reading(0.31, 0.2, FIVE_HOUR_RESETS, NOW, WEEK_RESETS)
+    asked = []
+    # Anything else the verb prints is not sent: the board refuses an unknown field.
+    progress = progress_of({GOING: {**PROGRESS, "seat": "elsewhere", "pid": 4242}}, asked)
+    queue = FakeQueue([queued_assess()], running=[GOING_CLAIM])
+    status, runner = status_run(tmp_path, queue, progress, reading=reading)
+    out = capsys.readouterr().out
+    assert status == 0 and len(runner.runs) == 1 and asked == [GOING]
+    assert queue.statuses == [{
+        "at": NOW.isoformat(),
+        "decision": {"action": "start", "item": "ass00001"},
+        "usage": {
+            "w5": {"points": 31, "resets_at": FIVE_HOUR_RESETS.isoformat()},
+            "w7": {"points": 20, "resets_at": WEEK_RESETS.isoformat()},
+        },
+        "seats": [{"seat": "lima", "run": GOING, **PROGRESS}],
+    }]
+    assert fits_tick_status(queue.statuses[0])
+    assert "event=error" not in out and "does=start" in dispatch_lines(out)[0]
+
+
+def test_a_dry_run_sends_the_gate_that_held_it_and_the_item_it_names(tmp_path, capsys):
+    queue = FakeQueue([queued_assess()])
+    assert dispatched(FakeBoard(), queue, tmp_path, gates=Gates(usage_backoff=True)) == 0
+    # No reading and no runner to ask: no usage and no seats.
+    assert queue.statuses == [{"at": NOW.isoformat(), "decision": {"action": "none", "gate": "usage-backoff", "item": "ass00001"}}]
+    assert fits_tick_status(queue.statuses[0])
+
+
+def test_a_dry_run_start_is_sent_as_the_line_says_it(tmp_path):
+    queue = FakeQueue([queued_assess()])
+    status, _ = status_run(tmp_path, queue, progress_of({}, []), mode="dry-run")
+    assert status == 0 and queue.statuses[0]["decision"] == {"action": "would-start", "item": "ass00001"}
+    assert queue.statuses[0]["seats"] == [] and fits_tick_status(queue.statuses[0])
+
+
+def test_an_empty_queue_sends_its_gate_and_no_item(tmp_path):
+    queue = FakeQueue()
+    assert dispatched(FakeBoard(), queue, tmp_path) == 0
+    (sent,) = queue.statuses
+    assert sent["decision"] == {"action": "none", "gate": "empty"} and fits_tick_status(sent)
+
+
+def test_a_pass_after_a_failed_reconciler_pass_sends_that_gate(tmp_path, capsys):
+    # The board is opened for the runs that may have ended; nothing is decided on the queue.
+    queue = FakeQueue([queued_assess()])
+    starter = Starter(FakeRunner(), tmp_path / "starts.json", fake_mint([]))
+    assert dispatched(FakeBoard(refuse={101}), queue, tmp_path, starter=starter) == 1
+    assert queue.statuses == [{"at": NOW.isoformat(), "decision": {"action": "none", "gate": "reconciler-failed"}}]
+    assert "event=dispatch mode=dry-run does=none gate=reconciler-failed" in capsys.readouterr().out
+
+
+def test_only_the_runs_of_this_runner_s_stages_are_asked_and_a_seat_is_listed_once(tmp_path):
+    health = {"run": "health-20261124T115000Z-abc123", "item": "hlt00001", "stage": "health", "seat": "rome", "seat_type": "normal"}
+    other = {"run": "r1", "item": "held0002", "stage": "work", "seat": "oslo", "seat_type": "normal"}
+    twice = {**GOING_CLAIM, "run": "work-20261124T115500Z-def456"}
+    asked = []
+    queue = FakeQueue([queued_assess()], running=[health, other, GOING_CLAIM, twice])
+    status_run(tmp_path, queue, progress_of({GOING: PROGRESS}, asked), mode="dry-run")
+    assert asked == [GOING] and [entry["seat"] for entry in queue.statuses[0]["seats"]] == ["lima"]
+
+
+def test_a_failed_progress_call_drops_its_seat_and_leaves_the_dispatch_as_it_was(tmp_path, capsys):
+    from factory.orchestrator.runner import RunnerError
+
+    reading = usage.Reading(0.31, 0.2, FIVE_HOUR_RESETS, NOW, WEEK_RESETS)
+    progress = progress_of({GOING: RunnerError("factory-run progress failed (2): no such run")}, [])
+    queue = FakeQueue([queued_assess()], running=[GOING_CLAIM])
+    status, runner = status_run(tmp_path, queue, progress, reading=reading)
+    out = capsys.readouterr().out
+    assert status == 0 and len(runner.runs) == 1 and len(queue.claims) == 1
+    assert "event=start" in out and "outcome=started" in out
+    (sent,) = queue.statuses
+    assert sent["seats"] == [] and sent["decision"] == {"action": "start", "item": "ass00001"} and fits_tick_status(sent)
+    errors = [line for line in out.splitlines() if line.startswith("event=error ")]
+    assert len(errors) == 1 and f"progress {GOING}" in errors[0] and "no such run" in errors[0]
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        b"not json",
+        [],
+        {"tool_calls": {}},
+        {"turns": True},
+        {"turns": -1},
+        {"turns": 2_000_000},
+        {"turns": 3, "tool_calls": {"Bash tool": 1}},
+        {"turns": 3, "tool_calls": {"Bash": 1.5}},
+        {"turns": 3, "tool_calls": {f"T{n}": 1 for n in range(51)}},
+        {"turns": 3, "last_event_age_seconds": -1},
+        {"turns": 3, "last_event_age_seconds": 8 * 86400},
+        {"turns": 3, "last_event_age_seconds": "12"},
+    ],
+)
+def test_a_progress_answer_outside_the_boards_rules_drops_its_seat(tmp_path, capsys, answer):
+    queue = FakeQueue([queued_assess()], running=[GOING_CLAIM])
+    status, _ = status_run(tmp_path, queue, progress_of({GOING: answer}, []), mode="dry-run")
+    errors = [line for line in capsys.readouterr().out.splitlines() if line.startswith("event=error ")]
+    assert status == 0 and queue.statuses[0]["seats"] == [] and len(errors) == 1
+    assert fits_tick_status(queue.statuses[0])
+
+
+def test_a_seat_with_turns_only_is_sent_with_no_tool_calls(tmp_path):
+    queue = FakeQueue([queued_assess()], running=[GOING_CLAIM])
+    status_run(tmp_path, queue, progress_of({GOING: {"turns": 0}}, []), mode="dry-run")
+    assert queue.statuses[0]["seats"] == [{"seat": "lima", "run": GOING, "turns": 0, "tool_calls": {}}]
+
+
+def test_a_refused_status_leaves_the_pass_the_start_and_the_merges_as_they_were(tmp_path, capsys):
+    reading = usage.Reading(0.31, 0.2, FIVE_HOUR_RESETS, NOW, WEEK_RESETS)
+    queue = FakeQueue([queued_assess()], running=[GOING_CLAIM], refuse_status=True)
+    status, runner = status_run(tmp_path, queue, progress_of({GOING: PROGRESS}, []), reading=reading)
+    out = capsys.readouterr().out
+    assert status == 0 and len(runner.runs) == 1 and len(queue.statuses) == 1
+    (line,) = dispatch_lines(out)
+    assert "does=start item=ass00001" in line and "outcome=started" in out
+    errors = [line for line in out.splitlines() if line.startswith("event=error ")]
+    assert len(errors) == 1 and "report_status" in errors[0]
+
+
+def test_a_refused_status_leaves_the_merges_to_run(tmp_path):
+    merged = []
+
+    async def merges(paused):
+        merged.append(paused)
+        return 0
+
+    cfg = config("write", dispatcher_mode="run")
+    queue = FakeQueue([queued_assess()], refuse_status=True)
+    starter = Starter(FakeRunner(), tmp_path / "state" / "starts.json", fake_mint([]))
+    status = asyncio.run(dispatch(cfg, queue, {}, Gates(), reconciled=True, now=NOW, starter=starter, merges=merges))
+    assert merged == [False] and len(queue.statuses) == 1 and status == 0
