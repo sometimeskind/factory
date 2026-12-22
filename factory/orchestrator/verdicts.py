@@ -68,6 +68,7 @@ after the board's database is restored from before it.
 import re
 from typing import Any, Protocol
 
+from . import attestations
 from .config import Config
 from .github import DEPENDENCY_AUTHORS, VERDICT_DESCRIPTION_MAX, PullRequest
 from .reconciler import Action
@@ -83,6 +84,9 @@ DESCRIBED = ("pending", "error")
 # What replaces the approval's success on a head whose approval was dismissed, while no review
 # item is open there (#3372). Once one is, the head is `review queued` like any other.
 WITHDRAWN = "approval dismissed: no review queued"
+# What replaces a digest-only head's success once an image it pins needs an attestation that is
+# not verified (homelab#3152).
+UNVERIFIED = "an image's provenance is not verified"
 # The key `carried` adds to the review it returns: the head that review closed on (#3520).
 CARRIED_FROM = "carried_from"
 # `behind`'s answer for a head whose carried pass the read could not judge.
@@ -161,12 +165,16 @@ def mechanical(pr: PullRequest, cfg: Config) -> str | None:
     - A digest-only dependency PR, in any repo (#3001, "Dependency and bot PRs"): its author
       is Renovate or Dependabot, and every changed line only swaps an image's `@sha256:`
       value (`github.digest_only`, read from the diff of this head). Its author is what
-      makes a digest trustworthy: a model's PR that swaps a digest is reviewed.
+      makes a digest trustworthy: a model's PR that swaps a digest is reviewed. One that pins an
+      image of ours without a verified attestation gets nothing (`attestations.unverified`,
+      homelab#3152): neither a success nor a review run, whose pass would merge it.
 
     The tripwire recomputes it from the same read: the rule is the record behind the status."""
     if cfg.operator in pr.approved_by:
         return approval_description(pr.head_sha)
     if dependency_digests(pr):
+        if attestations.unverified(pr, cfg):
+            return None
         return f"Image digests only, from {pr.author.removeprefix('app/')}: no review run is needed."
     if pr.from_fork or not pr.files or not pr.files_complete or pr.files_moved:
         return None
@@ -317,6 +325,10 @@ def decide_tripwire(prs: list[PullRequest], pipeline_items: list[dict[str, Any]]
         # carry the read could not judge this pass, which the next full read asks again.
         if behind(pr, pipeline_items, cfg) is not None:
             continue
+        # A digest rule's success from before an image needed an attestation, or whose kept
+        # answer was lost: `decide` withdraws it in this pass, and `merge_block` holds the head.
+        if dependency_digests(pr) and reviewed(pipeline_items, pr.repo, pr.number, pr.head_sha, carry=pr) is None:
+            continue
         # The approval's own success after a dismissal: `decide` withdraws it in this pass.
         if withdrawn_approval(pr, cfg):
             continue
@@ -394,6 +406,9 @@ def decide(
             if found is None and withdrawn_approval(pr, cfg):
                 # The approval's success outlived it, and no review is queued yet (#3372).
                 found = ("error", WITHDRAWN, "approval-dismissed")
+            elif found is None and pr.verdict == "success" and dependency_digests(pr):
+                # No rule covers it any more: an image it pins is unverified (homelab#3152).
+                found = ("error", UNVERIFIED, "unverified-image")
             if found is None:
                 continue
             state, description, cause = found

@@ -19,7 +19,8 @@ reviews of each PR awaiting the operator's approval (an open `pr-approve` item):
 touches neither the PR's `updated_at` nor the issues listing (#3425).
 
 An open dependency PR (Renovate's or Dependabot's) costs a REST request more, once per head:
-its diff and commits, for the digest-only rule (`digest_only`, `bot_commits`), and when those
+its diff and commits, for the digest-only rule (`digest_only`, `bot_commits`) and the images it
+pins (`image_pins`, homelab#3152), and when those
 pass, a second for who pushed the head (`_pushed_by`). What it found is kept in the cache with
 the PR and reused at the next full read while the head stays.
 
@@ -189,9 +190,11 @@ _REBASE_TICKED = re.compile(r"\[[xX]\]\s*<!-- rebase-check -->")
 DEPENDABOT_REBASE = "@dependabot rebase"
 # An image digest pinned on a reference, the one value a digest-only line may change.
 _DIGEST = re.compile(r"@sha256:[0-9a-f]{64}")
-# Bumped whenever `digest_only`, `bot_commits`, `version_lines` or the pusher check changes,
+# The same with the reference it is pinned on: what stands before the `@` in a manifest.
+_PIN = re.compile(r"([^\s\"'@]*)@(sha256:[0-9a-f]{64})")
+# Bumped whenever `digest_only`, `bot_commits`, `version_lines`, `image_pins` or the pusher check changes,
 # so a head's cached answer under an older rule is read again.
-DIGEST_RULE = 3
+DIGEST_RULE = 4
 # `_pushed_by`'s answer when the branch's newest push is another commit than the head the
 # query read (#3402). Not a login: GitHub's have no angle brackets.
 OVERTAKEN = "<overtaken>"
@@ -356,6 +359,13 @@ class PullRequest:
     # The base branch each of `patch_ids` was read against, as (SHA, name) pairs (#3541): a
     # pass carries only between heads read on `base_ref` (verdicts.carried).
     patch_bases: tuple[tuple[str, str], ...] = ()
+    # The image references a dependency PR's diff adds with a digest, as (reference, digest)
+    # (`image_pins`, homelab#3152). From the same diff as `digest_only`.
+    image_pins: tuple[tuple[str, str], ...] = ()
+    # What attestations.py knows of them, not GitHub's read: the digests whose attestation
+    # verified, as `<image>@<digest>`, and since when one of this PR's has not.
+    attested: frozenset[str] = frozenset()
+    unverified_since: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -676,6 +686,7 @@ def _pr(repo: str, node: dict, issue_repo: str) -> PullRequest:
         conflict_unknown=node.get("mergeable") == "UNKNOWN",
         files_moved=any(entry.get("changeType") in ("RENAMED", "COPIED") for entry in files["nodes"]),
         digest_only=node.get("digestOnly") is True,
+        image_pins=tuple((reference, digest) for reference, digest in node.get("imagePins") or ()),
         head_unsettled=node.get("headUnsettled") is True,
         title=node.get("title") or "",
         labels=frozenset(label["name"] for label in (node.get("labels") or {}).get("nodes") or []),
@@ -720,6 +731,18 @@ def digest_only(files: list[dict]) -> bool:
                         return False
                 removed, added = [], []
     return True
+
+
+def image_pins(files: list[dict]) -> list[tuple[str, str]]:
+    """Every image reference the added lines pin by digest, as (reference, digest) with its tag:
+    the reference is what the line has before the `@`, as it stands (attestations.py reads it)."""
+    return sorted({
+        (reference, digest)
+        for entry in files
+        for line in (entry.get("patch") or "").split("\n")
+        if line.startswith("+")
+        for reference, digest in _PIN.findall(line[1:])
+    })
 
 
 def patch_id(files: list[dict]) -> str | None:
@@ -974,10 +997,11 @@ class GitHub:
             # What the last read found of each head's diff holds while the head does.
             # An answer of another version of the rule is asked again.
             known = {
-                node["headRefOid"]: (node["digestOnly"], node["versionLines"])
+                node["headRefOid"]: (node["digestOnly"], node["versionLines"], node["imagePins"])
                 for node in (cached or {}).get("data", {}).get("open_prs", [])
                 if isinstance(node.get("digestOnly"), bool)
                 and isinstance(node.get("versionLines"), list)
+                and isinstance(node.get("imagePins"), list)
                 and node.get("digestRule") == DIGEST_RULE
             }
             unsettled_since = {
@@ -1306,7 +1330,7 @@ class GitHub:
         notes: list[str] | None = None,
         merged: bool = False,
     ) -> None:
-        """Set `digestOnly` and `versionLines` on each open dependency PR's node: from `known`
+        """Set `digestOnly`, `versionLines` and `imagePins` on each open dependency PR's node: from `known`
         by its head, or from its diff, one REST request a PR. A PR whose files GraphQL already
         shows are not all modified, or not all read, is not digest-only without asking, and its
         diff is still read for its version lines (the revert rule). A failed request leaves
@@ -1319,7 +1343,7 @@ class GitHub:
                 continue
             head = node["headRefOid"]
             if head in known:
-                (node["digestOnly"], node["versionLines"]), node["digestRule"] = known[head], DIGEST_RULE
+                (node["digestOnly"], node["versionLines"], node["imagePins"]), node["digestRule"] = known[head], DIGEST_RULE
                 continue
             if node.get("baseRefName"):
                 asked.append(node)
@@ -1359,6 +1383,7 @@ class GitHub:
         # The same diff gives the head's patch ID (#3520): no request of its own.
         node[_HEAD_PATCH] = (True, patch_id(files))
         node["versionLines"] = version_lines(files)
+        node["imagePins"] = image_pins(files)
         if ruled_out or not (isinstance(commits, list) and bot_commits(commits, total, author) and digest_only(files)):
             node["digestOnly"], node["digestRule"] = False, DIGEST_RULE
             return None

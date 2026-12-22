@@ -41,7 +41,7 @@ writes nothing merges nothing.
 
 import asyncio
 from collections.abc import Collection
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Protocol
 
 from . import pull_requests, verdicts
@@ -84,7 +84,9 @@ def _block(pr: PullRequest, head: str, items: list[dict[str, Any]], owners: str,
     return pull_requests.merge_block(pr, items, owners, cfg) or ("conflict-unknown" if pr.conflict_unknown else None)
 
 
-def _one(item: dict[str, Any], items: list[dict[str, Any]], owners: str, cfg: Config, github: Merges, *, run: bool) -> Outcome:
+def _one(
+    item: dict[str, Any], items: list[dict[str, Any]], owners: str, cfg: Config, github: Merges, *, run: bool, attested: frozenset[str]
+) -> Outcome:
     """One item, start to end. The `gh` calls block: the caller runs this off the event loop."""
     fields = item["fields"]
     repo, number, head = fields["repo"], fields["number"], fields["head_sha"]
@@ -94,8 +96,13 @@ def _one(item: dict[str, Any], items: list[dict[str, Any]], owners: str, cfg: Co
 
     # The heads this PR's review items name: their patch IDs back a carried pass (#3520).
     reviewed = verdicts.review_heads(items, repo).get(number, set())
+
+    def fresh() -> PullRequest:
+        # With the digests the pass knows to verify (attestations.py): asked of no one here.
+        return replace(github.pull_request(repo, number, cfg.issue_repo, reviewed), attested=attested)
+
     try:
-        why = _block(github.pull_request(repo, number, cfg.issue_repo, reviewed), head, items, owners, cfg)
+        why = _block(fresh(), head, items, owners, cfg)
         if why:
             return outcome("skip", why)
         if not run:
@@ -103,7 +110,7 @@ def _one(item: dict[str, Any], items: list[dict[str, Any]], owners: str, cfg: Co
         try:
             github.merge(repo, number, head)
         except Exception as exc:  # noqa: BLE001 - GitHub's refusal is the message
-            again = github.pull_request(repo, number, cfg.issue_repo, reviewed)
+            again = fresh()
             if again.state != "merged":
                 why = _block(again, head, items, owners, cfg)
                 return outcome("skip", why) if why else outcome("refused", str(exc)[:200])
@@ -144,10 +151,11 @@ async def step(
     items: list[dict[str, Any]],
     owners: dict[str, str],
     closing: set[str | None],
+    attested: frozenset[str] = frozenset(),
 ) -> tuple[list[Outcome], list[str]]:
     """Take the open `merge` items. Returns what was done with each and the errors; one
     failed item does not stop the rest. The caller has read the pause: this is not called
-    while the factory is paused."""
+    while the factory is paused. `attested`: the digests that verified (`attestations.attested`)."""
     outcomes: list[Outcome] = []
     errors: list[str] = []
     if cfg.merge_mode == "off":
@@ -164,7 +172,7 @@ async def step(
             if (found.get("fields") or {}).get("repo") == repo and found["fields"].get("number") == number
             and (found.get("subject") or "").startswith("pr ") and found.get("id") not in closing
         ]
-        outcome = await asyncio.to_thread(_one, item, on_pr, owners.get(repo, ""), cfg, github, run=run)
+        outcome = await asyncio.to_thread(_one, item, on_pr, owners.get(repo, ""), cfg, github, run=run, attested=attested)
         outcomes.append(outcome)
         if outcome.does in ("merged", "refused"):
             tried.add(repo)
