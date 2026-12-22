@@ -65,26 +65,27 @@ variable "node_ipv6" {
 }
 
 variable "interface" {
-  description = "The NIC's link name as the Talos console shows it (e.g. enp1s0). No default: read it off the box at install"
+  description = "The NIC's link name, as `talosctl get links` shows it: the Beelink's onboard port"
   type        = string
+  default     = "enp2s0"
   validation {
     condition     = can(regex("^(en|eth)[a-z0-9]+$", var.interface))
     error_message = "interface must be a wired link name such as enp1s0 or eth0."
   }
 }
 
-variable "install_disk" {
-  description = "Install target: the Beelink's 128 GB NVMe"
+variable "install_disk_wwid" {
+  description = "Install target: the wwid of the Beelink's 128 GB M.2 SATA SSD, as `talosctl get disks -o yaml` shows it. A wwid, not a /dev path: the USB stick the node boots from at install is also /dev/sd*, and the order can change between boots"
   type        = string
-  default     = "/dev/nvme0n1"
+  default     = "naa.53a5a270090c1292"
   validation {
-    condition     = startswith(var.install_disk, "/dev/")
-    error_message = "install_disk must be a /dev path."
+    condition     = length(var.install_disk_wwid) > 0 && !strcontains(var.install_disk_wwid, "\"")
+    error_message = "install_disk_wwid must be a non-empty wwid with no double quote."
   }
 }
 
 variable "ephemeral_max_size" {
-  description = "Cap on EPHEMERAL (/var); the rest of the NVMe is the local-path user volume. Install-time only"
+  description = "Cap on EPHEMERAL (/var); the rest of the SSD is the local-path user volume. Install-time only"
   type        = string
   default     = "60GB"
   validation {
