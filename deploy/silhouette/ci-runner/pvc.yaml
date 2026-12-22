@@ -1,0 +1,27 @@
+---
+# Two volumes, kept apart on purpose. state holds the runner and its registration
+# (.credentials): only the runner pod mounts it. work is the job workspace the hooks mount into
+# every job pod (ACTIONS_RUNNER_CLAIM_NAME), so nothing secret may live on it.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: ci-runner-state
+  namespace: ci-runner
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 5Gi
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: ci-runner-work
+  namespace: ci-runner
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 20Gi

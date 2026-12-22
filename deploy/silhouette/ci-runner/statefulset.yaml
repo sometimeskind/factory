@@ -1,0 +1,80 @@
+---
+# homelab's Validate runner on silhouette (homelab#4241): GitHub's runner image, unmodified.
+# Registered once by the operator (register.sh) with the label silhouette. Each job runs in a pod
+# of its own, started by the Kubernetes container hooks, from the job's `container:` image
+# (ghcr.io/sometimeskind/homelab-ci, built in sometimeskind/factory). The runner pod only
+# orchestrates, and a job without a container is refused.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: ci-runner
+  namespace: ci-runner
+spec:
+  serviceName: ci-runner
+  replicas: 1
+  selector:
+    matchLabels:
+      app: ci-runner
+  template:
+    metadata:
+      labels:
+        app: ci-runner
+    spec:
+      serviceAccountName: ci-runner
+      # The hooks drain a job before the runner goes; a job lasts up to ~30 min on pilot.
+      terminationGracePeriodSeconds: 120
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1001
+        runAsGroup: 1001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: runner
+        image: ghcr.io/actions/actions-runner:2.339.1@sha256:c42d2486c3e48af611257202bf1616cceaa916d5b56d5a1c84a5a138d206e84f
+        command: ["sh", "/scripts/start"]
+        env:
+        - name: ACTIONS_RUNNER_POD_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.name
+        - name: ACTIONS_RUNNER_CONTAINER_HOOKS
+          value: /home/runner/k8s/index.js
+        - name: ACTIONS_RUNNER_CONTAINER_HOOK_TEMPLATE
+          value: /scripts/job-template.yaml
+        - name: ACTIONS_RUNNER_CLAIM_NAME
+          value: ci-runner-work
+        - name: ACTIONS_RUNNER_REQUIRE_JOB_CONTAINER
+          value: "true"
+        # One node and a ReadWriteOnce workspace: job pods must land beside the runner.
+        - name: ACTIONS_RUNNER_HOOK_RWO
+          value: "true"
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
+        resources:
+          requests:
+            cpu: 100m
+            memory: 256Mi
+          limits:
+            memory: 1Gi
+        volumeMounts:
+        - name: state
+          mountPath: /state
+        # The runner's work directory, the claim the hooks mount into every job pod.
+        - name: work
+          mountPath: /state/runner/_work
+        - name: scripts
+          mountPath: /scripts
+          readOnly: true
+      volumes:
+      - name: state
+        persistentVolumeClaim:
+          claimName: ci-runner-state
+      - name: work
+        persistentVolumeClaim:
+          claimName: ci-runner-work
+      - name: scripts
+        configMap:
+          name: ci-runner-scripts

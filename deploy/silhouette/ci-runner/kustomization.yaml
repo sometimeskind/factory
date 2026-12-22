@@ -1,0 +1,16 @@
+# homelab's Validate runner on silhouette (homelab#4241); deploy/silhouette/README.md has the
+# design and how it is operated.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+- namespace.yaml
+- rbac.yaml
+- pvc.yaml
+- statefulset.yaml
+configMapGenerator:
+- name: ci-runner-scripts
+  namespace: ci-runner
+  files:
+  - start=start.sh
+  - register=register.sh
+  - job-template.yaml
