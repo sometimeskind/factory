@@ -97,6 +97,7 @@ class DispatcherBoard(Protocol):
     ) -> Claimed | NotClaimed: ...
     async def release(self, item_id: str, reason: str) -> dict[str, Any]: ...
     async def report_run(self, record: dict[str, Any]) -> dict[str, Any]: ...
+    async def report_status(self, status: dict[str, Any]) -> dict[str, Any]: ...
     async def result_schemas(self, stage: str) -> dict[str, Any]: ...
 
 
@@ -266,6 +267,12 @@ class McpDispatcherBoard(_McpClient):
         `already-recorded` for the same record sent again; a different record, or a run never
         claimed, is refused and raises."""
         return await self._call("report_run", {"record": record})
+
+    async def report_status(self, status: dict[str, Any]) -> dict[str, Any]:
+        """Send the tick's status on this pass (factory-board's `report_status`, its
+        `TickStatus`, homelab#4121): `__main__.tick_status` builds it. The board keeps the
+        latest only and answers `stored`; a status outside its model is refused and raises."""
+        return await self._call("report_status", {"status": status})
 
     async def result_schemas(self, stage: str) -> dict[str, Any]:
         """What a `stage` run's result may hold, as JSON Schema built from the running board's

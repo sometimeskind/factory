@@ -8,7 +8,9 @@ decided, so a mode that writes nothing does not repeat itself every minute; one
 `event=rerun` line per workflow run the pass re-ran (#3416, counted as `reruns=` on the tick
 line), so a flaky job can be found (#3098);
 and, unless the dispatcher is off, one `event=dispatch` line a pass: the item the next run
-would be started on and its seat, or the gate that stops it. In `run` mode a start adds one
+would be started on and its seat, or the gate that stops it. The same pass sends the board its
+status (`report_status`, homelab#4121): its time, the usage reading, the decision and each
+running seat's counts; a failed call is an `event=error` line and nothing more. In `run` mode a start adds one
 `event=start` line: the run's ID and how the claim and the start went; and a run that ended
 gets one `event=run` line in the tick that submits its result (runner.py).
 The merge script (merge.py) runs after the dispatcher's read of the pause: one `event=merge`
@@ -28,6 +30,7 @@ import asyncio
 import dataclasses
 import json
 import os
+import re
 import secrets
 import sys
 import time
@@ -83,7 +86,7 @@ from .reconciler import (
     revised_from,
     wait_facts_to_read,
 )
-from .runner import START_FAILED, Run, Runner, SystemdRunner, show_unit, sudo_wrapper
+from .runner import RUN_ID, START_FAILED, Run, Runner, SystemdRunner, show_unit, sudo_wrapper
 from .shadow import IDLE_GATES, ShadowRunner
 
 
@@ -103,6 +106,23 @@ class Starter:
     usage_probe: usage.Probe = usage.probe
     # The shadow reviewers (#3410): stepped once a tick after the decision. None: no shadow run.
     shadows: ShadowRunner | None = None
+    # A running run's counts as JSON (`sudo -n factory-run progress <run>`), for the seats of
+    # the board's status (homelab#4121). None: the status lists no seats.
+    progress: Callable[[str], bytes] | None = None
+
+
+# The board's rules for the tick's status (factory-board kinds.py `TickStatus`, homelab#4121):
+# a state name (the action, the gate), an item's ID, a tool's name in a run's stream, and the
+# bounds. A gate or an item outside them is left out of the decision; a seat whose counts are
+# outside them is left out of the snapshot. The status is a view: what doesn't fit is dropped,
+# never the pass.
+STATUS_STATE = re.compile(r"[a-z][a-z0-9-]{0,39}")
+STATUS_ITEM = re.compile(r"[a-z0-9]{8}")
+STATUS_TOOL = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,99}")
+STATUS_MAX_SEATS = 30
+STATUS_MAX_TOOLS = 50
+STATUS_MAX_COUNT = 1_000_000
+STATUS_MAX_EVENT_AGE = 7 * 86400
 
 
 def _state_dir() -> Path:
@@ -278,6 +298,105 @@ async def _shadow(
     return await starter.shadows.step(may_start=may_start, may_start_claude=may_start_claude, now=now)
 
 
+def _count(value: object) -> bool:
+    return type(value) is int and 0 <= value <= STATUS_MAX_COUNT
+
+
+def seat_counts(data: object) -> dict[str, object]:
+    """A seat's counts from `factory-run progress`'s JSON, as the board's `SeatStatus` takes
+    them: `turns`, `tool_calls` (by tool name) and `last_event_age_seconds` when it says one.
+    Anything else the answer holds is not sent. Raises ValueError for an answer outside the
+    board's rules; the message names the field only, never a value from the run's stream."""
+    if not isinstance(data, dict):
+        raise ValueError("not a JSON object")
+    turns = data.get("turns")
+    if not _count(turns):
+        raise ValueError("turns is not a count")
+    tools = data.get("tool_calls", {})
+    if (
+        not isinstance(tools, dict)
+        or len(tools) > STATUS_MAX_TOOLS
+        or not all(isinstance(name, str) and STATUS_TOOL.fullmatch(name) and _count(n) for name, n in tools.items())
+    ):
+        raise ValueError("tool_calls is not counts by tool name")
+    counts: dict[str, object] = {"turns": turns, "tool_calls": dict(tools)}
+    age = data.get("last_event_age_seconds")
+    if age is not None:
+        # A NaN is neither above 0 nor below the bound.
+        if isinstance(age, bool) or not isinstance(age, (int, float)) or not 0 <= age <= STATUS_MAX_EVENT_AGE:
+            raise ValueError("last_event_age_seconds is not an age")
+        counts["last_event_age_seconds"] = age
+    return counts
+
+
+async def _seats(cfg: config_module.Config, running: list[dict], progress: Callable[[str], bytes] | None) -> list[dict] | None:
+    """One entry a seat whose run is going, from the board's running claims: the seat, the run
+    and its counts from `progress`. Only a run of a stage this runner starts is asked (a
+    `health` or a `digest` claim has no run of the runner's); a seat is listed once. A call
+    that fails, or answers outside the board's rules, drops that seat with one `event=error`
+    line. None when there is no `progress` to ask: the status then lists no seats."""
+    if progress is None:
+        return None
+    seats: list[dict] = []
+    for claim in running:
+        run_id = str(claim.get("run") or "").removeprefix("run:")
+        seat = claim.get("seat")
+        if not RUN_ID.fullmatch(run_id) or run_id.rsplit("-", 2)[0] not in cfg.stages:
+            continue
+        if not isinstance(seat, str) or len(seat) > config_module.SEAT_NAME_MAX or not config_module.SEAT_NAME.fullmatch(seat):
+            continue
+        if any(entry["seat"] == seat for entry in seats):
+            continue
+        if len(seats) >= STATUS_MAX_SEATS:
+            break
+        try:
+            counts = seat_counts(json.loads(await asyncio.to_thread(progress, run_id)))
+        except Exception as exc:  # noqa: BLE001 - the seat is left out, and the pass goes on
+            _line(event="error", error=json.dumps(f"status: progress {run_id}: {type(exc).__name__}: {str(exc)[:200]}"))
+            continue
+        seats.append({"seat": seat, "run": run_id, **counts})
+    return seats
+
+
+def tick_status(
+    action: str, gate: str | None, item: dict | None, reading: usage.Reading | None, now: datetime, seats: list[dict] | None
+) -> dict:
+    """The tick's status on this pass, as factory-board's `TickStatus` takes it (homelab#4121):
+    the pass's time, the usage reading the dispatcher used (each window in whole points, as
+    the `event=dispatch` line has them, with its reset time), the decision as the line says it
+    (`action` is its `does`, with the gate that held it and the item it names) and the seats.
+    No reading is no `usage`; None for `seats` lists none."""
+    decision: dict[str, object] = {"action": action}
+    if gate is not None and STATUS_STATE.fullmatch(gate):
+        decision["gate"] = gate
+    item_id = None if item is None else item.get("id")
+    if isinstance(item_id, str) and STATUS_ITEM.fullmatch(item_id):
+        decision["item"] = item_id
+    status: dict[str, object] = {"at": now.isoformat(), "decision": decision}
+    if reading is not None:
+
+        def window(share: float, resets: datetime | None) -> dict[str, object]:
+            aware = resets is not None and resets.tzinfo is not None
+            return {"points": round(share * 100), "resets_at": resets.isoformat() if aware else None}
+
+        status["usage"] = {
+            "w5": window(reading.five_hour, reading.five_hour_resets),
+            "w7": window(reading.seven_day, reading.seven_day_resets),
+        }
+    if seats is not None:
+        status["seats"] = seats
+    return status
+
+
+async def _report_status(board: DispatcherBoard, status: dict) -> None:
+    """Send the pass's status. The status is a view, never something the tick waits on: a
+    refused or failed call is one `event=error` line, and the pass's status is unchanged."""
+    try:
+        await board.report_status(status)
+    except Exception as exc:  # noqa: BLE001 - the board's refusal is the message
+        _line(event="error", error=json.dumps(f"status: report_status: {type(exc).__name__}: {str(exc)[:200]}"))
+
+
 async def dispatch(
     cfg: config_module.Config,
     board: DispatcherBoard | None,
@@ -334,7 +453,9 @@ async def dispatch(
                 except dispatcher.Unreadable:
                     gates = dataclasses.replace(gates, unreadable=(*gates.unreadable, "own-share"))
             if not reconciled:
-                return unreconciled() | finished
+                status = unreconciled() | finished
+                await _report_status(board, tick_status("none", "reconciler-failed", None, gates.usage, now, None))
+                return status
             listing = await board.list_claimable()
             # No `running` is a board from before seats: which seats are taken is unknown,
             # so nothing is decided. No `paused` is a board from before the flag: not paused.
@@ -370,6 +491,12 @@ async def dispatch(
             status = finished
             if run_mode and decision.does == "start":
                 status |= await _start(cfg, board, decision, starter, now, gates.usage, alongside, decisions)
+            # The board's view of this pass for the overview page (homelab#4121), after the
+            # start so it never holds one up. Neither a seat's call nor the report changes
+            # `status`: the status is a view, never something the tick waits on.
+            seats = await _seats(cfg, running, None if starter is None else starter.progress)
+            gate = None if decision.does == "start" else decision.gate
+            await _report_status(board, tick_status(str(said["does"]), gate, decision.item, gates.usage, now, seats))
             if run_mode and starter is not None and starter.shadows is not None:
                 try:
                     status |= await _shadow(cfg, starter, gates, decision, paused, now)
@@ -717,6 +844,7 @@ async def _main(args: argparse.Namespace) -> int:
         usage_path=_state_dir() / usage.READING_FILE,
         usage_probe=probe,
         shadows=shadows if shadows.arms else None,
+        progress=lambda run_id: sudo_wrapper(["progress", run_id], None),
     )
     async with board:
         return await tick(cfg, github, board, now, seen_path, dispatcher_board=queue, gates=gates, starter=starter)

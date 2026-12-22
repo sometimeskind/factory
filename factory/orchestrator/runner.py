@@ -148,6 +148,9 @@ REFUSED = "result-refused"
 # until the claim ran out, and the decision said the run "ran out of time".
 USAGE_LIMIT_REPEAT_REASON = "usage-limit-repeat"
 SUDO_TIMEOUT_SECONDS = 60
+# A seat's counts for the board's status (`progress`, homelab#4121): a view the tick never
+# waits on for long, so a wrapper that hangs costs a tick this much a seat, not a minute.
+PROGRESS_TIMEOUT_SECONDS = 10
 # A start waits for the unit's setup, which its TimeoutStartSec (4 minutes) bounds.
 START_TIMEOUT_SECONDS = 300
 # The wrapper's exit when the run left a collected name it won't hand back (its REFUSED).
@@ -320,7 +323,7 @@ def sudo_wrapper(args: list[str], stdin: bytes | None) -> bytes:
         ["sudo", "-n", str(WRAPPER), *args],
         input=stdin or b"",
         capture_output=True,
-        timeout=START_TIMEOUT_SECONDS if args[0] == "start" else SUDO_TIMEOUT_SECONDS,
+        timeout={"start": START_TIMEOUT_SECONDS, "progress": PROGRESS_TIMEOUT_SECONDS}.get(args[0], SUDO_TIMEOUT_SECONDS),
         check=False,
     )
     if done.returncode != 0:
