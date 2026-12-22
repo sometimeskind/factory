@@ -27,7 +27,8 @@ CONTINUATIONS = ("resume", "handoff", "split")
 # The stages a stage.toml may define: the board's stage kinds but `merge`, which is a script
 # in the tick and takes no seat. A misspelt directory must not leave a stage unread. `plan`
 # (homelab#4078, the board's since factory-board#63) writes an issue's `## Order` list.
-STAGE_NAMES = ("assess", "work", "review", "deploy-check", "plan", "retro", "health", "digest")
+# `incident` (homelab#4070) works a page.
+STAGE_NAMES = ("assess", "work", "review", "deploy-check", "plan", "incident", "retro", "health", "digest")
 SEAT_TYPES = ("normal", "urgent")
 # The board's rule for a seat's name (factory-board, kinds.py `Seat`).
 SEAT_NAME = re.compile(r"[a-z]+(-[a-z]+)*")

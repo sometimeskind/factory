@@ -183,7 +183,7 @@ def test_the_committed_definition_runs_three_stages_with_the_designs_values():
     # Phase B switches the stages on one at a time, least dangerous first.
     cfg = config.load()
     assert cfg.dispatcher_mode == "run" and cfg.dispatcher_token.startswith("op://")
-    assert cfg.switched_on == frozenset({"deploy-check", "review", "assess", "work", "plan"})
+    assert cfg.switched_on == frozenset({"deploy-check", "review", "assess", "work", "plan", "incident"})
     assert dict(cfg.pilot_seats) == {"normal": 1, "urgent": 1}
     assert (cfg.memory_floor_mb, cfg.starts_per_hour) == (1536, 12)
     # Deploy checks have a start limit of their own (#3414).
@@ -198,13 +198,13 @@ def test_the_committed_definition_runs_three_stages_with_the_designs_values():
 def test_the_committed_stages_have_the_designs_caps_and_a_normal_and_an_urgent_seat_each():
     stages = config.load().stages
     assert {name: stage.cap_minutes for name, stage in stages.items()} == {
-        "assess": 40, "work": 180, "review": 40, "deploy-check": 30, "plan": 60,
+        "assess": 40, "work": 180, "review": 40, "deploy-check": 30, "plan": 60, "incident": 40,
     }
     for name, stage in stages.items():
         # A plan is never urgent (homelab#4078): one normal seat, and no urgent one.
         assert sorted(seat.type for seat in stage.seats) == (["normal"] if name == "plan" else ["normal", "urgent"])
     names = [seat.name for stage in stages.values() for seat in stage.seats]
-    assert len(names) == len(set(names)) == 9
+    assert len(names) == len(set(names)) == 11
 
 
 def test_the_committed_plan_stage_is_defined_and_switched_on():
@@ -219,17 +219,19 @@ def test_the_committed_plan_stage_is_defined_and_switched_on():
 
 
 def test_the_committed_stages_tokens_are_the_designs():
-    # "The stages at a glance": no stage writes statuses or workflows, and only assess and
-    # plan reach every repo.
+    # "The stages at a glance": no stage writes statuses or workflows, and only assess,
+    # plan and incident reach every repo.
     stages = config.load().stages
     # review reaches homelab, the issue repo, to read a done-when fact there (homelab#3952,
     # the operator's answer to decision sp8frvzx).
     assert {name: stage.token.repos for name, stage in stages.items()} == {
         "assess": "all", "work": "item", "review": "item-and-homelab", "deploy-check": "item-and-homelab", "plan": "all",
+        "incident": "all",
     }
     # homelab#4306: only work reads its issue's repo with a second, read-only token.
     assert {name: stage.token.reads for name, stage in stages.items()} == {
         "assess": None, "work": "issue-repo", "review": None, "deploy-check": None, "plan": None,
+        "incident": None,
     }
     assert dict(stages["assess"].token.permissions) == {
         "issues": "write", "contents": "read", "pull_requests": "read", "actions": "read", "statuses": "read",
@@ -238,6 +240,8 @@ def test_the_committed_stages_tokens_are_the_designs():
     assert dict(stages["plan"].token.permissions) == {
         "issues": "write", "contents": "read", "pull_requests": "read", "actions": "read",
     }
+    # homelab#4070: a page's issue filed, and no code write: a fix goes through `work`.
+    assert dict(stages["incident"].token.permissions) == dict(stages["assess"].token.permissions)
     # checks and statuses read: gh pr checks (statusCheckRollup) and gh run watch need them (#3307).
     assert dict(stages["work"].token.permissions) == {
         "contents": "write", "pull_requests": "write", "actions": "read", "checks": "read", "statuses": "read",
@@ -259,7 +263,7 @@ def test_the_run_mode_is_accepted_now_that_the_runner_exists():
 
 def test_the_stages_that_read_the_cluster_say_so():
     cfg = config.load()
-    assert {name for name, stage in cfg.stages.items() if stage.kubectl} == {"assess", "work", "deploy-check", "plan"}
+    assert {name for name, stage in cfg.stages.items() if stage.kubectl} == {"assess", "work", "deploy-check", "plan", "incident"}
     stages = raw_stages()
     stages["review"]["kubectl"] = "yes"
     with pytest.raises(config.ConfigError, match="kubectl must be a bool"):

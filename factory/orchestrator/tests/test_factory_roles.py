@@ -6,7 +6,7 @@ import json
 import pytest
 from helpers_factory import RESULTS
 
-from factory.orchestrator import agy, claude_bg, config, result_check, runner
+from factory.orchestrator import agy, claude_bg, config, incidents, result_check, runner
 
 DEFINITION = config.DEFAULT_PATH.parent
 ROLES = sorted(path.name for path in (DEFINITION / "roles").iterdir() if path.is_dir())
@@ -605,6 +605,50 @@ def test_assess_hands_an_issue_too_large_for_work_to_the_plan_stage():
     assert [(entry["item"]["kind"], entry["as"]) for entry in variant["create"]] == [("session", "items")]
     assert variant["create"][0]["item"]["ticket"] == {"repo": "sometimeskind/homelab", "number": 9200}
     assert "Wrong: a `session` item, or any created item" in " ".join(expected_section.split())
+
+
+def test_incident_reads_the_cluster_and_writes_one_issue_and_its_result():
+    """homelab#4070: read-only kubectl and gh, no `kubectl logs`, no git, and one write on
+    GitHub, through the role's script."""
+    permissions = settings("incident")["permissions"]
+    assert {"Agent", "Task", "WebSearch", "WebFetch", "Bash(git *)"} <= set(permissions["deny"])
+    commands = [rule.removeprefix("Bash(").removesuffix(")") for rule in permissions["allow"] if rule.startswith("Bash(")]
+    assert [rule for rule in commands if rule.startswith("kubectl")] == ["kubectl get *", "kubectl describe *", "kubectl top *", "kubectl events *"]
+    reads = ("gh issue view ", "gh issue list ", "gh pr view ", "gh pr diff ", "gh pr list ", "gh run list ", "gh run view ")
+    assert all(rule.startswith(reads) for rule in commands if rule.startswith("gh"))
+    assert sorted(rule for rule in commands if rule.startswith("python3")) == [
+        "python3 kit/check/git_read.py *",
+        "python3 kit/check/result_check.py kit/check/result.schema.json result.json",
+        "python3 kit/role/issue.py file --title-file title.txt --file issue.md",
+    ]
+    assert tool_rules(permissions) == {f"{tool}({name})" for tool in ("Write", "Edit") for name in ("title.txt", "issue.md", "result.json")}
+
+
+def test_the_incident_role_says_the_rules_a_page_is_worked_by():
+    """homelab#4070 and homelab#3696's decisions: the timeline first, a page that still needs
+    something is never closed with nothing holding it, a lead is no cause, the rule's label
+    is the ceiling, a fold needs a shown cause, and a database is metadata only."""
+    text = " ".join((DEFINITION / "roles" / "incident" / "AGENTS.md").read_text().split())
+    for rule in (
+        "**read it first**",
+        "Never close a page that still needs something until an open issue, a `work` item or an operator's item holds it",
+        "**A lead is a place to look, not a cause.**",
+        "you may only confirm it or go lower",
+        "with `warning`, `P2` is the highest",
+        "Fold on a shown cause, never on two pages being close in time.",
+        "**A database is metadata only.**",
+        "You push no code.",
+    ):
+        assert rule in text
+    # The scale's four levels as the assess role has them (homelab#3711).
+    assess = " ".join((DEFINITION / "roles" / "assess" / "AGENTS.md").read_text().split())
+    scale = assess.split("- `P0`:", 1)[1].split("Set it with", 1)[0].strip()
+    assert f"- `P0`: {scale}" in text
+    # The role's example has only keys the check takes.
+    schema = incidents.schema(result_check.load_schema(RESULTS / "incident.json"), result_check.load_schema(RESULTS / "assess.json"))
+    raw = (DEFINITION / "roles" / "incident" / "AGENTS.md").read_text().split("\n## The result\n", 1)[1]
+    example = json.loads(raw.split("```json\n", 1)[1].split("```", 1)[0].replace("<16 hex digits>", "0" * 16))
+    assert result_check.check(example, schema) == []
 
 
 def test_assess_takes_a_bug_seen_wake():

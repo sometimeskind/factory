@@ -303,6 +303,8 @@ class RunBoard(Protocol):
     async def create_item(self, item: dict[str, Any], key: str | None) -> dict[str, Any]: ...
     async def my_issue_items(self) -> dict[str, Any]: ...
     async def write_work_item(self, work: dict[str, Any]) -> dict[str, Any]: ...
+    async def add_timeline_entry(self, text: str, kind: str) -> dict[str, Any]: ...
+    async def fold_page(self, key: str) -> dict[str, Any]: ...
     async def close_my_item(self, result: dict[str, Any]) -> dict[str, Any]: ...
     async def release_my_item(self, reason: str, not_before: str | None) -> dict[str, Any]: ...
 
@@ -331,9 +333,19 @@ class McpRunBoard(_McpClient):
         return await self._call("my_issue_items", {})
 
     async def write_work_item(self, work: dict[str, Any]) -> dict[str, Any]:
-        """For an assess run: the `work` item for its issue (`repo`, `files`, `evidence`). An
-        open one comes back in its place, with a `note`."""
+        """For an assess run: the `work` item for its issue (`repo`, `files`, `evidence`); an
+        incident run names the issue too (`issue`). An open one comes back in its place, with
+        a `note`."""
         return await self._call("write_work_item", work)
+
+    async def add_timeline_entry(self, text: str, kind: str) -> dict[str, Any]:
+        """For an incident run: a `note`, an `action` or a `severity` on its page's timeline."""
+        return await self._call("add_timeline_entry", {"text": text, "kind": kind})
+
+    async def fold_page(self, key: str) -> dict[str, Any]:
+        """For an incident run: fold the page under `key` (`alert:<ref>`) into its own. The
+        board refuses a page whose item is closed or is not an incident's."""
+        return await self._call("fold_page", {"group_key_ref": key})
 
     async def _last_call(self, tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
         """A call that kills the run's token. The MCP client checks a tool's answer against

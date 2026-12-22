@@ -285,7 +285,9 @@ mode = "run"
 # runs can't read another's transcripts (#3001).
 # plan since homelab#4132: assess hands it an issue too large for one repository's few pull
 # requests.
-switched_on = ["deploy-check", "review", "assess", "work", "plan"]
+# incident since homelab#4070. It has an item only while the board writes pages as incidents
+# (FACTORY_BOARD_ALERT_STAGE in homelab's kubernetes/factory-board/).
+switched_on = ["deploy-check", "review", "assess", "work", "plan", "incident"]
 # Nothing starts while pilot has less memory available than this.
 memory_floor_mb = 1536
 # At most this many starts in any hour, of every stage but deploy-check. Since #3240 the usage

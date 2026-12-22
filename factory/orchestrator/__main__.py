@@ -887,6 +887,8 @@ async def _main(args: argparse.Namespace) -> int:
         # token: `_start` calls the runner while `queue` is open, after the claim, so a board
         # that refuses releases the claim as `start-failed`.
         result_schemas=queue.result_schemas,
+        # The other pages for an incident run's kit (homelab#4070), over the same connection.
+        pipeline_items=queue.list_pipeline_items,
     )
     starter = Starter(
         runner,
