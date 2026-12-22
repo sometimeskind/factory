@@ -443,6 +443,14 @@ async def dispatch(
         _line(event="dispatch", mode=cfg.dispatcher_mode, does="none", gate="reconciler-failed")
         return 0
 
+    if starter is not None:
+        # First, and whatever the board and the reconciler said: a live run's GitHub token
+        # ends on the clock (homelab#3482). It logs each run's failure itself; anything else
+        # (a record that can't be read) is said here and is never in the way of the pass.
+        try:
+            await starter.runner.renew_tokens(starter.mint, now)
+        except Exception as exc:  # noqa: BLE001 - the pass goes on
+            _line(event="error", error=json.dumps(f"token renewal: {type(exc).__name__}: {str(exc)[:200]}"))
     # After a failed pass the board is opened only for a run that may have ended.
     if board is None or (not reconciled and (starter is None or not starter.runner.has_runs())):
         return unreconciled()

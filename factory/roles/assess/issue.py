@@ -46,7 +46,7 @@ five things and nothing else, each to the one place the run's own item names.
         on a repo that lacks them gh refuses, and so does the script.
 
 No text is posted that holds one of the unit's credentials (the run's GitHub token, the
-harness's): a run that was talked into reading one can't publish it through this script
+harness's) or the run's renewed GitHub token (`kit/github-token`, homelab#3482): a run that was talked into reading one can't publish it through this script
 as it stands. An encoded copy is not caught: this is a tripwire, not the boundary.
 
 The issue is never an argument: it is `fields.issue` of `kit/item.json`, beside this file's
@@ -65,6 +65,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 ITEM = Path(__file__).resolve().parent.parent / "item.json"
+# A run past its first hour has its GitHub token here, renewed (homelab#3482): beside
+# item.json in the kit, where the wrapper writes it. The unit's credential is its first one.
+RENEWED_TOKEN = ITEM.parent / "github-token"
 # The run's ID is the runner's, in the kit's manifest beside the item.
 MANIFEST = "manifest.json"
 # The board's items about the issue, as the runner read them at the start (`my_issue_items`),
@@ -113,16 +116,22 @@ class Unlinked(Refused):
 
 
 def _credentials() -> list[str]:
-    """What the unit's credential files hold (systemd's LoadCredential=), to keep out of
-    anything posted."""
+    """What the unit's credential files hold (systemd's LoadCredential=) and the run's renewed
+    GitHub token, to keep out of anything posted. The renewed one is looked for in the kit
+    whatever the environment says, and where the launcher names it
+    (FACTORY_GITHUB_TOKEN_FILE). A file that is not there or can't be read is no credential:
+    this script runs as the run's own user, so the run could not have read it either."""
     directory = os.environ.get("CREDENTIALS_DIRECTORY")
+    files = sorted(Path(directory).iterdir()) if directory and Path(directory).is_dir() else []
+    named = os.environ.get("FACTORY_GITHUB_TOKEN_FILE")
+    files += [RENEWED_TOKEN, *([Path(named)] if named else [])]
     found = []
-    for path in sorted(Path(directory).iterdir()) if directory and Path(directory).is_dir() else ():
+    for path in files:
         try:
             value = path.read_text().strip()
         except (OSError, ValueError):
             continue
-        if len(value) >= 16:
+        if len(value) >= 16 and value not in found:
             found.append(value)
     return found
 

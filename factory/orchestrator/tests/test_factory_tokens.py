@@ -146,3 +146,47 @@ def test_gh_app_token_output_that_is_not_json_is_not_quoted(tmp_path, monkeypatc
     with pytest.raises(tokens.TokenError, match="no JSON") as raised:
         tokens.gh_app_token({"repositories": ["homelab"], "permissions": {"contents": "read"}})
     assert TOKEN not in str(raised.value) and raised.value.__cause__ is None
+
+
+# --- a live run's renewal (homelab#3482) ---
+
+HELD = {"repositories": ["sometimeskind/homelab", "sometimeskind/music-pipeline"], "permissions": {"contents": "read", "metadata": "read"}}
+
+
+def test_a_renewal_asks_for_what_the_first_token_had_and_never_shows_the_token():
+    requests = []
+
+    def call(request):
+        requests.append(request)
+        return granted(request)
+
+    token = tokens.renew(HELD["repositories"], HELD["permissions"], call)
+    assert requests == [{"repositories": ["homelab", "music-pipeline"], "permissions": {"contents": "read", "metadata": "read"}}]
+    assert token.token == Secret(TOKEN) and token.repositories == tuple(HELD["repositories"])
+    assert TOKEN not in repr(token) and TOKEN not in str(tokens.held(token))
+    assert tokens.held(token) == {"expires_at": "2026-11-24T13:00:00Z", **HELD}
+
+
+@pytest.mark.parametrize("answer", [{"extra": {"contents": "write"}}, {"extra": {"issues": "read"}}, {"repos": ["homelab", "factory"]}, {"repos": []}])
+def test_a_renewal_s_answer_is_checked_as_the_first_one_was(answer):
+    with pytest.raises(tokens.TokenError) as raised:
+        tokens.renew(HELD["repositories"], HELD["permissions"], lambda request: granted(request, **answer))
+    assert TOKEN not in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    ("repositories", "permissions"),
+    [
+        ([], HELD["permissions"]),
+        (None, HELD["permissions"]),
+        ("sometimeskind/homelab", HELD["permissions"]),
+        (["homelab"], HELD["permissions"]),
+        (["sometimeskind/homelab", "another-owner/homelab"], HELD["permissions"]),
+        (HELD["repositories"], {}),
+        (HELD["repositories"], None),
+        (HELD["repositories"], {"contents": "all"}),
+    ],
+)
+def test_a_renewal_from_a_damaged_record_makes_no_token_call(repositories, permissions):
+    with pytest.raises(tokens.TokenError):
+        tokens.renew(repositories, permissions, lambda request: pytest.fail("the token call was made"))
