@@ -153,10 +153,10 @@ homelab#3978).
 - **What is chained.** `[chain]` in `factory/factory.toml` lists each image of ours the
   cluster pins (`[[chain.images]]`: its repo and the workflow that builds it) or leaves it
   `outside`. A merge is chained when it builds one (`chain.images`): every merge of a
-  satellite in the table, and a homelab PR that changes a chained image's `docker/<image>/`,
-  which is chained as a whole, its manifests' change included. A merge that builds only an
-  image outside the chain (proton-bridge, whose build sets no revision label) keeps the deploy
-  check it had before.
+  satellite in the table, and a homelab PR under an image's `path` there, which is chained as a
+  whole, its manifests' change included. No image has a `path` since homelab's own moved to
+  homelab-images (homelab#3152). A merge that builds only an image outside the chain keeps the
+  deploy check it had before.
 - **The link** (`chain.read`, in the tick). A digest PR is a dependency bot's PR in homelab,
   open or merged. Its pins are the `ghcr.io/sometimeskind/<image>@sha256:` the lines of its
   diff add (`chain.pins`), and each pinned image's config carries the commit its build ran on
@@ -176,8 +176,8 @@ homelab#3978).
 - **Was an image built.** While no digest PR carries the merge, its build is read
   (`GitHub.build`, the workflow's push runs on the merge commit). None ran, fifteen minutes
   after the merge (`BUILD_GRACE`): the check is written closed as `nothing-to-deploy` for a
-  satellite, and as before the chain for a homelab PR. The build failed: a `decision` for the
-  operator, keyed `chain-build:<repo>:<pr>`. It built and no open or merged digest PR carries
+  satellite (a merge in homelab-images that changes no image is one), and as before the chain
+  for a homelab PR. The build failed: a `decision` for the operator, keyed `chain-build:<repo>:<pr>`. It built and no open or merged digest PR carries
   the merge `digest_wait_hours` (3) after it: a `decision`, keyed `chain-digest:<repo>:<pr>`
   (Renovate opened no digest PR for the image). Each is written once, and the check still waits for
   a digest PR: a later build carries an earlier merge too. Once an open or merged digest PR

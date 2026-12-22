@@ -88,10 +88,8 @@ def what(found, items=(), now=NOW, cfg=CFG):
 def test_the_committed_config_exempts_every_image_and_can_verify_each_satellites():
     chain = config_module.load().chain
     assert chain.unattested == {image.name for image in chain.images} | set(chain.outside)
-    # GitHub attests nothing for homelab, a private repo: those name no workflow to verify.
-    assert {image.name for image in chain.images if image.workflow_file is None} == {
-        image.name for image in chain.images if image.repo == HOMELAB
-    }
+    # homelab's own moved to a public repo (homelab#3152): GitHub attests nothing for a private one.
+    assert [image.name for image in chain.images if image.workflow_file is None or image.repo == HOMELAB] == []
 
 
 def test_an_exempt_images_digest_pr_goes_as_before_and_nobody_is_asked(tmp_path, monkeypatch, capsys):

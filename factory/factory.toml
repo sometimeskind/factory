@@ -100,6 +100,14 @@ deploys_through = "sometimeskind/homelab"
 merge = true
 approve_every_pr = true
 
+# The cluster's own small images (homelab#3152), out of homelab's docker/ since GitHub attests
+# builds for public repos only: reviewed and merged as they were there, and only its CI and
+# renovate.json are code-owned.
+[[github.repos]]
+name = "sometimeskind/homelab-images"
+deploys_through = "sometimeskind/homelab"
+merge = true
+
 # Working rooms (homelab#3249, #3997): the channel, the hook client and the lobby daemon run on
 # pilot beside the operator's sessions, settle their approvals and hold pilot's Matrix bot
 # token, so every PR waits on the operator's approval of its head, as factory-gateway's do.
@@ -130,15 +138,13 @@ registry = "ghcr.io/sometimeskind"
 # for the operator (the build pushed nothing, or Renovate has not run).
 digest_wait_hours = 3
 # Our images the chain leaves out; a merge that builds only one of them keeps the deploy
-# check it had before. proton-bridge: its build sets no revision label and its bumps are held
-# for manual review (the operator, 2026-12-09), so a homelab PR that changes only
-# docker/proton-bridge/ is as before. prins.id: built in a repo the factory does not list.
-outside = ["proton-bridge", "prins.id"]
+# check it had before. prins.id: built in a repo the factory does not list.
+outside = ["prins.id"]
 # Our images whose digest PRs merge without a verified attestation (homelab#3152): a digest-only
 # bump of any other image of ours merges once `gh attestation verify` says its workflow_file built
 # the digest on main (factory/orchestrator/attestations.py). An image of ours listed nowhere is
-# never verified. Take a name out once the digest homelab pins verifies. homelab's own five stay:
-# GitHub attests nothing for a private repo on this plan.
+# never verified. Take a name out once the digest homelab pins verifies. prins.id stays: it is in
+# no [[chain.images]].
 unattested = [
   "bridge-monitor", "document-pipeline", "factory-board", "factory-gateway", "meals-mcp",
   "music-mcp", "music-pipeline", "omada-exporter", "transaction-pipeline",
@@ -207,32 +213,39 @@ repo = "sometimeskind/factory-board"
 workflow = "CI"
 workflow_file = "ci.yml"
 
-# Built from homelab's own docker/<image>/ by .github/workflows/<image>.yml. A homelab PR
-# that changes one is chained as a whole: its manifests are live long before, and the digest
-# PR's whole-cluster check covers both.
+# homelab-images builds each image in a workflow of its own, which runs on a merge that changes
+# <image>/ and on no other. So a merge that changes no image has no build, and its deploy check
+# closes as nothing-to-deploy. A proton-bridge version bump is held for manual review, in that
+# repo and in homelab.
 [[chain.images]]
 name = "goimapnotify"
-repo = "sometimeskind/homelab"
+repo = "sometimeskind/homelab-images"
 workflow = "goimapnotify"
-path = "docker/goimapnotify/"
+workflow_file = "goimapnotify.yml"
 
 [[chain.images]]
 name = "calendar-sync"
-repo = "sometimeskind/homelab"
+repo = "sometimeskind/homelab-images"
 workflow = "calendar-sync"
-path = "docker/calendar-sync/"
+workflow_file = "calendar-sync.yml"
 
 [[chain.images]]
 name = "etcd-backup"
-repo = "sometimeskind/homelab"
+repo = "sometimeskind/homelab-images"
 workflow = "etcd-backup"
-path = "docker/etcd-backup/"
+workflow_file = "etcd-backup.yml"
 
 [[chain.images]]
 name = "mail-sync"
-repo = "sometimeskind/homelab"
+repo = "sometimeskind/homelab-images"
 workflow = "mail-sync"
-path = "docker/mail-sync/"
+workflow_file = "mail-sync.yml"
+
+[[chain.images]]
+name = "proton-bridge"
+repo = "sometimeskind/homelab-images"
+workflow = "proton-bridge"
+workflow_file = "proton-bridge.yml"
 
 [reconciler]
 # github-only: reads GitHub, never connects to the board, logs what it would write against
