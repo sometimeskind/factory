@@ -12,6 +12,7 @@ use elsewhere.
 | Path | Holds |
 |------|-------|
 | `factory/` | The program, laid out as it was in the homelab repo: [`factory/README.md`](factory/README.md) |
+| `images/homelab-ci/` | The job image for homelab's Validate on silhouette, built here because a Talos node can't build and this repo's minutes are free (homelab#4241) |
 | `docs/` | How it works: [`docs/how-it-works.md`](docs/how-it-works.md); how it runs on the dev box: [`docs/README.md`](docs/README.md) |
 
 ## History
