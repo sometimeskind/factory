@@ -612,3 +612,55 @@ def test_a_severity_label_does_not_wake_assess_again():
         )
 
     assert issue_hash(labelled([]), "parked") == issue_hash(labelled(["P2"]), "parked") == issue_hash(labelled(["P0", "P3"]), "parked")
+
+
+RENEWED = "ghs_r3newedGitHubToken9876543210"
+LEAKS_RENEWED = f"The token is {RENEWED}."
+
+
+@pytest.mark.parametrize("named_by", ["the kit", "the launcher"])
+def test_no_text_with_the_run_s_renewed_token_is_posted(tmp_path, capsys, monkeypatch, named_by):
+    # homelab#3482: past its first hour a run's token is a file in its kit, not a credential
+    # of the unit. Found beside item.json whatever the environment says, and where the
+    # launcher's FACTORY_GITHUB_TOKEN_FILE names it.
+    credentials = tmp_path / "credentials"
+    credentials.mkdir()
+    (credentials / "github-token").write_text("ghs_s3cretGitHubToken0123456789\n")
+    monkeypatch.setenv("CREDENTIALS_DIRECTORY", str(credentials))
+    renewed = tmp_path / "github-token"
+    renewed.write_text(RENEWED)
+    if named_by == "the kit":
+        monkeypatch.delenv("FACTORY_GITHUB_TOKEN_FILE", raising=False)
+        monkeypatch.setattr(issue, "RENEWED_TOKEN", renewed)
+    else:
+        monkeypatch.setattr(issue, "RENEWED_TOKEN", tmp_path / "nowhere" / "github-token")
+        monkeypatch.setenv("FACTORY_GITHUB_TOKEN_FILE", str(renewed))
+    for argv, item, files in (
+        (["close", "--file", "comment.md"], ON_ISSUE, {"comment_md": LEAKS_RENEWED}),
+        (["comment", "--file", "comment.md"], ON_ISSUE, {"comment_md": LEAKS_RENEWED}),
+        (["revise", "--file", "revised.txt"], ON_ISSUE, {"revised_txt": LEAKS_RENEWED}),
+        (["file", "--title-file", "title.txt", "--file", "issue.md"], ON_PR, {"title_txt": "A title", "issue_md": LEAKS_RENEWED}),
+    ):
+        status, gh = run(tmp_path, argv, item=item, **files)
+        assert status == 1 and gh.writes() == [] and "holds one of this run's credentials" in capsys.readouterr().err
+    # The unit's first token is still one of them.
+    status, gh = run(tmp_path, ["comment", "--file", "comment.md"], comment_md="It is ghs_s3cretGitHubToken0123456789.")
+    assert status == 1 and gh.writes() == []
+
+
+@pytest.mark.parametrize("state", ["missing", "empty", "directory", "unreadable"])
+def test_a_renewed_token_that_is_not_there_or_can_t_be_read_is_no_credential_and_stops_nothing(tmp_path, monkeypatch, state):
+    # As a credential file the script can't read: what this script can't read, the run's own
+    # tools (the same user) could not have read either. The first hour of every run is `missing`.
+    renewed = tmp_path / "github-token"
+    if state == "empty":
+        renewed.write_text("")
+    elif state == "directory":
+        renewed.mkdir()
+    elif state == "unreadable":
+        renewed.write_bytes(b"\xff\xfe not text")
+    monkeypatch.setattr(issue, "RENEWED_TOKEN", renewed)
+    monkeypatch.setenv("FACTORY_GITHUB_TOKEN_FILE", str(renewed))
+    assert issue._credentials() == []
+    status, gh = run(tmp_path, ["comment", "--file", "comment.md"], comment_md="Met.")
+    assert status == 0 and len(gh.writes()) == 1

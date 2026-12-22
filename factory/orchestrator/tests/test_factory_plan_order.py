@@ -269,3 +269,37 @@ def test_the_golden_case_s_results_are_ones_the_board_takes():
     assert [result["close"]["outcome"] for result in results] == ["planned", "operator"]
     for result in results:
         assert result_check.check(result, schema) == []
+
+
+@pytest.mark.parametrize("named_by", ["the kit", "the launcher"])
+def test_a_line_with_the_run_s_renewed_token_is_refused_by_its_value(tmp_path, capsys, monkeypatch, named_by):
+    # homelab#3482: a plan run may pass its first hour. The value check does not rest on the
+    # shape check: this token has no shape the script knows.
+    renewed = tmp_path / "github-token"
+    renewed.write_text("a-renewed-token-of-no-known-shape-0123\n")
+    if named_by == "the kit":
+        monkeypatch.delenv("FACTORY_GITHUB_TOKEN_FILE", raising=False)
+        monkeypatch.setattr(order, "RENEWED_TOKEN", renewed)
+    else:
+        monkeypatch.setattr(order, "RENEWED_TOKEN", tmp_path / "nowhere" / "github-token")
+        monkeypatch.setenv("FACTORY_GITHUB_TOKEN_FILE", str(renewed))
+    assert not order.CREDENTIAL_SHAPES.search("a-renewed-token-of-no-known-shape-0123")
+    status, gh = run(tmp_path, "Use a-renewed-token-of-no-known-shape-0123 here.\n")
+    assert status == 1 and gh.calls == [] and "holds one of this run's credentials" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("state", ["missing", "empty", "directory", "unreadable"])
+def test_a_renewed_token_that_is_not_there_or_can_t_be_read_stops_no_list(tmp_path, monkeypatch, state):
+    renewed = tmp_path / "github-token"
+    if state == "empty":
+        renewed.write_text("")
+    elif state == "directory":
+        renewed.mkdir()
+    elif state == "unreadable":
+        renewed.write_bytes(b"\xff\xfe not text")
+    monkeypatch.setattr(order, "RENEWED_TOKEN", renewed)
+    monkeypatch.setenv("FACTORY_GITHUB_TOKEN_FILE", str(renewed))
+    assert order._credentials() == []
+    status, _ = run(tmp_path, LIST)
+    assert status == 0
+

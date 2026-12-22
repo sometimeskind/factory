@@ -26,7 +26,7 @@ author's. So the role allows no `gh issue` write: it allows this script, which a
         nothing).
 
 No text is posted that holds one of the unit's credentials (the run's GitHub token, the
-harness's) or that has a credential's shape (a GitHub, Anthropic, AWS or Slack token, a
+harness's), the run's renewed GitHub token (`kit/github-token`, homelab#3482) or that has a credential's shape (a GitHub, Anthropic, AWS or Slack token, a
 private key): a run talked into reading one can't publish it through this script as it
 stands. An encoded copy is not caught: this is a tripwire, not the boundary.
 
@@ -45,6 +45,9 @@ import unicodedata
 from pathlib import Path
 
 ITEM = Path(__file__).resolve().parent.parent / "item.json"
+# A run past its first hour has its GitHub token here, renewed (homelab#3482): beside
+# item.json in the kit, where the wrapper writes it. The unit's credential is its first one.
+RENEWED_TOKEN = ITEM.parent / "github-token"
 # A chunk's line, and how many one call takes.
 LINE_MAX = 300
 LINES_MAX = 20
@@ -76,16 +79,22 @@ class Refused(Exception):
 
 
 def _credentials() -> list[str]:
-    """What the unit's credential files hold (systemd's LoadCredential=), to keep out of
-    anything posted."""
+    """What the unit's credential files hold (systemd's LoadCredential=) and the run's renewed
+    GitHub token, to keep out of anything posted. The renewed one is looked for in the kit
+    whatever the environment says, and where the launcher names it
+    (FACTORY_GITHUB_TOKEN_FILE). A file that is not there or can't be read is no credential:
+    this script runs as the run's own user, so the run could not have read it either."""
     directory = os.environ.get("CREDENTIALS_DIRECTORY")
+    files = sorted(Path(directory).iterdir()) if directory and Path(directory).is_dir() else []
+    named = os.environ.get("FACTORY_GITHUB_TOKEN_FILE")
+    files += [RENEWED_TOKEN, *([Path(named)] if named else [])]
     found = []
-    for path in sorted(Path(directory).iterdir()) if directory and Path(directory).is_dir() else ():
+    for path in files:
         try:
             value = path.read_text().strip()
         except (OSError, ValueError):
             continue
-        if len(value) >= 16:
+        if len(value) >= 16 and value not in found:
             found.append(value)
     return found
 

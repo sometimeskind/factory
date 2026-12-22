@@ -47,6 +47,23 @@ that could still be starting it) and younger than its stage's cap, is released a
 hit its cap is left to expire and count: its claim is past the cap in every tick after the one
 that collected it, and that one skips the runs its own `finish` removed.
 
+**The token's renewal** (`renew_tokens`, in every tick, before anything else of the
+dispatcher's and whatever the board says; homelab#3482): an installation token lasts an hour
+and a run may last longer. The run's record keeps what its token is, never the token
+(`github_token`: when it ends, and the repos and permissions GitHub granted). For each record
+whose token ends within `RENEW_WITHIN` and whose unit is running, a new token is minted for
+those repos and permissions (`tokens.renew`) and handed on stdin to
+`sudo -n factory-run token <run>`, which writes it as `factory` to `kit/github-token` of the
+run's directory, whole or not at all; the run's `gh` and git read that file on every call,
+before the unit's own credential (homelab's `ucore/factory/factory-gh.sh`). The wrapper
+refuses a run whose unit is not running, so a finished, stopped or unknown run gets none, and
+it finds the directory from the unit, so a token can reach no other run's. One
+`event=token run=… outcome=renewed expires=…` line per renewal. One that fails (the token
+call, a wrapper from before the verb, a unit that ended meanwhile) is one
+`event=token … outcome=failed` line, changes nothing for the run, and is tried again
+`RENEW_RETRY` later: not in the very next tick, since each try signs with the App's key, a
+1Password read. A record from before the field (a run an older tick started) is left alone.
+
 **The end** (`finish`, in every tick, as `core`): the unit is started with
 `RemainAfterExit=yes`, so a finished run stays `active (exited)` or `failed` with its result
 until the runner collects it, and nothing has to watch it in between: a tick is a oneshot,
@@ -116,6 +133,7 @@ from . import (
     result_check,
     ticket_caps,
     tickets,
+    tokens,
 )
 from . import usage as usage_module
 from .board import DispatcherBoard, RunBoard
@@ -123,7 +141,7 @@ from .config import Config, Repo, Seat
 from .dispatcher import USAGE_LIMIT_FLAG
 from .github import DEPENDENCY_AUTHORS, Merge
 from .secret import Secret
-from .tokens import GitHubToken
+from .tokens import GitHubToken, Mint
 
 # The run ID as new_run_id makes it; the wrapper checks the same shape.
 RUN_ID = re.compile(r"(assess|work|review|deploy-check|plan|retro|health|digest)-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6}")
@@ -205,6 +223,15 @@ REFUSAL_CHARS = 1000
 RELEASE_UNTIL = timedelta(hours=24)
 
 
+# A live run's GitHub token is renewed once it ends within this (homelab#3482), and a failed
+# renewal is tried again this much later: three tries before the token ends, each a 1Password
+# read and a token call.
+RENEW_WITHIN = timedelta(minutes=15)
+RENEW_RETRY = timedelta(minutes=5)
+# How long an installation token lasts, for a record whose `expires_at` can't be read.
+TOKEN_LIFETIME = timedelta(hours=1)
+
+
 class RunnerError(RuntimeError):
     pass
 
@@ -252,6 +279,11 @@ class Runner(Protocol):
 
     def has_runs(self) -> bool:
         """Whether a run was started and not cleaned up yet."""
+        ...
+
+    async def renew_tokens(self, mint: Mint, now: datetime) -> None:
+        """Renew the GitHub token of every live run whose token is about to end. Never
+        raises: a renewal that fails is logged and tried again."""
         ...
 
     async def release_lost(self, board: DispatcherBoard, running: list[dict[str, Any]], now: datetime) -> list[dict[str, Any]]:
@@ -1157,7 +1189,12 @@ class SystemdRunner:
             page = {} if page_key(item) is None else {"page_key": page_key(item)}
             # The schema the kit has, for the check before the submit (homelab#4166).
             checked = {"result_schema": schema}
-            _write_whole(self._records / f"{run.run_id}.json", manifest | start | whose | reviewed | release | page | checked)
+            # What the run's GitHub token is, never the token, for its renewal (homelab#3482).
+            github_held = {} if run.github_token is None else {"github_token": tokens.held(run.github_token)}
+            _write_whole(
+                self._records / f"{run.run_id}.json",
+                manifest | start | whose | reviewed | release | page | checked | github_held,
+            )
             has_token = "yes" if run.github_token is not None else "no"
             parked = [home] if home else []
             await asyncio.to_thread(self._sudo, ["start", run.run_id, str(run.cap_minutes), has_token, *parked], packed)
@@ -1168,6 +1205,61 @@ class SystemdRunner:
         finally:
             # PID 1 has read it by the time the start returns (Type=exec).
             github.unlink(missing_ok=True)
+
+    def _renewal_due(self, record: dict[str, Any], now: datetime) -> bool:
+        """Whether the record's token ends within RENEW_WITHIN (or has ended: the run may
+        still be going) and no try was made in the last RENEW_RETRY."""
+        held = record.get("github_token")
+        if not isinstance(held, dict) or "handled" in record:
+            return False
+        try:
+            expires = datetime.fromisoformat(str(held.get("expires_at")))
+            if expires.tzinfo is None:
+                raise ValueError
+        except ValueError:
+            # GitHub's answer had no time the record could keep: an hour from the start.
+            try:
+                expires = datetime.fromisoformat(str(record.get("started_at"))) + TOKEN_LIFETIME
+            except (ValueError, TypeError):
+                return False
+        try:
+            tried = datetime.fromisoformat(str(held.get("tried_at")))
+        except ValueError:
+            tried = None
+        try:
+            return expires - now <= RENEW_WITHIN and (tried is None or now - tried >= RENEW_RETRY)
+        except TypeError:
+            return False
+
+    async def renew_tokens(self, mint: Mint, now: datetime) -> None:
+        """Renew the GitHub token of every live run whose token ends within RENEW_WITHIN
+        (homelab#3482, the module's "The token's renewal"). The new token goes from the token
+        call to the wrapper's stdin and nowhere else: no file of `core`'s, no argument, no
+        log line."""
+        for record in self.records():
+            if not self._renewal_due(record, now):
+                continue
+            run_id = record["run_id"]
+            held = record["github_token"]
+            new: GitHubToken | None = None
+            try:
+                state = await asyncio.to_thread(self._show, run_id)
+                if not (state.active == "active" and state.sub == "running"):
+                    # Not started yet, or over: `finish` has it from here.
+                    continue
+                # Kept before the try, so a tick killed in it is not tried again at once.
+                held["tried_at"] = now.isoformat(timespec="seconds")
+                _write_whole(self._records / f"{run_id}.json", record)
+                new = await asyncio.to_thread(tokens.renew, held.get("repositories"), held.get("permissions"), mint)
+                await asyncio.to_thread(self._sudo, ["token", run_id], new.token.reveal().encode())
+                record["github_token"] = tokens.held(new)
+                _write_whole(self._records / f"{run_id}.json", record)
+                _line(event="token", run=run_id, outcome="renewed", expires=_word(new.expires_at))
+            except Exception as exc:  # noqa: BLE001 - logged and tried again; the run goes on
+                said = f"{type(exc).__name__}: {exc}"
+                if new is not None:
+                    said = said.replace(new.token.reveal(), "***")
+                _line(event="token", run=run_id, outcome="failed", error=json.dumps(said[:200]))
 
     def _release_refused(self, item: dict[str, Any]) -> list[str]:
         """Why this deploy check's run may not release (`release_refused`), from the PR as

@@ -846,6 +846,8 @@ class FakeRunner:
         self.pending = True
         # The items whose claim release_lost gives back, and the claims it was shown.
         self.lost, self.looked = set(lost), []
+        # The token call and the time renew_tokens was given, once a pass.
+        self.renewed = []
 
     async def release_lost(self, board, running, now):
         self.looked.append((list(running), now))
@@ -858,6 +860,9 @@ class FakeRunner:
 
     def has_runs(self):
         return self.pending
+
+    async def renew_tokens(self, mint, now):
+        self.renewed.append((mint, now))
 
     async def finish(self, board):
         # The board's claims as finish saw them: before or after this tick's claim.
@@ -961,6 +966,27 @@ def test_a_board_that_refuses_the_dispatcher_fails_the_tick_after_the_reconciler
     out = capsys.readouterr().out
     assert status == 1 and board.heartbeats == 1 and [w[0]["issue"]["number"] for w in board.writes] == [101]
     assert "event=error" in out and "dispatcher: 401" in out and "event=dispatch" not in out
+
+
+def test_every_pass_renews_the_live_runs_tokens_first_with_the_starter_s_token_call(tmp_path):
+    # homelab#3482: before the board is opened, so a board that refuses is not in its way.
+    runner, mint = FakeRunner(), fake_mint([])
+    starter = Starter(runner, tmp_path / "starts.json", mint)
+    assert dispatched(FakeBoard(), FakeQueue(fail=True), tmp_path, starter=starter) == 1
+    assert runner.renewed == [(mint, NOW)] and runner.finished == []
+
+
+def test_a_renewal_that_raises_is_said_and_the_pass_goes_on(tmp_path, capsys):
+    class Raising(FakeRunner):
+        async def renew_tokens(self, mint, now):
+            raise OSError("the records can't be read")
+
+    runner = Raising()
+    starter = Starter(runner, tmp_path / "starts.json", fake_mint([]))
+    assert dispatched(FakeBoard(), FakeQueue([queued_assess()]), tmp_path, starter=starter) == 0
+    out = capsys.readouterr().out
+    assert "token renewal: OSError: the records can't be read" in out and runner.finished == [0]
+    assert len(dispatch_lines(out)) == 1
 
 
 def test_a_dry_run_claims_nothing(tmp_path):
