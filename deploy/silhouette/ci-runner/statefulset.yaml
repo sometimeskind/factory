@@ -62,9 +62,11 @@ spec:
         volumeMounts:
         - name: state
           mountPath: /state
-        # The runner's work directory, the claim the hooks mount into every job pod.
+        # The runner's work directory, the claim the hooks mount into every job pod (the hooks find
+        # it as RUNNER_WORKSPACE's parent). Not inside /state: a mount nested in another volume
+        # makes the runtime create its parent directories there as root, which the runner can't write.
         - name: work
-          mountPath: /state/runner/_work
+          mountPath: /work
         - name: scripts
           mountPath: /scripts
           readOnly: true
