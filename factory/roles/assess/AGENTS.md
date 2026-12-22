@@ -134,9 +134,10 @@ answer.
    one back.
 5. **Take the operator's answers in.** When an answer changes what the issue asks (an
    option picked, a reply that narrows or widens it) and the issue's text doesn't say so
-   yet, write the change as one line to `revised.txt` and run
-   `python3 kit/role/issue.py revise --file revised.txt`, which adds an `Intent revised`
-   line to the end of the body. That line is the factory's own edit, and the reconciler
+   yet, write the change as one line, with the item's ID and the answer, to `revised.txt` and
+   run `python3 kit/role/issue.py revise --file revised.txt`, which adds an `Intent revised`
+   line to the end of the body. You write no decision note: the work pull request that
+   enacts the answer carries it (#3999). That line is the factory's own edit, and the reconciler
    takes it as no change (#3843): no second assessment follows, and a `work` item this run
    writes is not stale. So go on with step 6 in the same run, and judge what follows (and
    the rows of step 3) by the issue as revised. Revise once a run: a second line, or any

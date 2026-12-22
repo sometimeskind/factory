@@ -27,7 +27,7 @@ and the run's record keeps the one it started with, which its end is read by.
    fetched again.
 4. Pack the kit (the manifest, the item, the harness's command line, the role, the system
    prompt, the result check and the schema of step 3, for a review run the text of the issues its
-   PR references, read here with `core`'s `gh`, and for a deploy check why its release is
+   PR references with their trusted comments, read here with `core`'s `gh`, and for a deploy check why its release is
    refused, from the merged PR as `gh` reads it, #3657; for an assess run the probes of its
    issue's latest closed `work` item with its PR's merge time, #3680) and hand it on stdin to
    `sudo -n /usr/local/libexec/factory/factory-run start <run> <cap> <yes|no>`, the one
