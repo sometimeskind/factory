@@ -13,6 +13,7 @@ use elsewhere.
 |------|-------|
 | `factory/` | The program, laid out as it was in the homelab repo: [`factory/README.md`](factory/README.md) |
 | `images/homelab-ci/` | The job image for homelab's Validate on silhouette, built here because a Talos node can't build and this repo's minutes are free (homelab#4241) |
+| `infra/silhouette/` | The factory host's Talos layer: install, disk split, and the bootstrap of its own ArgoCD: [`infra/silhouette/README.md`](infra/silhouette/README.md) (homelab#4224) |
 | `deploy/silhouette/` | What runs on silhouette, the factory host, synced by its own ArgoCD: [`deploy/silhouette/README.md`](deploy/silhouette/README.md) (homelab#4239) |
 | `docs/` | How it works: [`docs/how-it-works.md`](docs/how-it-works.md); how it runs on the dev box: [`docs/README.md`](docs/README.md) |
 

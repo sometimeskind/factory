@@ -1,5 +1,5 @@
 # rancher/local-path-provisioner (homelab#4239): the default StorageClass on silhouette. Volumes are
-# directories on the local-path user volume, the NVMe's space past EPHEMERAL (homelab factory-host/,
+# directories on the local-path user volume, the NVMe's space past EPHEMERAL (infra/silhouette/,
 # /var/mnt/local-path). One node, so no replication: what lives here is rebuildable (CI
 # workspaces, tool caches) or comes from git.
 apiVersion: kustomize.config.k8s.io/v1beta1

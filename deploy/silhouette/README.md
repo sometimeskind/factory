@@ -2,8 +2,8 @@
 
 What runs on **silhouette**, the factory host: the Beelink as a standalone single-node Talos
 cluster in the homelab's DMZ (homelab#4224). Its own ArgoCD syncs this directory from trunk
-(homelab `factory-host/root-app.yaml`, homelab#4239). The Talos layer, the bootstrap and the admin
-credentials live in homelab's `factory-host/`.
+(`infra/silhouette/root-app.yaml`, homelab#4239). The Talos layer and the bootstrap are
+[`infra/silhouette/`](../../infra/silhouette/README.md).
 
 It lives here, not in homelab:
 - it sits beside the program it runs (the factory's runs move here as pods, homelab#3913);

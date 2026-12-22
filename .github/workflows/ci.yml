@@ -64,3 +64,31 @@ jobs:
               kubectl kustomize "${dir}" | "$RUNNER_TEMP/kube-linter" lint --config .kube-linter.yaml -
             fi
           done
+
+  # infra/silhouette, the factory host's Talos layer (homelab#4224): format, validate and the
+  # offline tests (the machine config rendered with the real generator). No backend, no apply.
+  terraform:
+    name: Terraform
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: "~1.17.0"
+          terraform_wrapper: false
+
+      - name: Format
+        run: terraform fmt -check -recursive infra
+
+      - name: Image module
+        run: |
+          terraform -chdir=infra/silhouette/image init -backend=false -input=false
+          terraform -chdir=infra/silhouette/image test
+
+      - name: silhouette
+        run: |
+          terraform -chdir=infra/silhouette init -backend=false -input=false
+          terraform -chdir=infra/silhouette validate
+          terraform -chdir=infra/silhouette test
+
