@@ -107,7 +107,8 @@ The rules (docs/how-it-works.md, "Rules that hold across the stages"; docs/READM
   it as done on the approval or the merge, and as superseded when the head moves, the PR
   goes back to draft or is closed, or a review blocks the head it is on (`review-block`; a
   dependency bot's, written on a block after Merge anyway, stays). An item someone else wrote (a session's, held by the
-  operator) is left alone, and stands in the new one's place. One the operator rejected is
+  operator) is left alone here, and stands in the new one's place: closes_on.py closes it on
+  the approval or the merge (homelab#4104). One the operator rejected is
   not written again for the same head. With each one written, the operator is asked for a
   review on GitHub (`request_reviews`): CODEOWNERS asks only for a code-owned path, and only
   when the PR is opened or leaves draft.
