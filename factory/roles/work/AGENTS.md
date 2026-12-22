@@ -119,7 +119,10 @@ summary.
    them and, in `homelab`, the domain's `docs/<domain>/README.md`.
 5. **Write the change.** Only what the issue asks: no unrelated refactor, no second fix, no
    changed default, no new dependency the fix does not need. A fact about the domain that
-   your change makes untrue is corrected in its doc in the same pull request.
+   your change makes untrue is corrected in its doc in the same pull request. One that
+   enacts an answered decision (an `Intent revised` line with an item's ID) carries its
+   decision note, unless there is one: what was decided, why and the item's ID, with the
+   repository's other notes (`docs/`). In a repository that keeps none, the body says so.
 6. **A bug fix comes with a test, and CI shows it failing first.** Commit and push the test
    alone, open the pull request as a draft, wait for the run on that commit to fail for the
    right reason, then commit the fix. A change that fixes no bug (a feature, docs, config)

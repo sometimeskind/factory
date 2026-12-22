@@ -868,7 +868,8 @@ def issue_files(
     repo: str, number: int, issue_repo: str, trusted: frozenset[str] | tuple[str, ...] | list[str], run: Run = _run
 ) -> dict[str, bytes]:
     """The issues a PR references, as files for a review run's kit: `issues/<number>.md`,
-    each with the issue's title, state and body as they are now.
+    each with the issue's title, state, body and trusted comments as they are now: a wrap-up
+    PR's body links the comment that shows its done-when rows met (homelab#3994).
 
     Which issues: the same as a deploy-check item's (`body_refs` on the PR body, and
     GitHub's closing references), in the repo whose issues are assessed, the lowest
@@ -892,8 +893,24 @@ def issue_files(
             numbers.add(closing["number"])
     files = {}
     for issue in sorted(numbers)[:KIT_ISSUES_MAX]:
-        files |= issue_file(issue_repo, issue, trusted, run)
+        files |= issue_file(issue_repo, issue, trusted, run, comments=True)
     return files
+
+
+def _issue_comments(repo: str, number: int, run: Run) -> list[dict]:
+    """An issue's comments, oldest first, from REST: `gh issue view --json comments` gives a
+    bot's login bare, as a person's account of that name would have it."""
+    done = run(["api", "--paginate", "--slurp", f"repos/{repo}/issues/{number}/comments?per_page=100"])
+    if done.returncode != 0:
+        raise GitHubError(f"gh api issues/{number}/comments: {done.stderr.strip()[:200]}")
+    return [comment for page in json.loads(done.stdout) for comment in page]
+
+
+def _rest_login(user: dict | None) -> str:
+    """REST's `<slug>[bot]`, which no person's login can be, as `app/<slug>`: how gh and
+    [github] trusted_authors spell an App."""
+    login = (user or {}).get("login") or ""
+    return f"app/{login.removesuffix('[bot]')}" if login.endswith("[bot]") else login
 
 
 def issue_file(
@@ -901,11 +918,10 @@ def issue_file(
 ) -> dict[str, bytes]:
     """One issue as a file for a run's kit, `issues/<number>.md`: its title, state and body
     as they are now, read as `core`, so the run's own token needs no read of the issue's
-    repository. With `comments`, the comments of trusted authors follow, oldest first, and
-    the others are counted and withheld. An issue opened by anyone but a trusted author
+    repository. With `comments`, the comments of trusted authors follow, oldest first,
+    each under its URL, and the others are counted and withheld. An issue opened by anyone but a trusted author
     gets a file that withholds all of it. A failed read raises."""
-    fields = "title,body,state,author" + (",comments" if comments else "")
-    done = run(["issue", "view", str(number), "--repo", issue_repo, "--json", fields])
+    done = run(["issue", "view", str(number), "--repo", issue_repo, "--json", "title,body,state,author"])
     if done.returncode != 0:
         raise GitHubError(f"gh issue view {number} --repo: {done.stderr.strip()[:200]}")
     found = json.loads(done.stdout)
@@ -916,12 +932,12 @@ def issue_file(
     else:
         text = f"{head}: {found.get('title') or ''}\n\nState: {str(found.get('state') or '').lower()}\n\n{found.get('body') or ''}\n"
         withheld = 0
-        for comment in found.get("comments") or []:
-            login = (comment.get("author") or {}).get("login")
+        for comment in _issue_comments(issue_repo, number, run) if comments else []:
+            login = _rest_login(comment.get("user"))
             if login not in trusted:
                 withheld += 1
                 continue
-            text += f"\n## Comment by {login}, {comment.get('createdAt') or ''}\n\n{comment.get('body') or ''}\n"
+            text += f"\n## Comment by {login}, {comment.get('created_at') or ''}, {comment.get('html_url') or ''}\n\n{comment.get('body') or ''}\n"
         if withheld:
             text += f"\n{withheld} comment(s) by accounts the factory does not trust are withheld.\n"
     return {f"issues/{number}.md": text.encode()[:KIT_ISSUE_BYTES]}

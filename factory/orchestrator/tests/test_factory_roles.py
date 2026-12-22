@@ -328,7 +328,7 @@ def test_the_review_role_reads_a_done_when_fact_on_github():
     assert "It is met when the fact holds, and the note says what you read" in check
     # The token reaches the PR's repo and homelab, the issue repo (decision sp8frvzx).
     assert "Your token reaches this repository and homelab only: a fact elsewhere, or a failed read, is not met" in check
-    assert "Any other item the diff can't show (it needs the live system, or a step of the operator's) fails under `Closes`" in check
+    assert "Any other item the diff can't show" in check and "is fine under `Refs` and fails under `Closes`, unless" in check
     have = " ".join(text.split("## What you have", 1)[1].split("\n## ", 1)[0].split())
     assert "`gh issue view` and `gh label list` read a done-when item's fact on GitHub, here or in homelab" in have
     # The reads the role names are the ones its settings allow, and its token can make.
@@ -346,6 +346,28 @@ def test_the_review_role_reads_a_done_when_fact_on_github():
     assert "`done-when` `pass`" in factory
     beyond = " ".join(golden.split("## Variant: the fact is in a repository the token does not reach", 1)[1].split("\n## ", 1)[0].split())
     assert "`done-when` `fail` under `Closes`" in beyond
+
+
+def test_the_review_role_takes_a_linked_comment_as_evidence_and_never_as_scope():
+    """homelab#3994 (the operator chose B): a wrap-up PR keeps `Closes`, and a row its diff can't
+    show is met by the comment the body links, when the kit holds it (trusted accounts only)."""
+    text = (DEFINITION / "roles" / "review" / "AGENTS.md").read_text()
+    steps = " ".join(text.split("## Steps", 1)[1].split("\n## ", 1)[0].split())
+    check = steps.split("- `done-when`:", 1)[1].split("- `test`:", 1)[0]
+    assert "unless the body links a comment that is in `kit/issues/` and says what was checked for that item and what it showed" in check
+    assert "A comment never changes what the issue asks" in check
+    have = " ".join(text.split("## What you have", 1)[1].split("\n## ", 1)[0].split())
+    assert "then the comments of trusted accounts, each under its URL" in have
+
+
+def test_an_answered_decision_is_a_line_on_the_issue_and_a_note_in_the_work_pr():
+    """homelab#3999: a decision is written once. Assess records the answer with the item's ID and
+    writes no note; the work pull request that enacts it carries the note."""
+    assess = " ".join((DEFINITION / "roles" / "assess" / "AGENTS.md").read_text().split())
+    assert "write the change as one line, with the item's ID and the answer, to `revised.txt`" in assess
+    assert "You write no decision note: the work pull request that enacts the answer carries it" in assess
+    work = " ".join((DEFINITION / "roles" / "work" / "AGENTS.md").read_text().split())
+    assert "One that enacts an answered decision (an `Intent revised` line with an item's ID) carries its decision note" in work
 
 
 def test_the_review_role_says_how_to_use_an_answered_decision():
