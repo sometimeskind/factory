@@ -1,0 +1,23 @@
+# Merged by the hooks into every job pod (ACTIONS_RUNNER_CONTAINER_HOOK_TEMPLATE; ADR 0134 in
+# actions/runner-container-hooks). A job pod gets no service account token and runs as the job
+# image's user runner, never root, with pilot's 6 GB ceiling.
+spec:
+  automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 1001
+    runAsGroup: 1001
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+  - name: $job
+    securityContext:
+      allowPrivilegeEscalation: false
+      capabilities:
+        drop: ["ALL"]
+    resources:
+      requests:
+        cpu: "1"
+        memory: 2Gi
+      limits:
+        memory: 6Gi

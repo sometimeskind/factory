@@ -36,3 +36,31 @@ jobs:
 
       - name: Pytest
         run: pytest factory
+
+  # deploy/silhouette, what silhouette's ArgoCD syncs (homelab#4239): every kustomization
+  # renders and passes the homelab's kube-linter rules.
+  manifests:
+    name: Manifests
+    runs-on: ubuntu-latest
+    env:
+      KUBE_LINTER_VERSION: "v0.8.3"
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install kube-linter
+        run: |
+          curl -fsSL --retry 5 --retry-delay 20 --retry-all-errors -o "$RUNNER_TEMP/kube-linter.tar.gz" \
+            "https://github.com/stackrox/kube-linter/releases/download/${KUBE_LINTER_VERSION}/kube-linter-linux.tar.gz"
+          tar xzf "$RUNNER_TEMP/kube-linter.tar.gz" -C "$RUNNER_TEMP" kube-linter
+          "$RUNNER_TEMP/kube-linter" version
+
+      - name: Render and lint
+        run: |
+          set -euo pipefail
+          kubectl kustomize deploy/silhouette >/dev/null
+          for dir in deploy/silhouette/*/; do
+            if [[ -f "${dir}kustomization.yaml" ]]; then
+              echo "Linting ${dir}"
+              kubectl kustomize "${dir}" | "$RUNNER_TEMP/kube-linter" lint --config .kube-linter.yaml -
+            fi
+          done

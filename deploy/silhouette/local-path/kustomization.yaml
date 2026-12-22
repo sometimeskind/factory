@@ -1,0 +1,71 @@
+# rancher/local-path-provisioner (homelab#4239): the default StorageClass on silhouette. Volumes are
+# directories on the local-path user volume, the NVMe's space past EPHEMERAL (homelab factory-host/,
+# /var/mnt/local-path). One node, so no replication: what lives here is rebuildable (CI
+# workspaces, tool caches) or comes from git.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+# Bumped by hand: Dependabot reads no URL. Check rancher/local-path-provisioner's releases.
+- https://raw.githubusercontent.com/rancher/local-path-provisioner/v0.0.39/deploy/local-path-storage.yaml
+patches:
+# Its helper pods mount the host path, which Talos's default baseline PodSecurity refuses.
+- target:
+    kind: Namespace
+    name: local-path-storage
+  patch: |-
+    - op: add
+      path: /metadata/labels
+      value:
+        pod-security.kubernetes.io/enforce: privileged
+- target:
+    kind: StorageClass
+    name: local-path
+  patch: |-
+    - op: add
+      path: /metadata/annotations
+      value:
+        storageclass.kubernetes.io/is-default-class: "true"
+- target:
+    kind: ConfigMap
+    name: local-path-config
+  patch: |-
+    - op: replace
+      path: /data/config.json
+      value: |-
+        {
+          "nodePathMap": [
+            {
+              "node": "DEFAULT_PATH_FOR_NON_LISTED_NODES",
+              "paths": ["/var/mnt/local-path"]
+            }
+          ]
+        }
+# The house rules (.kube-linter.yaml): non-root, requests and a memory limit. The provisioner
+# only talks to the API server; its helper pods do the host work.
+- target:
+    kind: Deployment
+    name: local-path-provisioner
+  patch: |-
+    - op: add
+      path: /spec/template/spec/securityContext
+      value:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+    - op: add
+      path: /spec/template/spec/containers/0/securityContext
+      value:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: ["ALL"]
+    - op: add
+      path: /spec/template/spec/containers/0/resources
+      value:
+        requests:
+          cpu: 10m
+          memory: 32Mi
+        limits:
+          memory: 128Mi

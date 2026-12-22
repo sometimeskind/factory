@@ -1,0 +1,7 @@
+# What silhouette runs: the root Application of silhouette's own ArgoCD (homelab
+# factory-host/root-app.yaml, homelab#4239) syncs this directory from trunk. README.md.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+- local-path
+- ci-runner
