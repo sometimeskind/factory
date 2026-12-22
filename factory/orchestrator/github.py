@@ -67,9 +67,9 @@ from .config import Repo
 
 # Bumped when the query's shape changes, or the cache's (11: each patch ID kept with its base
 # and read again under `patch_id`'s rule of #3541; 12: an issue's `editor`, #3843; 13: the
-# base's tip and the check runs' starts, #3539; 14: the branches, homelab#4202), so an older
-# cache is read again in full.
-CACHE_VERSION = 14
+# base's tip and the check runs' starts, #3539; 14: the branches, homelab#4202; 15: when a
+# PR was opened, homelab#4104), so an older cache is read again in full.
+CACHE_VERSION = 15
 # The orchestrator's own verdict (build step 4) is not a CI check.
 VERDICT_CONTEXT = "pipeline/review"
 # GitHub's limit on a commit status's description.
@@ -123,7 +123,7 @@ fragment facts on Issue {
 # read and the one-PR read, so both parse into the same PullRequest.
 PR_FRAGMENTS = """
 fragment pr on PullRequest {
-  number state title body baseRefName headRefName headRefOid isCrossRepository mergedAt closedAt
+  number state title body baseRefName headRefName headRefOid isCrossRepository createdAt mergedAt closedAt
   author { __typename login }
   labels(first: 20) { nodes { name } }
   mergeCommit { oid }
@@ -366,6 +366,8 @@ class PullRequest:
     # verified, as `<image>@<digest>`, and since when one of this PR's has not.
     attested: frozenset[str] = frozenset()
     unverified_since: datetime | None = None
+    # When the PR was opened. None when GitHub gave no time.
+    created_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -693,6 +695,7 @@ def _pr(repo: str, node: dict, issue_repo: str) -> PullRequest:
         failed_since=_failed_since(node),
         base_sha=((node.get("baseRef") or {}).get("target") or {}).get("oid"),
         base_moved=_base_moved(node),
+        created_at=_time(node.get("createdAt")),
     )
 
 

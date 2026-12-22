@@ -49,6 +49,7 @@ from pathlib import Path
 from . import (
     attestations,
     chain,
+    closes_on,
     dependencies,
     dispatcher,
     invariants,
@@ -693,6 +694,12 @@ async def tick(
     actions += verdicts.decide(prs, items, cfg, actions)
     # After the orphaned sweep, which a re-run must not stand in for: it is no item.
     actions += reruns
+    # The operator's items whose declared fact holds (homelab#4104). A PR merged before the
+    # read's window is asked for on its own, off the event loop.
+    older = closes_on.to_read(prs, operator_items, cfg)
+    found = await asyncio.to_thread(closes_on.read, github, older, cfg.issue_repo) if older else []
+    closes, mismatches = closes_on.decide([*prs, *found], operator_items, cfg)
+    actions += closes
     # Every action is carried out: each decision is an item under its key (homelab#4095).
     writes = actions
     written, errors = await apply(writes, board, write=cfg.mode == "write")
@@ -738,6 +745,9 @@ async def tick(
         if action.head:
             about["head"] = action.head[:12]
         _line(event="action", does=does, kind=action.kind, **about, why=",".join(action.why))
+    for action in _new_actions(mismatches, seen_path.with_name("logged-mismatches.json")):
+        item_id, cause, guard = action.why
+        _line(event="note", item=item_id, pr=f"{action.repo}#{action.number}", note="closes-on-mismatch", cause=cause, guard=guard)
     for error in errors:
         _line(event="error", error=json.dumps(error))
     # The heartbeat says "a pass finished without an error": the board exports its time, and

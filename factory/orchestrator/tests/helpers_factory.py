@@ -102,7 +102,7 @@ def pr(number=12, *, repo=HOMELAB, state="open", is_draft=False, author="sometim
        head_sha=HEAD, conflicting=False, checks="green", approved_by=(), files=("docs/a-note.md",), files_complete=True, issues=(),
        merged_at=None, closed_at=None, merge_sha=None, verdict=None, conflict_unknown=False, files_moved=False,
        verdict_description=None, digest_only=False, title="", labels=(), failed_since=None, reverted_by=None, approval_withdrawn_by=(), head_unsettled=False,
-       patch_ids=(), patch_ids_unread=False, base_ref="trunk", patch_bases=None, base_sha=None, base_moved=False):
+       patch_ids=(), patch_ids_unread=False, base_ref="trunk", patch_bases=None, base_sha=None, base_moved=False, created_at=None):
     """An open, ready PR with green checks that touches nothing special, unless told otherwise.
     Every patch ID was read against `base_ref` unless `patch_bases` says otherwise (#3541)."""
     patch_bases = {sha: base_ref for sha in dict(patch_ids)} if patch_bases is None else patch_bases
@@ -115,6 +115,7 @@ def pr(number=12, *, repo=HOMELAB, state="open", is_draft=False, author="sometim
         approval_withdrawn_by=frozenset(approval_withdrawn_by),
         head_unsettled=head_unsettled, patch_ids=tuple(dict(patch_ids).items()), patch_ids_unread=patch_ids_unread,
         base_ref=base_ref, patch_bases=tuple(dict(patch_bases).items()), base_sha=base_sha, base_moved=base_moved,
+        created_at=created_at,
     )
 
 
