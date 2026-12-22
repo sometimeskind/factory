@@ -81,6 +81,7 @@ harness's output, and then:
 | A result file that checks | Creates its items, then closes or releases with the run's token |
 | A result file that does not check, or that the board refuses | Releases as `result-refused`, which the board counts like an expiry, and logs why |
 | A deploy check's release the role forbids (`release_refused`, #3657) | Releases as `result-refused` without submitting it, logged as `outcome=release-refused` |
+| Every call of one tool failed, DEAD_TOOL_CALLS or more of them (a hollow run, homelab#3483) | Submits nothing, whatever result it left, and releases as `result-refused`, logged as `outcome=hollow` with the tools in `dead_tools` |
 | No result file | Releases as `result-refused`: it counts the same, and the seat is free in this tick, not when the claim runs out |
 | The run's board token is gone (a reboot empties `/run/user`) | Releases as `stopped` |
 
@@ -216,6 +217,9 @@ PROBES_FILE = "probes.json"
 PROBED = frozenset({"assess"})
 # A ticket's handoff note in the kit of its next run that starts a new session (homelab#3693).
 HANDOFF_FILE = "handoff.md"
+# A tool is dead in a run when every call of it failed, and there were at least this many
+# (homelab#3483, the operator's rule): one or two failed calls are a session's ordinary course.
+DEAD_TOOL_CALLS = 3
 # How much of the board's refusal of a result the log keeps (_refusal).
 REFUSAL_CHARS = 1000
 # A deploy check is never released this long after its merge: the role's step 4 closes it,
@@ -517,6 +521,12 @@ def _wanted(data: dict[str, Any]) -> str:
     close = data.get("close")
     wants = close.get("wanted", []) if isinstance(close, dict) else []
     return ",".join(f"{want['capability']}:{want['effect']}" for want in wants)
+
+
+def dead_tools(tools: dict[str, list[int]] | None) -> list[str]:
+    """The tools of which every call failed, DEAD_TOOL_CALLS or more: what makes a run hollow.
+    None (the calls could not be counted) names none."""
+    return sorted(name for name, (calls, failed) in (tools or {}).items() if calls >= DEAD_TOOL_CALLS and failed >= calls)
 
 
 def _friction(data: dict[str, Any]) -> str:
@@ -1679,6 +1689,20 @@ class SystemdRunner:
         if session:
             record["session_id"] = fields["session"] = session
 
+    async def _tools(self, run_id: str, harness: Any, end: claude_code.AgentEnd) -> dict[str, list[int]] | None:
+        """The run's answered tool calls by tool, `[calls, failed]`: from its end, or for a
+        harness whose end does not say (`tools_in`) from its whole stream, which the wrapper's
+        `out` hands back (its last 16 MiB). None when neither tells: the run is then judged
+        without them, as every run was before."""
+        tools_in = getattr(harness, "tools_in", None)
+        if end.tools is not None or tools_in is None:
+            return end.tools
+        try:
+            return tools_in(await asyncio.to_thread(self._sudo, ["out", run_id, "harness.out"], None))
+        except Exception as exc:  # noqa: BLE001 - a run whose calls can't be counted is still collected
+            _line(event="error", error=json.dumps(f"run {run_id}: its tool calls not counted: {type(exc).__name__}: {str(exc)[:200]}"))
+            return None
+
     async def _recorded_schema(self, record: dict[str, Any], board: DispatcherBoard) -> dict[str, Any]:
         """The result schema the run's kit was given, from its record (homelab#4166): the
         check before the submit uses that copy, not the board's answer now. A record written
@@ -1729,9 +1753,24 @@ class SystemdRunner:
         if self._cfg.stages[record["stage"]].grafana:
             # calls/gated/refused through the Grafana gate, or `-` when the run made none.
             fields["grafana"] = self._grafana_line(run_id)
+        tools = await self._tools(run_id, harness, end)
+        # `-` when they could not be counted (homelab#3483).
+        fields["tool_calls"] = "-" if tools is None else str(sum(calls for calls, _ in tools.values()))
+        fields["tool_errors"] = "-" if tools is None else str(sum(failed for _, failed in tools.values()))
         believed = end.outcome == "usage-limit" and self._usage_limit(
             item_id, record.get("model") or "", self._cfg.stages[record["stage"]].fallback_model, end.resets_at
         )
+        dead = dead_tools(tools)
+        if dead and ("result.json" in files or end.outcome != "usage-limit"):
+            # A run that worked blind: its result is not to be trusted, however it reads, so the
+            # item is run again. Counted by the board as a refused result, which
+            # FactoryRunsFailing and the item's decision item see. A run the usage limit ended
+            # with no result is that, below.
+            _line(event="error", error=json.dumps(f"run {run_id}: result not submitted: every call failed of {', '.join(dead)}"[:300]))
+            fields["outcome"] = "hollow"
+            fields["dead_tools"] = ",".join(dead)
+            fields["released"] = await self._release(board, item_id, REFUSED)
+            return fields
         if "result.json" not in files:
             if believed:
                 fields["outcome"] = "usage-limit"

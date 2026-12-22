@@ -90,12 +90,25 @@ def harness_tail(**fields):
     return (json.dumps({"type": "assistant"}) + "\n" + json.dumps(end) + "\n").encode()
 
 
+def tool_stream(*calls):
+    """The whole stream of a `-p` run, in Claude Code's shape: each call a (tool, failed) pair,
+    asked in an assistant message and answered in a user one."""
+    lines = [{"type": "system", "subtype": "init"}]
+    for number, (tool, failed) in enumerate(calls):
+        lines.append({"type": "assistant", "message": {"id": f"m{number}", "content": [{"type": "tool_use", "id": f"t{number}", "name": tool, "input": {}}]}})
+        answer = {"type": "tool_result", "tool_use_id": f"t{number}", "content": "made up", **({"is_error": True} if failed else {})}
+        lines.append({"type": "user", "message": {"content": [answer]}})
+    return "".join(json.dumps(line) + "\n" for line in lines).encode() + harness_tail()
+
+
 class FakeSudo:
     """factory-run as the wrapper answers: `collect` sends `collected` (a dict of files, or
-    the bytes themselves), or refuses what the run left when `refuse_collect` is set."""
+    the bytes themselves), or refuses what the run left when `refuse_collect` is set; `out`
+    sends `stream`, the run's whole harness.out."""
 
-    def __init__(self, collected=None, fail=(), refuse_collect=False):
+    def __init__(self, collected=None, fail=(), refuse_collect=False, stream=b""):
         self.calls, self.collected, self.fail, self.refuse_collect = [], collected or {}, set(fail), refuse_collect
+        self.stream = stream
 
     def __call__(self, args, stdin):
         self.calls.append((args, stdin))
@@ -105,6 +118,9 @@ class FakeSudo:
             raise CollectRefused("factory-run collect failed (3): left result.json that is not a regular file")
         if args[0] == "collect":
             return self.collected if isinstance(self.collected, bytes) else tar(self.collected)
+        if args[0] == "out":
+            assert args[2:] == ["harness.out"]
+            return self.stream
         return b""
 
     def commands(self):
@@ -608,7 +624,7 @@ def test_a_close_is_submitted_with_the_run_s_token_then_cleaned_up(tmp_path, def
     tail = harness_tail()
     status, runner, sudo, log, queue = finished(tmp_path, definition, {"result.json": HEALTHY, "harness.tail": tail})
     assert status == 0 and log[1:] == [("close_my_item", HEALTHY["close"])] and queue.releases == []
-    assert sudo.commands() == ["start", "collect", "remove"]
+    assert sudo.commands() == ["start", "collect", "out", "remove"]
     assert runner.records() == [] and not runner.has_runs() and not (tmp_path / "runtime" / "runs" / RUN_ID).exists()
     fields = run_line(capsys.readouterr().out)
     assert (fields["outcome"], fields["item"], fields["seat"], fields["harness"], fields["cost_usd"]) == ("closed", "dck00001", "nairobi", "finished", "0.31")
@@ -990,6 +1006,84 @@ def test_a_run_with_no_result_is_released_at_once_and_counts(tmp_path, definitio
     # Nothing was submitted with the run's token.
     assert [call[0] for call in log] == ["my_item"]
     assert finished_cleanly(tmp_path, status)
+
+
+DEAD_BASH = [("Bash", True)] * 3
+
+
+def hollow_run(tmp_path, definition, stream, collected=None, fail=()):
+    """A `-p` run whose whole stream is `stream`, through one tick's finish."""
+    files = {"result.json": HEALTHY, "harness.tail": harness_tail()} if collected is None else collected
+    sudo = FakeSudo(files, fail=fail, stream=stream)
+    runner, _, log = started(tmp_path, definition, sudo=sudo)
+    queue = FakeDispatcher()
+    assert finished_cleanly(tmp_path, asyncio.run(runner.finish(queue)))
+    return log, queue
+
+
+@pytest.mark.parametrize("collected", [None, {"harness.tail": harness_tail()}], ids=["a-result", "no-result"])
+def test_a_run_whose_every_tool_call_failed_is_hollow_and_nothing_is_submitted(tmp_path, definition, capsys, collected):
+    # homelab#3483: a run with a dead Bash (2026-11-27) ended `success` and closed its item.
+    log, queue = hollow_run(tmp_path, definition, tool_stream(*DEAD_BASH), collected)
+    out = capsys.readouterr().out
+    fields = run_line(out)
+    assert (fields["outcome"], fields["released"], fields["dead_tools"]) == ("hollow", "result-refused", "Bash")
+    assert (fields["tool_calls"], fields["tool_errors"]) == ("3", "3")
+    assert log == [("my_item",)] and queue.releases == [("dck00001", "result-refused")]
+    # The board's record says it too, and nothing of the stream's text is logged.
+    assert queue.reports[0]["outcome"] == "hollow" and "made up" not in out
+
+
+def test_one_dead_tool_makes_a_run_hollow_when_the_others_worked(tmp_path, definition, capsys):
+    # The 2026-11-27 shape: Bash dead, and the result written with a Write that worked.
+    log, queue = hollow_run(tmp_path, definition, tool_stream(("Read", False), *DEAD_BASH, ("Write", False)))
+    fields = run_line(capsys.readouterr().out)
+    assert (fields["outcome"], fields["dead_tools"]) == ("hollow", "Bash")
+    assert (fields["tool_calls"], fields["tool_errors"]) == ("5", "3")
+    assert log == [("my_item",)] and queue.releases == [("dck00001", "result-refused")]
+
+
+@pytest.mark.parametrize(
+    ("calls", "errors"),
+    [
+        # A single success among many failures: the tool works.
+        ([("Bash", True)] * 9 + [("Bash", False)], "9"),
+        # Two failures are a session's ordinary course, also when they are all there was.
+        ([("Bash", True)] * 2, "2"),
+        ([("Bash", False)] * 4 + [("Read", True)] * 2, "2"),
+        # No tool failed three times, though three calls did.
+        ([("Bash", True)] * 2 + [("Read", True), ("Write", False)], "3"),
+    ],
+)
+def test_a_run_that_failed_some_calls_is_submitted(tmp_path, definition, capsys, calls, errors):
+    log, queue = hollow_run(tmp_path, definition, tool_stream(*calls))
+    fields = run_line(capsys.readouterr().out)
+    assert (fields["outcome"], fields["tool_errors"], fields["tool_calls"]) == ("closed", errors, str(len(calls)))
+    assert "dead_tools" not in fields and queue.releases == [] and log[1:] == [("close_my_item", HEALTHY["close"])]
+
+
+def test_the_calls_are_counted_over_the_whole_stream_not_its_tail(tmp_path, definition, capsys):
+    # The last calls all failed, and an early one did not: only the whole stream shows it.
+    stream = tool_stream(("Bash", False), *[("Bash", True)] * 400)
+    assert len(stream) > 64 * 1024
+    tail = {"result.json": HEALTHY, "harness.tail": stream[-64 * 1024:]}
+    hollow_run(tmp_path, definition, stream, tail)
+    fields = run_line(capsys.readouterr().out)
+    assert (fields["outcome"], fields["tool_calls"], fields["tool_errors"]) == ("closed", "401", "400")
+
+
+def test_a_run_whose_stream_can_t_be_read_is_submitted_without_the_counts(tmp_path, definition, capsys):
+    log, queue = hollow_run(tmp_path, definition, b"", fail={"out"})
+    out = capsys.readouterr().out
+    fields = run_line(out)
+    assert (fields["outcome"], fields["tool_calls"], fields["tool_errors"]) == ("closed", "-", "-")
+    assert "its tool calls not counted" in out and queue.releases == [] and log[1:] == [("close_my_item", HEALTHY["close"])]
+
+
+def test_a_usage_limit_end_with_no_result_is_that_and_not_hollow(tmp_path, definition, capsys):
+    tail = harness_tail(is_error=True, result="Claude AI usage limit reached")
+    _, queue = hollow_run(tmp_path, definition, tool_stream(*DEAD_BASH), {"harness.tail": tail})
+    assert run_line(capsys.readouterr().out)["outcome"] == "usage-limit" and queue.releases == [("dck00001", "usage-limit")]
 
 
 def test_a_setup_marker_the_run_wrote_is_not_believed(tmp_path, definition, capsys):

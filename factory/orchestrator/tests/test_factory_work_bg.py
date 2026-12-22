@@ -43,8 +43,8 @@ def definition(tmp_path):
     return root
 
 
-def bg_tail(state="done", session=SESSION):
-    end = {"type": "bg-end", "state": state, "session_id": session, "usage": {"input_tokens": 3, "output_tokens": 4}, "cost_usd": 0.4, "last": None, "requests": 2}
+def bg_tail(state="done", session=SESSION, **more):
+    end = {"type": "bg-end", "state": state, "session_id": session, "usage": {"input_tokens": 3, "output_tokens": 4}, "cost_usd": 0.4, "last": None, "requests": 2, **more}
     return (json.dumps({"type": "bg-start", "session_id": session}) + "\n" + json.dumps(end) + "\n").encode()
 
 
@@ -104,6 +104,26 @@ def test_the_ticket_s_next_bg_run_resumes_the_session_the_end_named(tmp_path, de
     assert agent[agent.index("--resume") + 1] == SESSION
     assert (manifest["session_id"], manifest["resumes"], manifest["resume"]) == (SESSION, FIRST, True)
     assert f"ran before, as {FIRST}" in agent[-1]
+
+
+def test_a_bg_run_with_a_dead_tool_is_hollow_by_its_end_s_own_counts(tmp_path, definition, capsys):
+    # homelab#3483: a --bg run has no stream, so its end line carries the transcript's counts.
+    world = World(tmp_path, definition)
+    world.start(FIRST)
+    world.sudo.collected = {"result.json": READY, "harness.tail": bg_tail(tools={"Bash": [4, 4], "Write": [1, 0]})}
+    assert world.finish() == 0 and "out" not in world.sudo.commands()
+    fields = run_line(capsys.readouterr().out)
+    assert (fields["outcome"], fields["released"], fields["dead_tools"]) == ("hollow", "result-refused", "Bash")
+    assert (fields["tool_calls"], fields["tool_errors"]) == ("5", "4") and [call[0] for call in world.log] == ["my_item"]
+
+
+def test_a_bg_run_whose_end_has_no_counts_is_submitted(tmp_path, definition, capsys):
+    # A run whose kit was packed before the counts.
+    world = World(tmp_path, definition)
+    world.start(FIRST)
+    assert world.finish() == 0
+    fields = run_line(capsys.readouterr().out)
+    assert (fields["tool_calls"], fields["tool_errors"]) == ("-", "-") and fields["outcome"] != "hollow"
 
 
 def test_a_capped_bg_run_keeps_the_session_its_launcher_named_before_the_kill(tmp_path, definition, capsys):
