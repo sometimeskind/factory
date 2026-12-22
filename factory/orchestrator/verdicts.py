@@ -85,6 +85,8 @@ DESCRIBED = ("pending", "error")
 WITHDRAWN = "approval dismissed: no review queued"
 # The key `carried` adds to the review it returns: the head that review closed on (#3520).
 CARRIED_FROM = "carried_from"
+# `behind`'s answer for a head whose carried pass the read could not judge.
+UNREAD = "unread"
 # A review item superseded for one of these writes nothing: a moved head has its own item,
 # and the operator's approval is a mechanical success.
 SILENT_CANCELS = ("head-moved", "approved")
@@ -276,6 +278,27 @@ def review_heads(items: list[dict[str, Any]], repo: str) -> dict[int, set[str]]:
     return found
 
 
+def behind(pr: PullRequest, items: list[dict[str, Any]], cfg: Config) -> str | None:
+    """What stands behind a success on this PR's head, for the tripwire and for the invariant
+    checker's merged PRs (invariants.py): `"review"`, a review the board closed as pass on
+    the head (the one closed last there); `"carried"`, such a pass a rebase kept; or
+    `"mechanical"`, under the condition `decide` writes a mechanical success: a docs rule
+    only where no review closed on the head, the operator's approval over a block too.
+
+    `UNREAD` for a passed head whose patch ID the read could not get, while the head's own
+    was read: the carry can't be judged (#3520). Not when the head's own ID is missing: its
+    author controls it (a branch with no common ancestor fails every compare), so that fails
+    closed. None when nothing stands behind it."""
+    record = reviewed(items, pr.repo, pr.number, pr.head_sha, carry=pr)
+    if record is not None and record["result"]["verdict"] == "pass":
+        return "carried" if record.get(CARRIED_FROM) else "review"
+    if mechanical(pr, cfg) is not None and (record is None or cfg.operator in pr.approved_by):
+        return "mechanical"
+    if record is None and pr.patch_ids_unread and _pass_unread(items, pr):
+        return UNREAD
+    return None
+
+
 def tripwire_key(repo: str, number: int, head: str) -> str:
     """The key of the tripwire's item for this commit of this PR, in the board's spelling of
     a key (no `/` or `#`): `tripwire:homelab:12:<12 of the SHA>`."""
@@ -290,18 +313,9 @@ def decide_tripwire(prs: list[PullRequest], pipeline_items: list[dict[str, Any]]
         # the next read judges the new head.
         if pr.state != "open" or pr.verdict != "success" or pr.head_unsettled:
             continue
-        record = reviewed(pipeline_items, pr.repo, pr.number, pr.head_sha, carry=pr)
-        if record is not None and record["result"]["verdict"] == "pass":
-            continue
-        # A passed head whose patch ID the read could not get this pass, while the head's own
-        # was read: the carry can't be judged, and the next full read asks again (#3520). Not
-        # when the head's own ID is missing: its author controls it (a branch with no common
-        # ancestor fails every compare), so that fails closed.
-        if record is None and pr.patch_ids_unread and _pass_unread(pipeline_items, pr):
-            continue
-        # The same condition `decide` writes a mechanical success under: a docs rule only
-        # where no review closed on the head, the operator's approval over a block too.
-        if mechanical(pr, cfg) is not None and (record is None or cfg.operator in pr.approved_by):
+        # A review that passed the head, a pass a rebase kept, or a mechanical success; and a
+        # carry the read could not judge this pass, which the next full read asks again.
+        if behind(pr, pipeline_items, cfg) is not None:
             continue
         # The approval's own success after a dismissal: `decide` withdraws it in this pass.
         if withdrawn_approval(pr, cfg):

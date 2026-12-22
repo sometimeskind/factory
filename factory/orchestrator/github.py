@@ -161,6 +161,23 @@ query($owner: String!, $name: String!, $number: Int!) {
 }
 """
 
+# A repo's merged PRs, newest change first, a page at a time: the invariant checker's read
+# (`GitHub.merged`, for invariants.py), with what an open PR's head has.
+MERGED_QUERY = """
+query($owner: String!, $name: String!, $cursor: String) {
+  rateLimit { cost remaining }
+  repository(owner: $owner, name: $name) {
+    pullRequests(states: MERGED, first: 50, after: $cursor,
+                 orderBy: {field: UPDATED_AT, direction: DESC}) {
+      pageInfo { hasNextPage endCursor }
+      nodes { updatedAt ...pr ...head }
+    }
+  }
+}
+"""
+# At most this many pages of it are read: past them the read says it is cut.
+MERGED_PAGES = 10
+
 # A dependency PR is one by these authors (docs/README.md, the Dependency PRs row): only
 # theirs have their diff read for the digest-only rule (verdicts.mechanical).
 RENOVATE, DEPENDABOT = "app/renovate", "app/dependabot"
@@ -1226,6 +1243,58 @@ class GitHub:
         reverts = self._reverts(repo, [node], now, cached_reverts)
         return replace(found, reverted_by=reverted_by(node.get("versionLines"), reverts, now))
 
+    def merged(
+        self, repo: str, since: datetime, until: datetime, issue_repo: str, reviewed_heads: Mapping[int, Collection[str]]
+    ) -> tuple[list[PullRequest], bool]:
+        """The repo's PRs merged from `since` to before `until`, each at the head it merged
+        with, and whether that is all of them: the invariant checker's read (invariants.py),
+        asked now, never from the cache, and kept nowhere. Each is parsed as `pull_request`
+        parses an open one, with what GitHub still answers after a merge: the approvals of
+        the head, its files, its patch ID and those of `reviewed_heads` (the heads its review
+        items name, by number), and for a dependency PR whether it is digest-only.
+
+        A dependency PR whose digest rule got no answer (a failed request, or the head's push
+        not among its branch's newest hundred changes) is `head_unsettled`: the rule could not
+        be judged, which is not the same as "not digest-only". A patch ID that could not be
+        read is `patch_ids_unread`, as on an open PR.
+
+        Newest change first, 50 a page: a merge changes its PR, so a page that ends before
+        `since` has every merge of the window before it. Not all of them when `MERGED_PAGES`
+        pages did not reach back that far. Raises when GitHub refuses a page."""
+        owner, name = repo.split("/")
+        nodes: list[dict] = []
+        cursor, complete = None, False
+        for _ in range(MERGED_PAGES):
+            args = ["api", "graphql", "-f", f"query={MERGED_QUERY}{PR_FRAGMENTS}", "-f", f"owner={owner}", "-f", f"name={name}"]
+            if cursor:
+                args += ["-f", f"cursor={cursor}"]
+            done = self._run(args)
+            if done.returncode != 0:
+                raise GitHubError(f"{repo} graphql: {done.stderr.strip()[:200]}")
+            body = json.loads(done.stdout)
+            if body.get("errors"):
+                raise GitHubError(f"{repo} graphql: {str(body['errors'])[:200]}")
+            with self._lock:
+                self.graphql_calls += 1
+                self.graphql_cost += body["data"]["rateLimit"]["cost"]
+            page = body["data"]["repository"]["pullRequests"]
+            nodes += page["nodes"]
+            if not page["pageInfo"]["hasNextPage"] or (page["nodes"] and _time(page["nodes"][-1]["updatedAt"]) < since):
+                complete = True
+                break
+            cursor = page["pageInfo"]["endCursor"]
+        nodes = [node for node in nodes if since <= _time(node["mergedAt"]) < until]
+        self._mark_digests(repo, nodes, {}, merged=True)
+        for node in nodes:
+            bot = _login(node.get("author")) in DEPENDENCY_AUTHORS and not node.get("isCrossRepository")
+            if bot and not isinstance(node.get("digestOnly"), bool):
+                node["headUnsettled"] = True
+        kept, unread = self._patch_ids(repo, nodes, {}, reviewed_heads)
+        return [
+            _with_patch_ids(_pr(repo, node, issue_repo), kept.get(str(node["number"])) or {}, str(node["number"]) in unread)
+            for node in nodes
+        ], complete
+
     def _mark_digests(
         self,
         repo: str,
@@ -1235,13 +1304,14 @@ class GitHub:
         now: datetime | None = None,
         unsettled_since: dict[str, str] | None = None,
         notes: list[str] | None = None,
+        merged: bool = False,
     ) -> None:
         """Set `digestOnly` and `versionLines` on each open dependency PR's node: from `known`
         by its head, or from its diff, one REST request a PR. A PR whose files GraphQL already
         shows are not all modified, or not all read, is not digest-only without asking, and its
         diff is still read for its version lines (the revert rule). A failed request leaves
         the node without them (not digest-only, no revert seen), and the next full read asks
-        again."""
+        again. `merged`: the nodes are merged PRs (`merged`), whose branch is gone."""
         asked = []
         for node in nodes:
             author = _login(node.get("author"))
@@ -1257,12 +1327,12 @@ class GitHub:
         # in turn took most of the tick's time (#3352): a few are asked at once. Each request
         # changes only its own node; the notes are added in the PRs' order.
         with ThreadPoolExecutor(max_workers=DIGEST_WORKERS) as pool:
-            found = list(pool.map(lambda node: self._mark_digest(repo, node, now, unsettled_since), asked))
+            found = list(pool.map(lambda node: self._mark_digest(repo, node, now, unsettled_since, merged), asked))
         if notes is not None:
             notes.extend(note for note in found if note)
 
     def _mark_digest(
-        self, repo: str, node: dict, now: datetime | None, unsettled_since: dict[str, str] | None
+        self, repo: str, node: dict, now: datetime | None, unsettled_since: dict[str, str] | None, merged: bool = False
     ) -> str | None:
         """`_mark_digests` for one PR whose head has no answer yet, by its diff and its push.
         Returns the read's note about the head, if it has one."""
@@ -1292,7 +1362,7 @@ class GitHub:
         if ruled_out or not (isinstance(commits, list) and bot_commits(commits, total, author) and digest_only(files)):
             node["digestOnly"], node["digestRule"] = False, DIGEST_RULE
             return None
-        pushed = self._pushed_by(repo, node["headRefName"], head)
+        pushed = self._pushed_by(repo, node["headRefName"], head, merged=merged)
         if pushed is None:
             return None
         if pushed == OVERTAKEN:
@@ -1508,15 +1578,19 @@ class GitHub:
                 shas.add(sha)
         return sorted(shas)
 
-    def _pushed_by(self, repo: str, branch: str, head: str) -> str | None:
+    def _pushed_by(self, repo: str, branch: str, head: str, *, merged: bool = False) -> str | None:
         """Who pushed the branch's newest change, when that change set it to `head`: GitHub's
         own record of the push (the activity API), which a commit's author and committer,
         written by whoever made the commit, are not. `OVERTAKEN` when the newest push set
         another commit (one since the query, or the head's own not recorded yet: #3402), ""
         when the newest change is no push or none is recorded, None when GitHub did not
-        answer."""
+        answer.
+
+        `merged`: the PR merged, so its branch is deleted, or in use again by the bot's next
+        PR. The change that set it to `head` is then looked for among the branch's newest
+        hundred, and it is `OVERTAKEN` when none of them did."""
         ref = urllib.parse.quote(f"refs/heads/{branch}", safe="")
-        done = self._run(["api", f"repos/{repo}/activity?ref={ref}&per_page=1"])
+        done = self._run(["api", f"repos/{repo}/activity?ref={ref}&per_page={100 if merged else 1}"])
         if done.returncode != 0:
             return None
         try:
@@ -1525,6 +1599,10 @@ class GitHub:
             return None
         with self._lock:
             self.rest_calls += 1
+        if merged and isinstance(newest, list):
+            newest = [entry for entry in newest if isinstance(entry, dict) and entry.get("after") == head][:1]
+            if not newest:
+                return OVERTAKEN
         if not isinstance(newest, list) or not newest or not isinstance(newest[0], dict):
             return ""
         entry = newest[0]
