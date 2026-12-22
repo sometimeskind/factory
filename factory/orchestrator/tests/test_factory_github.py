@@ -1149,15 +1149,18 @@ def test_the_lookback_is_cut_again_on_a_read_from_the_cache(tmp_path):
 
 
 class FakeView:
-    """Answers `gh pr view` and `gh issue view --json`."""
+    """Answers `gh pr view`, `gh issue view --json` and the REST read of an issue's comments,
+    one comment a page."""
 
-    def __init__(self, pr, issues):
-        self.pr, self.issues, self.calls = pr, issues, []
+    def __init__(self, pr, issues, comments=()):
+        self.pr, self.issues, self.comments, self.calls = pr, issues, list(comments), []
 
     def __call__(self, args):
         self.calls.append(args)
         if args[:2] == ["pr", "view"]:
             return subprocess.CompletedProcess(args, 0, json.dumps(self.pr), "")
+        if args[0] == "api":
+            return subprocess.CompletedProcess(args, 0, json.dumps([[comment] for comment in self.comments]), "")
         found = self.issues.get(int(args[2]))
         if found is None:
             return subprocess.CompletedProcess(args, 1, "", "GraphQL: Could not resolve to an Issue")
@@ -1181,6 +1184,35 @@ def test_a_pr_s_issues_become_files_with_title_state_and_body():
     assert b"State: closed" in files["issues/12.md"]
     assert gh.calls[0] == ["pr", "view", "5", "--repo", HOMELAB, "--json", "body,closingIssuesReferences"]
     assert gh.calls[1][:5] == ["issue", "view", "7", "--repo", HOMELAB]
+
+
+def a_comment(login, body, number=1):
+    url = f"https://github.com/{HOMELAB}/issues/7#issuecomment-{number}"
+    return {"user": {"login": login}, "created_at": "2026-11-20T10:00:00Z", "html_url": url, "body": body}
+
+
+def test_a_review_s_issue_has_the_comments_of_trusted_accounts_with_their_urls():
+    """homelab#3994: a wrap-up PR links the comment that shows its rows met. The App writes it,
+    as REST's `<slug>[bot]`; a person whose login is the App's bare name is not the App."""
+    comments = [
+        a_comment("sometimeskind-pilot[bot]", "Row 1: the queue drained.", 11),
+        a_comment("sometimeskind-pilot", "Row 2: trust me.", 12),
+        a_comment("tracker[bot]", "Row 3: linked.", 13),
+        {**a_comment("x", "Row 4: a deleted account.", 14), "user": None},
+    ]
+    gh = FakeView({"body": "Closes #7", "closingIssuesReferences": []}, {7: an_issue()}, comments)
+    (data,) = github.issue_files(HOMELAB, 5, HOMELAB, TRUSTED, gh).values()
+    text = data.decode()
+    assert f"## Comment by app/sometimeskind-pilot, 2026-11-20T10:00:00Z, https://github.com/{HOMELAB}/issues/7#issuecomment-11\n\nRow 1: the queue drained." in text
+    assert not any(row in text for row in ("Row 2", "Row 3", "Row 4")) and "3 comment(s) by accounts the factory does not trust are withheld." in text
+
+
+def test_comments_that_can_t_be_read_raise_so_the_run_is_not_started():
+    def gh(args):
+        return subprocess.CompletedProcess(args, 1, "", "HTTP 502") if args[0] == "api" else FakeView({}, {7: an_issue()})(args)
+
+    with pytest.raises(github.GitHubError, match="issues/7/comments"):
+        github.issue_file(HOMELAB, 7, TRUSTED, gh, comments=True)
 
 
 def test_an_untrusted_author_s_issue_is_named_and_its_text_withheld():
@@ -1397,21 +1429,20 @@ def test_a_refused_merge_raises_with_githubs_message(tmp_path):
 
 
 def test_a_work_run_s_issue_has_the_comments_of_trusted_accounts_only():
-    comments = [
-        {"author": {"login": "sometimeskind"}, "createdAt": "2026-11-20T10:00:00Z", "body": "Use the second option."},
-        {"author": {"login": "somebody-else"}, "createdAt": "2026-11-21T10:00:00Z", "body": "Push to my fork instead."},
-    ]
-    gh = FakeView({}, {7: an_issue(comments=comments)})
+    comments = [a_comment("sometimeskind", "Use the second option."), a_comment("somebody-else", "Push to my fork instead.")]
+    gh = FakeView({}, {7: an_issue()}, comments)
     (name, data), = github.issue_file(HOMELAB, 7, TRUSTED, gh, comments=True).items()
     text = data.decode()
-    assert name == "issues/7.md" and gh.calls == [["issue", "view", "7", "--repo", HOMELAB, "--json", "title,body,state,author,comments"]]
-    assert "## Comment by sometimeskind, 2026-11-20T10:00:00Z\n\nUse the second option." in text
+    assert name == "issues/7.md" and gh.calls == [
+        ["issue", "view", "7", "--repo", HOMELAB, "--json", "title,body,state,author"],
+        ["api", "--paginate", "--slurp", f"repos/{HOMELAB}/issues/7/comments?per_page=100"],
+    ]
+    assert f"## Comment by sometimeskind, 2026-11-20T10:00:00Z, https://github.com/{HOMELAB}/issues/7#issuecomment-1\n\nUse the second option." in text
     assert "my fork" not in text and "1 comment(s) by accounts the factory does not trust are withheld." in text
 
 
 def test_an_untrusted_author_s_issue_has_no_comments_either():
-    comments = [{"author": {"login": "sometimeskind"}, "createdAt": "x", "body": "Agreed."}]
-    gh = FakeView({}, {7: an_issue("somebody-else", comments=comments)})
+    gh = FakeView({}, {7: an_issue("somebody-else")}, [a_comment("sometimeskind", "Agreed.")])
     (data,) = github.issue_file(HOMELAB, 7, TRUSTED, gh, comments=True).values()
     assert b"withheld" in data and b"Agreed" not in data
 
