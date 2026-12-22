@@ -9,7 +9,7 @@ The factory and the homelab are developed and deployed independently. silhouette
 factory's: it is not a node of the home cluster, its config is not in the homelab repo, and
 nothing it needs runs in the cluster the factory changes (homelab#3898). What it still takes from
 the homelab is the network (a DMZ address, OPNsense's DNS, a switch port) and, for now, a key in
-the homelab's Terraform state bucket.
+the homelab's Terraform state bucket (`silhouette/terraform.tfstate`).
 
 | Path | Holds |
 |------|-------|
@@ -38,7 +38,9 @@ the homelab's Terraform state bucket.
 2. Boot the plain `metal-amd64.iso` of the pinned Talos version (the GitHub release; the installer
    in the machine config brings the extensions). The DMZ pool (.200–.250) gives maintenance
    mode a lease; the console shows it and the NIC's name.
-3. In `infra/silhouette`, on pilot inside an infra session window, or on the workstation:
+3. In `infra/silhouette`, on the workstation (its `just tf` reads the state key from 1Password),
+   or on pilot inside an infra session window opened with `B2_NAME_PREFIX=silhouette/`. A default
+   window's key reaches only the home cluster's state object, not this one:
 
    ```
    just tf init

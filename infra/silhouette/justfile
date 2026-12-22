@@ -1,5 +1,6 @@
 # Terraform for silhouette. The state key comes from the homelab's infra session window on pilot
-# (/run/user/1000/infra-session) or, on the workstation, from 1Password. Run from this directory.
+# (/run/user/1000/infra-session), opened with B2_NAME_PREFIX=silhouette/ since a default window's
+# key reaches only the home cluster's state, or on the workstation from 1Password. Run from here.
 tf +args:
     #!/usr/bin/env bash
     set -euo pipefail

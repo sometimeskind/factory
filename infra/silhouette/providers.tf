@@ -13,9 +13,10 @@ terraform {
     }
   }
 
-  # Remote state on Backblaze B2, under its own key in the homelab's state bucket, so the
-  # homelab's infra session window (pilot) or the workstation's 1Password covers it: the
-  # justfile's `tf` recipe sets the env. A bucket of the factory's own can come later.
+  # Remote state on Backblaze B2, under its own key in the homelab's state bucket. The
+  # justfile's `tf` recipe sets the env: from 1Password on the workstation, or from an infra
+  # session window on pilot opened with B2_NAME_PREFIX=silhouette/ (a default window's key
+  # reaches only the home cluster's state). A bucket of the factory's own can come later.
   # No state locking: single-admin use only, never two applies at once. Credentials come
   # from AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY only (homelab#1511), never -backend-config.
   backend "s3" {
