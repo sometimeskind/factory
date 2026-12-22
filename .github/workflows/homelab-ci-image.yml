@@ -77,7 +77,7 @@ jobs:
           docker run --rm "$IMAGE_ID" sh -euc '
             test "$(id -u)" != 0
             test -w /usr/local/bin
-            test "$(readlink /opt/hostedtoolcache)" = /__t
+            test "$(readlink /opt/hostedtoolcache)" = /__w/_tool
             python3 -c "import yaml"
             git --version
             yq --version

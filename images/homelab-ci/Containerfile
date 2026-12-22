@@ -16,9 +16,11 @@
 # - /usr/local/bin writable by runner: the steps untar promtool, kube-linter, helm and
 #   ShellCheck there, and the job runs as runner, never root (some tests check what a script
 #   does when it isn't root);
-# - /opt/hostedtoolcache pointing at /__t: in a job container the runner mounts its tool cache
-#   at /__t, and setup-python's builds load libpython from /opt/hostedtoolcache, as on GitHub's
-#   machines.
+# - /opt/hostedtoolcache pointing at /__w/_tool: setup-python's builds load libpython from
+#   /opt/hostedtoolcache, as on GitHub's machines, and a job pod the Kubernetes hooks start has
+#   its tool cache in the work volume at /__w/_tool. (/__t is Docker container mode's, which
+#   silhouette doesn't use: a child started with only PATH, as the grafana-gate tests start
+#   their fake upstream, could not load libpython there, homelab#4241.)
 FROM ghcr.io/actions/actions-runner:2.339.1@sha256:c42d2486c3e48af611257202bf1616cceaa916d5b56d5a1c84a5a138d206e84f
 USER root
 RUN apt-get update \
@@ -38,5 +40,5 @@ RUN set -eu; cd /tmp; \
   rm -f yq_linux_amd64 checksums order; \
   yq --version
 RUN chown runner /usr/local/bin \
-  && ln -s /__t /opt/hostedtoolcache
+  && ln -s /__w/_tool /opt/hostedtoolcache
 USER runner
