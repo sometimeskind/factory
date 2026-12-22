@@ -19,21 +19,24 @@ Every PR here needs the operator's approval, and whatever merges here runs on th
 
 ## The CI runner (homelab#4241)
 
-- **The runner** is a StatefulSet running GitHub's runner image unmodified. The operator
-  registers it once as `silhouette`, with the label `silhouette`, using a token from homelab's
+- **The runners** are three replicas of the StatefulSet `runner`, running GitHub's runner image
+  unmodified, so three jobs run at once (homelab#4301). The operator registers each once, as
+  `silhouette-<n>` with the label `silhouette`, each with its own token from homelab's
   Settings → Actions → Runners → New self-hosted runner (it lasts an hour):
 
   ```
-  kubectl --kubeconfig ~/.kube/silhouette.yaml -n ci-runner exec -it ci-runner-0 -- sh /scripts/register
+  kubectl --kubeconfig ~/.kube/silhouette.yaml -n ci-runner exec -it runner-0 -- sh /scripts/register
+  kubectl --kubeconfig ~/.kube/silhouette.yaml -n ci-runner exec -it runner-1 -- sh /scripts/register
+  kubectl --kubeconfig ~/.kube/silhouette.yaml -n ci-runner exec -it runner-2 -- sh /scripts/register
   ```
 
-  Until then the pod logs that it isn't registered. The registration is on the volume
-  `ci-runner-state`, which only the runner pod mounts. No key that can mint runners or edit
-  rulesets is on the host.
+  Until then a pod logs that it isn't registered. Each registration is on that replica's own
+  volume `state-runner-<n>`, which only its pod mounts. No key that can mint runners or edit
+  rulesets is on the host. Not GitHub's autoscaling runner scale sets: they need such a key.
 - **Each job runs in its own pod**, started by GitHub's Kubernetes container hooks from the job's
   `container:` image, `ghcr.io/sometimeskind/homelab-ci` (`images/homelab-ci/`). A job without a
   container is refused.
-  - A job pod runs as `runner`, never root, mounts only the workspace volume `ci-runner-work`, gets
+  - A job pod runs as `runner`, never root, mounts only its runner's workspace volume `work-runner-<n>`, gets
     no service account token, and is held to 6 GB (`job-template.yaml`).
   - The runner's ServiceAccount may manage pods, Jobs and Secrets in `ci-runner` only.
 - **Egress is open**, as on pilot: flannel enforces no NetworkPolicy. Cilium or an egress proxy
