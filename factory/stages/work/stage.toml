@@ -34,8 +34,13 @@ type = "urgent"
 # such a token) and statuses read only (the verdict is the orchestrator's to write). Checks
 # and statuses read are what `gh pr checks` (statusCheckRollup) and `gh run watch` need to
 # wait for CI, as the role says (#3307).
+#
+# An issue in another repo than the one the run changes (homelab#4306): the run also gets a
+# clone of the issue's repo, made with a second token that is contents: read on that repo
+# alone. This token, which writes, never reaches it.
 [token]
 repos = "item"
+reads = "issue-repo"
 
 [token.permissions]
 contents = "write"

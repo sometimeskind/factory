@@ -227,6 +227,10 @@ def test_the_committed_stages_tokens_are_the_designs():
     assert {name: stage.token.repos for name, stage in stages.items()} == {
         "assess": "all", "work": "item", "review": "item-and-homelab", "deploy-check": "item-and-homelab", "plan": "all",
     }
+    # homelab#4306: only work reads its issue's repo with a second, read-only token.
+    assert {name: stage.token.reads for name, stage in stages.items()} == {
+        "assess": None, "work": "issue-repo", "review": None, "deploy-check": None, "plan": None,
+    }
     assert dict(stages["assess"].token.permissions) == {
         "issues": "write", "contents": "read", "pull_requests": "read", "actions": "read", "statuses": "read",
     }
@@ -390,6 +394,8 @@ def test_run_mode_takes_several_switched_on_stages():
         (lambda s: s["work"]["token"]["permissions"].update(contents="none"), "contents"),
         (lambda s: s["work"]["token"].pop("permissions"), "permissions"),
         (lambda s: s["work"]["token"].update(scope="item"), "unknown"),
+        (lambda s: s["work"]["token"].update(reads="all"), "reads must be one of"),
+        (lambda s: s["work"]["token"].update(reads=True), "reads must be a str"),
         (lambda s: s["work"].update(harness="agy"), "harness is one of claude, claude-bg"),
         (lambda s: s["work"].update(harness="bg"), "harness is one of"),
         (lambda s: s["work"].update(harness=True), "harness must be a str"),

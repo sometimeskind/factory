@@ -209,7 +209,7 @@ async def _start(
         # work item the board closed: nothing was claimed, and the next tick decides again.
         _line(event="start", run=run_id, item=item["id"], outcome=claim.why)
         return 0
-    github_token = None
+    github_token = read_token = None
     step = "record"
     try:
         # Counted at the claim: a run that then fails to start still uses one of the hour's. A
@@ -220,18 +220,24 @@ async def _start(
         dispatcher.record_start(starts, now)
         step = "mint"
         github_token = tokens.mint(cfg.stages[item["kind"]], item, cfg, starter.mint)
+        # A repo the run only reads, with a token of its own (homelab#4306).
+        read_token = tokens.mint_read(cfg.stages[item["kind"]], item, cfg, starter.mint)
         step = "decision"
         answered = await decisions(item) if decisions is not None and item["kind"] == "review" else None
         step = "start"
         named = tuple((alongside or {}).get(item["id"], ()))
         await starter.runner.start(
-            Run(item, run_id, claim.token, seat, github_token, decision.cap_minutes, reading, named, decision=answered)
+            Run(
+                item, run_id, claim.token, seat, github_token, decision.cap_minutes, reading, named,
+                decision=answered, read_token=read_token,
+            )
         )
     except Exception as exc:  # noqa: BLE001 - every failure after the claim releases it
         said = _scrubbed(
             f"{type(exc).__name__}: {exc}",
             claim.token.reveal(),
             None if github_token is None else github_token.token.reveal(),
+            None if read_token is None else read_token.token.reveal(),
         )
         try:
             await board.release(item["id"], START_FAILED)
