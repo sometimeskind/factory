@@ -123,6 +123,9 @@ jobs:
           mkdir -p "$RUNNER_TEMP/bin" && tar -xzf "$RUNNER_TEMP/trivy.tgz" -C "$RUNNER_TEMP/bin" trivy
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
 
+      - name: Scan dependency files
+        run: trivy fs .
+
       - name: Install the packages for the scan
         run: |
           python -m venv "$RUNNER_TEMP/deps"
