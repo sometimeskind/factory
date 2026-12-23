@@ -17,7 +17,8 @@ starts, where its files are and how to stop one in "The runner". The design, its
 the loop are in [`docs/how-it-works.md`](../docs/how-it-works.md).
 
 Tests: `pytest factory` (Validate runs them with every other `test_*.py`). They need nothing
-beyond the standard library: the board, `gh`, the wrapper, the unit's state and the harness
+beyond the standard library, but for PyYAML in `test_factory_silhouette_rbac.py`, which reads
+`deploy/silhouette/`'s RBAC (homelab#4349): the board, `gh`, the wrapper, the unit's state and the harness
 are fakes. The wrapper, the launcher and the in-run `gh` (`ucore/factory/factory-run*.sh`,
 `factory-gh.sh`) are tested in `ucore/tests/test_factory_run.py`, with the wrapper's collect and
 remove running their real `find`, `tar` and `rm` against a made-up runs directory.
