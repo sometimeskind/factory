@@ -1523,6 +1523,89 @@ def test_a_ledger_that_can_t_be_read_after_the_collect_holds_the_start(tmp_path,
     assert "gate=own-share" in capsys.readouterr().out
 
 
+# --- homelab#4281: a fresh reading lowers the factory's own ledger after an early usage reset ---
+
+OWN_FIVE_HOUR_RESETS = NOW + timedelta(hours=1)
+OWN_WEEK_RESETS = NOW + timedelta(days=2)
+
+
+def own_ledger(tmp_path, seven_day):
+    """A ledger with 4 points of the 5-hour window and `seven_day` of the week. Returns its path."""
+    path = tmp_path / "state" / usage.OWN_FILE
+    usage.store_own(path, usage.Own(usage.Spent(4, OWN_FIVE_HOUR_RESETS), usage.Spent(seven_day, OWN_WEEK_RESETS)))
+    return path
+
+
+def account(five_hour, seven_day):
+    """A reading in the ledger's windows: their end times did not move."""
+    return usage.Reading(five_hour, seven_day, OWN_FIVE_HOUR_RESETS, NOW, OWN_WEEK_RESETS)
+
+
+def test_a_fresh_reading_opens_the_gate_a_stale_ledger_closed(tmp_path, capsys):
+    path = own_ledger(tmp_path, 75)
+    status, runner, asked = probing(tmp_path, FakeQueue([queued_assess()]), account(0.02, 0.13))
+    assert status == 0 and asked == [NOW] and [run.usage for run in runner.runs] == [account(0.02, 0.13)]
+    assert "does=start" in dispatch_lines(capsys.readouterr().out)[0]
+    assert usage.load_own(path) == usage.Own(usage.Spent(2, OWN_FIVE_HOUR_RESETS), usage.Spent(13, OWN_WEEK_RESETS))
+
+
+def test_after_an_early_reset_the_started_run_s_points_count_from_the_reading(tmp_path):
+    path = own_ledger(tmp_path, 66)
+    _, runner, _ = probing(tmp_path, FakeQueue([queued_assess()]), account(0.0, 0.0))
+    (run,) = runner.runs
+    assert usage.load_own(path).at(NOW) == (0, 0)
+    # The account moves on by more than the run's own points before it starts and ends.
+    end = dataclasses.replace(account(0.05, 0.03), at=NOW + timedelta(minutes=20))
+    assert usage.spend(usage.load_own(path), run.usage, end).at(end.at) == (5, 3)
+
+
+def test_a_failed_probe_leaves_the_ledger_and_its_gate_as_they_were(tmp_path, capsys):
+    path = own_ledger(tmp_path, 75)
+    before = path.read_bytes()
+    queue = FakeQueue([queued_assess()])
+    status, runner, asked = probing(tmp_path, queue, None)
+    (line,) = dispatch_lines(capsys.readouterr().out)
+    assert status == 0 and asked == [NOW] and runner.runs == [] and queue.claims == []
+    assert "gate=own-share" in line and "own_w5=4 own_w7=75" in line and path.read_bytes() == before
+
+
+def test_a_reading_above_the_ledger_leaves_it_and_the_gate_closed(tmp_path, capsys):
+    path = own_ledger(tmp_path, 75)
+    before = path.read_bytes()
+    _, runner, asked = probing(tmp_path, FakeQueue([queued_assess()]), account(0.1, 0.8))
+    assert asked == [NOW] and runner.runs == [] and path.read_bytes() == before
+    assert "gate=own-share" in dispatch_lines(capsys.readouterr().out)[0]
+    assert usage.load(tmp_path / "state" / "usage.json") == account(0.1, 0.8)
+
+
+def test_a_start_held_by_the_own_share_is_probed_at_the_usual_interval_only(tmp_path, capsys):
+    own_ledger(tmp_path, 75)
+    stored = account(0.1, 0.8)
+    _, runner, asked = probing(tmp_path, FakeQueue([queued_assess()]), account(0.0, 0.0), gates=Gates(usage=stored), stored=stored)
+    assert asked == [] and runner.runs == []
+    assert "gate=own-share" in dispatch_lines(capsys.readouterr().out)[0]
+
+
+def test_an_unreadable_ledger_stays_closed_and_is_not_probed_for(tmp_path, capsys):
+    path = own_ledger(tmp_path, 75)
+    path.write_text("{")
+    _, runner, asked = probing(tmp_path, FakeQueue([queued_assess()]), account(0.0, 0.0))
+    assert asked == [] and runner.runs == [] and path.read_text() == "{"
+    assert "gate=own-share" in dispatch_lines(capsys.readouterr().out)[0]
+
+
+def test_a_lowered_ledger_that_can_t_be_stored_is_still_this_tick_s(tmp_path, capsys, monkeypatch):
+    own_ledger(tmp_path, 75)
+
+    def refuse(path, own):
+        raise PermissionError("read-only")
+
+    monkeypatch.setattr(usage, "store_own", refuse)
+    status, runner, _ = probing(tmp_path, FakeQueue([queued_assess()]), account(0.0, 0.0))
+    assert status == 0 and len(runner.runs) == 1
+    assert "own-usage.json not written" in capsys.readouterr().out
+
+
 def test_a_back_off_flag_that_can_t_be_read_after_the_collect_holds_the_start(tmp_path, capsys, monkeypatch):
     from factory.orchestrator import dispatcher as dispatcher_module
 

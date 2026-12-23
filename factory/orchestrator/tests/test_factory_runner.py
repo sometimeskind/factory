@@ -754,6 +754,26 @@ def test_a_ledger_that_can_t_be_read_is_not_written_over_and_the_run_is_handled(
     assert run_line(out)["w5_end"] == "36" and "own_w5" not in run_line(out)
 
 
+@pytest.mark.parametrize(
+    ("end", "five_hour", "seven_day"),
+    [((0.02, 0.13), 2, 13), ((0.36, 0.80), 10, 75), (None, 10, 75)],
+    ids=["below-the-ledger", "above-the-ledger", "no-reading"],
+)
+def test_the_reading_at_a_run_s_end_lowers_a_ledger_above_it(tmp_path, definition, end, five_hour, seven_day):
+    # homelab#4281: after an early usage reset, also for a run with no reading before its start.
+    path = tmp_path / "state" / "own-usage.json"
+    usage.store_own(path, usage.Own(usage.Spent(10, FIVE_HOUR_RESETS), usage.Spent(75, WEEK_RESETS)))
+
+    def probe(now):
+        return None if end is None else usage.Reading(end[0], end[1], FIVE_HOUR_RESETS, now, WEEK_RESETS)
+
+    sudo = FakeSudo({"result.json": HEALTHY, "harness.tail": harness_tail()})
+    runner, _ = make(tmp_path, definition, sudo=sudo, usage_probe=probe)
+    asyncio.run(runner.start(a_run()))
+    assert asyncio.run(runner.finish(FakeDispatcher())) == 0
+    assert usage.load_own(path) == usage.Own(usage.Spent(five_hour, FIVE_HOUR_RESETS), usage.Spent(seven_day, WEEK_RESETS))
+
+
 def test_a_reading_that_can_t_be_stored_never_leaves_the_run_unhandled(tmp_path, definition, capsys, monkeypatch):
     sudo = FakeSudo({"result.json": HEALTHY, "harness.tail": harness_tail()})
     runner, _ = make(tmp_path, definition, sudo=sudo, usage_probe=lambda now: usage.Reading(0.36, 0.31, None, now))
