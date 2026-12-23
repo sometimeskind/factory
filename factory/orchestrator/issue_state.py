@@ -39,7 +39,8 @@ Then the script's sub-issue pass (`through_sub_issues`, #3532): a parent in `que
 open sub-issue, every open sub-issue an issue of the issue repo in `operator`, `blocked` or
 `review` (`OPERATOR_STATES`), waits on the operator and moves to `operator`, repeated until
 nothing changes. A sub-issue in another repo, one the read of open issues does not have, or
-one in `pipeline` keeps the parent where it is.
+one in `pipeline` keeps the parent where it is. A parent it moves is `incomplete` when it was
+before, or when any of those sub-issues is, at any depth (homelab#4337).
 """
 
 import re
@@ -69,8 +70,9 @@ class IssueState:
     state: str
     # One line: what put the issue in its state.
     reason: str
-    # A branch that might claim the issue could not be read in full, and the claim would have
-    # changed its state: the state is a guess, not to be posted.
+    # A branch that might claim the issue, or a sub-issue its state rests on, could not be read
+    # in full, and the claim would have changed its state: the state is a guess, not to be
+    # posted.
     incomplete: bool = False
 
 
@@ -178,7 +180,9 @@ def _open_sub_issues(issue: Issue) -> list[str]:
 
 def _through_sub_issues(states: dict[int, IssueState], issues: Iterable[Issue], issue_repo: str) -> None:
     """A parent in `queue` whose open sub-issues all wait on the operator waits on the
-    operator (#3532), until nothing changes."""
+    operator (#3532), until nothing changes. The parent's state is as good as the ones it
+    rests on: it is incomplete when its own is or any of theirs is. A sub-issue the pass moves
+    has its flag settled by then, so the order the issues come in changes nothing."""
     subs = {issue.number: _open_sub_issues(issue) for issue in issues}
     changed = True
     while changed:
@@ -193,7 +197,8 @@ def _through_sub_issues(states: dict[int, IssueState], issues: Iterable[Issue], 
                 kids.append(states.get(int(sub)) if repo == issue_repo and sub.isdigit() else None)
             if all(kid is not None and kid.state in OPERATOR_STATES for kid in kids):
                 reason = "open sub-issues " + ", ".join(f"#{kid.number}" for kid in kids) + " wait on the operator"
-                states[number] = replace(row, state="operator", reason=reason)
+                incomplete = row.incomplete or any(kid.incomplete for kid in kids)
+                states[number] = replace(row, state="operator", reason=reason, incomplete=incomplete)
                 changed = True
 
 

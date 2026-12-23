@@ -346,6 +346,25 @@ def test_a_failed_closed_heads_read_is_not_a_claim_and_marks_the_state_incomplet
     assert got[100].state == "operator" and got[100].incomplete and not got[2].incomplete
 
 
+@pytest.mark.parametrize("chain", [(1, 2, 3), (3, 2, 1), (2, 1, 3), (1, 2, 3, 4), (4, 3, 2, 1)])
+def test_a_state_that_rests_on_an_incomplete_sub_issue_is_incomplete_at_any_depth(chain):
+    # homelab#4337: `chain` runs from the top issue to the one the operator's item is on. The
+    # unread branch is on the last parent: read as a claim, it would hold every issue above it.
+    *parents, leaf = chain
+    issues = [iss(parent, subs=[(sub, "OPEN")]) for parent, sub in zip(parents, chain[1:], strict=True)]
+    # The top issue has a second sub-issue, whose state is no guess: one incomplete is enough.
+    issues[0] = iss(chain[0], subs=[(chain[1], "OPEN"), (9, "OPEN")])
+    items = [*items_on(leaf, 1), operator_item(9, item_id="oper0009")]
+    unread = {HOMELAB: [Branch(f"fix/{parents[-1]}-maybe", "aaa", parents[-1], None)]}
+    got = states([*issues, iss(leaf), iss(9)], items=items, branches=unread)
+    assert {n: (row.state, row.incomplete) for n, row in got.items()} == {
+        **{n: ("operator", True) for n in parents}, leaf: ("operator", False), 9: ("operator", False)}
+    # Every branch read: the same states, and none of them a guess.
+    settled = states([*issues, iss(leaf), iss(9)], items=items)
+    assert {row.state for row in settled.values()} == {"operator"}
+    assert not any(row.incomplete for row in settled.values())
+
+
 def test_a_branch_list_the_read_could_not_get_marks_every_queue_state_incomplete():
     got = states([iss(100), iss(101)], [opr(1, "fix/loop-101")], branches={HOMELAB: None})
     assert (got[100].state, got[100].incomplete) == ("queue", True)
