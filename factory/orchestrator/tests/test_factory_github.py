@@ -20,6 +20,7 @@ from factory.orchestrator.github import (
     GitHubError,
     body_refs,
 )
+from factory.orchestrator.issue_state import compute
 
 FIXTURE = (Path(__file__).parent / "fixtures" / "issues.graphql.json").read_text()
 REPO, SATELLITE = config().repos
@@ -145,9 +146,9 @@ def test_two_repos_read_at_once_share_the_counters_and_the_cache_file(tmp_path):
         thread.start()
     for thread in threads:
         thread.join()
-    # Three probes and the branch list for the repo with work docs, two probes for the
-    # satellite; one query each.
-    assert (github.rest_calls, github.graphql_calls) == (6, 2)
+    # Three probes and the branch list for the repo with work docs, two probes and the list
+    # for the satellite; one query each.
+    assert (github.rest_calls, github.graphql_calls) == (7, 2)
     assert set(json.loads((tmp_path / "cache.json").read_text())) == {HOMELAB, MUSIC}
     again = GitHub(tmp_path / "cache.json", FakeGh())
     assert [again.read(repo, now=NOW, **KW).source for repo in (REPO, SATELLITE)] == ["cache", "cache"]
@@ -166,6 +167,8 @@ def test_a_full_read_parses_the_facts(tmp_path):
     # The closed one with its close, read in the same query (#3480); the open one is not there.
     assert [(ref, at.isoformat()) for ref, at in by[101].closed_sub_issues] == [(f"{HOMELAB}#106", "2026-11-23T11:00:00+00:00")]
     assert by[90].closed_sub_issues == ()
+    # The parent, a closed one too (homelab#4338); one with none, and an answer without the field.
+    assert (by[102].parent, by[101].parent, by[103].parent) == (f"{HOMELAB}#90", "", "")
     # Only the issue's own work doc: not 1010-, not a directory.
     assert by[101].work_docs == (("101-a-plan.md", "aaaa"),)
     assert by[102].author == "app/sometimeskind-pilot" and by[102].body == ""
@@ -300,7 +303,8 @@ def test_a_repo_without_work_docs_sends_no_work_doc_probe(tmp_path):
     gh = FakeGh()
     reader = GitHub(tmp_path / "cache.json", gh)
     reader.read(SATELLITE, now=NOW, **KW)
-    assert reader.rest_calls == 2 and not any("/contents/" in args[2] for args in gh.calls)
+    # Two probes and the branch list.
+    assert reader.rest_calls == 3 and not any("/contents/" in " ".join(args) for args in gh.calls)
 
 
 def test_a_repo_whose_issues_are_not_assessed_asks_for_none_and_returns_none(tmp_path):
@@ -2221,10 +2225,80 @@ def test_a_forks_pr_hides_the_branch_of_the_same_name_as_the_script_has_it(tmp_p
     assert not closed_asks(gh) and claims(read) == {}
 
 
-def test_a_repo_whose_issues_are_not_assessed_lists_no_branches(tmp_path):
+def test_a_repo_whose_issues_are_not_assessed_lists_its_branches_and_asks_for_no_closed_pr(tmp_path):
+    # homelab#4338: which issues are open is another repo's to say, so nothing is asked yet.
     gh = branches_gh()
     read = GitHub(tmp_path / "cache.json", gh).read(SATELLITE, now=NOW, **KW)
-    assert read.branches is None and not [args for args in gh.calls if "/branches?" in args[1]] and not closed_asks(gh)
+    assert [args for args in gh.calls if "/branches?" in args[1]] == [["api", f"repos/{MUSIC}/branches?per_page=100&page=1"]]
+    assert [(found.name, found.sha) for found in read.branches] == [(entry["name"], entry["commit"]["sha"]) for entry in gh.branches]
+    assert all(found.closed_heads is None for found in read.branches) and not closed_asks(gh) and read.notes == []
+
+
+def closed_ask(name):
+    return f"repos/{MUSIC}/pulls?state=closed&head=sometimeskind%3A{urllib.parse.quote(name, safe='')}&per_page=100"
+
+
+def test_a_satellites_branches_that_could_claim_an_open_issue_are_settled_and_kept(tmp_path):
+    gh, path = branches_gh(), tmp_path / "cache.json"
+    hub = GitHub(path, gh)
+    read = hub.read(SATELLITE, now=NOW, **KW)
+    settled = hub.settle_branches(MUSIC, read, {101, 102, 103})
+    # Not 101's: the open PR speaks for that branch. Nor any named for no open issue.
+    assert sorted(args[1] for args in closed_asks(gh)) == [closed_ask("fix/102-a-retry"), closed_ask("fix/103-a-leftover")]
+    by = {found.name: found.closed_heads for found in settled.branches}
+    assert by.pop("fix/102-a-retry") == (EARLIER,) and by.pop("fix/103-a-leftover") == tuple(sorted((LEFTOVER, EARLIER)))
+    assert set(by.values()) == {None} and settled.notes == []
+    assert [found.name for found in settled.branches] == [found.name for found in read.branches]
+    # The next pass, another process: the read from the cache has them, and nothing is asked.
+    gh.calls = []
+    later = GitHub(path, gh)
+    again = later.read(SATELLITE, now=NOW + timedelta(minutes=1), **KW)
+    assert again.source == "cache" and again.branches == settled.branches
+    assert later.settle_branches(MUSIC, again, {101, 102, 103}) is again and not closed_asks(gh)
+
+
+def test_an_issue_opened_since_the_satellites_full_read_has_its_branch_settled_and_a_failure_is_asked_again(tmp_path):
+    gh, path = branches_gh(), tmp_path / "cache.json"
+    hub = GitHub(path, gh)
+    hub.settle_branches(MUSIC, hub.read(SATELLITE, now=NOW, **KW), {102})
+    gh.calls = []
+    # #90 is open now. GitHub doesn't answer for its branch: a note on this pass, and no more.
+    failed = hub.settle_branches(MUSIC, hub.read(SATELLITE, now=NOW + timedelta(minutes=1), **KW), {90, 102})
+    assert [args[1] for args in closed_asks(gh)] == [closed_ask("feat/90-long-ago")]
+    (note,) = failed.notes
+    assert "feat/90-long-ago" in note and {found.name: found.closed_heads for found in failed.branches}["feat/90-long-ago"] is None
+    gh.closed["feat/90-long-ago"] = []
+    read = hub.read(SATELLITE, now=NOW + timedelta(minutes=2), **KW)
+    assert read.source == "cache" and read.notes == []
+    settled = hub.settle_branches(MUSIC, read, {90, 102})
+    assert settled.notes == [] and {found.name: found.closed_heads for found in settled.branches}["feat/90-long-ago"] == ()
+
+
+def test_a_satellite_whose_branches_were_not_read_has_none_to_settle(tmp_path):
+    gh = branches_gh()
+    gh.branches = None
+    hub = GitHub(tmp_path / "cache.json", gh)
+    read = hub.read(SATELLITE, now=NOW, **KW)
+    assert read.branches is None and hub.settle_branches(MUSIC, read, {101, 102, 103}) is read
+    assert not closed_asks(gh) and len(read.notes) == 1
+
+
+@pytest.mark.parametrize(
+    ("closed", "state"),
+    [([], "someone-else"), ([closed_pr(EARLIER)], "someone-else"), ([closed_pr(RETRY, merged=True)], "queue")],
+    ids=["no-pr", "pushed-since", "leftover"],
+)
+def test_a_branch_in_a_satellite_named_for_an_open_issue_claims_it_unless_it_is_a_leftover(tmp_path, closed, state):
+    # The two reads as the tick makes them, and the states from them (homelab#4338).
+    issues = GitHub(tmp_path / "issues.json", FakeGh()).read(REPO, now=NOW, **KW)
+    gh = FakeGh()
+    gh.branches, gh.closed = [branch("fix/103-elsewhere", RETRY)], {"fix/103-elsewhere": closed}
+    hub = GitHub(tmp_path / "satellite.json", gh)
+    satellite = hub.settle_branches(MUSIC, hub.read(SATELLITE, now=NOW, **KW), {i.number for i in issues.issues if i.is_open})
+    branches = {HOMELAB: issues.branches, MUSIC: satellite.branches}
+    states = {row.number: row for row in compute(HOMELAB, issues.issues, [*issues.prs, *satellite.prs], branches, [], [])}
+    assert (states[103].state, states[103].incomplete) == (state, False)
+    assert ("music-pipeline:fix/103-elsewhere" in states[103].reason) == (state == "someone-else")
 
 
 def test_a_cache_without_the_branches_is_read_again_in_full(tmp_path):

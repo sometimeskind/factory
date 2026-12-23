@@ -33,6 +33,7 @@ from factory.orchestrator.issue_state import (
     clip,
     compute,
     pr_issues,
+    report,
 )
 
 PACKAGE = Path(__file__).resolve().parents[1]
@@ -377,7 +378,37 @@ def test_closed_issues_and_other_repos_issues_get_no_state():
     assert list(states([iss(), gone, elsewhere])) == [100]
 
 
-# ---------------------------------------------------------------- pure, and not called yet
+# ---------------------------------------------------------------- the board's report
+def reported(*issues, items=(), branches=None):
+    found = compute(HOMELAB, issues, [], branches or {HOMELAB: ()}, [], items)
+    return {entry["number"]: entry for entry in report(issues, found, HOMELAB)}
+
+
+def test_an_entry_has_the_fields_of_the_board_s_reported_issue():
+    one = issue(100, labels=["music", "bug"], created_at=NOW, parent=f"{HOMELAB}#90")
+    assert reported(one) == {100: {
+        "repo": HOMELAB, "number": 100, "title": "issue 100", "created_at": "2026-11-24T12:00:00+00:00",
+        "state": "queue", "reason": "no item, and nothing claims it", "labels": ["bug", "music"], "parent": 90,
+    }}
+
+
+@pytest.mark.parametrize("parent", ["", f"{MUSIC}#7", f"{HOMELAB}#100"], ids=["none", "another-repo", "itself"])
+def test_only_another_issue_of_the_same_repo_is_sent_as_the_parent(parent):
+    assert "parent" not in reported(issue(100, created_at=NOW, parent=parent))[100]
+
+
+def test_an_incomplete_state_and_an_issue_with_no_time_of_opening_are_left_out():
+    unread = {HOMELAB: [Branch("fix/100-maybe", "aaa", 100, None)]}
+    issues = [issue(100, created_at=NOW), issue(101, created_at=NOW), issue(102)]
+    assert list(reported(*issues, branches=unread)) == [101]
+
+
+def test_a_text_of_refused_characters_alone_is_never_sent_empty():
+    entry = reported(issue(100, created_at=NOW, title="\u200b \u202e\x07", labels=["\u200b", "bug"]))[100]
+    assert (entry["title"], entry["labels"]) == ("#100", ["bug"])
+
+
+# ---------------------------------------------------------------- pure, and called by the tick alone
 def _imports(path):
     tree = ast.parse(path.read_text())
     found = set()
@@ -389,10 +420,9 @@ def _imports(path):
     return found
 
 
-def test_the_module_reads_nothing_itself_and_nothing_calls_it_yet():
+def test_the_module_reads_nothing_itself_and_the_tick_alone_calls_it():
     imports = _imports(PACKAGE / "issue_state.py")
     assert not imports & {"subprocess", "urllib", "urllib.request", "socket", "httpx", ".board", "Board", "fastmcp"}
     assert {".config", ".github"} >= {name for name in imports if name.startswith(".")}
-    for path in PACKAGE.glob("*.py"):
-        if path.name != "issue_state.py":
-            assert not {".issue_state", "issue_state", "factory.orchestrator.issue_state"} & _imports(path), path.name
+    names = {".issue_state", "issue_state", "factory.orchestrator.issue_state"}
+    assert [path.name for path in PACKAGE.glob("*.py") if names & _imports(path)] == ["__main__.py"]

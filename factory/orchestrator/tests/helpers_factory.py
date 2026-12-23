@@ -90,11 +90,11 @@ def merging(mode="write", **changes):
 
 
 def issue(number=101, *, is_open=True, author="sometimeskind", labels=(), body="body", closed_at=None, reopened_at=None, work_docs=(), sub_issues=(),
-          created_at=None, closed_sub_issues=(), editor=""):
+          created_at=None, closed_sub_issues=(), editor="", title=None, parent=""):
     return Issue(
-        repo=HOMELAB, number=number, title=f"issue {number}", body=body, is_open=is_open, author=author,
+        repo=HOMELAB, number=number, title=f"issue {number}" if title is None else title, body=body, is_open=is_open, author=author,
         labels=frozenset(labels), sub_issues=tuple(sub_issues), work_docs=tuple(work_docs), closed_at=closed_at, reopened_at=reopened_at,
-        created_at=created_at, closed_sub_issues=tuple(closed_sub_issues), editor=editor,
+        created_at=created_at, closed_sub_issues=tuple(closed_sub_issues), editor=editor, parent=parent,
     )
 
 
@@ -216,7 +216,10 @@ class FakeSchemas:
 
 
 class FakeBoard:
-    def __init__(self, pipeline=(), assessments=(), operator=(), refuse=(), refuse_heartbeat=False, items=None):
+    def __init__(self, pipeline=(), assessments=(), operator=(), refuse=(), refuse_heartbeat=False, items=None, refuse_report=None):
+        # The issue reports asked for, as (repos, issues) (homelab#4338); `refuse_report` is
+        # the board's message when it refuses each.
+        self.issue_reports, self.refuse_report = [], refuse_report
         self.pipeline, self.assessments, self.operator = list(pipeline), list(assessments), list(operator)
         self.refuse, self.refuse_heartbeat = set(refuse), refuse_heartbeat
         self.writes, self.operator_writes, self.closes, self.pauses, self.calls = [], [], [], [], []
@@ -291,6 +294,12 @@ class FakeBoard:
     async def close_for_fact(self, item_id, cause, *, superseded=True):
         self.closes.append((item_id, cause, superseded))
         return {"status": "superseded" if superseded else "done"}
+
+    async def report_issues(self, repos, issues):
+        self.issue_reports.append((repos, issues))
+        if self.refuse_report is not None:
+            raise RuntimeError(self.refuse_report)
+        return {"status": "stored", "received_at": NOW.isoformat()}
 
     async def heartbeat(self):
         if self.refuse_heartbeat:
