@@ -290,7 +290,28 @@ async def _with_reading(gates: dispatcher.Gates, starter: Starter, now: datetime
         # The reading is good for this tick's start; only the next tick's cache is lost. Not
         # caught, it ended the dispatch with no `event=dispatch` line and no merges (#3248).
         _line(event="error", error=json.dumps(f"dispatcher: usage.json not written: {str(exc)[:120]}"))
-    return dataclasses.replace(gates, usage=reading)
+    return _with_own(dataclasses.replace(gates, usage=reading), starter, reading, now)
+
+
+def _with_own(gates: dispatcher.Gates, starter: Starter, reading: usage.Reading, now: datetime) -> dispatcher.Gates:
+    """The gates with the factory's own ledger lowered to the reading, and stored, where it was
+    above it: after a usage reset given before the window's end (homelab#4281). A ledger that
+    can't be read is not written over and keeps `own-share` closed."""
+    if "own-share" in gates.unreadable:
+        return gates
+    path = starter.starts_path.parent / usage.OWN_FILE
+    try:
+        before = usage.load_own(path)
+    except usage.Unreadable:
+        return dataclasses.replace(gates, unreadable=(*gates.unreadable, "own-share"))
+    own = usage.capped(before, reading)
+    if own != before:
+        try:
+            usage.store_own(path, own)
+        except OSError as exc:
+            # Still this tick's, as the reading is: the next one lowers the ledger again.
+            _line(event="error", error=json.dumps(f"dispatcher: {usage.OWN_FILE} not written: {str(exc)[:120]}"))
+    return dataclasses.replace(gates, own_points=own.at(now))
 
 
 async def _shadow(
@@ -507,10 +528,19 @@ async def dispatch(
                 )
 
             decision = decided(gates)
-            if run_mode and decision.does == "start" and starter is not None and starter.usage_path is not None:
-                # A real start: the tick's own reading of the windows, and the decision again.
-                gates = await _with_reading(gates, starter, now)
-                decision = decided(gates)
+            if run_mode and starter is not None and starter.usage_path is not None:
+                if decision.does == "start":
+                    # A real start: the tick's own reading of the windows, and the decision again.
+                    gates = await _with_reading(gates, starter, now)
+                    decision = decided(gates)
+                elif decision.gate == "own-share" and gates.usage is None and "own-share" not in gates.unreadable:
+                    # Held by the ledger, which only a reading can lower after an early usage
+                    # reset (homelab#4281): one is taken once the stored one is too old, as for
+                    # a closed `usage-share`. No answer changes nothing.
+                    read = await _with_reading(gates, starter, now)
+                    if read.usage is not None:
+                        gates = read
+                        decision = decided(gates)
             said = dispatcher.fields(decision, dry_run=not run_mode)
             if decision.gate == "usage-share":
                 said |= usage.points(gates.usage) or {"usage": "unknown"}

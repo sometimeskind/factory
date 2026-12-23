@@ -81,7 +81,10 @@ The rules (docs/how-it-works.md, "The loop"; docs/README.md, "The factory's tick
     week at or above `own_seven_day_share`, whatever the operator's sessions spent. An
     urgent item is not held by the 5-hour share, only by the weekly one; a `health` or a
     `digest` item by neither, as under `usage-share`. Without a key that half is off. The
-    tick reads the ledger again after it collects the ended runs (`__main__.py`).
+    tick reads the ledger again after it collects the ended runs (`__main__.py`). While it
+    holds a start and no stored reading is fresh, the tick takes one: a reading lower than
+    the ledger (a usage reset given early) lowers it, and the tick decides again
+    (homelab#4281).
   - `seat`: no seat is free for the item. A seat is free when no running claim sits in it
     (`running` in the answer of `list_claimable`) and pilot's limit on occupied seats of
     its type (`[dispatcher.pilot_seats]`) is not reached. A normal seat takes any item, an

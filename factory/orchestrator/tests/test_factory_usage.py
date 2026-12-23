@@ -189,6 +189,17 @@ def test_an_end_reading_without_a_reset_time_adds_to_the_current_window_only():
     assert after == usage.Own(usage.Spent(15, RESETS), usage.Spent(0, None))
 
 
+def test_after_an_early_reset_the_next_runs_points_count_from_the_reading():
+    # homelab#4281: the account's reading fell to 0 and the window's end time stayed, so the
+    # ledger's entry is no more than the run's end reading, and the next runs add to that.
+    own = usage.Own(usage.Spent(40, RESETS), usage.Spent(66, WEEK_RESETS))
+    after = usage.spend(own, at(0.60, 0.90, NOW), at(0.01, 0.02, NOW + timedelta(minutes=20)))
+    assert after == usage.Own(usage.Spent(1, RESETS), usage.Spent(2, WEEK_RESETS))
+    # The operator's sessions move the account between the two runs: only the run's points add.
+    start, end = at(0.10, 0.10, NOW + timedelta(minutes=30)), at(0.15, 0.13, NOW + timedelta(minutes=50))
+    assert usage.spend(after, start, end) == usage.Own(usage.Spent(6, RESETS), usage.Spent(5, WEEK_RESETS))
+
+
 def test_the_ledger_is_stored_and_read_back(tmp_path):
     path = tmp_path / "state" / "own-usage.json"
     assert usage.load_own(path) == usage.Own()
