@@ -119,12 +119,12 @@ class ChainImage:
     # Its name under the registry: `<registry>/<name>`.
     name: str
     # The repo whose merge builds it: a satellite, or a repo with deploy_paths (homelab,
-    # for an image built from its own `docker/`).
+    # for an image it builds itself).
     repo: str
     # The Actions workflow, by its name, whose run on the merge commit builds and pushes it.
     workflow: str
     # In a repo with deploy_paths only: the path prefix whose change builds the image. A
-    # satellite's every merge runs its workflow.
+    # satellite's every merge is chained: one that ran no workflow built nothing.
     path: str | None = None
     # That workflow's file under .github/workflows/, whose attestation a digest needs
     # (attestations.py, homelab#3152). None only for an image in `unattested`.
@@ -423,7 +423,7 @@ def _stage(name: str, table: dict) -> Stage:
 def _chain(table: dict, repos: list[Repo]) -> Chain:
     """[chain] and its [[chain.images]]: each image named once, in the table or outside it,
     built by a listed repo that deploys through another (a satellite) or by one with
-    deploy_paths under a path prefix none of those cover (homelab's `docker/<image>/`)."""
+    deploy_paths under a path prefix none of those cover (an image homelab builds itself)."""
     _take(table, "chain", {"registry": str, "digest_wait_hours": int, "outside": list, "unattested": list, "images": list})
     if not CHAIN_REGISTRY.fullmatch(table["registry"]):
         raise ConfigError("[chain] registry is ghcr.io/<owner>: the revision label is read with ghcr's anonymous token")

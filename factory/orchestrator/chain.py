@@ -175,9 +175,8 @@ CHAIN_FILE = "chain.json"
 def images(pr: PullRequest, cfg: Config) -> tuple[ChainImage, ...]:
     """The chain's images a merged PR builds: a satellite's every one (its every merge runs
     the workflow), and in a repo with deploy_paths those whose `path` a changed path is under.
-    An image the chain leaves out (`outside`, proton-bridge) is in no entry, so a homelab PR
-    that changes only `docker/proton-bridge/` builds none. Only the paths the read has
-    count."""
+    An image the chain leaves out (`outside`) is in no entry, so a homelab PR that
+    changes only its directory builds none. Only the paths the read has count."""
     return tuple(
         image for image in cfg.chain.of(pr.repo) if image.path is None or any(path.startswith(image.path) for path in pr.files)
     )

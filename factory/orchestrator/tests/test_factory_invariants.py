@@ -522,12 +522,13 @@ def test_the_command_prints_the_lines_writes_the_report_and_exits_with_its_code(
     assessed = closed_assess(done_when=[row()]) | {"held_by": "run:assess-1", "closed_by": "run:assess-1"}
     items = [assessed, closed(closed_by=RUN, held_by=RUN, result={"verdict": "pass"})]
     github = FakeMerged(homelab=[merged(approved_by=("sometimeskind",))])
+    repos = len(command.config_module.load().repos)  # the command reads the committed config
     assert ran(tmp_path, FakeBoard(items), github) == PASS
     assert capsys.readouterr().out.splitlines() == [
         "event=rule rule=merge-reviewed checked=yes seen=1 passed=1 violations=0 unknown=0",
         "event=rule rule=close-evidenced checked=yes seen=1 passed=1 violations=0 unknown=0",
         "event=rule rule=closer-held checked=yes seen=2 passed=2 violations=0 unknown=0",
-        "event=invariants result=pass since=2026-11-23T12:00:00+00:00 until=2026-11-24T12:00:00+00:00 repos=11 unread=0",
+        f"event=invariants result=pass since=2026-11-23T12:00:00+00:00 until=2026-11-24T12:00:00+00:00 repos={repos} unread=0",
     ]
     said = json.loads((tmp_path / "out" / "report.json").read_text())
     assert said["since"] == "2026-11-23T12:00:00+00:00" and said["until"] == "2026-11-24T12:00:00+00:00"

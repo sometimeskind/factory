@@ -152,8 +152,8 @@ The rules (docs/how-it-works.md, "Rules that hold across the stages"; docs/READM
   (`unverified-image`), and after `attestations.WAIT` one `decision` a head, which goes when
   the digest verifies, the operator approves the head, or the head moves.
 - **The satellite chain** (#3477, #3978): a merge that builds an image of `[chain]`
-  (`chain.images`: a satellite's every merge, and a homelab PR that changes a chained
-  image's `docker/<image>/`, as a whole; never one outside the chain, as proton-bridge)
+  (`chain.images`: a satellite's every merge, and a homelab PR under a chained
+  image's `path`, as a whole; never one outside the chain)
   goes live only through Renovate's digest PR in the issue repo that pins the image, so no
   deploy-check is written at its merge and nothing wakes assess on its issues before the
   image is live. The tick reads the link (`chain.read`): the digest PRs whose pinned
