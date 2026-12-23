@@ -488,6 +488,13 @@ closed or merged, file nothing and say so. While the issue you file is open, the
 no new review or decision (`dependencies.fixing` reads the plain line `issue.py file` ends
 the issue with), so close it only when the fix is merged or not wanted.
 
+**The done-when of an open bump's issue**, red CI and Fix first alike: no done-when item may
+need the bot's pull request merged. The issue holds that pull request while it is open, so
+such an item waits on itself (homelab#4339). Whether the new version runs healthy is for the
+bump's deploy check to judge, not this issue. A step the bump needs first (an apply, a sync)
+stays in the done-when, as an item that can be verified before the bump merges, so the issue
+holds the bump until that step is done.
+
 **Merged: a deploy check found the change unhealthy, and it references no issue.** Read the
 pull request and the deploy check's result in `issue-items.json`, look at the cluster, and
 file the issue the fix needs: the title in `title.txt` (one line), the text in `issue.md`
