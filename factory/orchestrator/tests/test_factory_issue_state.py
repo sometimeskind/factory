@@ -13,7 +13,17 @@ import dataclasses
 from pathlib import Path
 
 import pytest
-from helpers_factory import APP, HOMELAB, MUSIC, NOW, assess_item, issue, pr, pr_item, work_item
+from helpers_factory import (
+    APP,
+    HOMELAB,
+    MUSIC,
+    NOW,
+    assess_item,
+    issue,
+    pr,
+    pr_item,
+    work_item,
+)
 
 from factory.orchestrator.github import Branch, body_refs
 from factory.orchestrator.issue_state import (
