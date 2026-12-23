@@ -517,6 +517,21 @@ def test_assess_tracks_a_fault_that_has_cleared():
     assert text.count("(#a-fault-that-has-cleared)") >= 2
 
 
+def test_an_open_bump_s_fix_issue_never_waits_for_the_bump_s_merge():
+    """homelab#4339: the issue assess files for an open bump (red CI, or a block answered Fix
+    first) holds the bump while it is open, so a done-when item that needs the bump merged
+    waits on itself. The role says so once for both cases, and the docs row on the hold too."""
+    text = (DEFINITION / "roles" / "assess" / "AGENTS.md").read_text()
+    section = " ".join(text.split("## An item about a pull request", 1)[1].split("\n## ", 1)[0].split())
+    cases = section.split("**Merged: a deploy check found the change unhealthy", 1)[0]
+    rule = cases.split("**The done-when of an open bump's issue**", 1)[1]
+    row = next(line for line in (DEFINITION.parent / "docs" / "README.md").read_text().splitlines() if line.startswith("| Dependency PRs |"))
+    for said in (rule, row):
+        assert "red CI and Fix first alike" in said
+        assert "no done-when item may need the bot's" in said
+        assert "A step the bump needs first (an apply, a sync) stays in the done-when" in said
+
+
 def test_assess_files_a_parent_s_ready_chunks_as_its_sub_issues():
     """homelab#3481: a parent's `Order` list is its plan. Assess files each chunk that is
     ready (not filed, the chunks it waits for done) with `issue.py file --parent`, marks it
