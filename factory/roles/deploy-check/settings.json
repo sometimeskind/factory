@@ -18,7 +18,8 @@
       "Write(result.json)",
       "Edit(result.json)",
       "mcp__grafana__grafana_search",
-      "mcp__grafana__grafana_execute"
+      "mcp__grafana__grafana_execute",
+      "mcp__gateway__whoami"
     ],
     "deny": [
       "Agent",

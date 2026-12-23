@@ -53,10 +53,13 @@ class Board(Protocol):
 @dataclass(frozen=True)
 class Claimed:
     """The board's yes: the run holds the item as run:<run_id>, and `token` is the run's
-    token, which the board answers once and keeps only the hash of."""
+    token, which the board answers once and keeps only the hash of. `gateway_token` is the
+    run's token for the tool gateway (homelab#3991), minted with it and good there only;
+    None from a board that mints none."""
 
     run_id: str
     token: Secret
+    gateway_token: Secret | None = None
 
 
 @dataclass(frozen=True)
@@ -252,8 +255,9 @@ class McpDispatcherBoard(_McpClient):
             return NotClaimed("stale")
         if answer.get("status") != "claimed" or not answer.get("token"):
             raise RuntimeError(f"claim answered {answer.get('status')!r} with no token")
-        # The answer's token goes into the Secret and nowhere else: the answer is not kept.
-        return Claimed(run_id, Secret(answer["token"]))
+        # The answer's tokens go into Secrets and nowhere else: the answer is not kept.
+        gateway = answer.get("gateway_token")
+        return Claimed(run_id, Secret(answer["token"]), Secret(gateway) if isinstance(gateway, str) and gateway else None)
 
     async def release(self, item_id: str, reason: str) -> dict[str, Any]:
         """Give the claim on `item_id` back: the item returns to the queue at once, and the

@@ -15,6 +15,8 @@ ROLES = sorted(path.name for path in (DEFINITION / "roles").iterdir() if path.is
 ALWAYS_DENIED = {"ListAgents", "SendMessage", "Bash(herdr *)"}
 # The Grafana gate's two tools (#3275): an MCP tool is allowed by its bare name.
 GRAFANA_TOOLS = {"mcp__grafana__grafana_search", "mcp__grafana__grafana_execute"}
+# The tool gateway's one tool (homelab#3991), for the stages with `gateway = true`.
+GATEWAY_TOOLS = {"mcp__gateway__whoami"}
 EGRESS = 'python3 -I "$CLAUDE_PROJECT_DIR/kit/check/egress.py"'
 
 
@@ -24,7 +26,10 @@ def settings(role):
 
 def tool_rules(permissions):
     """The allow rules that are neither a command nor a Grafana tool: the files it writes."""
-    return {rule for rule in permissions["allow"] if not rule.startswith("Bash(") and rule not in GRAFANA_TOOLS}
+    return {
+        rule for rule in permissions["allow"]
+        if not rule.startswith("Bash(") and rule not in GRAFANA_TOOLS | GATEWAY_TOOLS
+    }
 
 
 def test_deploy_check_has_a_role():
@@ -59,8 +64,8 @@ def test_a_roles_settings_name_a_model_and_keep_the_denies(role):
     assert set(data["permissions"]) == {"allow", "deny"}
     assert ALWAYS_DENIED <= set(data["permissions"]["deny"])
     # A bare tool name allows every use of it: only the Grafana gate's, whose every call
-    # the gate checks.
-    assert {rule for rule in data["permissions"]["allow"] if "(" not in rule} <= GRAFANA_TOOLS
+    # the gate checks, and the tool gateway's whoami, which takes no argument.
+    assert {rule for rule in data["permissions"]["allow"] if "(" not in rule} <= GRAFANA_TOOLS | GATEWAY_TOOLS
 
 
 # The roles that read no Grafana: plan reads the code, the issue and the cluster's objects
@@ -794,3 +799,18 @@ def test_every_stage_on_bg_has_a_role_that_keeps_its_edits_in_its_clones():
     assert on_bg == ["work"]
     for name in on_bg:
         assert claude_bg.role_problem(settings(name)) is None
+
+
+@pytest.mark.parametrize("role", ROLES)
+def test_a_role_allows_the_gateway_s_tool_exactly_when_its_stage_has_the_gateway(role):
+    """homelab#3991: a stage with `gateway = true` gets the tool gateway as an MCP server, and
+    its role allows the one tool and says what to do with it. No other role names it."""
+    data = settings(role)
+    text = (DEFINITION / "roles" / role / "AGENTS.md").read_text()
+    has = config.load().stages[role].gateway
+    assert (GATEWAY_TOOLS <= set(data["permissions"]["allow"])) is has
+    assert ("whoami" in text) is has
+
+
+def test_only_the_deploy_check_stage_has_the_gateway():
+    assert {name for name, stage in config.load().stages.items() if stage.gateway} == {"deploy-check"}

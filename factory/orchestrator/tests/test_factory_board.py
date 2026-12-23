@@ -53,6 +53,18 @@ def test_a_claim_answers_the_run_and_its_token_as_a_secret():
     assert TOKEN not in repr(outcome)
 
 
+def test_a_claim_answers_the_run_s_gateway_token_as_a_secret_when_the_board_mints_one():
+    gateway = "gateway-token-s3cret-0123456789"
+    outcome = claim(Calls({"status": "claimed", "token": TOKEN, "gateway_token": gateway}))
+    assert isinstance(outcome, Claimed) and outcome.gateway_token is not None
+    assert (outcome.token.reveal(), outcome.gateway_token.reveal()) == (TOKEN, gateway)
+    assert gateway not in repr(outcome)
+    # A board that mints none (before homelab#3991), or answers something that is no token.
+    for answer in ({}, {"gateway_token": None}, {"gateway_token": ""}, {"gateway_token": 7}):
+        outcome = claim(Calls({"status": "claimed", "token": TOKEN} | answer))
+        assert isinstance(outcome, Claimed) and outcome.gateway_token is None
+
+
 def test_a_claim_without_a_hash_sends_none():
     board = Calls({"status": "claimed", "token": TOKEN})
     claim(board)
