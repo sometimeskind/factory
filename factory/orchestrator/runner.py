@@ -27,7 +27,7 @@ and the run's record keeps the one it started with, which its end is read by.
    fetched again.
 4. Pack the kit (the manifest, the item, the harness's command line, the role, the system
    prompt, the result check and the schema of step 3, for a review run the text of the issues its
-   PR references, read here with `core`'s `gh`, and for a deploy check why its release is
+   PR references with their trusted comments, read here with `core`'s `gh`, and for a deploy check why its release is
    refused, from the merged PR as `gh` reads it, #3657; for an assess run the probes of its
    issue's latest closed `work` item with its PR's merge time, #3680) and hand it on stdin to
    `sudo -n /usr/local/libexec/factory/factory-run start <run> <cap> <yes|no>`, the one
@@ -47,6 +47,23 @@ that could still be starting it) and younger than its stage's cap, is released a
 hit its cap is left to expire and count: its claim is past the cap in every tick after the one
 that collected it, and that one skips the runs its own `finish` removed.
 
+**The token's renewal** (`renew_tokens`, in every tick, before anything else of the
+dispatcher's and whatever the board says; homelab#3482): an installation token lasts an hour
+and a run may last longer. The run's record keeps what its token is, never the token
+(`github_token`: when it ends, and the repos and permissions GitHub granted). For each record
+whose token ends within `RENEW_WITHIN` and whose unit is running, a new token is minted for
+those repos and permissions (`tokens.renew`) and handed on stdin to
+`sudo -n factory-run token <run>`, which writes it as `factory` to `kit/github-token` of the
+run's directory, whole or not at all; the run's `gh` and git read that file on every call,
+before the unit's own credential (homelab's `ucore/factory/factory-gh.sh`). The wrapper
+refuses a run whose unit is not running, so a finished, stopped or unknown run gets none, and
+it finds the directory from the unit, so a token can reach no other run's. One
+`event=token run=… outcome=renewed expires=…` line per renewal. One that fails (the token
+call, a wrapper from before the verb, a unit that ended meanwhile) is one
+`event=token … outcome=failed` line, changes nothing for the run, and is tried again
+`RENEW_RETRY` later: not in the very next tick, since each try signs with the App's key, a
+1Password read. A record from before the field (a run an older tick started) is left alone.
+
 **The end** (`finish`, in every tick, as `core`): the unit is started with
 `RemainAfterExit=yes`, so a finished run stays `active (exited)` or `failed` with its result
 until the runner collects it, and nothing has to watch it in between: a tick is a oneshot,
@@ -64,6 +81,7 @@ harness's output, and then:
 | A result file that checks | Creates its items, then closes or releases with the run's token |
 | A result file that does not check, or that the board refuses | Releases as `result-refused`, which the board counts like an expiry, and logs why |
 | A deploy check's release the role forbids (`release_refused`, #3657) | Releases as `result-refused` without submitting it, logged as `outcome=release-refused` |
+| Every call of one tool failed, DEAD_TOOL_CALLS or more of them (a hollow run, homelab#3483) | Submits nothing, whatever result it left, and releases as `result-refused`, logged as `outcome=hollow` with the tools in `dead_tools` |
 | No result file | Releases as `result-refused`: it counts the same, and the seat is free in this tick, not when the claim runs out |
 | The run's board token is gone (a reboot empties `/run/user`) | Releases as `stopped` |
 
@@ -116,6 +134,7 @@ from . import (
     result_check,
     ticket_caps,
     tickets,
+    tokens,
 )
 from . import usage as usage_module
 from .board import DispatcherBoard, RunBoard
@@ -123,7 +142,7 @@ from .config import Config, Repo, Seat
 from .dispatcher import USAGE_LIMIT_FLAG
 from .github import DEPENDENCY_AUTHORS, Merge
 from .secret import Secret
-from .tokens import GitHubToken
+from .tokens import GitHubToken, Mint
 
 # The run ID as new_run_id makes it; the wrapper checks the same shape.
 RUN_ID = re.compile(r"(assess|work|review|deploy-check|plan|retro|health|digest)-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6}")
@@ -148,6 +167,9 @@ REFUSED = "result-refused"
 # until the claim ran out, and the decision said the run "ran out of time".
 USAGE_LIMIT_REPEAT_REASON = "usage-limit-repeat"
 SUDO_TIMEOUT_SECONDS = 60
+# A seat's counts for the board's status (`progress`, homelab#4121): a view the tick never
+# waits on for long, so a wrapper that hangs costs a tick this much a seat, not a minute.
+PROGRESS_TIMEOUT_SECONDS = 10
 # A start waits for the unit's setup, which its TimeoutStartSec (4 minutes) bounds.
 START_TIMEOUT_SECONDS = 300
 # The wrapper's exit when the run left a collected name it won't hand back (its REFUSED).
@@ -195,11 +217,23 @@ PROBES_FILE = "probes.json"
 PROBED = frozenset({"assess"})
 # A ticket's handoff note in the kit of its next run that starts a new session (homelab#3693).
 HANDOFF_FILE = "handoff.md"
+# A tool is dead in a run when every call of it failed, and there were at least this many
+# (homelab#3483, the operator's rule): one or two failed calls are a session's ordinary course.
+DEAD_TOOL_CALLS = 3
 # How much of the board's refusal of a result the log keeps (_refusal).
 REFUSAL_CHARS = 1000
 # A deploy check is never released this long after its merge: the role's step 4 closes it,
 # as stuck when it is not live (#3657).
 RELEASE_UNTIL = timedelta(hours=24)
+
+
+# A live run's GitHub token is renewed once it ends within this (homelab#3482), and a failed
+# renewal is tried again this much later: three tries before the token ends, each a 1Password
+# read and a token call.
+RENEW_WITHIN = timedelta(minutes=15)
+RENEW_RETRY = timedelta(minutes=5)
+# How long an installation token lasts, for a record whose `expires_at` can't be read.
+TOKEN_LIFETIME = timedelta(hours=1)
 
 
 class RunnerError(RuntimeError):
@@ -234,6 +268,9 @@ class Run:
     # For a review after the operator answered the decision its head's escalate block wrote:
     # that decision (`pull_requests.answered_decision`, #3746), as `item.json`'s `decision`.
     decision: dict[str, Any] | None = None
+    # The token the setup clones a repo the run only reads with (`tokens.mint_read`,
+    # homelab#4306), or None: the run has no such repo.
+    read_token: GitHubToken | None = None
 
 
 class Runner(Protocol):
@@ -249,6 +286,11 @@ class Runner(Protocol):
 
     def has_runs(self) -> bool:
         """Whether a run was started and not cleaned up yet."""
+        ...
+
+    async def renew_tokens(self, mint: Mint, now: datetime) -> None:
+        """Renew the GitHub token of every live run whose token is about to end. Never
+        raises: a renewal that fails is logged and tried again."""
         ...
 
     async def release_lost(self, board: DispatcherBoard, running: list[dict[str, Any]], now: datetime) -> list[dict[str, Any]]:
@@ -320,7 +362,7 @@ def sudo_wrapper(args: list[str], stdin: bytes | None) -> bytes:
         ["sudo", "-n", str(WRAPPER), *args],
         input=stdin or b"",
         capture_output=True,
-        timeout=START_TIMEOUT_SECONDS if args[0] == "start" else SUDO_TIMEOUT_SECONDS,
+        timeout={"start": START_TIMEOUT_SECONDS, "progress": PROGRESS_TIMEOUT_SECONDS}.get(args[0], SUDO_TIMEOUT_SECONDS),
         check=False,
     )
     if done.returncode != 0:
@@ -482,6 +524,12 @@ def _wanted(data: dict[str, Any]) -> str:
     close = data.get("close")
     wants = close.get("wanted", []) if isinstance(close, dict) else []
     return ",".join(f"{want['capability']}:{want['effect']}" for want in wants)
+
+
+def dead_tools(tools: dict[str, list[int]] | None) -> list[str]:
+    """The tools of which every call failed, DEAD_TOOL_CALLS or more: what makes a run hollow.
+    None (the calls could not be counted) names none."""
+    return sorted(name for name, (calls, failed) in (tools or {}).items() if calls >= DEAD_TOOL_CALLS and failed >= calls)
 
 
 def _friction(data: dict[str, Any]) -> str:
@@ -1074,6 +1122,10 @@ class SystemdRunner:
             # line and the usage-limit end read it.
             "model": model,
         }
+        if run.read_token is not None:
+            # The repo the run only reads (homelab#4306): the setup clones it whole, with the
+            # read token. Not in a manifest without one, which is as it was.
+            manifest["clone_read"] = list(run.read_token.repositories)
         if home:
             manifest["resumes"] = home
             # Whether the session goes on, or a new one starts in the parked directory.
@@ -1137,10 +1189,15 @@ class SystemdRunner:
         )
         secrets = self._secrets / run.run_id
         github = secrets / "github-token"
+        github_read = secrets / "github-read-token"
         try:
             _write_private(secrets / "board-token", run.run_token.reveal())
             if run.github_token is not None:
                 _write_private(github, run.github_token.token.reveal())
+            if run.read_token is not None:
+                if run.github_token is None:
+                    raise RunnerError("a read token goes with a run's own token, and this run has none")
+                _write_private(github_read, run.read_token.token.reveal())
             # The record only: the kit's manifest is what the launcher and the run read.
             start = {} if run.usage is None else {"usage_start": usage_module.as_json(run.usage)}
             # The ticket's issue, so the run's end knows whose it is.
@@ -1154,8 +1211,16 @@ class SystemdRunner:
             page = {} if page_key(item) is None else {"page_key": page_key(item)}
             # The schema the kit has, for the check before the submit (homelab#4166).
             checked = {"result_schema": schema}
-            _write_whole(self._records / f"{run.run_id}.json", manifest | start | whose | reviewed | release | page | checked)
+            # What the run's GitHub token is, never the token, for its renewal (homelab#3482).
+            github_held = {} if run.github_token is None else {"github_token": tokens.held(run.github_token)}
+            _write_whole(
+                self._records / f"{run.run_id}.json",
+                manifest | start | whose | reviewed | release | page | checked | github_held,
+            )
             has_token = "yes" if run.github_token is not None else "no"
+            if run.read_token is not None:
+                # A wrapper from before the flag refuses it, and the start fails (homelab#4306).
+                has_token = "yes+read"
             parked = [home] if home else []
             await asyncio.to_thread(self._sudo, ["start", run.run_id, str(run.cap_minutes), has_token, *parked], packed)
         except Exception:
@@ -1165,6 +1230,62 @@ class SystemdRunner:
         finally:
             # PID 1 has read it by the time the start returns (Type=exec).
             github.unlink(missing_ok=True)
+            github_read.unlink(missing_ok=True)
+
+    def _renewal_due(self, record: dict[str, Any], now: datetime) -> bool:
+        """Whether the record's token ends within RENEW_WITHIN (or has ended: the run may
+        still be going) and no try was made in the last RENEW_RETRY."""
+        held = record.get("github_token")
+        if not isinstance(held, dict) or "handled" in record:
+            return False
+        try:
+            expires = datetime.fromisoformat(str(held.get("expires_at")))
+            if expires.tzinfo is None:
+                raise ValueError
+        except ValueError:
+            # GitHub's answer had no time the record could keep: an hour from the start.
+            try:
+                expires = datetime.fromisoformat(str(record.get("started_at"))) + TOKEN_LIFETIME
+            except (ValueError, TypeError):
+                return False
+        try:
+            tried = datetime.fromisoformat(str(held.get("tried_at")))
+        except ValueError:
+            tried = None
+        try:
+            return expires - now <= RENEW_WITHIN and (tried is None or now - tried >= RENEW_RETRY)
+        except TypeError:
+            return False
+
+    async def renew_tokens(self, mint: Mint, now: datetime) -> None:
+        """Renew the GitHub token of every live run whose token ends within RENEW_WITHIN
+        (homelab#3482, the module's "The token's renewal"). The new token goes from the token
+        call to the wrapper's stdin and nowhere else: no file of `core`'s, no argument, no
+        log line."""
+        for record in self.records():
+            if not self._renewal_due(record, now):
+                continue
+            run_id = record["run_id"]
+            held = record["github_token"]
+            new: GitHubToken | None = None
+            try:
+                state = await asyncio.to_thread(self._show, run_id)
+                if not (state.active == "active" and state.sub == "running"):
+                    # Not started yet, or over: `finish` has it from here.
+                    continue
+                # Kept before the try, so a tick killed in it is not tried again at once.
+                held["tried_at"] = now.isoformat(timespec="seconds")
+                _write_whole(self._records / f"{run_id}.json", record)
+                new = await asyncio.to_thread(tokens.renew, held.get("repositories"), held.get("permissions"), mint)
+                await asyncio.to_thread(self._sudo, ["token", run_id], new.token.reveal().encode())
+                record["github_token"] = tokens.held(new)
+                _write_whole(self._records / f"{run_id}.json", record)
+                _line(event="token", run=run_id, outcome="renewed", expires=_word(new.expires_at))
+            except Exception as exc:  # noqa: BLE001 - logged and tried again; the run goes on
+                said = f"{type(exc).__name__}: {exc}"
+                if new is not None:
+                    said = said.replace(new.token.reveal(), "***")
+                _line(event="token", run=run_id, outcome="failed", error=json.dumps(said[:200]))
 
     def _release_refused(self, item: dict[str, Any]) -> list[str]:
         """Why this deploy check's run may not release (`release_refused`), from the PR as
@@ -1584,6 +1705,20 @@ class SystemdRunner:
         if session:
             record["session_id"] = fields["session"] = session
 
+    async def _tools(self, run_id: str, harness: Any, end: claude_code.AgentEnd) -> dict[str, list[int]] | None:
+        """The run's answered tool calls by tool, `[calls, failed]`: from its end, or for a
+        harness whose end does not say (`tools_in`) from its whole stream, which the wrapper's
+        `out` hands back (its last 16 MiB). None when neither tells: the run is then judged
+        without them, as every run was before."""
+        tools_in = getattr(harness, "tools_in", None)
+        if end.tools is not None or tools_in is None:
+            return end.tools
+        try:
+            return tools_in(await asyncio.to_thread(self._sudo, ["out", run_id, "harness.out"], None))
+        except Exception as exc:  # noqa: BLE001 - a run whose calls can't be counted is still collected
+            _line(event="error", error=json.dumps(f"run {run_id}: its tool calls not counted: {type(exc).__name__}: {str(exc)[:200]}"))
+            return None
+
     async def _recorded_schema(self, record: dict[str, Any], board: DispatcherBoard) -> dict[str, Any]:
         """The result schema the run's kit was given, from its record (homelab#4166): the
         check before the submit uses that copy, not the board's answer now. A record written
@@ -1634,9 +1769,24 @@ class SystemdRunner:
         if self._cfg.stages[record["stage"]].grafana:
             # calls/gated/refused through the Grafana gate, or `-` when the run made none.
             fields["grafana"] = self._grafana_line(run_id)
+        tools = await self._tools(run_id, harness, end)
+        # `-` when they could not be counted (homelab#3483).
+        fields["tool_calls"] = "-" if tools is None else str(sum(calls for calls, _ in tools.values()))
+        fields["tool_errors"] = "-" if tools is None else str(sum(failed for _, failed in tools.values()))
         believed = end.outcome == "usage-limit" and self._usage_limit(
             item_id, record.get("model") or "", self._cfg.stages[record["stage"]].fallback_model, end.resets_at
         )
+        dead = dead_tools(tools)
+        if dead and ("result.json" in files or end.outcome != "usage-limit"):
+            # A run that worked blind: its result is not to be trusted, however it reads, so the
+            # item is run again. Counted by the board as a refused result, which
+            # FactoryRunsFailing and the item's decision item see. A run the usage limit ended
+            # with no result is that, below.
+            _line(event="error", error=json.dumps(f"run {run_id}: result not submitted: every call failed of {', '.join(dead)}"[:300]))
+            fields["outcome"] = "hollow"
+            fields["dead_tools"] = ",".join(dead)
+            fields["released"] = await self._release(board, item_id, REFUSED)
+            return fields
         if "result.json" not in files:
             if believed:
                 fields["outcome"] = "usage-limit"

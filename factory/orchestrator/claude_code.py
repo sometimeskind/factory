@@ -29,12 +29,15 @@ phase 0 tested (homelab#3001; docs/README.md, "The runner"):
 The login is not this module's: the launcher sets `CLAUDE_CODE_OAUTH_TOKEN` and
 `CLAUDE_CONFIG_DIR` (the run's own `claude/`) for the session.
 - `--output-format stream-json --verbose`: the launcher writes it to `harness.out`; its last
-  `result` event is what `ending` reads.
+  `result` event is what `ending` reads. `tools_in` counts the tool calls of the whole of it,
+  which the runner reads once the run is over: a tail would judge a long run by its last calls.
 """
 
 import json
 from dataclasses import dataclass
 from datetime import UTC, datetime
+
+from .bg_end import tool_counts
 
 NAME = "claude"
 ROLE_SETTINGS = "settings.json"
@@ -77,6 +80,9 @@ class AgentEnd:
     tokens_out: int | None = None
     cache_read: int | None = None
     cache_write: int | None = None
+    # The session's answered tool calls by tool, `[calls, failed]` (homelab#3483), when the end
+    # itself says (claude_bg.py). None: it did not, and `tools_in` counts them from the stream.
+    tools: dict[str, list[int]] | None = None
 
 
 # The AgentEnd field each count is kept in, and the `usage` key Claude Code names it by (seen
@@ -157,6 +163,11 @@ def _tokens(result: dict) -> dict[str, int]:
         if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
             counts[name] = value
     return counts
+
+
+def tools_in(stream: bytes) -> dict[str, list[int]]:
+    """The answered tool calls of the session's whole stream, by tool: `[calls, failed]`."""
+    return tool_counts(_events(stream))
 
 
 def ending(tail: bytes) -> AgentEnd:

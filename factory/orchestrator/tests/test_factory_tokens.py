@@ -15,6 +15,7 @@ from helpers_factory import (
     config,
     pr_assess_item,
     pr_item,
+    work_item,
 )
 
 from factory.orchestrator import tokens
@@ -70,6 +71,77 @@ def test_a_deploy_check_reaches_its_prs_repo_and_homelab():
         "permissions": {"contents": "read", "pull_requests": "read", "actions": "read"},
     }
     assert body("deploy-check", pr_item("deploy-check", merge_sha=MERGE))["repositories"] == ["homelab"]
+
+
+# --- a repo the run only reads (homelab#4306) ---
+
+READING = dataclasses.replace(STAGES["work"], token=dataclasses.replace(STAGES["work"].token, reads="issue-repo"))
+
+
+def read_calls(stage, item, cfg=CFG, **answer):
+    requests = []
+
+    def call(request):
+        requests.append(request)
+        return granted(request, **answer)
+
+    return tokens.mint_read(stage, item, cfg, call), requests
+
+
+def test_a_work_item_on_another_repo_s_issue_gets_a_read_token_for_that_repo_alone():
+    # The item changes music-pipeline; its issue is in homelab.
+    token, requests = read_calls(READING, work_item(repo=MUSIC))
+    assert requests == [{"repositories": ["homelab"], "permissions": {"contents": "read"}}]
+    assert token.repositories == (HOMELAB,) and dict(token.permissions) == {"contents": "read", "metadata": "read"}
+    assert tokens.read_repo(READING, work_item(repo=MUSIC), CFG) == HOMELAB
+
+
+def test_the_run_s_own_token_is_what_it_was():
+    item = work_item(repo=MUSIC)
+    assert tokens.body(READING, item, CFG) == tokens.body(STAGES["work"], item, CFG)
+    assert tokens.body(READING, item, CFG)["repositories"] == ["music-pipeline"]
+
+
+def test_an_item_in_its_issue_s_own_repo_gets_no_read_token():
+    assert read_calls(READING, work_item()) == (None, [])
+    # A continuation item names a pull request and no issue.
+    assert read_calls(READING, pr_item("work", repo=MUSIC, cause="conflict")) == (None, [])
+
+
+def test_a_stage_that_reads_no_other_repo_gets_no_read_token():
+    assert read_calls(STAGES["work"], work_item(repo=MUSIC)) == (None, [])
+    assert read_calls(dataclasses.replace(READING, token=None), work_item(repo=MUSIC)) == (None, [])
+
+
+def test_a_token_that_reaches_the_issue_s_repo_already_gets_no_second_one():
+    reaching = dataclasses.replace(READING, token=dataclasses.replace(READING.token, repos="item-and-homelab"))
+    assert read_calls(reaching, work_item(repo=MUSIC)) == (None, [])
+
+
+@pytest.mark.parametrize("issue", [{"repo": "sometimeskind/unknown", "number": 1}, {"repo": "someone-else/homelab", "number": 1}, {"number": 1}, "sometimeskind/homelab", None])
+def test_an_issue_in_a_repo_the_factory_does_not_know_is_never_read(issue):
+    # The issue is board data: it must not make a token for a repo that is not configured.
+    item = work_item(repo=MUSIC)
+    item["fields"]["issue"] = issue
+    assert read_calls(READING, item) == (None, [])
+
+
+def test_a_configured_repo_of_another_owner_is_not_read():
+    cfg = dataclasses.replace(CFG, repos=(*CFG.repos, Repo("someone-else/notes")))
+    item = work_item(repo=MUSIC)
+    item["fields"]["issue"] = {"repo": "someone-else/notes", "number": 1}
+    assert read_calls(READING, item, cfg) == (None, [])
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [{"extra": {"contents": "write"}}, {"extra": {"issues": "read"}}, {"repos": ["homelab", "music-pipeline"]}, {"repos": ["music-pipeline"]}, {"repos": []}],
+    ids=["contents-write", "issues-too", "a-second-repo", "another-repo", "no-repo"],
+)
+def test_a_read_token_wider_than_contents_read_on_the_one_repo_is_refused(answer):
+    with pytest.raises(tokens.TokenError) as raised:
+        read_calls(READING, work_item(repo=MUSIC), **answer)
+    assert TOKEN not in str(raised.value)
 
 
 def test_an_item_about_a_repo_the_factory_does_not_know_gets_no_token():
@@ -146,3 +218,47 @@ def test_gh_app_token_output_that_is_not_json_is_not_quoted(tmp_path, monkeypatc
     with pytest.raises(tokens.TokenError, match="no JSON") as raised:
         tokens.gh_app_token({"repositories": ["homelab"], "permissions": {"contents": "read"}})
     assert TOKEN not in str(raised.value) and raised.value.__cause__ is None
+
+
+# --- a live run's renewal (homelab#3482) ---
+
+HELD = {"repositories": ["sometimeskind/homelab", "sometimeskind/music-pipeline"], "permissions": {"contents": "read", "metadata": "read"}}
+
+
+def test_a_renewal_asks_for_what_the_first_token_had_and_never_shows_the_token():
+    requests = []
+
+    def call(request):
+        requests.append(request)
+        return granted(request)
+
+    token = tokens.renew(HELD["repositories"], HELD["permissions"], call)
+    assert requests == [{"repositories": ["homelab", "music-pipeline"], "permissions": {"contents": "read", "metadata": "read"}}]
+    assert token.token == Secret(TOKEN) and token.repositories == tuple(HELD["repositories"])
+    assert TOKEN not in repr(token) and TOKEN not in str(tokens.held(token))
+    assert tokens.held(token) == {"expires_at": "2026-11-24T13:00:00Z", **HELD}
+
+
+@pytest.mark.parametrize("answer", [{"extra": {"contents": "write"}}, {"extra": {"issues": "read"}}, {"repos": ["homelab", "factory"]}, {"repos": []}])
+def test_a_renewal_s_answer_is_checked_as_the_first_one_was(answer):
+    with pytest.raises(tokens.TokenError) as raised:
+        tokens.renew(HELD["repositories"], HELD["permissions"], lambda request: granted(request, **answer))
+    assert TOKEN not in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    ("repositories", "permissions"),
+    [
+        ([], HELD["permissions"]),
+        (None, HELD["permissions"]),
+        ("sometimeskind/homelab", HELD["permissions"]),
+        (["homelab"], HELD["permissions"]),
+        (["sometimeskind/homelab", "another-owner/homelab"], HELD["permissions"]),
+        (HELD["repositories"], {}),
+        (HELD["repositories"], None),
+        (HELD["repositories"], {"contents": "all"}),
+    ],
+)
+def test_a_renewal_from_a_damaged_record_makes_no_token_call(repositories, permissions):
+    with pytest.raises(tokens.TokenError):
+        tokens.renew(repositories, permissions, lambda request: pytest.fail("the token call was made"))

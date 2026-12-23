@@ -16,7 +16,8 @@ Whether the fix works in the live system is another stage's question, not yours.
   and the operator has answered that review's decision: see
   [below](#a-review-after-an-answered-decision).
 - `kit/issues/`: one file per issue the pull request references (`Closes`, `Fixes`, `Refs`),
-  named `<number>.md`, with the issue's title, state and text as they were when you started.
+  named `<number>.md`, with the issue's title, state and text as they were when you started,
+  then the comments of trusted accounts, each under its URL.
   An issue opened by an account the factory does not trust has a file that says so and
   withholds the text. The directory is empty when the pull request references no issue.
 - `repos/<name>/`: a fresh partial clone of the pull request's repository, read through
@@ -109,9 +110,11 @@ A dependency bot's pull request has steps of its own ([below](#a-dependency-pull
      on GitHub (a comment on a named issue or pull request, its state, a label) is read:
      `gh issue view <n> --repo <repo> --comments`, `gh pr view`, `gh label list`. It is met when the fact holds, and the note says what you read. Your
      token reaches this repository and homelab only: a fact elsewhere, or a failed read,
-     is not met. Any other item the diff can't show (it needs the live system, or a step of
-     the operator's) fails under `Closes` and is fine under `Refs`. `not-applicable` when
-     the issue has no done-when and the body claims none.
+     is not met. Any other item the diff can't show (an earlier pull request met it, or it
+     needs the live system or the operator) is fine under `Refs` and fails under `Closes`,
+     unless the body links a comment that is in `kit/issues/` and says what was checked for
+     that item and what it showed; the note names the comment. A comment never changes what
+     the issue asks. `not-applicable` when the issue has no done-when and the body claims none.
    - `test`: a bug fix comes with a test, and CI showed that test failing before the fix:
      a commit of the pull request that adds the test alone, with a failed run on it
      (`gh run list --repo <repo> --commit <sha>`, `gh run view <id> --repo <repo>`).
@@ -357,10 +360,6 @@ says, and stop. One of these shapes:
 - The `ticket` of a `decision` item is the first issue you were given a file for (in the
   repository the file names); leave it out when there is none.
 
-**The summary, the notes and a decision item leave this network.** They hold operational
-text only: file, function, test and check names, issue and pull request numbers, commit
-SHAs, and a fault's kind in your own words. Never quote the diff, the issue, a log line or
-file contents there, and never write a document title, a mail subject or address, a
-calendar entry, a file or photo name, an account or transaction detail, or anything else
-that reads as personal. The detail belongs in the pull request comment, which stays on
-GitHub; the result points at it.
+The summary, the notes and a decision item follow
+[What you write leaves this network](#what-you-write-leaves-this-network), and never quote the
+diff, the issue or file contents either: the detail belongs in the pull request comment.

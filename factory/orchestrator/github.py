@@ -19,7 +19,8 @@ reviews of each PR awaiting the operator's approval (an open `pr-approve` item):
 touches neither the PR's `updated_at` nor the issues listing (#3425).
 
 An open dependency PR (Renovate's or Dependabot's) costs a REST request more, once per head:
-its diff and commits, for the digest-only rule (`digest_only`, `bot_commits`), and when those
+its diff and commits, for the digest-only rule (`digest_only`, `bot_commits`) and the images it
+pins (`image_pins`, homelab#3152), and when those
 pass, a second for who pushed the head (`_pushed_by`). What it found is kept in the cache with
 the PR and reused at the next full read while the head stays.
 
@@ -66,9 +67,9 @@ from .config import Repo
 
 # Bumped when the query's shape changes, or the cache's (11: each patch ID kept with its base
 # and read again under `patch_id`'s rule of #3541; 12: an issue's `editor`, #3843; 13: the
-# base's tip and the check runs' starts, #3539; 14: the branches, homelab#4202), so an older
-# cache is read again in full.
-CACHE_VERSION = 14
+# base's tip and the check runs' starts, #3539; 14: the branches, homelab#4202; 15: when a
+# PR was opened, homelab#4104), so an older cache is read again in full.
+CACHE_VERSION = 15
 # The orchestrator's own verdict (build step 4) is not a CI check.
 VERDICT_CONTEXT = "pipeline/review"
 # GitHub's limit on a commit status's description.
@@ -122,7 +123,7 @@ fragment facts on Issue {
 # read and the one-PR read, so both parse into the same PullRequest.
 PR_FRAGMENTS = """
 fragment pr on PullRequest {
-  number state title body baseRefName headRefName headRefOid isCrossRepository mergedAt closedAt
+  number state title body baseRefName headRefName headRefOid isCrossRepository createdAt mergedAt closedAt
   author { __typename login }
   labels(first: 20) { nodes { name } }
   mergeCommit { oid }
@@ -161,6 +162,23 @@ query($owner: String!, $name: String!, $number: Int!) {
 }
 """
 
+# A repo's merged PRs, newest change first, a page at a time: the invariant checker's read
+# (`GitHub.merged`, for invariants.py), with what an open PR's head has.
+MERGED_QUERY = """
+query($owner: String!, $name: String!, $cursor: String) {
+  rateLimit { cost remaining }
+  repository(owner: $owner, name: $name) {
+    pullRequests(states: MERGED, first: 50, after: $cursor,
+                 orderBy: {field: UPDATED_AT, direction: DESC}) {
+      pageInfo { hasNextPage endCursor }
+      nodes { updatedAt ...pr ...head }
+    }
+  }
+}
+"""
+# At most this many pages of it are read: past them the read says it is cut.
+MERGED_PAGES = 10
+
 # A dependency PR is one by these authors (docs/README.md, the Dependency PRs row): only
 # theirs have their diff read for the digest-only rule (verdicts.mechanical).
 RENOVATE, DEPENDABOT = "app/renovate", "app/dependabot"
@@ -172,9 +190,11 @@ _REBASE_TICKED = re.compile(r"\[[xX]\]\s*<!-- rebase-check -->")
 DEPENDABOT_REBASE = "@dependabot rebase"
 # An image digest pinned on a reference, the one value a digest-only line may change.
 _DIGEST = re.compile(r"@sha256:[0-9a-f]{64}")
-# Bumped whenever `digest_only`, `bot_commits`, `version_lines` or the pusher check changes,
+# The same with the reference it is pinned on: what stands before the `@` in a manifest.
+_PIN = re.compile(r"([^\s\"'@]*)@(sha256:[0-9a-f]{64})")
+# Bumped whenever `digest_only`, `bot_commits`, `version_lines`, `image_pins` or the pusher check changes,
 # so a head's cached answer under an older rule is read again.
-DIGEST_RULE = 3
+DIGEST_RULE = 4
 # `_pushed_by`'s answer when the branch's newest push is another commit than the head the
 # query read (#3402). Not a login: GitHub's have no angle brackets.
 OVERTAKEN = "<overtaken>"
@@ -339,6 +359,15 @@ class PullRequest:
     # The base branch each of `patch_ids` was read against, as (SHA, name) pairs (#3541): a
     # pass carries only between heads read on `base_ref` (verdicts.carried).
     patch_bases: tuple[tuple[str, str], ...] = ()
+    # The image references a dependency PR's diff adds with a digest, as (reference, digest)
+    # (`image_pins`, homelab#3152). From the same diff as `digest_only`.
+    image_pins: tuple[tuple[str, str], ...] = ()
+    # What attestations.py knows of them, not GitHub's read: the digests whose attestation
+    # verified, as `<image>@<digest>`, and since when one of this PR's has not.
+    attested: frozenset[str] = frozenset()
+    unverified_since: datetime | None = None
+    # When the PR was opened. None when GitHub gave no time.
+    created_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -659,12 +688,14 @@ def _pr(repo: str, node: dict, issue_repo: str) -> PullRequest:
         conflict_unknown=node.get("mergeable") == "UNKNOWN",
         files_moved=any(entry.get("changeType") in ("RENAMED", "COPIED") for entry in files["nodes"]),
         digest_only=node.get("digestOnly") is True,
+        image_pins=tuple((reference, digest) for reference, digest in node.get("imagePins") or ()),
         head_unsettled=node.get("headUnsettled") is True,
         title=node.get("title") or "",
         labels=frozenset(label["name"] for label in (node.get("labels") or {}).get("nodes") or []),
         failed_since=_failed_since(node),
         base_sha=((node.get("baseRef") or {}).get("target") or {}).get("oid"),
         base_moved=_base_moved(node),
+        created_at=_time(node.get("createdAt")),
     )
 
 
@@ -703,6 +734,18 @@ def digest_only(files: list[dict]) -> bool:
                         return False
                 removed, added = [], []
     return True
+
+
+def image_pins(files: list[dict]) -> list[tuple[str, str]]:
+    """Every image reference the added lines pin by digest, as (reference, digest) with its tag:
+    the reference is what the line has before the `@`, as it stands (attestations.py reads it)."""
+    return sorted({
+        (reference, digest)
+        for entry in files
+        for line in (entry.get("patch") or "").split("\n")
+        if line.startswith("+")
+        for reference, digest in _PIN.findall(line[1:])
+    })
 
 
 def patch_id(files: list[dict]) -> str | None:
@@ -828,7 +871,8 @@ def issue_files(
     repo: str, number: int, issue_repo: str, trusted: frozenset[str] | tuple[str, ...] | list[str], run: Run = _run
 ) -> dict[str, bytes]:
     """The issues a PR references, as files for a review run's kit: `issues/<number>.md`,
-    each with the issue's title, state and body as they are now.
+    each with the issue's title, state, body and trusted comments as they are now: a wrap-up
+    PR's body links the comment that shows its done-when rows met (homelab#3994).
 
     Which issues: the same as a deploy-check item's (`body_refs` on the PR body, and
     GitHub's closing references), in the repo whose issues are assessed, the lowest
@@ -852,8 +896,24 @@ def issue_files(
             numbers.add(closing["number"])
     files = {}
     for issue in sorted(numbers)[:KIT_ISSUES_MAX]:
-        files |= issue_file(issue_repo, issue, trusted, run)
+        files |= issue_file(issue_repo, issue, trusted, run, comments=True)
     return files
+
+
+def _issue_comments(repo: str, number: int, run: Run) -> list[dict]:
+    """An issue's comments, oldest first, from REST: `gh issue view --json comments` gives a
+    bot's login bare, as a person's account of that name would have it."""
+    done = run(["api", "--paginate", "--slurp", f"repos/{repo}/issues/{number}/comments?per_page=100"])
+    if done.returncode != 0:
+        raise GitHubError(f"gh api issues/{number}/comments: {done.stderr.strip()[:200]}")
+    return [comment for page in json.loads(done.stdout) for comment in page]
+
+
+def _rest_login(user: dict | None) -> str:
+    """REST's `<slug>[bot]`, which no person's login can be, as `app/<slug>`: how gh and
+    [github] trusted_authors spell an App."""
+    login = (user or {}).get("login") or ""
+    return f"app/{login.removesuffix('[bot]')}" if login.endswith("[bot]") else login
 
 
 def issue_file(
@@ -861,11 +921,10 @@ def issue_file(
 ) -> dict[str, bytes]:
     """One issue as a file for a run's kit, `issues/<number>.md`: its title, state and body
     as they are now, read as `core`, so the run's own token needs no read of the issue's
-    repository. With `comments`, the comments of trusted authors follow, oldest first, and
-    the others are counted and withheld. An issue opened by anyone but a trusted author
+    repository. With `comments`, the comments of trusted authors follow, oldest first,
+    each under its URL, and the others are counted and withheld. An issue opened by anyone but a trusted author
     gets a file that withholds all of it. A failed read raises."""
-    fields = "title,body,state,author" + (",comments" if comments else "")
-    done = run(["issue", "view", str(number), "--repo", issue_repo, "--json", fields])
+    done = run(["issue", "view", str(number), "--repo", issue_repo, "--json", "title,body,state,author"])
     if done.returncode != 0:
         raise GitHubError(f"gh issue view {number} --repo: {done.stderr.strip()[:200]}")
     found = json.loads(done.stdout)
@@ -876,12 +935,12 @@ def issue_file(
     else:
         text = f"{head}: {found.get('title') or ''}\n\nState: {str(found.get('state') or '').lower()}\n\n{found.get('body') or ''}\n"
         withheld = 0
-        for comment in found.get("comments") or []:
-            login = (comment.get("author") or {}).get("login")
+        for comment in _issue_comments(issue_repo, number, run) if comments else []:
+            login = _rest_login(comment.get("user"))
             if login not in trusted:
                 withheld += 1
                 continue
-            text += f"\n## Comment by {login}, {comment.get('createdAt') or ''}\n\n{comment.get('body') or ''}\n"
+            text += f"\n## Comment by {login}, {comment.get('created_at') or ''}, {comment.get('html_url') or ''}\n\n{comment.get('body') or ''}\n"
         if withheld:
             text += f"\n{withheld} comment(s) by accounts the factory does not trust are withheld.\n"
     return {f"issues/{number}.md": text.encode()[:KIT_ISSUE_BYTES]}
@@ -957,10 +1016,11 @@ class GitHub:
             # What the last read found of each head's diff holds while the head does.
             # An answer of another version of the rule is asked again.
             known = {
-                node["headRefOid"]: (node["digestOnly"], node["versionLines"])
+                node["headRefOid"]: (node["digestOnly"], node["versionLines"], node["imagePins"])
                 for node in (cached or {}).get("data", {}).get("open_prs", [])
                 if isinstance(node.get("digestOnly"), bool)
                 and isinstance(node.get("versionLines"), list)
+                and isinstance(node.get("imagePins"), list)
                 and node.get("digestRule") == DIGEST_RULE
             }
             unsettled_since = {
@@ -1226,6 +1286,58 @@ class GitHub:
         reverts = self._reverts(repo, [node], now, cached_reverts)
         return replace(found, reverted_by=reverted_by(node.get("versionLines"), reverts, now))
 
+    def merged(
+        self, repo: str, since: datetime, until: datetime, issue_repo: str, reviewed_heads: Mapping[int, Collection[str]]
+    ) -> tuple[list[PullRequest], bool]:
+        """The repo's PRs merged from `since` to before `until`, each at the head it merged
+        with, and whether that is all of them: the invariant checker's read (invariants.py),
+        asked now, never from the cache, and kept nowhere. Each is parsed as `pull_request`
+        parses an open one, with what GitHub still answers after a merge: the approvals of
+        the head, its files, its patch ID and those of `reviewed_heads` (the heads its review
+        items name, by number), and for a dependency PR whether it is digest-only.
+
+        A dependency PR whose digest rule got no answer (a failed request, or the head's push
+        not among its branch's newest hundred changes) is `head_unsettled`: the rule could not
+        be judged, which is not the same as "not digest-only". A patch ID that could not be
+        read is `patch_ids_unread`, as on an open PR.
+
+        Newest change first, 50 a page: a merge changes its PR, so a page that ends before
+        `since` has every merge of the window before it. Not all of them when `MERGED_PAGES`
+        pages did not reach back that far. Raises when GitHub refuses a page."""
+        owner, name = repo.split("/")
+        nodes: list[dict] = []
+        cursor, complete = None, False
+        for _ in range(MERGED_PAGES):
+            args = ["api", "graphql", "-f", f"query={MERGED_QUERY}{PR_FRAGMENTS}", "-f", f"owner={owner}", "-f", f"name={name}"]
+            if cursor:
+                args += ["-f", f"cursor={cursor}"]
+            done = self._run(args)
+            if done.returncode != 0:
+                raise GitHubError(f"{repo} graphql: {done.stderr.strip()[:200]}")
+            body = json.loads(done.stdout)
+            if body.get("errors"):
+                raise GitHubError(f"{repo} graphql: {str(body['errors'])[:200]}")
+            with self._lock:
+                self.graphql_calls += 1
+                self.graphql_cost += body["data"]["rateLimit"]["cost"]
+            page = body["data"]["repository"]["pullRequests"]
+            nodes += page["nodes"]
+            if not page["pageInfo"]["hasNextPage"] or (page["nodes"] and _time(page["nodes"][-1]["updatedAt"]) < since):
+                complete = True
+                break
+            cursor = page["pageInfo"]["endCursor"]
+        nodes = [node for node in nodes if since <= _time(node["mergedAt"]) < until]
+        self._mark_digests(repo, nodes, {}, merged=True)
+        for node in nodes:
+            bot = _login(node.get("author")) in DEPENDENCY_AUTHORS and not node.get("isCrossRepository")
+            if bot and not isinstance(node.get("digestOnly"), bool):
+                node["headUnsettled"] = True
+        kept, unread = self._patch_ids(repo, nodes, {}, reviewed_heads)
+        return [
+            _with_patch_ids(_pr(repo, node, issue_repo), kept.get(str(node["number"])) or {}, str(node["number"]) in unread)
+            for node in nodes
+        ], complete
+
     def _mark_digests(
         self,
         repo: str,
@@ -1235,13 +1347,14 @@ class GitHub:
         now: datetime | None = None,
         unsettled_since: dict[str, str] | None = None,
         notes: list[str] | None = None,
+        merged: bool = False,
     ) -> None:
-        """Set `digestOnly` and `versionLines` on each open dependency PR's node: from `known`
+        """Set `digestOnly`, `versionLines` and `imagePins` on each open dependency PR's node: from `known`
         by its head, or from its diff, one REST request a PR. A PR whose files GraphQL already
         shows are not all modified, or not all read, is not digest-only without asking, and its
         diff is still read for its version lines (the revert rule). A failed request leaves
         the node without them (not digest-only, no revert seen), and the next full read asks
-        again."""
+        again. `merged`: the nodes are merged PRs (`merged`), whose branch is gone."""
         asked = []
         for node in nodes:
             author = _login(node.get("author"))
@@ -1249,7 +1362,7 @@ class GitHub:
                 continue
             head = node["headRefOid"]
             if head in known:
-                (node["digestOnly"], node["versionLines"]), node["digestRule"] = known[head], DIGEST_RULE
+                (node["digestOnly"], node["versionLines"], node["imagePins"]), node["digestRule"] = known[head], DIGEST_RULE
                 continue
             if node.get("baseRefName"):
                 asked.append(node)
@@ -1257,12 +1370,12 @@ class GitHub:
         # in turn took most of the tick's time (#3352): a few are asked at once. Each request
         # changes only its own node; the notes are added in the PRs' order.
         with ThreadPoolExecutor(max_workers=DIGEST_WORKERS) as pool:
-            found = list(pool.map(lambda node: self._mark_digest(repo, node, now, unsettled_since), asked))
+            found = list(pool.map(lambda node: self._mark_digest(repo, node, now, unsettled_since, merged), asked))
         if notes is not None:
             notes.extend(note for note in found if note)
 
     def _mark_digest(
-        self, repo: str, node: dict, now: datetime | None, unsettled_since: dict[str, str] | None
+        self, repo: str, node: dict, now: datetime | None, unsettled_since: dict[str, str] | None, merged: bool = False
     ) -> str | None:
         """`_mark_digests` for one PR whose head has no answer yet, by its diff and its push.
         Returns the read's note about the head, if it has one."""
@@ -1289,10 +1402,11 @@ class GitHub:
         # The same diff gives the head's patch ID (#3520): no request of its own.
         node[_HEAD_PATCH] = (True, patch_id(files))
         node["versionLines"] = version_lines(files)
+        node["imagePins"] = image_pins(files)
         if ruled_out or not (isinstance(commits, list) and bot_commits(commits, total, author) and digest_only(files)):
             node["digestOnly"], node["digestRule"] = False, DIGEST_RULE
             return None
-        pushed = self._pushed_by(repo, node["headRefName"], head)
+        pushed = self._pushed_by(repo, node["headRefName"], head, merged=merged)
         if pushed is None:
             return None
         if pushed == OVERTAKEN:
@@ -1508,15 +1622,19 @@ class GitHub:
                 shas.add(sha)
         return sorted(shas)
 
-    def _pushed_by(self, repo: str, branch: str, head: str) -> str | None:
+    def _pushed_by(self, repo: str, branch: str, head: str, *, merged: bool = False) -> str | None:
         """Who pushed the branch's newest change, when that change set it to `head`: GitHub's
         own record of the push (the activity API), which a commit's author and committer,
         written by whoever made the commit, are not. `OVERTAKEN` when the newest push set
         another commit (one since the query, or the head's own not recorded yet: #3402), ""
         when the newest change is no push or none is recorded, None when GitHub did not
-        answer."""
+        answer.
+
+        `merged`: the PR merged, so its branch is deleted, or in use again by the bot's next
+        PR. The change that set it to `head` is then looked for among the branch's newest
+        hundred, and it is `OVERTAKEN` when none of them did."""
         ref = urllib.parse.quote(f"refs/heads/{branch}", safe="")
-        done = self._run(["api", f"repos/{repo}/activity?ref={ref}&per_page=1"])
+        done = self._run(["api", f"repos/{repo}/activity?ref={ref}&per_page={100 if merged else 1}"])
         if done.returncode != 0:
             return None
         try:
@@ -1525,6 +1643,10 @@ class GitHub:
             return None
         with self._lock:
             self.rest_calls += 1
+        if merged and isinstance(newest, list):
+            newest = [entry for entry in newest if isinstance(entry, dict) and entry.get("after") == head][:1]
+            if not newest:
+                return OVERTAKEN
         if not isinstance(newest, list) or not newest or not isinstance(newest[0], dict):
             return ""
         entry = newest[0]

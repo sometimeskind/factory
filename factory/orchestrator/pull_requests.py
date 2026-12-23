@@ -107,7 +107,8 @@ The rules (docs/how-it-works.md, "Rules that hold across the stages"; docs/READM
   it as done on the approval or the merge, and as superseded when the head moves, the PR
   goes back to draft or is closed, or a review blocks the head it is on (`review-block`; a
   dependency bot's, written on a block after Merge anyway, stays). An item someone else wrote (a session's, held by the
-  operator) is left alone, and stands in the new one's place. One the operator rejected is
+  operator) is left alone here, and stands in the new one's place: closes_on.py closes it on
+  the approval or the merge (homelab#4104). One the operator rejected is
   not written again for the same head. With each one written, the operator is asked for a
   review on GitHub (`request_reviews`): CODEOWNERS asks only for a code-owned path, and only
   when the PR is opened or leaves draft.
@@ -146,6 +147,10 @@ The rules (docs/how-it-works.md, "Rules that hold across the stages"; docs/READM
   is open waits on that item too, by its ID (`after`, #3738). A dependency PR's deploy check
   names the repo's bumps merged before it whose own check is still open (`alongside`,
   #3413): the runner hands them to the run, which attributes a fault to any of them.
+- **An unverified image** (homelab#3152, attestations.py): a digest-only bump that pins an
+  image of ours whose attestation has not verified gets no pr-approve and no merge
+  (`unverified-image`), and after `attestations.WAIT` one `decision` a head, which goes when
+  the digest verifies, the operator approves the head, or the head moves.
 - **The satellite chain** (#3477, #3978): a merge that builds an image of `[chain]`
   (`chain.images`: a satellite's every merge, and a homelab PR that changes a chained
   image's `docker/<image>/`, as a whole; never one outside the chain, as proton-bridge)
@@ -192,7 +197,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol
 
-from . import chain, codeowners, dependencies, verdicts
+from . import attestations, chain, codeowners, dependencies, verdicts
 from .config import ChainImage, Config, Repo
 from .github import (
     BUILD_FAILED,
@@ -289,8 +294,11 @@ CONTINUATION_LIMIT = "continuation-limit"
 FIXABLE_LIMIT = "fixable-limit"
 CLOSED_UNMERGED = "closed-unmerged"
 REVERTED_VERSION = "reverted-version"
+# A digest-only bump pins an image of ours whose attestation has not verified for
+# `attestations.WAIT` (homelab#3152): once a head, whose first 12 characters end its key.
+UNVERIFIED_IMAGE = "unverified-image"
 PR_DECISION = "pr-decision"
-PR_DECISION_KEY = re.compile(r"(continuation-limit|fixable-limit|closed-unmerged|reverted-version):([^:/#]+):(\d+)(?::\d+)?")
+PR_DECISION_KEY = re.compile(r"(continuation-limit|fixable-limit|closed-unmerged|reverted-version|unverified-image):([^:/#]+):(\d+)(?::[0-9a-f]+)?")
 TAKE_OVER = (
     "Take it over: finish the PR by hand or in a session on its branch. Once it is ready and green, the factory "
     "reviews and merges it as any other; it sends it back to work no more."
@@ -332,6 +340,8 @@ def _by_pr(items: list[dict[str, Any]], repos: Sequence[str] = ()) -> dict[tuple
 
 def _pr_decision_key(pr: PullRequest, why: str) -> str:
     key = f"{why}:{pr.repo.split('/')[-1]}:{pr.number}"
+    if why == UNVERIFIED_IMAGE:
+        return f"{key}:{pr.head_sha[:12]}"
     return f"{key}:{pr.reverted_by}" if why == REVERTED_VERSION else key
 
 
@@ -359,7 +369,9 @@ def _chain_decisions(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     ]
 
 
-def _pr_question(pr: PullRequest, why: str, cfg: Config, *, rounds: int = 0, cause: str | None = None) -> dict[str, Any]:
+def _pr_question(
+    pr: PullRequest, why: str, cfg: Config, *, rounds: int = 0, cause: str | None = None, images: Sequence[str] = ()
+) -> dict[str, Any]:
     """The `decision` item of homelab#4095 on a PR: what happened, and the courses that follow
     (no option raises a limit). The ticket is the first issue the PR references, if any, so
     its close wakes assess on it; the reconciler reads no answer."""
@@ -382,6 +394,17 @@ def _pr_question(pr: PullRequest, why: str, cfg: Config, *, rounds: int = 0, cau
         options = [
             "Re-open it to the factory: reopen the PR on GitHub. The factory takes it up again from its head, as any open PR.",
             "Leave it closed: closing this item wakes assess on the issue, which decides whether it still needs work.",
+        ]
+    elif why == UNVERIFIED_IMAGE:
+        summary = (
+            f"{name} pins a digest whose build is not proven at {head}: {', '.join(images)}. No attestation of ours verified for "
+            f"{int(attestations.WAIT.total_seconds() // 60)} minutes, so it gets no verdict and no merge. gh's answer is in pilot's "
+            "journal: journalctl --user -u factory-tick, the lines event=attestation."
+        )
+        options = [
+            "Attest it: run the failed attest job of the image's repo again. The factory asks again every few minutes, merges the PR and closes this item.",
+            "Approve: approve the PR's head on GitHub. It merges with the digest unverified.",
+            f"{CLOSE}: close the PR on GitHub, when the digest is not one our workflow built.",
         ]
     else:
         summary = (
@@ -806,6 +829,9 @@ def merge_block(pr: PullRequest, items: list[dict[str, Any]], owners: str, cfg: 
         # A merge item queued before the revert merged stops here (the revert rule).
         return "reverted-version"
     digests = verdicts.dependency_digests(pr)
+    if digests and cfg.operator not in pr.approved_by and attestations.unverified(pr, cfg):
+        # Before the verdict and whatever a review says: only the approval stands in for it.
+        return UNVERIFIED_IMAGE
     if pr.is_draft:
         return "not-ready"
     if pr.checks != "green":
@@ -1148,6 +1174,9 @@ def _bot_approval(pr: PullRequest, items: list[dict[str, Any]], owners: str, cfg
     elif _approve_every(pr, cfg):
         reasons.append("every PR merges only with the approval")
     if verdicts.dependency_digests(pr):
+        if attestations.unverified(pr, cfg):
+            # The approval would merge it unverified: asked once it verified, or in its decision.
+            return None
         return f"A digest-only dependency bump: {reasons[0]}, so it merges only with the operator's approval of this head." if reasons else None
     record = verdicts.reviewed(items, pr.repo, pr.number, pr.head_sha, carry=pr)
     if record is None:
@@ -1221,6 +1250,10 @@ def _bot_writes(
         # more for it. The operator's approval of its head still overrides the block.
         return []
     actions = []
+    if pr.unverified_since is not None and now is not None and now - pr.unverified_since >= attestations.WAIT:
+        images = attestations.unverified(pr, cfg)
+        if images and verdicts.dependency_digests(pr) and cfg.operator not in pr.approved_by:
+            actions += _pr_decision(pr, UNVERIFIED_IMAGE, cfg, known_keys, images=images)
     if _rebase(pr, now, rebased or {}):
         # A write to GitHub, by `ask_rebases`: the base it asks at is kept, once a base SHA.
         actions.append(act(BOT_REBASE, "base-moved", item={"author": pr.author, "base_sha": pr.base_sha}))
@@ -1363,6 +1396,15 @@ def _decide_open(
         actions.append(act("supersede", "reopened", item_id=asked["id"]))
     for asked in _pr_decisions(items, REVERTED_VERSION) if approved else ():
         actions.append(act("supersede", "approved", item_id=asked["id"]))
+    for asked in _pr_decisions(items, UNVERIFIED_IMAGE):
+        gone = (
+            "head-moved" if asked.get("key") != _pr_decision_key(pr, UNVERIFIED_IMAGE)
+            else "approved" if approved
+            else "verified" if not attestations.unverified(pr, cfg)
+            else None
+        )
+        if gone:
+            actions.append(act("supersede", gone, item_id=asked["id"]))
     # Asked without the items this pass closes: an approval that closes its pr-approve item
     # lets the merge item be written in the same pass.
     closing = {action.item_id for action in actions}
@@ -1596,7 +1638,7 @@ def _decide_done(
             actions.append(act("supersede", pr.state, item_id=item["id"]))
     # The decisions of homelab#4095 about an open PR go with its merge or close; the one
     # about its close goes with the merge only.
-    gone = (CONTINUATION_LIMIT, FIXABLE_LIMIT, REVERTED_VERSION) + ((CLOSED_UNMERGED,) if pr.state == "merged" else ())
+    gone = (CONTINUATION_LIMIT, FIXABLE_LIMIT, REVERTED_VERSION, UNVERIFIED_IMAGE) + ((CLOSED_UNMERGED,) if pr.state == "merged" else ())
     for asked in _pr_decisions(items, *gone):
         actions.append(act("supersede", pr.state, item_id=asked["id"]))
     if pr.state == "closed":

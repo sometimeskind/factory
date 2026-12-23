@@ -227,6 +227,10 @@ def test_the_committed_stages_tokens_are_the_designs():
     assert {name: stage.token.repos for name, stage in stages.items()} == {
         "assess": "all", "work": "item", "review": "item-and-homelab", "deploy-check": "item-and-homelab", "plan": "all",
     }
+    # homelab#4306: only work reads its issue's repo with a second, read-only token.
+    assert {name: stage.token.reads for name, stage in stages.items()} == {
+        "assess": None, "work": "issue-repo", "review": None, "deploy-check": None, "plan": None,
+    }
     assert dict(stages["assess"].token.permissions) == {
         "issues": "write", "contents": "read", "pull_requests": "read", "actions": "read", "statuses": "read",
     }
@@ -390,6 +394,8 @@ def test_run_mode_takes_several_switched_on_stages():
         (lambda s: s["work"]["token"]["permissions"].update(contents="none"), "contents"),
         (lambda s: s["work"]["token"].pop("permissions"), "permissions"),
         (lambda s: s["work"]["token"].update(scope="item"), "unknown"),
+        (lambda s: s["work"]["token"].update(reads="all"), "reads must be one of"),
+        (lambda s: s["work"]["token"].update(reads=True), "reads must be a str"),
         (lambda s: s["work"].update(harness="agy"), "harness is one of claude, claude-bg"),
         (lambda s: s["work"].update(harness="bg"), "harness is one of"),
         (lambda s: s["work"].update(harness=True), "harness must be a str"),
@@ -513,6 +519,13 @@ def test_each_homelab_image_is_built_by_its_own_workflow_on_a_change_under_its_p
         # A change under a deploy path deploys itself.
         (lambda d: chain_entry(d, "mail-sync").update(path="kubernetes/stalwart/"), "needs a path"),
         (lambda d: d["chain"].update(images=["mail-sync"]), "tables"),
+        (lambda d: d["chain"]["unattested"].append("made-up"), "unattested"),
+        (lambda d: d["chain"]["unattested"].append("mail-sync"), "unattested"),
+        (lambda d: d["chain"]["unattested"].append(["mail-sync"]), "unattested"),
+        (lambda d: d["chain"].pop("unattested"), "unattested"),
+        # homelab's images name no workflow_file: exempt, or nothing could merge.
+        (lambda d: d["chain"]["unattested"].remove("mail-sync"), "mail-sync: neither"),
+        (lambda d: chain_entry(d, "meals-mcp").update(workflow_file="../ci.yml"), "file name"),
     ],
 )
 def test_a_wrong_chain_table_is_refused(change, says):

@@ -19,14 +19,26 @@ the tests use a fake.
 - The token is a `Secret`: no log line, exception message or repr shows it. Errors carry
   `gh-app-token`'s stderr, never its stdout, which holds the token.
 
-Open, not built: an installation token lasts one hour and a `work` run may take 180 minutes.
-How a run's token is renewed is not designed; until it is, a run past its first hour holds a
-token GitHub refuses.
+An installation token lasts one hour and a `work` run may take 180 minutes, so a live run's
+token is renewed before it ends (homelab#3482, `renew`; the runner's `renew_tokens` says when
+and how it reaches the run). A renewal asks for the repos and permissions GitHub granted the
+run's first token, as the run's record keeps them (`held`), never for the stage's as the
+config has them now: a run's reach never grows after its start. The answer is checked as the
+first one was.
+
+**A repo the run only reads** (homelab#4306, `mint_read`). An installation token has one set
+of permissions for all of its repos, so a `work` run's token, which writes, can't also reach
+a repo the run must not write. A stage whose `[token]` says `reads = "issue-repo"` gets a
+second token for an item whose issue is in a repo its own token does not reach: that one
+repo, `contents: read`, nothing else. It is a credential of its own in the unit, used once,
+by the setup's clone (homelab's `ucore/factory/factory-run-unit.sh`), and never renewed: the
+clone is whole, so nothing fetches from that repo after the start.
 """
 
 import json
+import re
 import subprocess
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -40,6 +52,11 @@ GH_APP_TOKEN = Path.home() / ".local/bin/gh-app-token"
 TIMEOUT_SECONDS = 30
 # Every installation token can read the repos' metadata, asked for or not.
 IMPLIED = {"metadata": "read"}
+# A repo and a permission's level as a run's record may name them for a renewal.
+REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}")
+LEVELS = ("read", "write", "admin")
+# All a read token may do, whatever the stage's own token may.
+READ_PERMISSIONS = MappingProxyType({"contents": "read"})
 
 Mint = Callable[[dict[str, Any]], dict[str, Any]]
 
@@ -95,6 +112,23 @@ def body(stage: Stage, item: dict[str, Any], cfg: Config) -> dict[str, Any]:
     }
 
 
+def read_repo(stage: Stage, item: dict[str, Any], cfg: Config) -> str | None:
+    """The repo (owner/name) a run of `stage` on `item` reads with a token of its own, or
+    None: the repo of the item's issue, when the stage reads it, the run's own token does
+    not reach it and it is one of [[github.repos]] with the item's owner. The issue is board
+    data: a repo the factory doesn't know is never read."""
+    if stage.token is None or stage.token.reads != "issue-repo":
+        return None
+    issue = (item.get("fields") or {}).get("issue")
+    name = issue.get("repo") if isinstance(issue, dict) else None
+    if not isinstance(name, str) or name not in {repo.name for repo in cfg.repos}:
+        return None
+    reached = repos_for(stage, item, cfg)
+    if name in reached or name.split("/", 1)[0] != reached[0].split("/", 1)[0]:
+        return None
+    return name
+
+
 def gh_app_token(request: dict[str, Any]) -> dict[str, Any]:
     """`gh-app-token narrow`: GitHub's answer to the token call. Runs as `core`, the only
     user that can read the App's key."""
@@ -116,12 +150,9 @@ def gh_app_token(request: dict[str, Any]) -> dict[str, Any]:
         raise TokenError("gh-app-token narrow printed no JSON") from None
 
 
-def mint(stage: Stage, item: dict[str, Any], cfg: Config, call: Mint = gh_app_token) -> GitHubToken | None:
-    """A token for a run of `stage` on `item`, or None for a stage that gets none."""
-    if stage.token is None:
-        return None
-    request = body(stage, item, cfg)
-    answer = call(request)
+def _checked(request: dict[str, Any], asked: set[str], answer: Any) -> GitHubToken:
+    """GitHub's answer to `request` as a token, refused when it is wider than was asked:
+    `asked` is the repos (owner/name) the call named."""
     if not isinstance(answer, dict) or not isinstance(answer.get("token"), str) or not answer["token"]:
         raise TokenError("the token call answered without a token")
     granted = answer.get("permissions")
@@ -136,7 +167,7 @@ def mint(stage: Stage, item: dict[str, Any], cfg: Config, call: Mint = gh_app_to
     if wider:
         raise TokenError(f"GitHub granted more than was asked: {', '.join(wider)}")
     names = sorted(repo.get("full_name", "") for repo in repositories if isinstance(repo, dict))
-    if not names or len(names) != len(repositories) or not set(names) <= set(repos_for(stage, item, cfg)):
+    if not names or len(names) != len(repositories) or not set(names) <= asked:
         raise TokenError("GitHub's answer names other repositories than were asked for")
     return GitHubToken(
         token=Secret(answer["token"]),
@@ -144,3 +175,60 @@ def mint(stage: Stage, item: dict[str, Any], cfg: Config, call: Mint = gh_app_to
         repositories=tuple(names),
         permissions=MappingProxyType(dict(granted)),
     )
+
+
+def mint(stage: Stage, item: dict[str, Any], cfg: Config, call: Mint = gh_app_token) -> GitHubToken | None:
+    """A token for a run of `stage` on `item`, or None for a stage that gets none."""
+    if stage.token is None:
+        return None
+    request = body(stage, item, cfg)
+    return _checked(request, set(repos_for(stage, item, cfg)), call(request))
+
+
+def mint_read(stage: Stage, item: dict[str, Any], cfg: Config, call: Mint = gh_app_token) -> GitHubToken | None:
+    """The token a run of `stage` on `item` clones the repo it only reads with (`read_repo`),
+    or None when there is no such repo. Checked as the run's own token is: an answer that
+    grants more than `contents: read`, or names another repo, is refused."""
+    name = read_repo(stage, item, cfg)
+    if name is None:
+        return None
+    request = {"repositories": [name.split("/", 1)[1]], "permissions": dict(READ_PERMISSIONS)}
+    return _checked(request, {name}, call(request))
+
+
+def held(token: GitHubToken) -> dict[str, Any]:
+    """What a run's record keeps of its token, for its renewal: when it ends and what GitHub
+    granted it. Never the token."""
+    return {
+        "expires_at": token.expires_at,
+        "repositories": list(token.repositories),
+        "permissions": dict(token.permissions),
+    }
+
+
+def renew(repositories: Any, permissions: Any, call: Mint = gh_app_token) -> GitHubToken:
+    """A new token for a live run, with the repos (owner/name) and permissions its record
+    says its first token had (`held`). The record is a file: anything in it that is not a
+    list of repos of one owner and a map of permissions mints nothing, so a damaged record
+    can't ask for "everything the App has"."""
+    if (
+        not isinstance(repositories, Sequence)
+        or isinstance(repositories, str)
+        or not repositories
+        or not all(isinstance(repo, str) and REPO.fullmatch(repo) for repo in repositories)
+    ):
+        raise TokenError("the run's record names no repositories to renew its token for")
+    if (
+        not isinstance(permissions, Mapping)
+        or not permissions
+        or not all(isinstance(name, str) and level in LEVELS for name, level in permissions.items())
+    ):
+        raise TokenError("the run's record names no permissions to renew its token with")
+    owners = {repo.split("/", 1)[0] for repo in repositories}
+    if len(owners) != 1:
+        raise TokenError(f"one installation has one owner, and the token would reach {sorted(owners)}")
+    request = {
+        "repositories": sorted(repo.split("/", 1)[1] for repo in repositories),
+        "permissions": dict(permissions),
+    }
+    return _checked(request, set(repositories), call(request))

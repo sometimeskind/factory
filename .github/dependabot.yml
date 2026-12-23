@@ -14,3 +14,19 @@ updates:
     directory: /factory/orchestrator
     schedule:
       interval: weekly
+  # Image pins: the homelab CI image's base and silhouette's manifests (homelab#4241).
+  - package-ecosystem: docker
+    directories:
+      - /images/homelab-ci
+      - /deploy/silhouette/ci-runner
+    schedule:
+      interval: weekly
+  # silhouette's Terraform providers (homelab#4224). The Talos, Kubernetes and chart versions
+  # are variable defaults, which no updater reads: bumped by hand (infra/silhouette/README.md).
+  - package-ecosystem: terraform
+    directories:
+      - /infra/silhouette
+      - /infra/silhouette/image
+    schedule:
+      interval: weekly
+

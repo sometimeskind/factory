@@ -87,7 +87,7 @@ def test_a_ticket_s_first_run_is_new_and_parked_at_its_end(tmp_path, definition,
     assert args == ["start", FIRST, "180", "yes"] and "--session-id" in agent and "--resume" not in agent
     assert "ran before" not in agent[-1]
     assert world.finish() == 0
-    assert world.sudo.commands() == ["start", "collect", "park"]
+    assert world.sudo.commands() == ["start", "collect", "out", "park"]
     ticket = world.ticket()
     session = agent[agent.index("--session-id") + 1]
     assert (ticket["home"], ticket["session_id"], ticket["runs"]) == (FIRST, session, 1)
@@ -112,7 +112,7 @@ def test_the_ticket_s_next_run_starts_in_the_parked_directory_with_the_session_r
     # Every path the harness is given is the parked directory's, where the unit runs.
     assert f"/runs/{FIRST}/kit/role" in " ".join(agent) and SECOND not in " ".join(agent[:-1])
     assert f"ran before, as {FIRST}" in agent[-1] and "read kit/item.json again" in agent[-1]
-    assert world.finish() == 0 and world.sudo.commands()[-2:] == ["collect", "park"]
+    assert world.finish() == 0 and world.sudo.commands()[-3:] == ["collect", "out", "park"]
     ticket = world.ticket()
     assert (ticket["home"], ticket["session_id"], ticket["runs"], ticket["cost_usd"]) == (FIRST, session, 2, 0.62)
     assert ticket["pull_requests"] == [{"repo": WIDGETS, "number": 7}]
@@ -142,7 +142,7 @@ def test_the_ticket_s_next_run_goes_on_in_the_arm_its_config_picks_and_its_run_l
         # A new session, and a prompt that says the conversation before is not the run's.
         assert "--resume" not in agent and agent[agent.index("--session-id") + 1] != session
         assert f"An earlier run of this ticket, {FIRST}" in agent[-1] and "ran before" not in agent[-1]
-    assert world.finish() == 0 and world.sudo.commands()[-2:] == ["collect", "park"]
+    assert world.finish() == 0 and world.sudo.commands()[-3:] == ["collect", "out", "park"]
     assert run_line(capsys.readouterr().out)["continuation"] == arm
     # The ticket keeps the session the run ended in: a handed-off ticket's is the new one.
     assert (world.ticket()["session_id"] == session) == (arm == "resume")
@@ -283,7 +283,7 @@ def test_a_continuation_item_no_ticket_knows_is_an_ordinary_run(tmp_path, defini
     assert args == ["start", FIRST, "180", "yes"]
     # No ticket, so no ticket cap: the run is told its time cap only.
     assert "\n- Time cap: 180 minutes." in limits(kit) and "Ticket points" not in limits(kit)
-    assert world.finish() == 0 and world.sudo.commands() == ["start", "collect", "remove"]
+    assert world.finish() == 0 and world.sudo.commands() == ["start", "collect", "out", "remove"]
     assert tickets.every(world.state_dir / tickets.DIR) == []
 
 

@@ -1,0 +1,104 @@
+---
+# homelab's Validate runner on silhouette (homelab#4241): GitHub's runner image, unmodified.
+# Registered once by the operator (register.sh) with the label silhouette. Each job runs in a pod
+# of its own, started by the Kubernetes container hooks, from the job's `container:` image
+# (ghcr.io/sometimeskind/homelab-ci, built in sometimeskind/factory). The runner pod only
+# orchestrates, and a job without a container is refused.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  # runner, not ci-runner as before homelab#4301: volumeClaimTemplates can't be added to a
+  # StatefulSet in place, so the new name has ArgoCD create this one and prune the old one with
+  # its two PVCs.
+  name: runner
+  namespace: ci-runner
+spec:
+  serviceName: runner
+  # Three runners, each registered on its own (silhouette-0 to -2), so three jobs run at once
+  # (homelab#4301). Each job pod requests 2 GB and is held to 6 GB (job-template.yaml): three
+  # at their limit would overcommit the node's 16 GB, accepted until the metrics stack
+  # (homelab#4162) shows the real peaks.
+  replicas: 3
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app: ci-runner
+  template:
+    metadata:
+      labels:
+        app: ci-runner
+    spec:
+      serviceAccountName: ci-runner
+      # The hooks drain a job before the runner goes; a job lasts up to ~30 min on pilot.
+      terminationGracePeriodSeconds: 120
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1001
+        runAsGroup: 1001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: runner
+        image: ghcr.io/actions/actions-runner:2.339.1@sha256:c42d2486c3e48af611257202bf1616cceaa916d5b56d5a1c84a5a138d206e84f
+        command: ["sh", "/scripts/start"]
+        env:
+        - name: ACTIONS_RUNNER_POD_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.name
+        - name: ACTIONS_RUNNER_CONTAINER_HOOKS
+          value: /home/runner/k8s/index.js
+        - name: ACTIONS_RUNNER_CONTAINER_HOOK_TEMPLATE
+          value: /scripts/job-template.yaml
+        - name: ACTIONS_RUNNER_REQUIRE_JOB_CONTAINER
+          value: "true"
+        # One node and a ReadWriteOnce workspace: job pods must land beside the runner.
+        - name: ACTIONS_RUNNER_HOOK_RWO
+          value: "true"
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
+        resources:
+          requests:
+            cpu: 100m
+            memory: 256Mi
+          limits:
+            memory: 1Gi
+        volumeMounts:
+        - name: state
+          mountPath: /state
+        # The runner's work directory, the claim the hooks mount into every job pod (the hooks find
+        # it as RUNNER_WORKSPACE's parent). Not inside /state: a mount nested in another volume
+        # makes the runtime create its parent directories there as root, which the runner can't write.
+        - name: work
+          mountPath: /work
+        - name: scripts
+          mountPath: /scripts
+          readOnly: true
+      volumes:
+      - name: scripts
+        configMap:
+          name: ci-runner-scripts
+  # Each replica's own pair, kept apart on purpose. state holds the runner and its registration
+  # (.credentials): only that runner pod mounts it. work is the job workspace the hooks mount
+  # into each of that runner's job pods (ACTIONS_RUNNER_CLAIM_NAME, set in start.sh), so nothing
+  # secret may live on it. local-path enforces no size: these keep the three pairs (51 GB)
+  # within the 66 GB local-path volume.
+  volumeClaimTemplates:
+  - metadata:
+      name: state
+    spec:
+      accessModes: ["ReadWriteOnce"]
+      storageClassName: local-path
+      resources:
+        requests:
+          storage: 2Gi
+  - metadata:
+      name: work
+    spec:
+      accessModes: ["ReadWriteOnce"]
+      storageClassName: local-path
+      resources:
+        requests:
+          storage: 15Gi

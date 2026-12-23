@@ -1,0 +1,14 @@
+# Terraform for silhouette. The state key comes from the homelab's infra session window on pilot
+# (/run/user/1000/infra-session), opened with B2_NAME_PREFIX=silhouette/ since a default window's
+# key reaches only the home cluster's state, or on the workstation from 1Password. Run from here.
+tf +args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    session=/run/user/1000/infra-session
+    if [[ -f $session/b2.env ]]; then
+        source "$session/b2.env"
+    else
+        AWS_ACCESS_KEY_ID=$(op read 'op://Personal/b2-terraform-state/access_key_id'); export AWS_ACCESS_KEY_ID
+        AWS_SECRET_ACCESS_KEY=$(op read 'op://Personal/b2-terraform-state/secret_access_key'); export AWS_SECRET_ACCESS_KEY
+    fi
+    terraform {{args}}

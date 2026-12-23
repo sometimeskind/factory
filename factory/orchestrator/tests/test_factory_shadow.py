@@ -611,6 +611,9 @@ def test_a_shadow_step_that_raises_still_lets_the_merges_run(monkeypatch, capsys
         def has_runs(self):
             return False
 
+        async def renew_tokens(self, mint, now):
+            return None
+
     async def merges(paused):
         merged.append(paused)
         return 0

@@ -31,6 +31,8 @@ What differs from `claude -p`, all seen in the spike's units as `factory` (Claud
 - **Tokens and cost:** the tokens from the transcript's assistant messages, the cost from the
   `cost-state` line Claude Code writes when the session stops (`bg_end.py`). The background
   supervisor's own requests (a Haiku row summary per session) are in neither.
+- **Tool calls** are counted by `bg_end.py` too, from the whole transcript: `tools`, where a
+  `-p` run's are counted from its stream (`claude_code.tools_in`).
 - **A usage limit** is the last assistant message being an API error that names a limit. No
   `resetsAt` reaches the transcript, but the error's text names the reset in UTC ("You've hit
   your 5-hour limit · resets 7:10pm (UTC)", "… · resets Dec 2, 12am (UTC)", seen in pilot's
@@ -48,6 +50,7 @@ import re
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from .bg_end import TOOL_NAME
 from .claude_code import _USAGE_WORDS, ROLE_SETTINGS, TOKENS, AgentEnd, AgentJob
 
 NAME = "claude-bg"
@@ -129,6 +132,16 @@ def _tokens(usage: Any) -> dict[str, int]:
     return counts
 
 
+def _tools(value: Any) -> dict[str, list[int]] | None:
+    """bg_end.py's `tools`, or None for a line that has none or is not that shape."""
+    if not isinstance(value, dict) or not all(TOOL_NAME.fullmatch(name) for name in value):
+        return None
+    for counts in value.values():
+        if not isinstance(counts, list) or len(counts) != 2 or not all(type(count) is int and count >= 0 for count in counts):
+            return None
+    return value
+
+
 _RESETS = re.compile(
     r"resets (?:(?P<month>[A-Z][a-z]{2}) (?P<day>\d{1,2}), )?(?P<hour>\d{1,2})(?::(?P<minute>\d{2}))?(?P<half>am|pm) \(UTC\)"
 )
@@ -179,7 +192,7 @@ def ending(tail: bytes) -> AgentEnd:
     session = _session(end.get("session_id"))
     cost = end.get("cost_usd")
     cost = float(cost) if isinstance(cost, (int, float)) and not isinstance(cost, bool) and cost >= 0 else None
-    said = {"cost_usd": cost, "session_id": session, **_tokens(end.get("usage"))}
+    said = {"cost_usd": cost, "session_id": session, "tools": _tools(end.get("tools")), **_tokens(end.get("usage"))}
     state = str(end.get("state") or "")
     last = end.get("last") if isinstance(end.get("last"), dict) else {}
     said_text = str(last.get("text") or "")

@@ -8,7 +8,9 @@ decided, so a mode that writes nothing does not repeat itself every minute; one
 `event=rerun` line per workflow run the pass re-ran (#3416, counted as `reruns=` on the tick
 line), so a flaky job can be found (#3098);
 and, unless the dispatcher is off, one `event=dispatch` line a pass: the item the next run
-would be started on and its seat, or the gate that stops it. In `run` mode a start adds one
+would be started on and its seat, or the gate that stops it. The same pass sends the board its
+status (`report_status`, homelab#4121): its time, the usage reading, the decision and each
+running seat's counts; a failed call is an `event=error` line and nothing more. In `run` mode a start adds one
 `event=start` line: the run's ID and how the claim and the start went; and a run that ended
 gets one `event=run` line in the tick that submits its result (runner.py).
 The merge script (merge.py) runs after the dispatcher's read of the pause: one `event=merge`
@@ -21,6 +23,13 @@ Lines name issues and PRs by number only, never by title, and never show a token
 `capability:effect`, read from the tick's `event=run` lines and the board (wanted_report.py),
 then what cost them (`friction`), by stage and `kind:cost` and by `where`.
 It prints and writes nothing.
+
+`python -m factory.orchestrator invariants`: whether the trail of the last day kept three
+rules (invariants.py, homelab#3107): no PR merged without a review verdict on its merged
+head, no issue closed by an assess `close` without evidence for each done-when row, no item
+closed by an actor that did not hold it. Read-only against GitHub and the board; it prints
+its lines and writes a JSON report on pilot. Exit code 0: every rule held and everything was
+checked; 1: a rule was broken; 3: none was seen broken, and something could not be checked.
 """
 
 import argparse
@@ -28,6 +37,7 @@ import asyncio
 import dataclasses
 import json
 import os
+import re
 import secrets
 import sys
 import time
@@ -37,9 +47,12 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from . import (
+    attestations,
     chain,
+    closes_on,
     dependencies,
     dispatcher,
+    invariants,
     pull_requests,
     selfstop,
     ticket_caps,
@@ -83,7 +96,15 @@ from .reconciler import (
     revised_from,
     wait_facts_to_read,
 )
-from .runner import START_FAILED, Run, Runner, SystemdRunner, show_unit, sudo_wrapper
+from .runner import (
+    RUN_ID,
+    START_FAILED,
+    Run,
+    Runner,
+    SystemdRunner,
+    show_unit,
+    sudo_wrapper,
+)
 from .shadow import IDLE_GATES, ShadowRunner
 
 
@@ -103,6 +124,23 @@ class Starter:
     usage_probe: usage.Probe = usage.probe
     # The shadow reviewers (#3410): stepped once a tick after the decision. None: no shadow run.
     shadows: ShadowRunner | None = None
+    # A running run's counts as JSON (`sudo -n factory-run progress <run>`), for the seats of
+    # the board's status (homelab#4121). None: the status lists no seats.
+    progress: Callable[[str], bytes] | None = None
+
+
+# The board's rules for the tick's status (factory-board kinds.py `TickStatus`, homelab#4121):
+# a state name (the action, the gate), an item's ID, a tool's name in a run's stream, and the
+# bounds. A gate or an item outside them is left out of the decision; a seat whose counts are
+# outside them is left out of the snapshot. The status is a view: what doesn't fit is dropped,
+# never the pass.
+STATUS_STATE = re.compile(r"[a-z][a-z0-9-]{0,39}")
+STATUS_ITEM = re.compile(r"[a-z0-9]{8}")
+STATUS_TOOL = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,99}")
+STATUS_MAX_SEATS = 30
+STATUS_MAX_TOOLS = 50
+STATUS_MAX_COUNT = 1_000_000
+STATUS_MAX_EVENT_AGE = 7 * 86400
 
 
 def _state_dir() -> Path:
@@ -172,7 +210,7 @@ async def _start(
         # work item the board closed: nothing was claimed, and the next tick decides again.
         _line(event="start", run=run_id, item=item["id"], outcome=claim.why)
         return 0
-    github_token = None
+    github_token = read_token = None
     step = "record"
     try:
         # Counted at the claim: a run that then fails to start still uses one of the hour's. A
@@ -183,18 +221,24 @@ async def _start(
         dispatcher.record_start(starts, now)
         step = "mint"
         github_token = tokens.mint(cfg.stages[item["kind"]], item, cfg, starter.mint)
+        # A repo the run only reads, with a token of its own (homelab#4306).
+        read_token = tokens.mint_read(cfg.stages[item["kind"]], item, cfg, starter.mint)
         step = "decision"
         answered = await decisions(item) if decisions is not None and item["kind"] == "review" else None
         step = "start"
         named = tuple((alongside or {}).get(item["id"], ()))
         await starter.runner.start(
-            Run(item, run_id, claim.token, seat, github_token, decision.cap_minutes, reading, named, decision=answered)
+            Run(
+                item, run_id, claim.token, seat, github_token, decision.cap_minutes, reading, named,
+                decision=answered, read_token=read_token,
+            )
         )
     except Exception as exc:  # noqa: BLE001 - every failure after the claim releases it
         said = _scrubbed(
             f"{type(exc).__name__}: {exc}",
             claim.token.reveal(),
             None if github_token is None else github_token.token.reveal(),
+            None if read_token is None else read_token.token.reveal(),
         )
         try:
             await board.release(item["id"], START_FAILED)
@@ -278,6 +322,106 @@ async def _shadow(
     return await starter.shadows.step(may_start=may_start, may_start_claude=may_start_claude, now=now)
 
 
+def _count(value: object) -> bool:
+    return type(value) is int and 0 <= value <= STATUS_MAX_COUNT
+
+
+def seat_counts(data: object) -> dict[str, object]:
+    """A seat's counts from `factory-run progress`'s JSON, as the board's `SeatStatus` takes
+    them: `turns`, `tool_calls` (by tool name) and `last_event_age_seconds` when it says one.
+    Anything else the answer holds is not sent. Raises TypeError for an answer that is not an
+    object, ValueError for one outside the board's rules; the message names the field only,
+    never a value from the run's stream."""
+    if not isinstance(data, dict):
+        raise TypeError("not a JSON object")
+    turns = data.get("turns")
+    if not _count(turns):
+        raise ValueError("turns is not a count")
+    tools = data.get("tool_calls", {})
+    if (
+        not isinstance(tools, dict)
+        or len(tools) > STATUS_MAX_TOOLS
+        or not all(isinstance(name, str) and STATUS_TOOL.fullmatch(name) and _count(n) for name, n in tools.items())
+    ):
+        raise ValueError("tool_calls is not counts by tool name")
+    counts: dict[str, object] = {"turns": turns, "tool_calls": dict(tools)}
+    age = data.get("last_event_age_seconds")
+    if age is not None:
+        # A NaN is neither above 0 nor below the bound.
+        if isinstance(age, bool) or not isinstance(age, (int, float)) or not 0 <= age <= STATUS_MAX_EVENT_AGE:
+            raise ValueError("last_event_age_seconds is not an age")
+        counts["last_event_age_seconds"] = age
+    return counts
+
+
+async def _seats(cfg: config_module.Config, running: list[dict], progress: Callable[[str], bytes] | None) -> list[dict] | None:
+    """One entry a seat whose run is going, from the board's running claims: the seat, the run
+    and its counts from `progress`. Only a run of a stage this runner starts is asked (a
+    `health` or a `digest` claim has no run of the runner's); a seat is listed once. A call
+    that fails, or answers outside the board's rules, drops that seat with one `event=error`
+    line. None when there is no `progress` to ask: the status then lists no seats."""
+    if progress is None:
+        return None
+    seats: list[dict] = []
+    for claim in running:
+        run_id = str(claim.get("run") or "").removeprefix("run:")
+        seat = claim.get("seat")
+        if not RUN_ID.fullmatch(run_id) or run_id.rsplit("-", 2)[0] not in cfg.stages:
+            continue
+        if not isinstance(seat, str) or len(seat) > config_module.SEAT_NAME_MAX or not config_module.SEAT_NAME.fullmatch(seat):
+            continue
+        if any(entry["seat"] == seat for entry in seats):
+            continue
+        if len(seats) >= STATUS_MAX_SEATS:
+            break
+        try:
+            counts = seat_counts(json.loads(await asyncio.to_thread(progress, run_id)))
+        except Exception as exc:  # noqa: BLE001 - the seat is left out, and the pass goes on
+            _line(event="error", error=json.dumps(f"status: progress {run_id}: {type(exc).__name__}: {str(exc)[:200]}"))
+            continue
+        seats.append({"seat": seat, "run": run_id, **counts})
+    return seats
+
+
+def tick_status(
+    action: str, gate: str | None, item: dict | None, reading: usage.Reading | None, now: datetime, seats: list[dict] | None
+) -> dict:
+    """The tick's status on this pass, as factory-board's `TickStatus` takes it (homelab#4121):
+    the pass's time, the usage reading the dispatcher used (each window in whole points, as
+    the `event=dispatch` line has them, with its reset time), the decision as the line says it
+    (`action` is its `does`, with the gate that held it and the item it names) and the seats.
+    No reading is no `usage`; None for `seats` lists none."""
+    decision: dict[str, object] = {"action": action}
+    if gate is not None and STATUS_STATE.fullmatch(gate):
+        decision["gate"] = gate
+    item_id = None if item is None else item.get("id")
+    if isinstance(item_id, str) and STATUS_ITEM.fullmatch(item_id):
+        decision["item"] = item_id
+    status: dict[str, object] = {"at": now.isoformat(), "decision": decision}
+    if reading is not None:
+
+        def window(share: float, resets: datetime | None) -> dict[str, object]:
+            aware = resets is not None and resets.tzinfo is not None
+            return {"points": round(share * 100), "resets_at": resets.isoformat() if aware else None}
+
+        status["usage"] = {
+            "w5": window(reading.five_hour, reading.five_hour_resets),
+            "w7": window(reading.seven_day, reading.seven_day_resets),
+        }
+    if seats is not None:
+        status["seats"] = seats
+    return status
+
+
+async def _report_status(board: DispatcherBoard, status: dict) -> None:
+    """Send the pass's status. The status is a view, never something the tick waits on: a
+    refused or failed call is one `event=error` line, and the pass's status is unchanged."""
+    try:
+        await board.report_status(status)
+    except Exception as exc:  # noqa: BLE001 - the board's refusal is the message
+        _line(event="error", error=json.dumps(f"status: report_status: {type(exc).__name__}: {str(exc)[:200]}"))
+
+
 async def dispatch(
     cfg: config_module.Config,
     board: DispatcherBoard | None,
@@ -306,6 +450,14 @@ async def dispatch(
         _line(event="dispatch", mode=cfg.dispatcher_mode, does="none", gate="reconciler-failed")
         return 0
 
+    if starter is not None:
+        # First, and whatever the board and the reconciler said: a live run's GitHub token
+        # ends on the clock (homelab#3482). It logs each run's failure itself; anything else
+        # (a record that can't be read) is said here and is never in the way of the pass.
+        try:
+            await starter.runner.renew_tokens(starter.mint, now)
+        except Exception as exc:  # noqa: BLE001 - the pass goes on
+            _line(event="error", error=json.dumps(f"token renewal: {type(exc).__name__}: {str(exc)[:200]}"))
     # After a failed pass the board is opened only for a run that may have ended.
     if board is None or (not reconciled and (starter is None or not starter.runner.has_runs())):
         return unreconciled()
@@ -334,7 +486,9 @@ async def dispatch(
                 except dispatcher.Unreadable:
                     gates = dataclasses.replace(gates, unreadable=(*gates.unreadable, "own-share"))
             if not reconciled:
-                return unreconciled() | finished
+                status = unreconciled() | finished
+                await _report_status(board, tick_status("none", "reconciler-failed", None, gates.usage, now, None))
+                return status
             listing = await board.list_claimable()
             # No `running` is a board from before seats: which seats are taken is unknown,
             # so nothing is decided. No `paused` is a board from before the flag: not paused.
@@ -370,6 +524,12 @@ async def dispatch(
             status = finished
             if run_mode and decision.does == "start":
                 status |= await _start(cfg, board, decision, starter, now, gates.usage, alongside, decisions)
+            # The board's view of this pass for the overview page (homelab#4121), after the
+            # start so it never holds one up. Neither a seat's call nor the report changes
+            # `status`: the status is a view, never something the tick waits on.
+            seats = await _seats(cfg, running, None if starter is None else starter.progress)
+            gate = None if decision.does == "start" else decision.gate
+            await _report_status(board, tick_status(str(said["does"]), gate, decision.item, gates.usage, now, seats))
             if run_mode and starter is not None and starter.shadows is not None:
                 try:
                     status |= await _shadow(cfg, starter, gates, decision, paused, now)
@@ -404,7 +564,8 @@ async def _merge(
             _line(event="merge", mode=cfg.merge_mode, does="none", gate="paused", items=waiting)
         return 0
     try:
-        outcomes, errors = await merge_module.step(cfg, github, board, items, owners, closing)
+        verified = attestations.attested(seen_path.with_name(attestations.STATE_FILE))
+        outcomes, errors = await merge_module.step(cfg, github, board, items, owners, closing, verified)
     except Exception as exc:  # noqa: BLE001 - one line in the journal, and the tick goes on
         outcomes, errors = [], [f"merge: {type(exc).__name__}: {str(exc)[:200]}"]
     new = {outcome.key for outcome in _new_actions(outcomes, seen_path)}
@@ -476,6 +637,13 @@ async def tick(
         issues += read.issues
         prs += read.prs
         owners[repo.name] = read.codeowners
+    # The provenance of our images a digest PR pins (homelab#3152), before any rule reads the
+    # PRs. `gh` calls, so off the event loop; bounded, and none while no image needs one.
+    prs, checked, attestation_errors = await asyncio.to_thread(
+        attestations.read, prs, cfg, seen_path.with_name(attestations.STATE_FILE), now
+    )
+    for said in checked:
+        _line(event="attestation", **said)
     assessments = []
     for repo in cfg.repos:
         if repo.issues:
@@ -514,7 +682,7 @@ async def tick(
     # nothing in this pass; a state file that can't be written fails it.
     chained = chain.waiting(prs, items, cfg)
     links = await asyncio.to_thread(chain.read, prs, items, cfg, github, seen_path.with_name(chain.CHAIN_FILE)) if chained else chain.Links()
-    read_errors += links.errors
+    read_errors += links.errors + attestation_errors
     actions += pull_requests.decide(
         prs, items, owners, cfg, now=now, held=held, operator_items=operator_items, rerunning=rerunning, answered=answered,
         fixing=fixing, rebased=rebased, links=links,
@@ -532,6 +700,12 @@ async def tick(
     actions += verdicts.decide(prs, items, cfg, actions)
     # After the orphaned sweep, which a re-run must not stand in for: it is no item.
     actions += reruns
+    # The operator's items whose declared fact holds (homelab#4104). A PR merged before the
+    # read's window is asked for on its own, off the event loop.
+    older = closes_on.to_read(prs, operator_items, cfg)
+    found = await asyncio.to_thread(closes_on.read, github, older, cfg.issue_repo) if older else []
+    closes, mismatches = closes_on.decide([*prs, *found], operator_items, cfg)
+    actions += closes
     # Every action is carried out: each decision is an item under its key (homelab#4095).
     writes = actions
     written, errors = await apply(writes, board, write=cfg.mode == "write")
@@ -577,6 +751,9 @@ async def tick(
         if action.head:
             about["head"] = action.head[:12]
         _line(event="action", does=does, kind=action.kind, **about, why=",".join(action.why))
+    for action in _new_actions(mismatches, seen_path.with_name("logged-mismatches.json")):
+        item_id, cause, guard = action.why
+        _line(event="note", item=item_id, pr=f"{action.repo}#{action.number}", note="closes-on-mismatch", cause=cause, guard=guard)
     for error in errors:
         _line(event="error", error=json.dumps(error))
     # The heartbeat says "a pass finished without an error": the board exports its time, and
@@ -717,6 +894,7 @@ async def _main(args: argparse.Namespace) -> int:
         usage_path=_state_dir() / usage.READING_FILE,
         usage_probe=probe,
         shadows=shadows if shadows.arms else None,
+        progress=lambda run_id: sudo_wrapper(["progress", run_id], None),
     )
     async with board:
         return await tick(cfg, github, board, now, seen_path, dispatcher_board=queue, gates=gates, starter=starter)
@@ -751,6 +929,36 @@ async def _wanted(args: argparse.Namespace, board: Board | None = None, now: dat
     return 0
 
 
+async def _invariants(
+    args: argparse.Namespace, board: invariants.Items | None = None, github: invariants.Merged | None = None, now: datetime | None = None
+) -> int:
+    """The `invariants` check over the `--hours` before now: the board's pipeline items with
+    the reconciler's token, each repo's merged PRs through pilot's `gh`, the three rules, the
+    lines, and the JSON report at `--report` (the state directory's `invariants.json`).
+    Returns the report's exit code (invariants.py)."""
+    cfg = config_module.load(args.config)
+    until = now or datetime.now(UTC)
+    since = until - timedelta(hours=args.hours)
+    if github is None:
+        # No cache file: `GitHub.merged` reads none and keeps nothing.
+        github = GitHub(Path(os.devnull))
+    if board is None:
+        board = McpBoard(cfg.board_url, TokenCache(cfg.reconciler_token, _runtime_dir() / "reconciler-token"))
+    try:
+        async with board:
+            verified = attestations.attested(_state_dir() / attestations.STATE_FILE)
+            trail = await invariants.read(cfg, github, board, since, until, verified)
+    except Exception as exc:  # noqa: BLE001 - a board that refuses the connection is unread
+        trail = invariants.Trail(unread=(f"board: {type(exc).__name__}: {str(exc)[:200]}",))
+    report = invariants.check(trail, cfg, since, until)
+    for line in report.lines():
+        print(line, flush=True)
+    path = args.report or _state_dir() / "invariants.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(report.as_json(), indent=1) + "\n")
+    return report.exit_code
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(prog="python -m factory.orchestrator")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -764,14 +972,21 @@ def main() -> int:
     wanted.add_argument("--days", type=float, default=7, help="the window, in days back from now")
     wanted.add_argument("--journal", type=Path, help="read the run lines from this file (- for stdin), not the journal")
     wanted.add_argument("--no-board", action="store_true", help="counts only: no `where` or `why` from the board")
+    checked = sub.add_parser("invariants", help="whether the trail kept its rules: merges, assess closes, closers")
+    checked.add_argument("--config", type=Path, default=config_module.DEFAULT_PATH)
+    checked.add_argument("--hours", type=float, default=24, help="the window, in hours back from now")
+    checked.add_argument("--report", type=Path, help="write the JSON report here, not in the state directory")
+    args = parser.parse_args()
     try:
-        args = parser.parse_args()
         if args.command == "wanted":
             return asyncio.run(_wanted(args))
+        if args.command == "invariants":
+            return asyncio.run(_invariants(args))
         return asyncio.run(_main(args))
     except Exception as exc:  # noqa: BLE001 - one line in the journal, and a failed unit
         _line(event="failed", error=json.dumps(f"{type(exc).__name__}: {str(exc)[:300]}"))
-        return 1
+        # The invariants' 1 says a rule was broken: a check that failed found none.
+        return invariants.UNCHECKED if args.command == "invariants" else 1
 
 
 if __name__ == "__main__":

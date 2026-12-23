@@ -1,0 +1,44 @@
+# The job image for homelab's Validate on silhouette (homelab#4241). silhouette runs the
+# upstream runner image unmodified, and the runner starts each job in a pod of this image
+# through GitHub's Kubernetes container hooks. A Talos node can't build images, and this repo is
+# public, so its Actions minutes are free: it is built here and pulled from GHCR.
+#
+# GitHub's runner image (Ubuntu 24.04, like ubuntu-latest) plus what Validate's steps take from
+# ubuntu-latest without installing it. That is the same list as pilot's runner image
+# (homelab ucore/ci/Containerfile.runner), and the two move together:
+# - python3 with PyYAML: the YAML syntax step and check-argocd-project-kinds.py run the system
+#   python3 before actions/setup-python installs the tested one;
+# - git: actions/checkout clones with it inside a job container, and falls back to a tarball
+#   without it;
+# - xz-utils: the ShellCheck release is a .tar.xz;
+# - mikefarah's yq (not Ubuntu's yq package, which is a different tool), checked against the
+#   release's own SHA-256 list;
+# - /usr/local/bin writable by runner: the steps untar promtool, kube-linter, helm and
+#   ShellCheck there, and the job runs as runner, never root (some tests check what a script
+#   does when it isn't root);
+# - /opt/hostedtoolcache pointing at /__w/_tool: setup-python's builds load libpython from
+#   /opt/hostedtoolcache, as on GitHub's machines, and a job pod the Kubernetes hooks start has
+#   its tool cache in the work volume at /__w/_tool. (/__t is Docker container mode's, which
+#   silhouette doesn't use: a child started with only PATH, as the grafana-gate tests start
+#   their fake upstream, could not load libpython there, homelab#4241.)
+FROM ghcr.io/actions/actions-runner:2.339.1@sha256:c42d2486c3e48af611257202bf1616cceaa916d5b56d5a1c84a5a138d206e84f
+USER root
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends git python3 python3-yaml xz-utils \
+  && rm -rf /var/lib/apt/lists/*
+ARG YQ_VERSION=v4.55.1
+RUN set -eu; cd /tmp; \
+  base="https://github.com/mikefarah/yq/releases/download/${YQ_VERSION}"; \
+  curl -fsSL --retry 5 --retry-delay 20 --retry-all-errors -o yq_linux_amd64 "$base/yq_linux_amd64"; \
+  curl -fsSL --retry 5 --retry-delay 20 --retry-all-errors -o checksums "$base/checksums"; \
+  curl -fsSL --retry 5 --retry-delay 20 --retry-all-errors -o order "$base/checksums_hashes_order"; \
+  col=$(( $(grep -n -x 'SHA-256' order | cut -d: -f1) + 1 )); \
+  want=$(awk -v c="$col" '$1 == "yq_linux_amd64" { print $c }' checksums); \
+  [ -n "$want" ]; \
+  echo "$want  yq_linux_amd64" | sha256sum -c -; \
+  install -m 755 yq_linux_amd64 /usr/local/bin/yq; \
+  rm -f yq_linux_amd64 checksums order; \
+  yq --version
+RUN chown runner /usr/local/bin \
+  && ln -s /__w/_tool /opt/hostedtoolcache
+USER runner
