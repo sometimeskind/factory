@@ -1719,18 +1719,6 @@ class SystemdRunner:
             _line(event="error", error=json.dumps(f"run {run_id}: its tool calls not counted: {type(exc).__name__}: {str(exc)[:200]}"))
             return None
 
-    async def _recorded_schema(self, record: dict[str, Any], board: DispatcherBoard) -> dict[str, Any]:
-        """The result schema the run's kit was given, from its record (homelab#4166): the
-        check before the submit uses that copy, not the board's answer now. A record written
-        before the record kept one (a run going when this change was deployed) has none, and
-        no committed copy is left to read: that run alone is checked against the board's
-        schema now, read once here."""
-        stage = record["stage"]
-        recorded = record.get("result_schema")
-        if recorded is None:
-            recorded = await board.result_schemas(stage)
-        return result_check.parse_schema(recorded, f"the result schema of {record['run_id']}", stage)
-
     async def _handle(self, record: dict[str, Any], state: UnitState, board: DispatcherBoard) -> dict[str, Any]:
         run_id, item_id = record["run_id"], record["item_id"]
         harness = self._record_harness(record)
@@ -1804,7 +1792,9 @@ class SystemdRunner:
                 fields["released"] = await self._release(board, item_id, REFUSED)
             return fields
         data = _json(files["result.json"])
-        schema = await self._recorded_schema(record, board)
+        # The schema the run's kit was given, from its record, never the board's answer now
+        # (homelab#4166): a record without one is a bad record, and raises.
+        schema = result_check.parse_schema(record.get("result_schema"), f"the result schema of {run_id}", record["stage"])
         problems = ["result.json: not JSON"] if data is None else result_check.check(data, schema)
         if problems:
             _line(event="error", error=json.dumps(f"run {run_id}: result refused here: {'; '.join(problems)[:300]}"))

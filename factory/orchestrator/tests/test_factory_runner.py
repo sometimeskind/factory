@@ -596,20 +596,23 @@ def test_the_check_before_the_submit_uses_the_recorded_schema_and_fetches_none(t
     assert schemas.asked == ["deploy-check"] and queue.schemas_asked == []
 
 
-def test_a_record_from_before_the_schema_was_kept_is_checked_against_the_board_s_now(tmp_path, definition, capsys):
-    # A run going when this change was deployed: its record has no schema, and no committed
-    # copy is left. The dispatcher's board is asked once, at the collect.
+def test_a_record_with_no_schema_fails_its_check_and_the_board_is_not_asked(tmp_path, definition, capsys):
+    # As any bad record: the check raises before the submit, and the record is kept.
     sudo = FakeSudo({"result.json": HEALTHY, "harness.tail": harness_tail()})
-    runner, log = make(tmp_path, definition, sudo=sudo)
+    schemas = FakeSchemas()
+    runner, log = make(tmp_path, definition, sudo=sudo, schemas=schemas)
     asyncio.run(runner.start(a_run()))
     path = tmp_path / "state" / "runs" / f"{RUN_ID}.json"
     record = json.loads(path.read_text())
     del record["result_schema"]
     path.write_text(json.dumps(record))
     queue = FakeDispatcher()
-    assert asyncio.run(runner.finish(queue)) == 0
-    assert run_line(capsys.readouterr().out)["outcome"] == "closed" and log[1:] == [("close_my_item", HEALTHY["close"])]
-    assert queue.schemas_asked == ["deploy-check"]
+    assert asyncio.run(runner.finish(queue)) == 1
+    out = capsys.readouterr().out
+    assert f"SchemaError: the result schema of {RUN_ID}: not a stage's schema" in out and "event=run " not in out
+    assert log == [("my_item",)] and queue.releases == [] and len(runner.records()) == 1
+    # Asked once, at the start: neither the runner nor the dispatcher's board was asked again.
+    assert schemas.asked == ["deploy-check"] and queue.schemas_asked == []
 
 
 # --- the end ---
