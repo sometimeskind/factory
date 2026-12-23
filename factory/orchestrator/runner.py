@@ -1414,7 +1414,8 @@ class SystemdRunner:
         once (`usage.once`): two runs collected in one tick have the same end, and a start
         in this tick the same reading. The operator's sessions move the windows too: the
         difference is the run's only when nothing else ran. With both readings the run's
-        points go to the factory's own ledger (#3753, `usage.spend`), which `own-share` reads."""
+        points go to the factory's own ledger (#3753, `usage.spend`), which `own-share` reads;
+        the end's alone still lowers a ledger above it (homelab#4281, `usage.capped`)."""
         said: dict[str, str] = {}
         start: usage_module.Reading | None = None
         try:
@@ -1433,19 +1434,21 @@ class SystemdRunner:
                 # The result is submitted already: a reading that can't be kept never leaves
                 # the run unhandled, to be submitted again.
                 _line(event="error", error=json.dumps(f"runner: usage.json not written: {str(exc)[:120]}"))
-            if start is not None:
-                said |= self._spent(start, end)
+            said |= self._spent(start, end)
         return said
 
-    def _spent(self, start: usage_module.Reading, end: usage_module.Reading) -> dict[str, str]:
+    def _spent(self, start: usage_module.Reading | None, end: usage_module.Reading) -> dict[str, str]:
         """Add a run's points to the factory's own ledger, and say on the run line where the
-        ledger stands after it. A ledger that can't be read is not written over, since that
-        would lift the gate; that one, and one that can't be written, is an `event=error`
-        line and never leaves the run unhandled."""
+        ledger stands after it. Without a reading before the start no points are known, and
+        the ledger is only lowered to the end's (homelab#4281). A ledger that can't be read is
+        not written over, since that would lift the gate; that one, and one that can't be
+        written, is an `event=error` line and never leaves the run unhandled."""
         path = self._state_dir / usage_module.OWN_FILE
         try:
-            own = usage_module.spend(usage_module.load_own(path), start, end)
-            usage_module.store_own(path, own)
+            before = usage_module.load_own(path)
+            own = usage_module.capped(before, end) if start is None else usage_module.spend(before, start, end)
+            if own != before:
+                usage_module.store_own(path, own)
         except (OSError, usage_module.Unreadable) as exc:
             said = "can't be read" if isinstance(exc, usage_module.Unreadable) else str(exc)[:120]
             _line(event="error", error=json.dumps(f"runner: {usage_module.OWN_FILE} not written: {said}"))
