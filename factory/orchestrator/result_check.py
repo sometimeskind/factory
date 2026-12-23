@@ -16,6 +16,11 @@ them first, in order, then closes or releases.
 `work` item, `{"repo": ..., "files": [...], "evidence": [...]}`. The runner writes it before
 anything else (the board's `write_work_item`) and puts its ID into the close's `work`.
 
+`timeline` and `folds` are for an `incident` run (INCIDENT_STAGE, homelab#4070): what it found
+and did, `[{"kind": "note" | "action" | "severity", "text": ...}]`, at least one, and the keys
+of the open pages with the same cause (`alert:<16 hex digits>`). The runner puts them on the
+page's item first. Its `work` names the issue it is for, and its close has no field for the ID.
+
 `handoff` is for a `work` run (HANDOFF_STAGES, homelab#3693): its note for the ticket's next
 run, Markdown of at most HANDOFF_MAX characters. It never reaches the board: the runner keeps
 it with the ticket and puts it in a fresh continuation's kit as `handoff.md`. It rides in
@@ -73,6 +78,15 @@ HANDOFF_STAGES = frozenset({"work"})
 HANDOFF_MAX = 3000
 # In a handoff note a line break and a tab are text, not controls.
 _HANDOFF_WHITESPACE = frozenset("\n\t")
+
+# The stage whose result carries a `timeline` and may carry `folds` (homelab#4070); the entries'
+# kinds and length and a page's key are the board's (`TimelineKind`, `Prose`, `fold_page`).
+INCIDENT_STAGE = "incident"
+TIMELINE_KINDS = ("note", "action", "severity")
+TIMELINE_MAX = 10
+TIMELINE_TEXT_MAX = 500
+FOLDS_MAX = 5
+PAGE_KEY = re.compile(r"alert:[0-9a-f]{16}")
 
 # The JSON Schema keywords the board's export uses, and the ones that only describe.
 _CHECKED = {
@@ -294,6 +308,33 @@ def handoff_rules(handoff: Any) -> list[str]:
     return problems
 
 
+def timeline_rules(timeline: Any) -> list[str]:
+    """The problems with an incident run's `timeline`: 1 to TIMELINE_MAX entries, each a kind
+    and one line of text."""
+    if not isinstance(timeline, list) or not 1 <= len(timeline) <= TIMELINE_MAX:
+        return [f"/timeline: 1 to {TIMELINE_MAX} entries: what this run found and did"]
+    entry = {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["kind", "text"],
+        "properties": {"kind": {"enum": list(TIMELINE_KINDS)}, "text": {"type": "string", "minLength": 1, "maxLength": TIMELINE_TEXT_MAX}},
+    }
+    return validate(timeline, {"items": entry}, entry, "/timeline")
+
+
+def fold_rules(folds: Any) -> list[str]:
+    """The problems with an incident run's `folds`: at most FOLDS_MAX pages' keys, each once."""
+    if not isinstance(folds, list) or len(folds) > FOLDS_MAX:
+        return [f"/folds: at most {FOLDS_MAX} pages' keys"]
+    problems = [
+        f"/folds/{index}: a page's key, alert:<16 hex digits>"
+        for index, key in enumerate(folds) if not isinstance(key, str) or not PAGE_KEY.fullmatch(key)
+    ]
+    if not problems and len(set(folds)) != len(folds):
+        problems.append("/folds: each page once")
+    return problems
+
+
 def check(data: Any, schema: dict[str, Any]) -> list[str]:
     """The problems with a result file's content under a stage's schema file: empty when
     the runner may submit it."""
@@ -301,9 +342,14 @@ def check(data: Any, schema: dict[str, Any]) -> list[str]:
     if not isinstance(data, dict):
         return ["/: the result is an object"]
     known = {"close", "release", "create", "work"} | ({"handoff"} if stage in HANDOFF_STAGES else set())
+    if stage == INCIDENT_STAGE:
+        known |= {"timeline", "folds"}
     problems = [f"/{name}: unknown field" for name in sorted(set(data) - known)]
     if "handoff" in data and stage in HANDOFF_STAGES:
         problems += handoff_rules(data["handoff"])
+    if stage == INCIDENT_STAGE:
+        problems += timeline_rules(data.get("timeline"))
+        problems += fold_rules(data.get("folds", []))
     if ("close" in data) == ("release" in data):
         return [*problems, "/: one of close or release, not both and not neither"]
     creates = data.get("create", [])
@@ -317,7 +363,8 @@ def check(data: Any, schema: dict[str, Any]) -> list[str]:
             problems.append("/work: only a close names a work item")
         else:
             problems += validate(data["work"], schema["work"], schema["work"], "/work")
-            filled["work"] = PLACEHOLDER_ID
+            if "work" in ((schema.get("close") or {}).get("properties") or {}):
+                filled["work"] = PLACEHOLDER_ID
     if not isinstance(creates, list):
         problems.append("/create: must be array")
         creates = []

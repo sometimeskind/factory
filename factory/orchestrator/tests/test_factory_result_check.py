@@ -47,7 +47,7 @@ def schema(stage="deploy-check"):
 def test_every_role_s_stage_has_a_fixture_schema_with_its_source():
     files = sorted(path.stem for path in RESULTS.glob("*.json"))
     roles = sorted(path.name for path in (DEFINITION / "roles").iterdir() if path.is_dir())
-    assert files == roles == ["assess", "deploy-check", "plan", "review", "work"]
+    assert files == roles == ["assess", "deploy-check", "incident", "plan", "review", "work"]
     # Each is a stage's answer, as the board serves it: the runner parses it the same way.
     for stage in files:
         assert result_check.parse_schema(json.loads((RESULTS / f"{stage}.json").read_text()), stage, stage)["stage"] == stage

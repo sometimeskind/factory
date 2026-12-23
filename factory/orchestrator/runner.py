@@ -131,6 +131,7 @@ from . import (
     claude_code,
     egress,
     git_read,
+    incidents,
     result_check,
     ticket_caps,
     tickets,
@@ -145,7 +146,7 @@ from .secret import Secret
 from .tokens import GitHubToken, Mint
 
 # The run ID as new_run_id makes it; the wrapper checks the same shape.
-RUN_ID = re.compile(r"(assess|work|review|deploy-check|plan|retro|health|digest)-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6}")
+RUN_ID = re.compile(r"(assess|work|review|deploy-check|plan|incident|retro|health|digest)-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6}")
 WRAPPER = Path("/usr/local/libexec/factory/factory-run")
 # Where a run's directory is, as the unit sees it (the wrapper's RUNS).
 FACTORY_RUNS = "/var/home/factory/runs"
@@ -327,6 +328,9 @@ OpenRunBoard = Callable[[Secret], RunBoard]
 # A stage's result schema as the running board serves it (the dispatcher's `result_schemas`,
 # homelab#4166). The tick's own connection: called only while it is open, at a start.
 ResultSchemas = Callable[[str], Awaitable[dict[str, Any]]]
+# The board's pipeline items, open and closed since a time, over the same connection: the other
+# pages an incident run is shown (incidents.py, homelab#4070).
+PipelineItems = Callable[[str], Awaitable[list[dict[str, Any]]]]
 # The issue files for an item's kit (a review item's PR), or None for a stage that gets none.
 IssueFiles = Callable[[dict[str, Any]], dict[str, bytes] | None]
 # Whether an issue is closed, read as `core`: True, False, or None when GitHub did not say.
@@ -812,6 +816,7 @@ def kit(
     refused: list[str] | None = None,
     probes: dict[str, Any] | None = None,
     handoff: str | None = None,
+    pages: dict[str, Any] | None = None,
 ) -> bytes:
     """The files a run starts from, as a tar for the wrapper's stdin. They are unpacked into
     the run's `kit/`, which the unit mounts read-only, so the agent can't change its own
@@ -826,7 +831,8 @@ def kit(
     `work` item carries probes (#3680): as `probes.json`, which the launcher's probe step
     (`role/probes.py`) runs before the model starts, writing `probe-results.json` beside it.
     `handoff` is for a `work` run of a ticket that does not resume the session before it
-    (homelab#3693): the ticket's latest handoff note, as `handoff.md`. Every kit has the
+    (homelab#3693): the ticket's latest handoff note, as `handoff.md`. `pages` is for an incident run:
+    the other pages, as `incidents.json` (incidents.py). Every kit has the
     egress hooks' script and the critical namespaces they read (none: every read counts as
     critical)."""
     buffer = io.BytesIO()
@@ -867,6 +873,8 @@ def kit(
             _add(archive, PROBES_FILE, json.dumps(probes, indent=1).encode())
         if handoff is not None:
             _add(archive, HANDOFF_FILE, handoff.encode())
+        if pages is not None:
+            _add(archive, incidents.KIT_FILE, json.dumps(pages, indent=1).encode())
         if issues is not None:
             _add_dir(archive, "issues")
             for name in sorted(issues):
@@ -938,7 +946,10 @@ class SystemdRunner:
         grafana_counts: Path = GRAFANA_COUNTS,
         grafana_policy: Path = GRAFANA_POLICY,
         result_schemas: ResultSchemas | None = None,
+        pipeline_items: PipelineItems | None = None,
     ) -> None:
+        # The other pages for an incident run's kit (homelab#4070). None shows it none.
+        self._pipeline_items = pipeline_items
         # The stage's result schema from the running board, at a start (homelab#4166). None
         # starts nothing: no run is given a schema the board did not serve.
         self._result_schemas = result_schemas
@@ -1027,10 +1038,22 @@ class SystemdRunner:
         """The stage's result schema as the running board serves it now (homelab#4166),
         checked as the run's own check reads it. Raises when there is no board to ask, the
         board refuses or can't be reached, or its answer is not the stage's schema: the run
-        is then not started."""
+        is then not started. An incident run's has its `work` from the assess stage's
+        (incidents.schema)."""
         if self._result_schemas is None:
             raise RunnerError(f"no board to read the {stage} stage's result schema from")
-        return result_check.parse_schema(await self._result_schemas(stage), "the board's result_schemas", stage)
+        served = result_check.parse_schema(await self._result_schemas(stage), "the board's result_schemas", stage)
+        if stage != incidents.STAGE:
+            return served
+        assess = result_check.parse_schema(await self._result_schemas("assess"), "the board's result_schemas", "assess")
+        return result_check.parse_schema(incidents.schema(served, assess), "the incident stage's schema", stage)
+
+    async def _pages(self, item: dict[str, Any]) -> dict[str, Any] | None:
+        """The other pages for an incident run's kit, from the board as it is now."""
+        if self._pipeline_items is None:
+            return None
+        since = (datetime.now(UTC) - self._cfg.item_lookback).isoformat()
+        return incidents.others(await self._pipeline_items(since), item)
 
     async def start(self, run: Run) -> None:
         stage = run.item["kind"]
@@ -1183,9 +1206,11 @@ class SystemdRunner:
         # assess run's only, whose role has the probe step's script. A plan run reads the same
         # items and runs no probe (homelab#4078).
         probes = await asyncio.to_thread(self._probes, issue_items) if issue_items is not None and stage in PROBED else None
+        # The other pages, for a run that works one (homelab#4070).
+        pages = await self._pages(item) if stage == incidents.STAGE else None
         packed = kit(
             manifest, item, agent, role, schema, issues, issue_items,
-            GRAFANA_MCP if grafana else None, self.critical_namespaces(), refused, probes, handoff,
+            GRAFANA_MCP if grafana else None, self.critical_namespaces(), refused, probes, handoff, pages,
         )
         secrets = self._secrets / run.run_id
         github = secrets / "github-token"
@@ -1865,22 +1890,39 @@ class SystemdRunner:
         assess close's `items`) gets its ID, and a close with a `work` item gets that one's.
         The work item takes the close's done-when rows (`work_rows`). On an alert-born or a
         bug-seen item (`page`, its `page_key`), an item with no ticket gets a key from it
-        (`keyed_on_page`)."""
+        (`keyed_on_page`). An incident run's timeline entries and folds go first
+        (homelab#4070): they are the page's record, kept whatever the board says to the rest."""
         token = self._token(run_id)
         if token is None:
             raise RunnerError("the run's board token is gone (a reboot empties /run/user)")
         close = dict(data["close"]) if "close" in data else None
         lists = result_check.list_fields(schema)
+        # A close with no `work` field (an incident's) takes no ID, and a work item another run
+        # left open on the issue is no contradiction of it.
+        names_work = "work" in ((schema.get("close") or {}).get("properties") or {})
         async with self._open_board(token) as board:
+            for entry in data.get("timeline", []):
+                await board.add_timeline_entry(entry["text"], entry["kind"])
+            for page_key in data.get("folds", []):
+                try:
+                    await board.fold_page(page_key)
+                except Exception as exc:  # noqa: BLE001 - the page may have closed since the run read it
+                    # Not the end of the run: the page keeps its own item, or needs none.
+                    _line(event="error", error=json.dumps(f"run {run_id}: {page_key} not folded: {self._scrub(str(exc), run_id)[:200]}"))
+                    await board.add_timeline_entry(f"The board did not fold {page_key} into this incident.", "note")
             if "work" in data and close is not None:
                 # First: when the board refuses it (a fourth fix forward), or another run's
                 # work item is open already, nothing was written for the operator yet.
                 answer = await board.write_work_item({**data["work"], "done_when": work_rows(close)})
                 made = str((answer.get("item") or {}).get("id"))
-                if answer.get("note"):
+                if answer.get("note") and names_work:
                     raise RunnerError(f"work item {made} is open for the issue already, and is not this run's")
-                created.append(made)
-                close["work"] = made
+                if answer.get("note"):
+                    await board.add_timeline_entry(f"Work item {made} was open for the issue already: no new one was written.", "note")
+                else:
+                    created.append(made)
+                if names_work:
+                    close["work"] = made
             for entry in keyed_on_page(data.get("create", []), page):
                 answer = await board.create_item(entry["item"], entry.get("key"))
                 made = str((answer.get("item") or {}).get("id"))
