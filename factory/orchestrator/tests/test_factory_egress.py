@@ -391,6 +391,80 @@ def test_the_shapes_the_roles_use_pass(run_dir):
         assert bash(run_dir, command).returncode == 0, command
 
 
+GIT_READ = "python3 kit/check/git_read.py factory"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        f'{GIT_READ} grep -n -e "gh" HEAD -- factory/orchestrator/tests/test_factory_egress.py',
+        f'{GIT_READ} grep -n -e "run gh pr comment" HEAD',
+        f"{GIT_READ} grep -n -E -e 'gh (pr|issue) [a-z]+|git_work\\.py' HEAD",
+        f"{GIT_READ} show HEAD:factory/roles/work/git_work.py",
+        # Literal to bash inside single quotes: an anchor, and a substitution searched for.
+        f"{GIT_READ} grep -n -e 'gh$' HEAD",
+        f"{GIT_READ} grep -n -e '`gh`' -e '$(gh pr view' HEAD",
+    ],
+)
+def test_a_single_git_read_line_is_no_write_whatever_it_searches_for(run_dir, command):
+    done = bash(run_dir, command)
+    assert done.returncode == 0, done.stderr
+
+
+@pytest.mark.parametrize(
+    "beside",
+    [
+        " && gh pr comment 12 --body-file comment.md",
+        "; gh pr comment 12 --body-file comment.md",
+        "\ngh pr comment 12 --body-file comment.md",
+        " & gh pr comment 12 --body-file comment.md",
+        " | gh pr comment 12 --body-file -",
+        " | head -5",
+        # Into a file named as a word a command may start with, so it reaches this check.
+        " > head",
+        " <(gh pr comment 12 --body-file comment.md)",
+        " $(gh pr comment 12 --body-file comment.md)",
+        ' "$(gh pr comment 12 --body-file comment.md)"',
+        " `gh pr comment 12 --body-file comment.md`",
+        ' "`gh pr comment 12 --body-file comment.md`"',
+        # Single quotes inside double ones, or inside `$[…]`, quote nothing to bash.
+        " \"'$(gh pr comment 12 --body-file comment.md)'\"",
+        " $['$(gh pr comment 12 --body-file comment.md)']",
+        # Bash 5.3 runs a command in `${ …; }` too.
+        ' "${ gh pr comment 12 --body-file comment.md; }"',
+        # Where shlex and bash part on what is quoted.
+        " $'\\'' $(gh pr comment 12 --body-file comment.md) \\'",
+    ],
+)
+def test_gh_beside_a_git_read_command_is_still_refused(run_dir, beside):
+    (run_dir / "comment.md").write_text(OWN_WORDS)
+    refused = bash(run_dir, f'{GIT_READ} grep -n -e "gh" HEAD{beside}')
+    assert refused.returncode == 2 and "one shape" in refused.stderr
+
+
+def test_a_git_read_line_that_names_gh_is_still_checked_for_copies_and_shapes(run_dir):
+    read_logs(run_dir, "kubectl logs -n paperless deploy/consumer")
+    copied = bash(run_dir, f'{GIT_READ} grep -e "gh" -e "{COPY}" HEAD')
+    assert copied.returncode == 2 and "copies a log line" in copied.stderr
+    shaped = bash(run_dir, f'{GIT_READ} grep -e "gh" -e "someone@prins.id" HEAD')
+    assert shaped.returncode == 2 and "an email address" in shaped.stderr
+
+
+@pytest.mark.parametrize(
+    "command, word",
+    [
+        ('kubectl get pods -n music | head "gh"', "gh"),
+        ("true && gh pr comment 12 --body-file comment.md", "gh"),
+        ("true && python3 kit/role/git_work.py push", "git_work.py"),
+        # The read beside it is not what made the line count.
+        ("gh pr view 12 && python3 kit/role/git_work.py push", "git_work.py"),
+    ],
+)
+def test_the_shape_refusal_names_the_word_that_made_the_line_count(run_dir, command, word):
+    refused = bash(run_dir, command)
+    assert refused.returncode == 2 and f"counts as writing out because it names {word}," in refused.stderr
+
+
 @pytest.mark.parametrize(
     "command",
     [

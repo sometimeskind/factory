@@ -17,7 +17,9 @@ at the evidence, never quote it), and this module is its check, in three places:
   checked only against the critical reads, only on the runs the write adds (not those the
   file held before it, #3833), and not for shapes: code holds addresses, and a run may fix
   a log message in the code it read. What it can't read (an unknown file tool,
-  an open quote, stdin, a command substitution on a writing line) it refuses.
+  an open quote, stdin, a command substitution on a writing line) it refuses. A line that
+  is one `git_read.py` command and nothing else sends nothing, whatever it searches for:
+  only its own text is checked (homelab#4373).
 - `check_result`, from the runner, as `core`, on the collected `result.json` and record,
   so a result is checked by something the run can't change.
 
@@ -355,24 +357,59 @@ def _before(path: Path) -> str:
         return ""
 
 
-def _writes(command: str) -> bool:
-    """Whether the line may write out: it names the commit script, or gh in anything but a
-    known read. What this can't read counts as a write."""
-    names = _names(command)
-    if "git_work.py" in names:
-        return True
-    if "gh" not in names:
+def _substitutes(command: str) -> bool:
+    """Whether bash might run a command from inside a word of the line: a backquote, `$(`,
+    `${` (bash 5.3 runs `${ …; }`) or `$[` (whose single quotes quote nothing) anywhere but
+    in single quotes, where all of them are literal. `$'` and `$"` count too: they start
+    quotes this doesn't follow."""
+    quote, i = "", 0
+    while i < len(command):
+        char, after = command[i], command[i + 1 : i + 2]
+        if quote == "'":
+            quote = "" if char == "'" else quote
+        elif char == "\\":
+            i += 1
+        elif char == "`" or (char == "$" and (after in ("(", "{", "[") or (not quote and after in ("'", '"')))):
+            return True
+        elif quote:
+            quote = "" if char == quote else quote
+        elif char in "'\"":
+            quote = char
+        i += 1
+    return False
+
+
+def _only_git_read(command: str) -> bool:
+    """Whether the line is one git_read.py command and nothing else: no second command, pipe,
+    redirect, substitution or comment. The script reads a clone and runs nothing but git, so
+    what its arguments name (a search for `gh`) is text, not a command."""
+    pieces = _pieces(command)
+    if pieces is None or len(pieces) != 1 or _operator_in(command) or _has_comment(command) or _substitutes(command):
         return False
+    return pieces[0][:2] == ["python3", "kit/check/git_read.py"]
+
+
+def _writes(command: str) -> str | None:
+    """The word that makes the line one that may write out, or None: the commit script, or gh
+    in anything but a known read. What this can't read counts as a write; a git_read.py
+    command on its own never does."""
+    names = _names(command)
+    if not names & _WRITERS or _only_git_read(command):
+        return None
+    if "git_work.py" in names:
+        return "git_work.py"
     # A command substitution runs a command this reads as a word.
     pieces = _pieces(command)
     if pieces is None or _has_comment(command) or any(mark in command for mark in ("`", "$(", "$'")):
-        return True
+        return "gh"
     gh = [words for words in pieces if words[0] == "gh"]
     # Counted on the raw line: gh quoted, or inside another word, is gh this can't place.
     named = sum(Path(token).name == "gh" for token in re.findall(r"[\w./-]+", command))
     if not gh or named != len(gh):
-        return True
-    return any(tuple(words[1:3]) not in _GH_READS or any(word.startswith(_GH_SENDS) for word in words) for words in gh)
+        return "gh"
+    if any(tuple(words[1:3]) not in _GH_READS or any(word.startswith(_GH_SENDS) for word in words) for words in gh):
+        return "gh"
+    return None
 
 
 def _sent_files(command: str, run_dir: Path) -> list[Path] | None:
@@ -495,11 +532,13 @@ def check(event: dict[str, Any], run_dir: Path) -> str | None:
         why = verdict(command, critical, other, prose=True)
         if why is not None:
             return f"this command can't go out: {why}"
-        if not _writes(command):
+        word = _writes(command)
+        if word is None:
             return None
         files = _sent_files(command, run_dir)
         if files is None:
-            return ("a line that writes out is read in one shape only, so this one is refused: run the"
+            return (f"this line counts as writing out because it names {word}, and a line that writes"
+                    " out is read in one shape only, so this one is refused: run the"
                     " gh (or git_work.py) command on its own, with no other command, no $, `, {, }, *,"
                     " ?, [, ], ~ or backslash in it, and send the text as a file you wrote with"
                     " --body-file <plain path>")
