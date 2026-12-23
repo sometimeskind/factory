@@ -35,6 +35,13 @@ handoff note ([below](#the-handoff)).
   Write tools. Nothing under `.git/` is yours, and a run does not change `work/`,
   `docs/_agent/` or `.github/workflows/`: an issue that needs one of those is the
   operator's (a fork, below).
+- `repos/<other name>/`, only when your issue is in another repository than your item's and
+  `kit/manifest.json` names it under `clone_read`: a clone of the issue's repository, to
+  read. It is that repository's default branch as it was when the run started, with its
+  history, and it is never fetched again. Read it with the Read tool and
+  `git_read.py <other name>`. Nothing you write there leaves the run: your token does not
+  reach that repository, `git_work.py` works on your item's clone only, and your change
+  and its pull request are in your item's repository.
 - `python3 kit/role/git_work.py`, from the working directory, for every change to the
   clone's git: `start`, `status`, `diff`, `diff --staged`, `add <path>…`,
   `restore <path>…`, `rm <path>…` (deletes tracked files and stages it: the Write and

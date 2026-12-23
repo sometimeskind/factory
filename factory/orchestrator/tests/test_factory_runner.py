@@ -276,6 +276,57 @@ def started(tmp_path, definition, **kwargs):
 
 # --- the start ---
 
+READ_TOKEN = "ghs_madeUpReadOnlyToken0123456789"
+
+
+def a_reading_run():
+    """A run whose issue is in another repo than its item's (homelab#4306)."""
+    own = GitHubToken(Secret(GH_TOKEN), "2026-11-26T13:00:00Z", ("sometimeskind/factory",), {"contents": "write"})
+    read = GitHubToken(Secret(READ_TOKEN), "2026-11-26T13:00:00Z", (HOMELAB,), {"contents": "read"})
+    return Run(ITEM, RUN_ID, Secret(RUN_TOKEN), Seat("nairobi", "normal"), own, 30, read_token=read)
+
+
+def test_a_run_that_reads_another_repo_asks_the_wrapper_for_the_read_credential(tmp_path, definition):
+    seen = {}
+
+    class Looking(FakeSudo):
+        def __call__(self, args, stdin):
+            # The files as PID 1 reads them, while the wrapper runs.
+            secrets = tmp_path / "runtime" / "runs" / RUN_ID
+            seen.update({path.name: (path.read_text(), path.stat().st_mode & 0o777) for path in secrets.iterdir()} if secrets.is_dir() else {})
+            return super().__call__(args, stdin)
+
+    sudo = Looking()
+    runner, _ = make(tmp_path, definition, sudo=sudo)
+    asyncio.run(runner.start(a_reading_run()))
+    ((args, stdin),) = sudo.calls
+    assert args == ["start", RUN_ID, "30", "yes+read"]
+    manifest = json.loads(untar(stdin)["manifest.json"])
+    # Each repo under the token that clones it: the run's own never names the read one.
+    assert manifest["clone"] == ["sometimeskind/factory"] and manifest["clone_read"] == [HOMELAB]
+    assert seen["github-token"] == (GH_TOKEN, 0o600) and seen["github-read-token"] == (READ_TOKEN, 0o600)
+    # Gone once the start returned, and in nothing that is kept or handed over.
+    secrets = tmp_path / "runtime" / "runs" / RUN_ID
+    assert sorted(path.name for path in secrets.iterdir()) == ["board-token"]
+    record = (tmp_path / "state" / "runs" / f"{RUN_ID}.json").read_text()
+    assert READ_TOKEN not in record and READ_TOKEN.encode() not in stdin and READ_TOKEN not in " ".join(args)
+    # The renewal is of the run's own token alone: the read token is used once, at the setup.
+    assert json.loads(record)["github_token"]["repositories"] == ["sometimeskind/factory"]
+
+
+def test_a_run_without_a_read_token_starts_as_it_did(tmp_path, definition):
+    _, sudo, _ = started(tmp_path, definition)
+    ((args, stdin),) = sudo.calls
+    assert args[3] == "yes" and "clone_read" not in json.loads(untar(stdin)["manifest.json"])
+
+
+def test_a_start_the_wrapper_refuses_leaves_no_read_token_behind(tmp_path, definition):
+    runner, _ = make(tmp_path, definition, sudo=FakeSudo(fail={"start"}))
+    with pytest.raises(RunnerError):
+        asyncio.run(runner.start(a_reading_run()))
+    secrets = tmp_path / "runtime" / "runs" / RUN_ID
+    assert not (secrets / "github-read-token").exists() and not (secrets / "github-token").exists()
+
 
 def test_a_start_hands_the_wrapper_the_run_the_cap_and_the_kit_on_stdin(tmp_path, definition):
     _, sudo, log = started(tmp_path, definition)

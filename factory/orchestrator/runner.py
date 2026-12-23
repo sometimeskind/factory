@@ -268,6 +268,9 @@ class Run:
     # For a review after the operator answered the decision its head's escalate block wrote:
     # that decision (`pull_requests.answered_decision`, #3746), as `item.json`'s `decision`.
     decision: dict[str, Any] | None = None
+    # The token the setup clones a repo the run only reads with (`tokens.mint_read`,
+    # homelab#4306), or None: the run has no such repo.
+    read_token: GitHubToken | None = None
 
 
 class Runner(Protocol):
@@ -1119,6 +1122,10 @@ class SystemdRunner:
             # line and the usage-limit end read it.
             "model": model,
         }
+        if run.read_token is not None:
+            # The repo the run only reads (homelab#4306): the setup clones it whole, with the
+            # read token. Not in a manifest without one, which is as it was.
+            manifest["clone_read"] = list(run.read_token.repositories)
         if home:
             manifest["resumes"] = home
             # Whether the session goes on, or a new one starts in the parked directory.
@@ -1182,10 +1189,15 @@ class SystemdRunner:
         )
         secrets = self._secrets / run.run_id
         github = secrets / "github-token"
+        github_read = secrets / "github-read-token"
         try:
             _write_private(secrets / "board-token", run.run_token.reveal())
             if run.github_token is not None:
                 _write_private(github, run.github_token.token.reveal())
+            if run.read_token is not None:
+                if run.github_token is None:
+                    raise RunnerError("a read token goes with a run's own token, and this run has none")
+                _write_private(github_read, run.read_token.token.reveal())
             # The record only: the kit's manifest is what the launcher and the run read.
             start = {} if run.usage is None else {"usage_start": usage_module.as_json(run.usage)}
             # The ticket's issue, so the run's end knows whose it is.
@@ -1206,6 +1218,9 @@ class SystemdRunner:
                 manifest | start | whose | reviewed | release | page | checked | github_held,
             )
             has_token = "yes" if run.github_token is not None else "no"
+            if run.read_token is not None:
+                # A wrapper from before the flag refuses it, and the start fails (homelab#4306).
+                has_token = "yes+read"
             parked = [home] if home else []
             await asyncio.to_thread(self._sudo, ["start", run.run_id, str(run.cap_minutes), has_token, *parked], packed)
         except Exception:
@@ -1215,6 +1230,7 @@ class SystemdRunner:
         finally:
             # PID 1 has read it by the time the start returns (Type=exec).
             github.unlink(missing_ok=True)
+            github_read.unlink(missing_ok=True)
 
     def _renewal_due(self, record: dict[str, Any], now: datetime) -> bool:
         """Whether the record's token ends within RENEW_WITHIN (or has ended: the run may

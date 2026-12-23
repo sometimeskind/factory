@@ -1,6 +1,7 @@
 """One tick end to end, with a fake GitHub reader and a fake board; and the token cache."""
 
 import asyncio
+import dataclasses
 import json
 import os
 import re
@@ -15,6 +16,7 @@ from helpers_factory import (
     MERGE,
     MUSIC,
     NOW,
+    STAGES,
     FakeBoard,
     assess_item,
     config,
@@ -1346,6 +1348,26 @@ def test_a_work_run_gets_a_token_for_its_one_repo(tmp_path):
     assert status == 0 and requests[0]["repositories"] == ["music-pipeline"]
     assert requests[0]["permissions"] == {"contents": "write", "pull_requests": "write", "actions": "read"}
     assert runner.runs[0].cap_minutes == 180 and runner.runs[0].seat == Seat("oslo", "normal")
+
+
+def test_a_work_run_on_another_repo_s_issue_gets_a_second_token_that_only_reads_it(tmp_path):
+    # homelab#4306: the item changes music-pipeline, its issue is in homelab.
+    work = {
+        "id": "wrk00002", "kind": "work", "urgent": False, "open": True, "held_by": None, "subject": f"issue {HOMELAB}#101",
+        "fields": {"kind": "work", "issue": {"repo": HOMELAB, "number": 101}, "repo": MUSIC, "files": [], "evidence": []},
+    }
+    reading = dataclasses.replace(STAGES["work"], token=dataclasses.replace(STAGES["work"].token, reads="issue-repo"))
+    requests = []
+    status, runner = run_mode(tmp_path, FakeQueue([work]), requests=requests, stages={**STAGES, "work": reading})
+    assert status == 0
+    assert [request["repositories"] for request in requests] == [["music-pipeline"], ["homelab"]]
+    assert requests[1]["permissions"] == {"contents": "read"}
+    (run,) = runner.runs
+    assert run.github_token.repositories == (MUSIC,) and run.read_token.repositories == (HOMELAB,)
+    # Without the setting, and for an item in its issue's own repo, the one token as before.
+    requests.clear()
+    status, runner = run_mode(tmp_path, FakeQueue([work]), requests=requests)
+    assert status == 0 and len(requests) == 1 and runner.runs[0].read_token is None
 
 
 # --- homelab#4154: an item whose start keeps failing backs off ---

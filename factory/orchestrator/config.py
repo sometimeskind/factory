@@ -37,6 +37,9 @@ CAP_MAX_MINUTES = 1440
 # Which repos a stage's GitHub token reaches: the item's own; the item's and homelab (the
 # repo with issues = true, which every repo deploys through); every repo in [[github.repos]].
 TOKEN_REPOS = ("item", "item-and-homelab", "all")
+# A repo a run reads beside those, with a second token that is `contents: read` on it alone
+# (homelab#4306): the repo of the item's issue, when the item's token does not reach it.
+TOKEN_READS = ("issue-repo",)
 # The repository permissions GitHub accepts on an installation token, with their levels (the
 # `app-permissions` schema of GitHub's REST API description, read 2026-11-26). Organization
 # and account permissions are refused too: no stage needs one.
@@ -164,6 +167,8 @@ class TokenSpec:
     # One of TOKEN_REPOS.
     repos: str
     permissions: Mapping[str, str]
+    # One of TOKEN_READS, or None: the run reads no repo but its token's.
+    reads: str | None = None
 
 
 @dataclass(frozen=True)
@@ -303,9 +308,11 @@ def _take(table: dict, name: str, keys: dict[str, type], optional: frozenset[str
 
 
 def _token(where: str, table: dict) -> TokenSpec:
-    _take(table, f"{where} token", {"repos": str, "permissions": dict})
+    _take(table, f"{where} token", {"repos": str, "permissions": dict, "reads": str}, optional=frozenset({"reads"}))
     if table["repos"] not in TOKEN_REPOS:
         raise ConfigError(f"[{where} token] repos must be one of: {', '.join(TOKEN_REPOS)}")
+    if "reads" in table and table["reads"] not in TOKEN_READS:
+        raise ConfigError(f"[{where} token] reads must be one of: {', '.join(TOKEN_READS)}")
     # GitHub reads a token call without permissions as "all the App has": never that.
     if not table["permissions"]:
         raise ConfigError(f"[{where} token.permissions] names no permission")
@@ -315,7 +322,7 @@ def _token(where: str, table: dict) -> TokenSpec:
         if level not in TOKEN_PERMISSIONS[permission]:
             allowed = ", ".join(TOKEN_PERMISSIONS[permission])
             raise ConfigError(f"[{where} token.permissions] {permission} is {allowed}, not {level!r}")
-    return TokenSpec(table["repos"], MappingProxyType(dict(table["permissions"])))
+    return TokenSpec(table["repos"], MappingProxyType(dict(table["permissions"])), table.get("reads"))
 
 
 # A model ID as the harness takes it on its command line: never an option.

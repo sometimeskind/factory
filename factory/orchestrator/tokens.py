@@ -25,6 +25,14 @@ and how it reaches the run). A renewal asks for the repos and permissions GitHub
 run's first token, as the run's record keeps them (`held`), never for the stage's as the
 config has them now: a run's reach never grows after its start. The answer is checked as the
 first one was.
+
+**A repo the run only reads** (homelab#4306, `mint_read`). An installation token has one set
+of permissions for all of its repos, so a `work` run's token, which writes, can't also reach
+a repo the run must not write. A stage whose `[token]` says `reads = "issue-repo"` gets a
+second token for an item whose issue is in a repo its own token does not reach: that one
+repo, `contents: read`, nothing else. It is a credential of its own in the unit, used once,
+by the setup's clone (homelab's `ucore/factory/factory-run-unit.sh`), and never renewed: the
+clone is whole, so nothing fetches from that repo after the start.
 """
 
 import json
@@ -47,6 +55,8 @@ IMPLIED = {"metadata": "read"}
 # A repo and a permission's level as a run's record may name them for a renewal.
 REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}")
 LEVELS = ("read", "write", "admin")
+# All a read token may do, whatever the stage's own token may.
+READ_PERMISSIONS = MappingProxyType({"contents": "read"})
 
 Mint = Callable[[dict[str, Any]], dict[str, Any]]
 
@@ -100,6 +110,23 @@ def body(stage: Stage, item: dict[str, Any], cfg: Config) -> dict[str, Any]:
         "repositories": [repo.split("/", 1)[1] for repo in repos],
         "permissions": dict(stage.token.permissions),
     }
+
+
+def read_repo(stage: Stage, item: dict[str, Any], cfg: Config) -> str | None:
+    """The repo (owner/name) a run of `stage` on `item` reads with a token of its own, or
+    None: the repo of the item's issue, when the stage reads it, the run's own token does
+    not reach it and it is one of [[github.repos]] with the item's owner. The issue is board
+    data: a repo the factory doesn't know is never read."""
+    if stage.token is None or stage.token.reads != "issue-repo":
+        return None
+    issue = (item.get("fields") or {}).get("issue")
+    name = issue.get("repo") if isinstance(issue, dict) else None
+    if not isinstance(name, str) or name not in {repo.name for repo in cfg.repos}:
+        return None
+    reached = repos_for(stage, item, cfg)
+    if name in reached or name.split("/", 1)[0] != reached[0].split("/", 1)[0]:
+        return None
+    return name
 
 
 def gh_app_token(request: dict[str, Any]) -> dict[str, Any]:
@@ -156,6 +183,17 @@ def mint(stage: Stage, item: dict[str, Any], cfg: Config, call: Mint = gh_app_to
         return None
     request = body(stage, item, cfg)
     return _checked(request, set(repos_for(stage, item, cfg)), call(request))
+
+
+def mint_read(stage: Stage, item: dict[str, Any], cfg: Config, call: Mint = gh_app_token) -> GitHubToken | None:
+    """The token a run of `stage` on `item` clones the repo it only reads with (`read_repo`),
+    or None when there is no such repo. Checked as the run's own token is: an answer that
+    grants more than `contents: read`, or names another repo, is refused."""
+    name = read_repo(stage, item, cfg)
+    if name is None:
+        return None
+    request = {"repositories": [name.split("/", 1)[1]], "permissions": dict(READ_PERMISSIONS)}
+    return _checked(request, {name}, call(request))
 
 
 def held(token: GitHubToken) -> dict[str, Any]:
