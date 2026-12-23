@@ -369,9 +369,7 @@ def _substitutes(command: str) -> bool:
             quote = "" if char == "'" else quote
         elif char == "\\":
             i += 1
-        elif char == "`" or (char == "$" and after in ("(", "{", "[")):
-            return True
-        elif char == "$" and not quote and after in ("'", '"'):
+        elif char == "`" or (char == "$" and (after in ("(", "{", "[") or (not quote and after in ("'", '"')))):
             return True
         elif quote:
             quote = "" if char == quote else quote
