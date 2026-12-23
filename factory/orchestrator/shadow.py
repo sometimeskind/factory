@@ -36,9 +36,9 @@ board that can't be reached or refuses fails the start.
 the end of its harness.out (`factory-run out`, the transcript), and kept in
 `shadow/results/<owner>_<repo>-<pr>-<head 12>/<arm>/`: `result.json` as the run wrote it,
 `comment.md` (the comment it would have posted), `harness.out`, and `run.json` (how it ended, its model, minutes and cost, whether the result
-checks against the review schema its record kept from the start: `unchecked` for a record
-from before it kept one). Then the run is removed (`factory-run remove`, which keeps a
-Claude run's transcripts as for any run). One `event=shadow` line per queue, start and end.
+checks against the review schema its record kept from the start). Then the run is removed
+(`factory-run remove`, which keeps a Claude run's transcripts as for any run). One
+`event=shadow` line per queue, start and end.
 
 The results are kept until the comparison on #3410 is done: nothing here deletes them.
 """
@@ -385,12 +385,8 @@ class ShadowRunner:
                 fields["outcome"] = "usage-limit" if end.outcome == "usage-limit" else "no-result"
             elif data is None:
                 fields["outcome"] = "invalid"
-            elif record.get("result_schema") is None:
-                # A shadow run started before its record kept the schema: no copy is left to
-                # check it against, and a shadow's result is a measure, not a submit.
-                fields["outcome"] = "unchecked"
             else:
-                schema = result_check.parse_schema(record["result_schema"], f"the result schema of {run_id}", STAGE)
+                schema = result_check.parse_schema(record.get("result_schema"), f"the result schema of {run_id}", STAGE)
                 problems = result_check.check(data, schema)
                 fields["outcome"] = "invalid" if problems else "reviewed"
                 close = data.get("close") if isinstance(data, dict) else None

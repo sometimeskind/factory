@@ -430,21 +430,6 @@ def test_a_shadow_result_is_checked_against_the_schema_its_record_kept(tmp_path,
     assert lines(capsys.readouterr().out)[-1]["outcome"] == "invalid" and schemas.asked == ["review"]
 
 
-def test_a_shadow_record_from_before_the_schema_was_kept_is_unchecked(tmp_path, capsys):
-    states = {"now": RUNNING}
-    sudo = FakeSudo({"result.json": {"close": CLOSE}, "harness.tail": agy_tail()})
-    runner = queued(tmp_path, NEON, sudo=sudo, state=lambda run_id: states["now"])
-    step(runner)
-    (path,) = (tmp_path / "state" / "shadow" / "runs").glob("*.json")
-    record = json.loads(path.read_text())
-    del record["result_schema"]
-    path.write_text(json.dumps(record))
-    states["now"] = EXITED
-    assert step(runner, may_start=False, now=NOW + timedelta(minutes=12)) == 0
-    assert lines(capsys.readouterr().out)[-1]["outcome"] == "unchecked"
-    assert (tmp_path / "state" / "shadow" / "results" / KEY / "neon" / "result.json").exists()
-
-
 # --- the end ---
 
 
