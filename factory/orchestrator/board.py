@@ -48,6 +48,7 @@ class Board(Protocol):
     async def heartbeat(self) -> dict[str, Any]: ...
     async def pause(self, reason: str) -> dict[str, Any]: ...
     async def record_lead(self, item_id: str, lead: dict[str, Any]) -> dict[str, Any]: ...
+    async def report_issues(self, repos: list[str], issues: list[dict[str, Any]]) -> dict[str, Any]: ...
 
 
 @dataclass(frozen=True)
@@ -141,6 +142,9 @@ class NoBoard:
         raise RuntimeError("github-only mode has no board to write to")
 
     async def record_lead(self, item_id, lead):
+        raise RuntimeError("github-only mode has no board to write to")
+
+    async def report_issues(self, repos, issues):
         raise RuntimeError("github-only mode has no board to write to")
 
 
@@ -435,3 +439,10 @@ class McpBoard(_McpClient):
         """Record a factory merge on an open page's assess item as a lead (#3697): once per
         PR; a closed item is left as it is."""
         return await self._call("record_lead", {"item_id": item_id, "lead": lead})
+
+    async def report_issues(self, repos, issues):
+        """Replace the board's snapshot of `repos` with `issues`, every open issue there with
+        its state (factory-board's `report_issues`, homelab#4122): `issue_state.report` builds
+        them. The board keeps the latest only and answers `stored`; one entry outside its
+        `ReportedIssue` has the whole report refused, which raises."""
+        return await self._call("report_issues", {"repos": repos, "issues": issues})

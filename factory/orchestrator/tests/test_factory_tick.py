@@ -7,6 +7,7 @@ import os
 import re
 import stat
 import threading
+import unicodedata
 from datetime import datetime, timedelta
 
 import pytest
@@ -34,7 +35,7 @@ from factory.orchestrator.__main__ import Starter, dispatch, tick
 from factory.orchestrator.board import Claimed, NoBoard, NotClaimed, TokenCache
 from factory.orchestrator.config import Chain, ChainImage, Seat
 from factory.orchestrator.dispatcher import Gates, read_gates
-from factory.orchestrator.github import GitHubError, Read
+from factory.orchestrator.github import Branch, GitHubError, Read
 from factory.orchestrator.reconciler import issue_hash
 from factory.orchestrator.secret import Secret
 
@@ -53,6 +54,17 @@ class FakeGitHub:
         self.runs, self.refuse_rerun, self.asked, self.reran = runs or {}, refuse_rerun, [], []
         # The bots asked to rebase (#3539).
         self.rebased = []
+        # Each repo's branches, none for a repo not named here and None for a list that was not
+        # read; the closed heads `settle_branches` finds, by branch; and what it was asked
+        # (homelab#4338).
+        self.branches, self.closed_heads, self.settled = {}, {}, []
+
+    def settle_branches(self, repo, read, issues):
+        self.settled.append((repo, set(issues)))
+        if read.branches is None:
+            return read
+        found = tuple(dataclasses.replace(one, closed_heads=self.closed_heads.get(one.name)) for one in read.branches)
+        return dataclasses.replace(read, branches=found)
 
     def ask_rebase(self, repo, number, author):
         self.rebased.append((repo, number, author))
@@ -91,6 +103,7 @@ class FakeGitHub:
             "full",
             prs=[pr for pr in self._prs if pr.repo == repo.name],
             codeowners=OWNERS if repo.issues else "",
+            branches=self.branches.get(repo.name, ()),
         )
 
 
@@ -1830,3 +1843,156 @@ def test_a_refused_status_leaves_the_merges_to_run(tmp_path):
     starter = Starter(FakeRunner(), tmp_path / "state" / "starts.json", fake_mint([]))
     status = asyncio.run(dispatch(cfg, queue, {}, Gates(), reconciled=True, now=NOW, starter=starter, merges=merges))
     assert merged == [False] and len(queue.statuses) == 1 and status == 0
+
+
+# --- the open issues' states, sent to the board (homelab#4338) ---
+
+OPENED = NOW - timedelta(days=3)
+TIP = "1" * 40
+
+
+def opened(number, **kw):
+    return issue(number, created_at=OPENED, **kw)
+
+
+def fits_reported_issue(entry):
+    """factory-board's `ReportedIssue` (its kinds.py): every field within the board's bounds."""
+
+    def line(text, high):
+        refused = any(unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp") for c in text)
+        return isinstance(text, str) and 1 <= len(text) <= high and text == text.strip() and not refused
+
+    labels = entry["labels"]
+    return (
+        set(entry) - {"parent"} == {"repo", "number", "title", "created_at", "state", "reason", "labels"}
+        and line(entry["title"], 256)
+        and line(entry["reason"], 200)
+        and len(labels) <= 20
+        and len(set(labels)) == len(labels)
+        and all(line(label, 50) for label in labels)
+        and datetime.fromisoformat(entry["created_at"]).tzinfo is not None
+    )
+
+
+def report_of(board):
+    """The one report the pass sent: its repos, and its entries by issue number."""
+    ((repos, entries),) = board.issue_reports
+    assert all(fits_reported_issue(entry) for entry in entries)
+    return repos, {entry["number"]: entry for entry in entries}
+
+
+def test_a_writing_pass_sends_one_report_with_an_entry_per_open_issue(tmp_path, capsys):
+    issues = [
+        opened(101, labels=["bug"], parent=f"{HOMELAB}#103"),
+        opened(102, labels=["parked"], parent=f"{MUSIC}#7"),
+        opened(103),
+        opened(104, is_open=False, closed_at=NOW - timedelta(hours=1)),
+    ]
+    held = {
+        "id": "oper0001", "assignee": "operator", "kind": "decision", "held_by": "human:tom", "open": True,
+        "fields": {"kind": "decision", "ticket": {"repo": HOMELAB, "number": 103}},
+    }
+    board = FakeBoard(operator=[held])
+    status, _ = run("write", board, tmp_path, issues=issues)
+    assert status == 0 and board.heartbeats == 1 and "event=error" not in capsys.readouterr().out
+    # The satellite's issues are not read, so its snapshot is not this report's to replace.
+    assert board.issue_reports == [([HOMELAB], [
+        {"repo": HOMELAB, "number": 101, "title": "issue 101", "created_at": OPENED.isoformat(), "state": "queue",
+         "reason": "no item, and nothing claims it", "labels": ["bug"], "parent": 103},
+        {"repo": HOMELAB, "number": 102, "title": "issue 102", "created_at": OPENED.isoformat(), "state": "parked",
+         "reason": "label parked", "labels": ["parked"]},
+        {"repo": HOMELAB, "number": 103, "title": "issue 103", "created_at": OPENED.isoformat(), "state": "operator",
+         "reason": "1 open item(s) on the board", "labels": []},
+    ])]
+
+
+def test_a_pass_with_no_open_issue_reports_the_repo_with_none(tmp_path):
+    board = FakeBoard()
+    run("write", board, tmp_path, issues=[])
+    assert board.issue_reports == [([HOMELAB], [])]
+
+
+@pytest.mark.parametrize("mode", ["log-only", "github-only"])
+def test_a_pass_that_writes_nothing_sends_no_report(tmp_path, capsys, mode):
+    board = FakeBoard()
+    status, _ = run(mode, board, tmp_path, issues=[opened(101)])
+    assert status == 0 and board.issue_reports == [] and "report_issues" not in capsys.readouterr().out
+
+
+def test_a_pass_whose_reads_failed_sends_no_report(tmp_path):
+    board = FakeBoard()
+    with pytest.raises(GitHubError):
+        asyncio.run(tick(config("write"), FakeGitHub([opened(101)], fail=True), board, NOW, tmp_path / "seen.json"))
+    assert board.issue_reports == []
+
+
+def test_a_pass_with_a_refused_write_still_reports(tmp_path):
+    board = FakeBoard(refuse={101})
+    status, _ = run("write", board, tmp_path, issues=[opened(101)])
+    assert status == 1 and list(report_of(board)[1]) == [101]
+
+
+@pytest.mark.parametrize(
+    ("closed", "want"),
+    [
+        ((), ("someone-else", "branch music-pipeline:fix/101-live")),
+        ((TIP,), ("queue", "no item, and nothing claims it")),
+        # Its closed PRs were not read: the state is a guess, and is left out.
+        (None, None),
+    ],
+    ids=["claim", "leftover", "unread"],
+)
+def test_a_branch_in_a_repo_other_than_the_issue_repo_claims_the_issue_it_is_named_for(tmp_path, closed, want):
+    github = FakeGitHub([opened(101), opened(102, labels=["parked"]), opened(103, is_open=False, closed_at=NOW - timedelta(hours=1))])
+    github.branches = {MUSIC: (Branch("fix/101-live", TIP, 101),)}
+    github.closed_heads = {} if closed is None else {"fix/101-live": closed}
+    board = FakeBoard()
+    assert tick_with(github, board, tmp_path) == 0
+    # The satellite's branches are settled against the issue repo's open issues.
+    assert github.settled == [(MUSIC, {101, 102})]
+    _, entries = report_of(board)
+    assert (entries[101]["state"], entries[101]["reason"]) == want if want else 101 not in entries
+    assert entries[102]["state"] == "parked"
+
+
+@pytest.mark.parametrize("repo", [HOMELAB, MUSIC])
+def test_a_repo_whose_branches_were_not_read_leaves_the_queue_out_of_the_report(tmp_path, repo):
+    github = FakeGitHub([opened(101), opened(102, labels=["parked"])])
+    github.branches = {repo: None}
+    board = FakeBoard()
+    assert tick_with(github, board, tmp_path) == 0
+    assert list(report_of(board)[1]) == [102]
+
+
+def test_an_entry_outside_the_board_s_bounds_is_brought_within_them(tmp_path):
+    title = " \u200bA made-up\ttitle\u202e with\r\ntwo lines " + "x" * 300
+    labels = [f"label-{n:02d}" for n in range(24)] + ["a" * 60, "a\u200b b "]
+    blocked = [
+        pr(number, head_sha=sha, issues=(101,), verdict="failure", verdict_description="y" * 140)
+        for number, sha in ((12, HEAD), (13, "b" * 40))
+    ]
+    board = FakeBoard()
+    run("write", board, tmp_path, issues=[opened(101, title=title, labels=labels), opened(102)], prs=blocked)
+    _, entries = report_of(board)
+    entry = entries[101]
+    assert entry["title"].startswith("A made-up title with two lines xxx") and entry["title"].endswith("x…") and len(entry["title"]) == 256
+    assert entry["state"] == "blocked" and entry["reason"].startswith("review blocked homelab#12: yyy") and len(entry["reason"]) == 200
+    assert entry["labels"] == ["a b", "a" * 49 + "…", *(f"label-{n:02d}" for n in range(18))]
+    # The other issue is in the same report, as it is.
+    assert entries[102]["title"] == "issue 102"
+
+
+def test_a_refused_report_is_one_error_line_and_changes_nothing_else(tmp_path, capsys):
+    # The board's message as pydantic writes it: the refused value is quoted under its place.
+    refusal = (
+        "Error calling tool 'report_issues': 1 validation error for call[report_issues]\n"
+        "issues.1.title\n  Value error, not one line [type=value_error, input_value='a private title', input_type=str]"
+    )
+    board = FakeBoard(refuse_report=refusal)
+    status, _ = run("write", board, tmp_path, issues=[opened(101), opened(102, title="a private title")])
+    out = capsys.readouterr().out
+    assert status == 0 and len(board.issue_reports) == 1 and board.heartbeats == 1
+    assert [write[0]["issue"]["number"] for write in board.writes] == [101, 102]
+    (line,) = [line for line in out.splitlines() if line.startswith("event=error ")]
+    assert "report_issues" in line and "1 validation error" in line and "#102 title" in line
+    assert "a private title" not in out and "errors=0 heartbeat=yes" in out

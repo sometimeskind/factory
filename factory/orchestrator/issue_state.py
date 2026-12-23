@@ -4,7 +4,8 @@ chunk 2 of homelab#4123): the rules and precedence of homelab's `scripts/backlog
 `pipeline`, an issue a stage item is open on.
 
 Pure: issues, PRs, branches and board items in, states out. No `gh`, no board call, no I/O.
-Nothing in the tick calls it yet; posting the states to the board is chunk 3's.
+Each writing pass of the tick calls `compute` and sends the board what `report` makes of the
+states (homelab#4338, `__main__._report_issues`).
 
 States, first match wins:
 
@@ -33,7 +34,7 @@ head of a closed or merged PR from it (a leftover). A branch whose closed heads 
 read (`Branch.closed_heads` None), or a repo whose branch list could not be read, claims
 nothing. The issue it might claim is marked `incomplete` when that could change its state:
 when, without the claim, the issue is in `queue`, where a claim would make it
-`someone-else`. A later step can leave an incomplete state out instead of posting it.
+`someone-else`. `report` leaves an incomplete state out.
 
 Then the script's sub-issue pass (`through_sub_issues`, #3532): a parent in `queue` with an
 open sub-issue, every open sub-issue an issue of the issue repo in `operator`, `blocked` or
@@ -44,6 +45,7 @@ before, or when any of those sub-issues is, at any depth (homelab#4337).
 """
 
 import re
+import unicodedata
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
@@ -62,6 +64,12 @@ STAGE_KINDS = frozenset(STAGE_NAMES) | {"merge"}
 LOOP_BRANCH = re.compile(r"^fix/loop-(\d+)(?:-|$)")
 # A blocked review's description is cut to this in the reason, as GitHub cuts a status's.
 BLOCKED_REASON_MAX = 140
+# The board's bounds on an issue it is told of (factory-board kinds.py, `ReportedIssue`). One
+# entry outside them has the whole report refused.
+TITLE_MAX = 256
+REASON_MAX = 200
+LABEL_MAX = 50
+LABELS_MAX = 20
 
 
 @dataclass(frozen=True)
@@ -253,3 +261,47 @@ def compute(
         states[issue.number] = IssueState(issue.number, state, reason, state == "queue" and issue.number in unread)
     _through_sub_issues(states, open_issues, issue_repo)
     return list(states.values())
+
+
+def _bounded(text: str, limit: int) -> str:
+    """The text as the board takes one: on one line, with no space at either end and no control
+    or format character (nor any other of Unicode's C categories), cut to `limit`."""
+    return clip("".join(c for c in text if c.isspace() or not unicodedata.category(c).startswith("C")), limit)
+
+
+def _labels(labels: Iterable[str]) -> list[str]:
+    """An issue's labels within the board's bounds: the first `LABELS_MAX` by name, each once."""
+    return sorted({bounded for label in labels if (bounded := _bounded(label, LABEL_MAX))})[:LABELS_MAX]
+
+
+def _parent(issue: Issue) -> int | None:
+    """The number of the issue's parent when that is an issue of the same repo."""
+    repo, _, number = issue.parent.rpartition("#")
+    return int(number) if repo == issue.repo and number.isdigit() and int(number) != issue.number else None
+
+
+def report(issues: Iterable[Issue], states: Iterable[IssueState], issue_repo: str) -> list[dict[str, Any]]:
+    """The entries of factory-board's `report_issues` for `issue_repo` (its `ReportedIssue`,
+    homelab#4338): one for each of `states`, which `compute` made from `issues`, within the
+    board's bounds. An `incomplete` state is left out, and so is an issue GitHub gave no time
+    of opening for, which the board requires. A title of refused characters alone is sent as
+    the issue's number."""
+    by_number = {issue.number: issue for issue in issues if issue.repo == issue_repo and issue.is_open}
+    entries = []
+    for row in states:
+        issue = by_number[row.number]
+        if row.incomplete or issue.created_at is None:
+            continue
+        entry: dict[str, Any] = {
+            "repo": issue_repo,
+            "number": row.number,
+            "title": _bounded(issue.title, TITLE_MAX) or f"#{row.number}",
+            "created_at": issue.created_at.isoformat(),
+            "state": row.state,
+            "reason": _bounded(row.reason, REASON_MAX) or row.state,
+            "labels": _labels(issue.labels),
+        }
+        if (parent := _parent(issue)) is not None:
+            entry["parent"] = parent
+        entries.append(entry)
+    return entries

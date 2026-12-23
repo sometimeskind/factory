@@ -10,7 +10,9 @@ line), so a flaky job can be found (#3098);
 and, unless the dispatcher is off, one `event=dispatch` line a pass: the item the next run
 would be started on and its seat, or the gate that stops it. The same pass sends the board its
 status (`report_status`, homelab#4121): its time, the usage reading, the decision and each
-running seat's counts; a failed call is an `event=error` line and nothing more. In `run` mode a start adds one
+running seat's counts; a failed call is an `event=error` line and nothing more. A pass in the
+reconciler's `write` mode also sends the board every open issue with its state
+(`report_issues`, homelab#4338, issue_state.py), on the same terms. In `run` mode a start adds one
 `event=start` line: the run's ID and how the claim and the start went; and a run that ended
 gets one `event=run` line in the tick that submits its result (runner.py).
 The merge script (merge.py) runs after the dispatcher's read of the pause: one `event=merge`
@@ -53,6 +55,7 @@ from . import (
     dependencies,
     dispatcher,
     invariants,
+    issue_state,
     pull_requests,
     selfstop,
     ticket_caps,
@@ -76,7 +79,11 @@ from .board import (
 )
 from .github import (
     CLOSED_CUT,
+    Branch,
     GitHub,
+    Issue,
+    PullRequest,
+    Read,
     issue_closed,
     issue_file,
     issue_files,
@@ -610,6 +617,38 @@ async def _merge(
     return 1 if errors else 0
 
 
+# Where the board's refusal of an issue report points: an entry's index and its field.
+REFUSED_ENTRY = re.compile(r"\bissues\.(\d+)\.([a-z_]+)")
+
+
+async def _report_issues(
+    cfg: config_module.Config,
+    board: Board,
+    issues: list[Issue],
+    prs: list[PullRequest],
+    branches: dict[str, tuple[Branch, ...] | None],
+    items: list[dict],
+    operator_items: list[dict],
+) -> None:
+    """Send the board every open issue of the repos whose issues are read, with its state, from
+    what this pass read (homelab#4338). Like the tick's status it is a view: a refused or failed
+    call is one `event=error` line, and nothing else of the pass changes. The line has the first
+    line of the board's message, and each entry it refuses by the issue's number and the field:
+    the lines after the first quote the value, which may be an issue's title."""
+    repos = [repo.name for repo in cfg.repos if repo.issues]
+    entries: list[dict] = []
+    try:
+        for repo in repos:
+            states = issue_state.compute(repo, issues, prs, branches, items, operator_items, cfg.parked_label)
+            entries += issue_state.report(issues, states, repo)
+        await board.report_issues(repos, entries)
+    except Exception as exc:  # noqa: BLE001 - the board's refusal is the message
+        first = (str(exc).splitlines() or [""])[0]
+        at = [f"#{entries[int(index)]['number']} {field}" for index, field in REFUSED_ENTRY.findall(str(exc)) if int(index) < len(entries)]
+        said = f"issues: report_issues: {type(exc).__name__}: {first[:200]}"
+        _line(event="error", error=json.dumps(f"{said} ({', '.join(at[:5])})" if at else said))
+
+
 def _awaiting_approval(items: list[dict]) -> dict[str, tuple[int, ...]]:
     """The PRs with an open pr-approve item, by repo, in number order."""
     found: dict[str, set[int]] = {}
@@ -658,6 +697,15 @@ async def tick(
             for repo in cfg.repos
         )
     )
+    # A branch in any repo may claim an issue of the issue repo (homelab#4338). Which are open
+    # is known only now, so the other repos' branches named for one are asked about here.
+    numbers = {issue.number for read in reads for issue in read.issues if issue.repo == cfg.issue_repo and issue.is_open}
+
+    async def settled(repo: config_module.Repo, read: Read) -> Read:
+        return read if repo.issues else await asyncio.to_thread(github.settle_branches, repo.name, read, numbers)
+
+    reads = await asyncio.gather(*(settled(repo, read) for repo, read in zip(cfg.repos, reads, strict=True)))
+    branches = {repo.name: read.branches for repo, read in zip(cfg.repos, reads, strict=True)}
     cut = set()
     for repo, read in zip(cfg.repos, reads, strict=True):
         for note in read.notes:
@@ -787,6 +835,10 @@ async def tick(
         _line(event="note", item=item_id, pr=f"{action.repo}#{action.number}", note="closes-on-mismatch", cause=cause, guard=guard)
     for error in errors:
         _line(event="error", error=json.dumps(error))
+    # After the writes, so it never holds one up, and whatever `errors` has: every read the
+    # states rest on succeeded, or the pass would have ended there.
+    if cfg.mode == "write":
+        await _report_issues(cfg, board, issues, prs, branches, items, operator_items)
     # The heartbeat says "a pass finished without an error": the board exports its time, and
     # the ReconcilerStale alert reads it. Only a pass that may write records one.
     beat = "no"

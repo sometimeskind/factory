@@ -203,6 +203,18 @@ class ReconcilerCalls(McpBoard):
         return {"status": "created"} if self.answer is None else self.answer
 
 
+def test_the_issues_are_sent_as_the_tool_s_two_arguments():
+    # factory-board's `report_issues(repos: SnapshotRepos, issues: SnapshotIssues)` (homelab#4122).
+    entry = {
+        "repo": "sometimeskind/homelab", "number": 101, "title": "made up", "created_at": "2026-11-21T12:00:00+00:00",
+        "state": "queue", "reason": "nothing claims it", "labels": ["bug"], "parent": 100,
+    }
+    answer = {"status": "stored", "received_at": "2026-11-24T12:00:01+00:00"}
+    board = ReconcilerCalls(answer)
+    assert asyncio.run(board.report_issues(["sometimeskind/homelab"], [entry])) == answer
+    assert board.calls == [("report_issues", {"repos": ["sometimeskind/homelab"], "issues": [entry]})]
+
+
 ANSWERED = {"id": "dec00001", "kind": "decision", "open": False, "resolution": "answered", "result": {"option": "As built"}}
 
 
