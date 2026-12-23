@@ -1,0 +1,14 @@
+---
+# The account's only binding.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: factory-agent
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: factory-agent-read
+subjects:
+- kind: ServiceAccount
+  name: factory-agent
+  namespace: kube-system

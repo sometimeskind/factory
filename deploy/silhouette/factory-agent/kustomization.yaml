@@ -1,0 +1,8 @@
+# The read-only account of the factory's runs on silhouette (homelab#4349);
+# deploy/silhouette/README.md has what it may read and why.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+- serviceaccount.yaml
+- clusterrole.yaml
+- clusterrolebinding.yaml

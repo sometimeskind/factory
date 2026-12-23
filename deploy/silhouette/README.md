@@ -16,6 +16,7 @@ Every PR here needs the operator's approval, and whatever merges here runs on th
 |------|-------|
 | `local-path/` | rancher/local-path-provisioner, the default StorageClass, on the `local-path` user volume (`/var/mnt/local-path`). One disk, no replication: only rebuildable data goes there |
 | `ci-runner/` | homelab's Validate runner, each job in its own pod (below) |
+| `factory-agent/` | The read-only account of the factory's runs (below) |
 
 ## The CI runner (homelab#4241)
 
@@ -42,6 +43,21 @@ Every PR here needs the operator's approval, and whatever merges here runs on th
 - **Egress is open**, as on pilot: flannel enforces no NetworkPolicy. Cilium or an egress proxy
   is an open decision on homelab#4241.
 - **Cutover** is a homelab PR: Validate's `runs-on: [self-hosted, silhouette]` plus `container:`.
+
+## The factory's read account (homelab#4349)
+
+The ServiceAccount `kube-system/factory-agent`, named as on the home cluster, is bound to the
+ClusterRole `factory-agent-read` and nothing else. No run uses it yet.
+
+- **It may** get, list and watch the core resources the home cluster's read role lists, and
+  everything in the API groups silhouette serves, ArgoCD's among them. The groups are named one
+  by one, so an app that brings CRDs adds its group to `factory-agent/clusterrole.yaml` in the
+  same PR; until then the account gets a Forbidden on them.
+- **It may not** read Secrets or pod logs, mint a token, exec, attach, port-forward or write.
+  `factory/orchestrator/tests/test_factory_silhouette_rbac.py` fails on any binding here that
+  would let it.
+- **No token is in the cluster or in git.** The operator mints a bound one through the
+  TokenRequest API.
 
 ## Checks
 

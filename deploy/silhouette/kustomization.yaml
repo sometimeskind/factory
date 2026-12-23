@@ -5,3 +5,4 @@ kind: Kustomization
 resources:
 - local-path
 - ci-runner
+- factory-agent
