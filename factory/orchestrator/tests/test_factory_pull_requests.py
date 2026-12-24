@@ -951,12 +951,12 @@ def test_a_close_supersedes_the_open_items_before_the_decision():
 # --- the operator's decisions on a PR, written under their keys (homelab#4095) ---
 
 
-def decision_item(key, *, item_id="dec00001", is_open=True, held_by=RECONCILER):
-    """A decision the reconciler wrote under its key, as `list_pipeline_items` lists it: open,
-    or closed with the operator's answer."""
+def decision_item(key, *, item_id="dec00001", is_open=True, held_by="human:tom"):
+    """A decision the reconciler wrote under its key, as `list_pipeline_items` lists it: the
+    operator holds it, open, or closed with their answer."""
     item = {
         "id": item_id, "assignee": "operator", "kind": "decision", "key": key, "subject": f"issue {HOMELAB}#101",
-        "held_by": held_by, "open": is_open, "created_at": (NOW - timedelta(hours=3)).isoformat(),
+        "created_by": RECONCILER, "held_by": held_by, "open": is_open, "created_at": (NOW - timedelta(hours=3)).isoformat(),
         "fields": {"kind": "decision", "ticket": {"repo": HOMELAB, "number": 101}, "summary": "made up", "options": ["a", "b"]},
     }
     if not is_open:
@@ -1025,9 +1025,9 @@ def test_a_merge_or_a_close_supersedes_a_limit_decision():
         assert what([loop_pr(checks="pending")], [asked]) == []
 
 
-def test_a_decision_on_another_pr_or_one_someone_else_holds_is_not_closed():
+def test_a_decision_on_another_pr_or_one_a_run_holds_is_not_closed():
     assert what([merged(author=APP)], [decision_item("continuation-limit:homelab:13"), pr_item("deploy-check", item_id="dep00001")]) == []
-    held = decision_item("continuation-limit:homelab:12", held_by="human:tom")
+    held = decision_item("continuation-limit:homelab:12", held_by=RUN)
     assert what([merged(author=APP)], [held, pr_item("deploy-check", item_id="dep00001")]) == []
 
 
@@ -1846,8 +1846,8 @@ def test_a_chain_decision_stays_while_no_digest_pr_carries_the_merge(key):
     assert chained([late], [decision_item(key)], builds={SOURCE: build}) == []
 
 
-@pytest.mark.parametrize("decision", [decision_item(CHAIN_DECISION_KEYS[0], is_open=False), decision_item(CHAIN_DECISION_KEYS[0], held_by="human:tom")])
-def test_a_chain_decision_answered_or_held_by_another_is_left_alone(decision):
+@pytest.mark.parametrize("decision", [decision_item(CHAIN_DECISION_KEYS[0], is_open=False), decision_item(CHAIN_DECISION_KEYS[0], held_by=RUN)])
+def test_a_chain_decision_answered_or_held_by_a_run_is_left_alone(decision):
     late = satellite(merged_at=NOW - timedelta(hours=5))
     assert chained([late, digest_pr(state="open")], [decision], carriers={SOURCE: ((HOMELAB, 30),)}) == []
 

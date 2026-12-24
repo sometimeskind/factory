@@ -61,9 +61,11 @@ in this pass, no chained merge that references it and waits for its digest PR, #
 `orphaned`, due at once. After `orphan_limit` assessments in a row that only the sweep woke,
 the next one is a `decision` item for the operator instead, with the issue as its ticket:
 assess keeps leaving the issue with nothing open. It is written under the key
-`orphaned-limit:<repo>:<issue>`, once while the board lists that key (homelab#4095), and
-superseded when the issue is closed or an assess run closes on it after the item was written
-(`_orphan_decisions_gone`). The reconciler reads no answer: its close wakes assess.
+`orphaned-limit:<repo>:<issue>`, once while the board lists that key (homelab#4095). The
+operator holds it, and the reconciler takes it back as superseded while it is open
+(`takes_back`, homelab#4432): when the issue is closed (`closed`), or when an assess run
+closes on it after the item was written (`assessed`; `_orphan_decisions_gone`). The
+reconciler reads no answer: its close wakes assess.
 
 A wait's GitHub facts (`decide_waits`, homelab#4176): an assess run that waits names the facts
 it waits for in its `wait.on`, and the board keeps them on the dated assess item as `waits_on`.
@@ -405,10 +407,25 @@ def _aware(text: Any) -> datetime | None:
     return at if at.tzinfo is not None else at.replace(tzinfo=UTC)
 
 
+def takes_back(item: dict[str, Any]) -> bool:
+    """The item is an open decision the reconciler wrote and a person holds, as the board gives
+    each one it writes to the operator (homelab#4432): what the reconciler may supersede once
+    the fact it asked about goes away. The board accepts that for the keys and causes of its
+    `SUPERSEDE_CAUSES` (factory-board's kinds.py) and refuses any other, so a new key or cause
+    goes there first. One a run holds, one someone else wrote and one the operator answered are
+    left alone."""
+    return (
+        item.get("kind") == "decision"
+        and bool(item.get("open"))
+        and item.get("created_by") == RECONCILER
+        and str(item.get("held_by") or "").startswith("human:")
+    )
+
+
 def _orphan_decisions_gone(
     issues: list[Issue], pipeline_items: list[dict[str, Any]], assessments: list[dict[str, Any]], cfg: Config, cut: frozenset[str] | set[str]
 ) -> list[Action]:
-    """Supersede each open orphaned-limit decision the reconciler holds whose fact went away
+    """Supersede each orphaned-limit decision (`takes_back`) whose fact went away
     (homelab#4095): its issue is closed (`closed`: closed in the read, or missing from a read
     of its repo that was not cut, which reads every open issue), or an assess run closed on it
     after the decision was written (`ASSESSED`: an assess item with a hash, from the pipeline's
@@ -422,7 +439,7 @@ def _orphan_decisions_gone(
     actions = []
     for item in pipeline_items:
         keyed = ORPHAN_KEY.fullmatch(item.get("key") or "")
-        if keyed is None or item.get("kind") != "decision" or not item.get("open") or item.get("held_by") != RECONCILER:
+        if keyed is None or not takes_back(item):
             continue
         repo, number = repos.get(keyed.group(1)), int(keyed.group(2))
         if repo is None:

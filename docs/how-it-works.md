@@ -121,12 +121,28 @@ observation is a dated `assess` item, not a PR state.
   with the PR's first referenced issue (or the issue) as their ticket, beside the block
   decision on a bot PR, the chain's decisions, the tripwire's, `pr-approve`, `pr-merge`,
   `terraform-apply` and the ticket cap. The reconciler reads no answer: the item's close wakes
-  assess on its ticket. It supersedes each when its fact goes away: the two limits when the
-  PR merges or closes, a reverted version on the operator's approval, the merge or the close,
-  a close unmerged when the PR is reopened or merged, the orphaned limit when the issue
-  closes or an assess run closes on it. A key that aged out of `item_lookback` while its fact
-  holds is written again. A stranger's or a fork's issue or PR gets no item and no run, a
-  decision included (homelab#3940).
+  assess on its ticket. A key that aged out of `item_lookback` while its fact holds is
+  written again. A stranger's or a fork's issue or PR gets no item and no run, a decision
+  included (homelab#3940).
+- **The reconciler takes back its own decisions** (homelab#4432). The board gives each of
+  them to the operator. Once the fact one asked about goes away, the next pass supersedes it,
+  with one of the causes below. It is never closed as done, on the operator's approval of a
+  blocked head either: the reconciler answers nothing for them. Only an open decision the
+  reconciler wrote and a person holds is taken back (`reconciler.takes_back`): one a run
+  holds or someone else wrote is left alone, and one the operator answered first keeps its
+  answer. The board accepts these pairs of key and cause and refuses any other
+  (`SUPERSEDE_CAUSES` in factory-board's `kinds.py`), so a new one goes there first:
+
+  | Key | Superseded when | Cause |
+  |---|---|---|
+  | `dependency-block:<repo>:<pr>:<head>` | The PR's head moved, the operator approved the head, the PR merged or closed | `head-moved`, `approved`, `merged`, `closed` |
+  | `continuation-limit:<repo>:<pr>`, `fixable-limit:<repo>:<pr>` | The PR merged or closed | `merged`, `closed` |
+  | `closed-unmerged:<repo>:<pr>` | The PR was reopened, or merged | `reopened`, `merged` |
+  | `reverted-version:<repo>:<pr>:<revert>` | The operator approved the PR's head, the PR merged or closed | `approved`, `merged`, `closed` |
+  | `unverified-image:<repo>:<pr>:<head>` | The head moved, the operator approved it, the digest verified, the PR merged or closed | `head-moved`, `approved`, `verified`, `merged`, `closed` |
+  | `chain-build:<repo>:<pr>`, `chain-digest:<repo>:<pr>` | A digest PR carries the merge, or the merge's deploy check is written | `carried` |
+  | `orphaned-limit:<repo>:<issue>` | The issue closed, or an assess run closed on it after the decision was written | `closed`, `assessed` |
+
 - **No run starts a subagent** or writes into another session: every role's settings deny
   `Agent`, `Task`, `ListAgents`, `SendMessage` and `herdr`.
 - **A run's GitHub token lasts an hour** and isn't renewed, while a `work` run may take 180

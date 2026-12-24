@@ -41,10 +41,9 @@ The rules (docs/how-it-works.md, "Rules that hold across the stages"; docs/READM
   decision; after Close (the operator's own) nothing more is written for the PR unless the
   operator approves its head. Merge anyway holds per head, since it ends in an approval of
   one commit: it writes that head's pr-approve item, and a new head is reviewed again. It
-  holds no other bump (#4038). It is done on the operator's approval of its head (while the
-  reconciler holds it) and superseded when the head moves, whoever holds it but a run (the
-  board gives it to the operator), or, while the reconciler holds it, when the PR closes or
-  merges. A head the bot rebased without
+  holds no other bump (#4038). It is superseded when the head moves, on the operator's
+  approval of its head, and when the PR merges or closes ("Taken back", below).
+  A head the bot rebased without
   changing the diff takes the pass of the review before (`verdicts.carried`, #3520): it
   gets no new review and goes on as if the review had closed on it. The
   operator's approval overrides a
@@ -151,7 +150,8 @@ The rules (docs/how-it-works.md, "Rules that hold across the stages"; docs/READM
 - **An unverified image** (homelab#3152, attestations.py): a digest-only bump that pins an
   image of ours whose attestation has not verified gets no pr-approve and no merge
   (`unverified-image`), and after `attestations.WAIT` one `decision` a head, which goes when
-  the digest verifies, the operator approves the head, or the head moves.
+  the digest verifies, the operator approves the head, the head moves, or the PR merges or
+  closes.
 - **The satellite chain** (#3477, #3978): a merge that builds an image of `[chain]`
   (`chain.images`: a satellite's every merge, and a homelab PR under a chained
   image's `path`, as a whole; never one outside the chain)
@@ -176,6 +176,16 @@ The rules (docs/how-it-works.md, "Rules that hold across the stages"; docs/READM
   version) are written once a key, with the first issue the PR references as their ticket,
   so their close wakes assess; the reconciler reads no answer. A key that aged out of the
   item lookback while its fact holds is written again.
+- **Taken back** (homelab#4432): the board gives each decision the reconciler writes to the
+  operator. Once the fact it asked about goes away, the pass supersedes it (never done: the
+  reconciler answers nothing for the operator) while it is open and a person holds it
+  (`reconciler.takes_back`); one a run holds, one someone else wrote and one the operator
+  answered stay as they are. By the first part of its key, on these causes, which are the
+  pairs the board accepts (`SUPERSEDE_CAUSES` in factory-board's kinds.py):
+  `dependency-block` on `head-moved`, `approved`, `merged`, `closed`; `continuation-limit`
+  and `fixable-limit` on `merged`, `closed`; `closed-unmerged` on `reopened`, `merged`;
+  `reverted-version` on `approved`, `merged`, `closed`; `unverified-image` on `head-moved`,
+  `approved`, `verified`, `merged`, `closed`; `chain-build` and `chain-digest` on `carried`.
 - **Urgent** (#3460): a PR's `review`, `merge` and `deploy-check` items are written urgent
   when the PR references an issue that an open urgent item on the board is about (its
   `issue`, `ticket` or `issues`), or when it came from an urgent `work` item: one whose run
@@ -208,7 +218,7 @@ from .github import (
     Issue,
     PullRequest,
 )
-from .reconciler import FACTORY_BRANCH, RECONCILER, Action, _tickets
+from .reconciler import FACTORY_BRANCH, RECONCILER, Action, _tickets, takes_back
 
 PR_ITEM_KINDS = ("pr-approve", "pr-merge")
 # The items that, open on a dependency PR's head, put it in flight (`_in_flight`): its merge
@@ -346,27 +356,20 @@ def _pr_decision_key(pr: PullRequest, why: str) -> str:
 
 
 def _pr_decisions(items: list[dict[str, Any]], *whys: str) -> list[dict[str, Any]]:
-    """The open decisions of homelab#4095 the reconciler holds on the PR, of these kinds (the
-    first part of the key): an item a run or the operator holds is never closed here."""
+    """The open decisions of homelab#4095 on the PR the reconciler may take back
+    (`takes_back`), of these kinds (the first part of the key)."""
     found = []
     for item in items:
         keyed = PR_DECISION_KEY.fullmatch(item.get("key") or "")
-        if item.get("kind") == "decision" and keyed is not None and keyed.group(1) in whys and item.get("open") and item.get("held_by") == RECONCILER:
+        if keyed is not None and keyed.group(1) in whys and takes_back(item):
             found.append(item)
     return found
 
 
 def _chain_decisions(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """The open decisions on a chained merge (`CHAIN_KEY`, #3978) the reconciler holds: an item
-    a run or the operator holds is never closed here."""
-    return [
-        item
-        for item in items
-        if item.get("kind") == "decision"
-        and CHAIN_KEY.fullmatch(item.get("key") or "")
-        and item.get("open")
-        and item.get("held_by") == RECONCILER
-    ]
+    """The open decisions on a chained merge (`CHAIN_KEY`, #3978) the reconciler may take back
+    (`takes_back`)."""
+    return [item for item in items if CHAIN_KEY.fullmatch(item.get("key") or "") and takes_back(item)]
 
 
 def _pr_question(
@@ -543,10 +546,6 @@ def _block_head(decision: dict[str, Any]) -> str:
     """The 12 characters of the head a block decision is on, from its key (`BLOCK_KEY`)."""
     keyed = BLOCK_KEY.fullmatch(decision.get("key") or "")
     return keyed.group(3) if keyed is not None else ""
-
-
-def _held_by_a_run(item: dict[str, Any]) -> bool:
-    return str(item.get("held_by") or "").startswith("run:")
 
 
 def _answered_for_the_pr(items: list[dict[str, Any]], label: str) -> list[dict[str, Any]]:
@@ -1380,16 +1379,15 @@ def _decide_open(
             # for can't lead to a merge. A bot's item after Merge anyway asks on a block on purpose.
             actions.append(act("supersede", "review-block", item_id=approve["id"]))
             approve = None
-    for asked in _block_decisions(items):
-        # A block's decision (#3458), as its pr-approve item: done on the approval of its head,
-        # superseded when the head moves, whoever holds it but a run (homelab#4181: the board
-        # gives it to the operator), so a PR has one open. One a draft keeps: its answer still holds.
-        if not asked.get("open") or _held_by_a_run(asked):
-            continue
+    for asked in filter(takes_back, _block_decisions(items)):
+        # A block's decision (#3458), taken back when the head moves (homelab#4181), so a PR has
+        # one open, and on the approval of its head, which overrides the block. Superseded then
+        # too, not done: the reconciler answers nothing for the operator (homelab#4432). One a
+        # draft keeps: its answer still holds.
         if asked.get("key") != _block_key(pr):
             actions.append(act("supersede", "head-moved", item_id=asked["id"]))
-        elif approved and asked.get("held_by") == RECONCILER:
-            actions.append(act("done", "approved", item_id=asked["id"]))
+        elif approved:
+            actions.append(act("supersede", "approved", item_id=asked["id"]))
     # The decisions of homelab#4095 whose fact went away on an open PR: it was reopened, or
     # the operator approved the version a revert took out.
     for asked in _pr_decisions(items, CLOSED_UNMERGED):
@@ -1633,7 +1631,7 @@ def _decide_done(
         ):
             # The merge is the fact the item waited for; a close without one took it away.
             actions.append(act("done" if pr.state == "merged" else "supersede", pr.state, item_id=item["id"]))
-        elif item["kind"] == "decision" and item.get("held_by") == RECONCILER and BLOCK_KEY.fullmatch(item.get("key") or ""):
+        elif BLOCK_KEY.fullmatch(item.get("key") or "") and takes_back(item):
             # A block's decision (#3458) asks about an open PR only.
             actions.append(act("supersede", pr.state, item_id=item["id"]))
     # The decisions of homelab#4095 about an open PR go with its merge or close; the one
