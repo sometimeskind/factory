@@ -25,7 +25,8 @@ out. It checks facts and fields, never an item's or a PR's text.
   - the reconciler, a stage's item nobody holds: as superseded; a `merge` item as done; a
     deploy-check it wrote closed, a record (`created_at` is `closed_at`). And an operator's
     item a person holds, as done on the fact the item declared (`closes_on`: the result
-    names the `fact`);
+    names the `fact`), or, a `decision` it wrote itself, as superseded once the fact it
+    asked about went away (`reconciler.takes_back`, homelab#4432);
   - the gateway, a `kubectl` item a person holds, as done when its run exited 0 (the cause
     `run`);
   - the board itself, a stage's item nobody holds, as superseded: for the dispatcher's claim
@@ -290,7 +291,8 @@ def _may_close(item: dict[str, Any], closer: str) -> bool:
         record = item.get("kind") == "deploy-check" and item.get("created_at") == item.get("closed_at")
         return resolution == "superseded" or item.get("kind") == "merge" or record
     if closer == RECONCILER:
-        return held_by_person and resolution == "done" and "fact" in result
+        taken_back = resolution == "superseded" and item.get("kind") == "decision" and item.get("created_by") == RECONCILER
+        return held_by_person and (taken_back or (resolution == "done" and "fact" in result))
     if closer == GATEWAY:
         return held_by_person and resolution == "done" and cause == "run"
     if unheld_stage and resolution == "superseded":
