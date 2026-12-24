@@ -233,8 +233,10 @@ def test_the_committed_stages_tokens_are_the_designs():
         "assess": None, "work": "issue-repo", "review": None, "deploy-check": None, "plan": None,
         "incident": None,
     }
+    # checks and statuses read: the role's gh pr view reads statusCheckRollup (homelab#4379).
     assert dict(stages["assess"].token.permissions) == {
-        "issues": "write", "contents": "read", "pull_requests": "read", "actions": "read", "statuses": "read",
+        "issues": "write", "contents": "read", "pull_requests": "read", "actions": "read",
+        "checks": "read", "statuses": "read",
     }
     # homelab#4078: every clone read, and its own issue's Order list written; no code write.
     assert dict(stages["plan"].token.permissions) == {
