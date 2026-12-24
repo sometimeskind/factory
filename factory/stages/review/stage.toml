@@ -18,7 +18,7 @@ dependency_model = "claude-sonnet-5-6"
 # asking GitHub for a PR's size would change nothing.
 
 # The run reads Prometheus, alert state and Loki through the Grafana gate, its one MCP
-# server (#3275, docs/pilot/README.md "Grafana in a run").
+# server (#3275, docs/README.md "Grafana in a run").
 grafana = true
 
 # The shadow reviewers (#3410, factory/orchestrator/shadow.py): every closed review is reviewed
