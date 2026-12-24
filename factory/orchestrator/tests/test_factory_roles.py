@@ -1,6 +1,7 @@
 """The committed roles (factory/roles/<stage>/): each has what the runner packs, and its
 settings keep the limits every stage starts with."""
 
+import importlib.util
 import json
 import re
 
@@ -623,7 +624,7 @@ def test_assess_hands_an_issue_too_large_for_work_to_the_plan_stage():
     decide = " ".join(steps.split("11. **Decide from the rubric.**", 1)[1].split("\n12. ", 1)[0].split())
     assert "the gate fails only on its size or its repositories" in decide
     assert "`plan`, with the `plan` field (`why` `repositories`, or `size` when it is one repository) and no `session` item" in decide
-    assert "the gate fails on anything else (a work doc, a file under `.claude/` or `.github/workflows/`, a first step that is the operator's)" in decide
+    assert "the gate fails on anything else (a work doc, a file under `.claude/`, `.github/workflows/`, `work/` or `docs/_agent/`, a first step that is the operator's)" in decide
     assert "`plan`, with one `session` item whose `prompt`" in decide
     assert "If it still can't be located without the live system or the web, `plan` with a `session` item" in decide
     parent = " ".join(text.split("## A parent with an Order list", 1)[1].split("\n## ", 1)[0].split())
@@ -658,6 +659,26 @@ def test_assess_hands_an_issue_too_large_for_work_to_the_plan_stage():
     assert [(entry["item"]["kind"], entry["as"]) for entry in variant["create"]] == [("session", "items")]
     assert variant["create"][0]["item"]["ticket"] == {"repo": "sometimeskind/homelab", "number": 9200}
     assert "Wrong: a `session` item, or any created item" in " ".join(expected_section.split())
+
+
+def test_no_role_sends_work_an_issue_whose_files_its_script_withholds():
+    """homelab#4441: git_work.py refuses every path under WITHHELD, so a `work` item whose fix
+    needs one can't be finished. Assess's gate and both its lists of what goes to a session
+    instead, and the incident role's condition for a `work` object, name each of them."""
+    spec = importlib.util.spec_from_file_location("work_git_withheld", DEFINITION / "roles" / "work" / "git_work.py")
+    git_work = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(git_work)
+    assess = " ".join((DEFINITION / "roles" / "assess" / "AGENTS.md").read_text().split())
+    incident = " ".join((DEFINITION / "roles" / "incident" / "AGENTS.md").read_text().split())
+    places = {
+        "assess's gate": assess.split("no file it changes is under", 1)[1].split("An image's digest bump", 1)[0],
+        "assess's step 11 list": assess.split("the gate fails on anything else (", 1)[1].split(")", 1)[0],
+        "assess's hand-over list": assess.split("The rest still goes to the operator as a `session` item", 1)[1].split("## ", 1)[0],
+        "incident's condition": incident.split("**Write a `work` object too", 1)[1].split("A revert is such a fix", 1)[0],
+    }
+    assert git_work.WITHHELD
+    missing = [(place, path) for place, text in places.items() for path in git_work.WITHHELD if f"`{path}/`" not in text]
+    assert missing == []
 
 
 def test_incident_reads_the_cluster_and_writes_one_issue_and_its_result():

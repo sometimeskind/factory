@@ -135,9 +135,9 @@ An issue is assessed in its turn. **Write a `work` object too when waiting for t
 costs something**: the alert still fires, or the cause will fire it again within days. The
 work stage then starts on it without an assessment, as urgent as the page is, so write one
 only when you have found the cause, the files are named, the fix is in one repository, and
-none of them is under `.claude/`, `.github/workflows/` or `work/`. A revert is such a fix
-when a lead's merge is shown to be the cause. For an open issue that no pull request is on,
-the `work` object alone is enough.
+none of them is under `.claude/`, `.github/workflows/`, `work/` or `docs/_agent/`. A revert
+is such a fix when a lead's merge is shown to be the cause. For an open issue that no pull
+request is on, the `work` object alone is enough.
 
 ## An item for the operator
 
