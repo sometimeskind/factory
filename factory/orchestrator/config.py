@@ -208,6 +208,12 @@ class Stage:
     # (docs/pilot/README.md in homelab, "Run identity at the tool gateway"). A shadow arm
     # has no claim and so never gets it.
     gateway: bool = False
+    # The built-in tools the stage's runs have at all, by name (homelab#3890: a leaner fixed
+    # prompt). Empty: Claude Code's default set. The role's allow and deny rules still hold.
+    tools: tuple[str, ...] = ()
+    # The per-machine sections of Claude Code's system prompt go into the first message
+    # (homelab#3890), so the system prompt is the same in every run of the stage.
+    static_system_prompt: bool = False
 
 
 @dataclass(frozen=True)
@@ -337,6 +343,8 @@ MODEL = re.compile(r"claude-[a-z0-9]+(?:-[a-z0-9]+){0,6}")
 # and agy's, which carry the effort in the name (gemini-4-neon-high).
 # A stage's harness (#3242), by the NAME of its module.
 RUN_HARNESSES = ("claude", "claude-bg")
+# A built-in tool's name, for a stage's `tools`: never a rule (`Bash(git *)`) or `default`.
+TOOL = re.compile(r"[A-Z][A-Za-z]+")
 SHADOW_HARNESSES = {"claude": MODEL, "agy": re.compile(r"gemini-[a-z0-9]+(?:-[a-z0-9]+){0,6}")}
 SHADOW_NAME = re.compile(r"[a-z]{1,20}")
 
@@ -375,15 +383,23 @@ def _stage(name: str, table: dict) -> Stage:
         {
             "cap_minutes": int, "seats": list, "token": dict, "kubectl": bool, "fallback_model": str, "grafana": bool,
             "dependency_model": str, "small_model": str, "small_lines": int, "shadows": list, "harness": str,
-            "gateway": bool,
+            "gateway": bool, "tools": list, "static_system_prompt": bool,
         },
         optional=frozenset({
             "token", "kubectl", "fallback_model", "grafana", "dependency_model", "small_model", "small_lines", "shadows",
-            "harness", "gateway",
+            "harness", "gateway", "tools", "static_system_prompt",
         }),
     )
     if table.get("harness", "claude") not in RUN_HARNESSES:
         raise ConfigError(f"[{where}] harness is one of {', '.join(RUN_HARNESSES)}, not {table['harness']!r}")
+    if "tools" in table and not table["tools"]:
+        raise ConfigError(f"[{where}] tools names no tool: leave it out for Claude Code's default set")
+    for tool in table.get("tools", []):
+        if type(tool) is not str or not TOOL.fullmatch(tool):
+            raise ConfigError(f"[{where}] tools: {tool!r} is not a built-in tool's name, like Bash")
+    for key in ("tools", "static_system_prompt"):
+        if key in table and table.get("harness", "claude") != "claude":
+            raise ConfigError(f"[{where}] {key}: only the claude harness passes it on (claude_code.py)")
     if "shadows" in table and name != "review":
         raise ConfigError(f"[{where}] shadows are the review stage's: no other stage's run is shadowed")
     if "shadows" in table and "token" not in table:
@@ -423,6 +439,7 @@ def _stage(name: str, table: dict) -> Stage:
         table.get("grafana", False), table.get("dependency_model"), table.get("small_model"),
         table.get("small_lines"), _shadows(where, table["shadows"]) if "shadows" in table else (),
         table.get("harness", "claude"), table.get("gateway", False),
+        tuple(table.get("tools", ())), table.get("static_system_prompt", False),
     )
 
 

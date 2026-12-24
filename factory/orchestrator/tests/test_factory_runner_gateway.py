@@ -51,8 +51,8 @@ class SeeingSudo(FakeSudo):
         return super().__call__(args, stdin)
 
 
-def start(tmp_path, definition, *, gateway=True, grafana=True, token=GATEWAY_TOKEN):
-    stage = dataclasses.replace(STAGES["deploy-check"], kubectl=True, grafana=grafana, gateway=gateway)
+def start(tmp_path, definition, *, gateway=True, grafana=True, token=GATEWAY_TOKEN, **lean):
+    stage = dataclasses.replace(STAGES["deploy-check"], kubectl=True, grafana=grafana, gateway=gateway, **lean)
     sudo = SeeingSudo(tmp_path / "runtime" / "runs" / RUN_ID)
     runner = SystemdRunner(
         config(stages={**STAGES, "deploy-check": stage}),
@@ -89,6 +89,12 @@ def test_a_gateway_stage_gets_the_bridge_beside_the_grafana_gate(tmp_path, defin
     assert all(GATEWAY_TOKEN.encode() not in (content or b"") for content in kit.values())
     # The board token stays where it was: core's, and never the unit's.
     assert sudo.seen["board-token"] == RUN_TOKEN
+
+
+def test_a_stage_s_lean_flags_reach_the_run_s_command_line(tmp_path, definition):
+    kit, _ = start(tmp_path, definition, tools=("Bash", "Read"), static_system_prompt=True)
+    argv = json.loads(kit["agent.json"])["argv"]
+    assert argv[argv.index("--tools") + 1] == "Bash,Read" and "--exclude-dynamic-system-prompt-sections" in argv
 
 
 def test_the_gateway_is_a_run_s_only_server_on_a_stage_without_grafana(tmp_path, definition):
