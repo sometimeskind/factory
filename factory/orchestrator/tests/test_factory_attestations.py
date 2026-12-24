@@ -297,7 +297,9 @@ def waited(minutes, **kw):
 
 
 def decision(**kw):
-    return {"id": "dec00001", "kind": "decision", "key": KEY, "open": True, "held_by": RECONCILER, "fields": {}, "subject": "", **kw}
+    """The reconciler's, as the board lists it: the operator holds it."""
+    item = {"id": "dec00001", "kind": "decision", "key": KEY, "open": True, "fields": {}, "subject": ""}
+    return item | {"created_by": RECONCILER, "held_by": "human:tom"} | kw
 
 
 def test_the_operator_is_asked_once_after_the_wait():

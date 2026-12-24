@@ -484,7 +484,7 @@ def test_a_decision_on_a_pr_is_written_once_under_its_key(tmp_path, capsys):
     assert f"does=write kind=pr-decision pr={HOMELAB}#12 head={'a' * 12} why=closed-unmerged" in out
     assert "would-write" not in out
     # The next pass lists it under its key: nothing is written again, and it stays open.
-    written = {"id": "dec00001", "kind": "decision", "key": key, "held_by": "process:reconciler", "open": True,
+    written = {"id": "dec00001", "kind": "decision", "key": key, "created_by": "process:reconciler", "held_by": "human:tom", "open": True,
                "created_at": NOW.isoformat(), "fields": item}
     board = FakeBoard(pipeline=[written])
     status, _ = run("write", board, tmp_path, issues=[], prs=[gone])
@@ -492,8 +492,8 @@ def test_a_decision_on_a_pr_is_written_once_under_its_key(tmp_path, capsys):
 
 
 def test_a_reopened_pr_closes_its_closed_unmerged_decision(tmp_path):
-    written = {"id": "dec00001", "kind": "decision", "key": "closed-unmerged:homelab:12", "held_by": "process:reconciler",
-               "open": True, "created_at": NOW.isoformat(), "fields": {"kind": "decision", "ticket": {"repo": HOMELAB, "number": 101}}}
+    written = {"id": "dec00001", "kind": "decision", "key": "closed-unmerged:homelab:12", "created_by": "process:reconciler",
+               "held_by": "human:tom", "open": True, "created_at": NOW.isoformat(), "fields": {"kind": "decision", "ticket": {"repo": HOMELAB, "number": 101}}}
     board = FakeBoard(pipeline=[written])
     status, _ = run("write", board, tmp_path, issues=[], prs=[pr(checks="pending", issues=(101,))])
     assert status == 0 and board.closes == [("dec00001", "reopened", True)]
@@ -513,7 +513,7 @@ def test_the_orphaned_limit_decision_is_written_under_its_key(tmp_path, capsys):
     assert (item["kind"], item["ticket"], key, urgent) == ("decision", {"repo": HOMELAB, "number": 101}, "orphaned-limit:homelab:101", False)
     assert f"does=write kind=orphan-decision issue={HOMELAB}#101 why=orphaned-limit" in capsys.readouterr().out
     # The next pass: open, it is neither written again nor closed.
-    written = {"id": "dec00101", "kind": "decision", "key": key, "held_by": "process:reconciler", "open": True,
+    written = {"id": "dec00101", "kind": "decision", "key": key, "created_by": "process:reconciler", "held_by": "human:tom", "open": True,
                "created_at": NOW.isoformat(), "fields": item}
     board = FakeBoard(pipeline=[*earlier, written], assessments=[earlier[0]])
     status, _ = run("write", board, tmp_path, issues=[one], orphan_sweep=True)

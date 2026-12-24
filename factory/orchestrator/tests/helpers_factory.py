@@ -3,6 +3,7 @@ Issue and PR numbers and texts are made up."""
 
 import dataclasses
 import json
+import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -188,6 +189,23 @@ def work_item(issue_number=101, *, item_id="wrk00001", repo=HOMELAB, urgent=Fals
         result = None if pr is None else {"outcome": "ready", "summary": "made up", "pr": {"repo": repo, "number": pr}, "head_sha": HEAD}
         item |= {"closed_at": (NOW - timedelta(hours=1)).isoformat(), "resolution": "done", "result": result}
     return item
+
+
+# The board's table of the decisions the reconciler may take back from the operator, by key, and
+# the causes it accepts for each: a copy of `SUPERSEDE_CAUSES` in factory-board's
+# `factory_board/kinds.py` at c45bc96 (factory-board#90), which the tests can't import. The
+# board refuses any other pair.
+SUPERSEDE_CAUSES = (
+    (re.compile(r"dependency-block:[^:/#]+:[0-9]+:[0-9a-f]{12}"), ("head-moved", "approved", "merged", "closed")),
+    (re.compile(r"continuation-limit:[^:/#]+:[0-9]+"), ("merged", "closed")),
+    (re.compile(r"fixable-limit:[^:/#]+:[0-9]+"), ("merged", "closed")),
+    (re.compile(r"closed-unmerged:[^:/#]+:[0-9]+"), ("reopened", "merged")),
+    (re.compile(r"reverted-version:[^:/#]+:[0-9]+:[0-9]+"), ("approved", "merged", "closed")),
+    (re.compile(r"unverified-image:[^:/#]+:[0-9]+:[0-9a-f]{12}"), ("head-moved", "approved", "verified", "merged", "closed")),
+    (re.compile(r"chain-build:[^:/#]+:[0-9]+"), ("carried",)),
+    (re.compile(r"chain-digest:[^:/#]+:[0-9]+"), ("carried",)),
+    (re.compile(r"orphaned-limit:[^:/#]+:[0-9]+"), ("closed", "assessed")),
+)
 
 
 # Each stage's result schema as the board serves it (its `result_schemas`, homelab#4166): copies

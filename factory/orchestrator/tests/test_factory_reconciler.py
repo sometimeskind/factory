@@ -748,12 +748,13 @@ def test_the_orphan_limit_comes_from_the_config():
 ORPHAN_KEY = "orphaned-limit:homelab:101"
 
 
-def orphan_decision(number=101, *, is_open=True, held_by=RECONCILER, hours_ago=3):
-    """The decision the sweep wrote under its key, as `list_pipeline_items` lists it."""
+def orphan_decision(number=101, *, is_open=True, held_by="human:tom", hours_ago=3):
+    """The decision the sweep wrote under its key, as `list_pipeline_items` lists it: the
+    operator holds it."""
     item = {
         "id": f"dec00{number}", "assignee": "operator", "kind": "decision", "key": f"orphaned-limit:homelab:{number}",
         "subject": f"issue {HOMELAB}#{number}", "held_by": held_by, "open": is_open,
-        "created_at": (NOW - timedelta(hours=hours_ago)).isoformat(),
+        "created_by": RECONCILER, "created_at": (NOW - timedelta(hours=hours_ago)).isoformat(),
         "fields": {"kind": "decision", "ticket": {"repo": HOMELAB, "number": number}, "summary": "made up", "options": ["a", "b"]},
     }
     if not is_open:
@@ -810,9 +811,9 @@ def test_the_orphaned_limit_decision_stays_while_its_fact_holds():
     assert decide([one], [orphan_decision(hours_ago=3)], [skipped, before], CFG, NOW) == []
 
 
-def test_an_orphaned_limit_decision_someone_else_holds_or_closed_is_left_alone():
+def test_an_orphaned_limit_decision_a_run_holds_or_that_is_closed_is_left_alone():
     gone = issue(is_open=False, closed_at=NOW - timedelta(hours=1))
-    assert decide([gone], [orphan_decision(held_by="human:tom")], [], CFG, NOW) == []
+    assert decide([gone], [orphan_decision(held_by="run:assess-1")], [], CFG, NOW) == []
     assert decide([gone], [orphan_decision(is_open=False)], [], CFG, NOW) == []
 
 

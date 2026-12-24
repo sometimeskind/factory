@@ -242,15 +242,15 @@ FIX_FIRST, MERGE_ANYWAY, CLOSE = 1, 2, 3
 
 
 def block_decision(
-    number=12, *, head=HEAD, is_open=True, option=None, answer=True, resolution=None, hours_ago=1, item_id="dec00012", held_by=RECONCILER
+    number=12, *, head=HEAD, is_open=True, option=None, answer=True, resolution=None, hours_ago=1, item_id="dec00012", held_by="human:tom"
 ):
     """The reconciler's decision on a blocked bump's head, as `list_pipeline_items` lists it:
-    open, or closed with the option the operator picked in the board's shape, `result.option`
+    the operator holds it, open, or closed with the option the operator picked in the board's shape, `result.option`
     its 1-based index in `fields.options` and `result.answer` its text (`answer=False` leaves
     the text out)."""
     item = {
         "id": item_id, "assignee": "operator", "kind": "decision", "key": f"dependency-block:homelab:{number}:{head[:12]}",
-        "held_by": held_by, "open": is_open, "created_at": (NOW - timedelta(hours=hours_ago)).isoformat(),
+        "created_by": RECONCILER, "held_by": held_by, "open": is_open, "created_at": (NOW - timedelta(hours=hours_ago)).isoformat(),
         "fields": {"kind": "decision", "ticket": None, "summary": "The review blocked it.", "options": list(BLOCK_OPTIONS)},
     }
     if not is_open:
@@ -310,16 +310,9 @@ def test_a_blocked_bumps_decision_is_written_once_a_head(decision):
 
 
 def test_a_new_head_gets_its_own_decision_and_the_old_one_goes():
-    old = block_decision()
-    block = reviewed_item("block", item_id="rev00012", head_sha=NEW_HEAD)
-    found = what([bump(verdict="failure", head_sha=NEW_HEAD)], [old, block])
-    assert found == [("supersede", 12, ("head-moved",)), ("block-decision", 12, ("review-block",))]
-
-
-def test_an_open_decision_the_operator_holds_is_superseded_when_the_head_moves():
     # homelab#4181: the board gives a decision to the operator, so it is held by them, not the
     # reconciler. The new head's block writes the one open decision.
-    old = block_decision(held_by="human:tom")
+    old = block_decision()
     block = reviewed_item("block", item_id="rev00012", head_sha=NEW_HEAD)
     found = what([bump(verdict="failure", head_sha=NEW_HEAD)], [old, block])
     assert found == [("supersede", 12, ("head-moved",)), ("block-decision", 12, ("review-block",))]
@@ -405,17 +398,18 @@ def test_merge_anyway_on_an_earlier_head_writes_no_pr_approve_item_for_the_new_h
     assert found == [("block-decision", 12, ("review-block",))]
 
 
-def test_the_operators_approval_closes_the_open_decision():
+def test_the_operators_approval_supersedes_the_open_decision():
+    # Superseded, not done: the reconciler answers nothing for the operator (homelab#4432).
     # The pass that reads the approval: the block's failure is still the head's status (the
     # approval's success is written in this pass), so no merge item yet. #13's review doesn't wait.
     block = reviewed_item("block", 12, item_id="rev00012")
     approved = bump(12, verdict="failure", approved_by=APPROVED)
-    assert what([approved, bump(13)], [block, block_decision()]) == [("done", 12, ("approved",)), ("review", 13, ("dependency",))]
+    assert what([approved, bump(13)], [block, block_decision()]) == [("supersede", 12, ("approved",)), ("review", 13, ("dependency",))]
 
 
 @pytest.mark.parametrize(
     "decision",
-    [block_decision(is_open=False, resolution="done"), block_decision(is_open=False, option=CLOSE)],
+    [block_decision(is_open=False), block_decision(is_open=False, option=CLOSE)],
     ids=["closed-on-the-approval", "answered-close"],
 )
 def test_an_approved_bump_whose_decision_is_closed_gets_its_merge_item(decision):
