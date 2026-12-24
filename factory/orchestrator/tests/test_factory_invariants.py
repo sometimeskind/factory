@@ -297,6 +297,7 @@ ALLOWED = {
     "the-reconciler-a-merge-item": closed("merge", closed_by=RECONCILER, result={"cause": "merged"}),
     "the-reconciler-a-record": closed("deploy-check", closed_by=RECONCILER, result={"outcome": "nothing-to-deploy"}, **SAME_MOMENT),
     "the-reconciler-a-declared-fact": operators("manual", closed_by=RECONCILER, result={"cause": "merged", "fact": {"type": "pr-merged"}}),
+    "the-reconciler-takes-its-decision-back": operators("decision", closed_by=RECONCILER, resolution="superseded", result={"cause": "merged"}),
     "the-gateway-a-run": operators(closed_by="process:gateway", result={"cause": "run", "exit_status": 0}),
     "the-board-a-stale-claim": closed("work", closed_by="process:dispatcher", resolution="superseded", result={"cause": "stale"}),
     "the-board-a-resolved-page": closed("assess", closed_by="process:alertmanager", resolution="superseded", result={"cause": "alert-resolved"}),
@@ -320,6 +321,13 @@ BROKEN = {
     "the-reconciler-a-deploy-check-later": closed("deploy-check", closed_by=RECONCILER, result={"outcome": "healthy"}),
     "the-reconciler-a-persons-item-no-fact": operators(closed_by=RECONCILER, result={"cause": "merged"}),
     "the-reconciler-a-persons-item-superseded": operators(closed_by=RECONCILER, resolution="superseded", result={"cause": "merged", "fact": {}}),
+    "the-reconciler-its-decision-as-done": operators("decision", closed_by=RECONCILER, result={"cause": "approved"}),
+    "the-reconciler-a-sessions-decision": operators(
+        "decision", closed_by=RECONCILER, resolution="superseded", result={"cause": "merged"}, created_by="session:abc"
+    ),
+    "the-reconciler-its-decision-a-run-holds": operators(
+        "decision", closed_by=RECONCILER, held_by=RUN, resolution="superseded", result={"cause": "merged"}
+    ),
     "the-gateway-no-run": operators(closed_by="process:gateway", result={"cause": "merged"}),
     "the-gateway-a-stage-item": closed(closed_by="process:gateway", result={"cause": "run"}),
     "the-dispatcher-another-cause": closed("work", closed_by="process:dispatcher", resolution="superseded", result={"cause": "head-moved"}),
