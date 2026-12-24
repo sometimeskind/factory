@@ -20,6 +20,11 @@ kubectl = true
 # server (#3275, docs/README.md "Grafana in a run").
 grafana = true
 
+# The run reads the factory's own history from the tool gateway (homelab#3540), signed in as
+# itself with the gateway token its claim came with (homelab#3991). The role allows that one
+# tool: an action the gateway gains later is not assess's by this line.
+gateway = true
+
 # Where a run sits while it holds its claim: a capital city's name, unique across the
 # factory, and a type. A normal seat takes any item, an urgent seat an urgent item only, and
 # an urgent item takes the urgent seat first.

@@ -16,8 +16,13 @@ ROLES = sorted(path.name for path in (DEFINITION / "roles").iterdir() if path.is
 ALWAYS_DENIED = {"ListAgents", "SendMessage", "Bash(herdr *)"}
 # The Grafana gate's two tools (#3275): an MCP tool is allowed by its bare name.
 GRAFANA_TOOLS = {"mcp__grafana__grafana_search", "mcp__grafana__grafana_execute"}
-# The tool gateway's one tool (homelab#3991), for the stages with `gateway = true`.
-GATEWAY_TOOLS = {"mcp__gateway__whoami"}
+# What each stage with `gateway = true` may call on the tool gateway: deploy-check checks who it
+# is (homelab#3991), assess reads the factory's history (homelab#3540).
+GATEWAY_TOOLS_OF = {
+    "deploy-check": {"mcp__gateway__whoami"},
+    "assess": {"mcp__gateway__factory_history"},
+}
+GATEWAY_TOOLS = set().union(*GATEWAY_TOOLS_OF.values())
 EGRESS = 'python3 -I "$CLAUDE_PROJECT_DIR/kit/check/egress.py"'
 
 
@@ -65,7 +70,8 @@ def test_a_roles_settings_name_a_model_and_keep_the_denies(role):
     assert set(data["permissions"]) == {"allow", "deny"}
     assert ALWAYS_DENIED <= set(data["permissions"]["deny"])
     # A bare tool name allows every use of it: only the Grafana gate's, whose every call
-    # the gate checks, and the tool gateway's whoami, which takes no argument.
+    # the gate checks, and the tool gateway's two, which only read: whoami takes no argument,
+    # and the board checks what factory_history is asked for, and for which run.
     assert {rule for rule in data["permissions"]["allow"] if "(" not in rule} <= GRAFANA_TOOLS | GATEWAY_TOOLS
 
 
@@ -852,16 +858,28 @@ def test_every_stage_on_bg_has_a_role_that_keeps_its_edits_in_its_clones():
 @pytest.mark.parametrize("role", ROLES)
 def test_a_role_allows_the_gateway_s_tool_exactly_when_its_stage_has_the_gateway(role):
     """homelab#3991: a stage with `gateway = true` gets the tool gateway as an MCP server, and
-    its role allows the one tool and says what to do with it. No other role names it."""
+    its role allows that stage's one tool there and says what to do with it. No role allows
+    another stage's, and none names a tool it lacks."""
     data = settings(role)
     text = (DEFINITION / "roles" / role / "AGENTS.md").read_text()
     has = config.load().stages[role].gateway
-    assert (GATEWAY_TOOLS <= set(data["permissions"]["allow"])) is has
-    assert ("whoami" in text) is has
+    own = GATEWAY_TOOLS_OF.get(role, set())
+    assert bool(own) is has
+    assert GATEWAY_TOOLS & set(data["permissions"]["allow"]) == own
+    for tool in GATEWAY_TOOLS:
+        assert (tool.removeprefix("mcp__gateway__") in text) is (tool in own)
 
 
-def test_only_the_deploy_check_stage_has_the_gateway():
-    assert {name for name, stage in config.load().stages.items() if stage.gateway} == {"deploy-check"}
+def test_only_deploy_check_and_assess_have_the_gateway():
+    assert {name for name, stage in config.load().stages.items() if stage.gateway} == set(GATEWAY_TOOLS_OF)
+
+
+def test_the_assess_role_sends_a_dated_check_to_the_history_and_not_to_the_journal():
+    """homelab#3540: no run can read pilot's journal, and a capped list is no count."""
+    text = (DEFINITION / "roles" / "assess" / "AGENTS.md").read_text()
+    section = text.split("## The factory's history\n")[1].split("\n## ")[0]
+    assert "no run can read that journal" in section
+    assert "`claims_more`" in section and "`items_more`" in section
 
 
 @pytest.mark.parametrize("section", ["Grafana in a run", "The runner", "Severity"])
