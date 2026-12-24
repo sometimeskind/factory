@@ -532,6 +532,20 @@ def test_an_open_bump_s_fix_issue_never_waits_for_the_bump_s_merge():
         assert "A step the bump needs first (an apply, a sync) stays in the done-when" in said
 
 
+def test_a_draft_a_stopped_work_run_left_does_not_cover_its_issue():
+    """homelab#4378: the reconciler takes the factory's own draft as holding its issue only
+    while a `work` item is open, so assess must not call the issue covered by it either. The
+    docs state the rule where they say what holds an issue."""
+    text = (DEFINITION / "roles" / "assess" / "AGENTS.md").read_text()
+    steps = text.split("## Steps", 1)[1].split("\n## ", 1)[0]
+    covered = " ".join(steps.split("6. **Is it covered already?**", 1)[1].split("\n7. ", 1)[0].split())
+    assert "A draft on `fix/loop-<number>` by the factory's App with no open `work` item is one a stopped run left" in covered
+    assert "it does not count as moving the issue" in covered
+    docs = " ".join((DEFINITION.parent / "docs" / "README.md").read_text().split())
+    holds = docs.split("An open issue the operator holds", 1)[1].split("The orphaned sweep uses the same test", 1)[0]
+    assert "A draft the factory's App opened on `fix/loop-<N>` holds its issue only while a `work` item is open" in holds
+
+
 def test_assess_files_a_parent_s_ready_chunks_as_its_sub_issues():
     """homelab#3481: a parent's `Order` list is its plan. Assess files each chunk that is
     ready (not filed, the chunks it waits for done) with `issue.py file --parent`, marks it
