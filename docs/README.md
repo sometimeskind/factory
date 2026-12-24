@@ -53,7 +53,11 @@ operator's items, which every pass now reads) and `pull_requests.py` (a PR); wha
 `dispatcher.py`. Both are tested rule by rule in
 `factory/orchestrator/tests/`. An open issue the operator holds (an open operator item
 that holds it, an open PR that references it by a trusted author and not from a fork, an
-open sub-issue) gets no `new`, `changed` or `reopened` assess item (#3499). An unclaimed,
+open sub-issue) gets no `new`, `changed` or `reopened` assess item (#3499). A draft the
+factory's App opened on `fix/loop-<N>` holds its issue only while a `work` item is open on
+that issue or on the PR (homelab#4378): a run that gave up or forked leaves its PR a draft,
+which gets no review, merge or continuation, so assess decides what follows. Any other
+draft by a trusted author holds its issue, a session's included. An unclaimed,
 non-urgent one whose reasons are drawn from those and the board's `operator-items-closed`
 and `deploy-checks-closed` wakes is superseded as `held`, whoever wrote it (#3910): its run
 could only conclude that the issue is covered, and a wake the board wrote before the cover

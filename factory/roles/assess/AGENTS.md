@@ -151,7 +151,11 @@ answer.
    that says how to revise it.
 6. **Is it covered already?** Something open already moves the issue (an operator's item
    that holds it, a `work` item, or a pull request for it waiting on review, CI or a
-   merge): the outcome is `none`, and the summary names it. Otherwise an issue whose body
+   merge): the outcome is `none`, and the summary names it. A draft on `fix/loop-<number>`
+   by the factory's App with no open `work` item is one a stopped run left (`gave-up` or
+   `fork`, homelab#4378): no stage takes it up, so it does not count as moving the issue.
+   Read why the run stopped (its result in `issue-items.json`, its comments on the pull
+   request) and go on; a new `work` item continues on that branch. Otherwise an issue whose body
    has an `Order` list is a parent, and while some chunk of it is not done,
    [A parent with an Order list](#a-parent-with-an-order-list) decides it in place of
    steps 7 to 11 (#3481). With every chunk done, it goes on at step 7, and a done-when row

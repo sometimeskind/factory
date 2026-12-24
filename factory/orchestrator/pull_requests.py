@@ -207,9 +207,8 @@ from .github import (
     Issue,
     PullRequest,
 )
-from .reconciler import RECONCILER, Action, _tickets
+from .reconciler import FACTORY_BRANCH, RECONCILER, Action, _tickets
 
-FACTORY_BRANCH = re.compile(r"fix/loop-\d+")
 PR_ITEM_KINDS = ("pr-approve", "pr-merge")
 # The items that, open on a dependency PR's head, put it in flight (`_in_flight`): its merge
 # is under way (#4038). A review or an operator's item before the merge holds no other bump.

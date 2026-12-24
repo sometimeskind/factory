@@ -29,8 +29,10 @@ The rules (docs/how-it-works.md, "The loop"):
 - An assess item a run holds is left alone: after its close the hash decides.
 - An open issue the operator holds (`operator_holds`: an open operator item that holds it,
   an open PR of a trusted author that references it, an open sub-issue) gets no `new`, `changed` or `reopened`
-  item (#3499). An unclaimed, non-urgent item whose reasons are drawn from those and the
-  board's `operator-items-closed` and `deploy-checks-closed` wakes (`HELD_REASONS`) is
+  item (#3499). One PR is no such hold: a draft on the factory's own branch by its App with
+  no `work` item open on its issue or on the PR, which a run that stopped left
+  (`_left_behind`, homelab#4378): no stage takes it up, so assess decides. An unclaimed,
+  non-urgent item whose reasons are drawn from those and the board's `operator-items-closed` and `deploy-checks-closed` wakes (`HELD_REASONS`) is
   superseded as `held`, whoever wrote it (#3910): the run could only say the issue is
   covered, and a wake the board wrote before the cover appeared is no different. Once
   nothing holds it, its hash still differs from its last assessment, so the next pass
@@ -54,8 +56,8 @@ The rules (docs/how-it-works.md, "The loop"):
 The orphaned sweep (`decide_orphans`) is the backstop for a missed wake: an open issue of a
 trusted author, not parked, assessed under its current hash, with nothing open that could
 move it (no stage item, no item of the operator's that holds it, no open PR of a trusted
-author that references it, no open sub-issue, no action decided in this pass, no chained
-merge that references it and waits for its digest PR, #3978) is assessed again with the reason
+author that references it, a stopped run's draft aside, no open sub-issue, no action decided
+in this pass, no chained merge that references it and waits for its digest PR, #3978) is assessed again with the reason
 `orphaned`, due at once. After `orphan_limit` assessments in a row that only the sweep woke,
 the next one is a `decision` item for the operator instead, with the issue as its ticket:
 assess keeps leaving the issue with nothing open. It is written under the key
@@ -111,6 +113,8 @@ RECONCILER = "process:reconciler"
 # The App whose installation tokens the factory's runs hold (tokens.py), spelled as
 # `Issue.editor` spells it: an assess run's `Intent revised` line is its edit (#3843).
 FACTORY_APP = "app/sometimeskind-pilot"
+# The branch a work run pushes: `fix/loop-<the issue's number>`, and nothing after it.
+FACTORY_BRANCH = re.compile(r"fix/loop-(\d+)")
 # The line `issue.py revise` appends to the body as it was: a blank line, the dated line, a
 # newline. Its text is one line with no control character, which the script checks.
 _REVISED = re.compile(r"(?:\r?\n){2}Intent revised [0-9]{4}-[0-9]{2}-[0-9]{2}: [^\r\n]*(?:\r?\n)?\Z")
@@ -275,21 +279,47 @@ def _sub_issue_closed(issue: Issue, last: dict[str, Any] | None) -> bool:
     return issue.is_open and since is not None and any(at > since for _, at in issue.closed_sub_issues)
 
 
+def _left_behind(pr: PullRequest, pipeline_items: list[dict[str, Any]], cfg: Config) -> bool:
+    """The PR is a draft a stopped work run left (homelab#4378): the factory's own
+    (`FACTORY_BRANCH`, by `FACTORY_APP`), with no `work` item open on the branch's issue or, as
+    a continuation, on the PR. Nothing on the PR side moves a draft, so nothing moves it."""
+    branch = FACTORY_BRANCH.fullmatch(pr.head_ref)
+    if not pr.is_draft or pr.author != FACTORY_APP or branch is None:
+        return False
+    for item in pipeline_items:
+        if item.get("kind") != "work" or not item.get("open"):
+            continue
+        fields = item.get("fields") or {}
+        ticket = fields.get("issue") or {}
+        if (ticket.get("repo"), ticket.get("number")) == (cfg.issue_repo, int(branch.group(1))):
+            return False
+        if (fields.get("repo"), fields.get("number")) == (pr.repo, pr.number):
+            return False
+    return True
+
+
 def operator_holds(
-    issues: list[Issue], prs: list[PullRequest], operator_items: list[dict[str, Any]], cfg: Config
+    issues: list[Issue],
+    prs: list[PullRequest],
+    operator_items: list[dict[str, Any]],
+    pipeline_items: list[dict[str, Any]],
+    cfg: Config,
 ) -> set[tuple[str, int]]:
     """The issues the operator holds: named by an open operator item that holds (an item
     written with `holds: false` doesn't), referenced by an open PR of a trusted author and
     not from a fork, or with an open sub-issue. Stage items are not counted: the reconciler
-    writes some of them itself. A PR by anyone else holds nothing: two of the factory's repos
-    are public, and a stranger's `Refs #<n>` must not keep an issue from being assessed."""
+    writes some of them itself. They only say whether a run is still on the factory's own
+    draft: one a stopped run left holds nothing (`_left_behind`). A PR by anyone else holds
+    nothing: two of the factory's repos are public, and a stranger's `Refs #<n>` must not keep
+    an issue from being assessed."""
     pr_issues = {(pr.repo, pr.number): {(cfg.issue_repo, number) for number in pr.issues} for pr in prs}
     found: set[tuple[str, int]] = set()
     for item in operator_items:
         if item.get("open", True) and item.get("holds", True):
             found |= _tickets(item, {})
     for pr in prs:
-        if pr.state == "open" and pr.author in cfg.trusted_authors and not pr.from_fork:
+        trusted = pr.author in cfg.trusted_authors and not pr.from_fork
+        if pr.state == "open" and trusted and not _left_behind(pr, pipeline_items, cfg):
             found |= pr_issues[(pr.repo, pr.number)]
     open_refs = {f"{issue.repo}#{issue.number}" for issue in issues if issue.is_open}
     for issue in issues:
@@ -311,9 +341,10 @@ def decide(
 ) -> list[Action]:
     """`cut` names the repos whose read of closed issues left the oldest out (over 100 in
     the window): an issue missing from such a read may still be inside the window. `prs`
-    and `operator_items` say which issues the operator holds (`operator_holds`)."""
+    and `operator_items` say which issues the operator holds (`operator_holds`), the open
+    `work` items among `pipeline_items` whether a run is still on a factory draft."""
     actions = []
-    holding = operator_holds(issues, list(prs), list(operator_items), cfg)
+    holding = operator_holds(issues, list(prs), list(operator_items), pipeline_items, cfg)
     repos = {issue.repo for issue in issues}
     open_items = {repo: _by_issue(pipeline_items, repo, want_open=True) for repo in repos}
     last_closed = {repo: _by_issue(assessments, repo, want_open=False) for repo in repos}
@@ -447,7 +478,7 @@ def decide_orphans(
     #3978). The issues they reference are covered: their deploy check wakes assess once the
     image is live, so the sweep must not wake it before."""
     pr_issues = {(pr.repo, pr.number): {(cfg.issue_repo, number) for number in pr.issues} for pr in prs}
-    covered = operator_holds(issues, prs, operator_items, cfg)
+    covered = operator_holds(issues, prs, operator_items, pipeline_items, cfg)
     for pr in chained:
         covered |= pr_issues.get((pr.repo, pr.number), set())
     for item in pipeline_items:
