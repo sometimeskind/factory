@@ -113,7 +113,43 @@ def test_revise_writes_nothing_twice(tmp_path, capsys):
     assert status == 0 and gh.writes() == [] and "unchanged" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("text", ["", "two\nlines", "x" * 501, "a" + chr(0x202E) + "b"], ids=["empty", "two-lines", "long", "format-character"])
+PREFIX = "Intent revised 2026-11-28: "
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [PREFIX, PREFIX * 2, "Intent revised 2026-11-27: ", "Intent revised 2026-11-27: " + PREFIX, "Intent revised 2026-11-28:"],
+    ids=["once", "twice", "another-day", "two-days", "no-space"],
+)
+def test_revise_writes_one_prefix_dated_today_when_the_file_has_it_already(tmp_path, capsys, prefix):
+    """homelab#4430: a run that wrote the script's own prefix into the file got it twice."""
+    status, gh = run(tmp_path, ["revise", "--file", "revised.txt"], revised_txt=f"{prefix}Only the weekly run.\n")
+    assert status == 0 and capsys.readouterr().out == f"revised {HOMELAB}#3001\n"
+    ((*_, body),) = gh.writes()
+    assert body == f"The intent.\n\n\n{PREFIX}Only the weekly run.\n"
+
+
+def test_revise_keeps_a_prefix_that_does_not_start_the_line(tmp_path):
+    text = "Takes back the line Intent revised 2026-11-20: the weekly run."
+    status, gh = run(tmp_path, ["revise", "--file", "revised.txt"], revised_txt=text)
+    ((*_, body),) = gh.writes()
+    assert status == 0 and body.endswith(f"\n\n{PREFIX}{text}\n")
+
+
+@pytest.mark.parametrize("text", [PREFIX, PREFIX * 2, "Intent revised 2026-11-28:"], ids=["once", "twice", "no-space"])
+def test_revise_refuses_a_line_that_holds_only_the_prefix(tmp_path, capsys, text):
+    status, gh = run(tmp_path, ["revise", "--file", "revised.txt"], revised_txt=text)
+    assert status == 1 and gh.calls == [] and capsys.readouterr().err == "refused: the revised intent is empty\n"
+
+
+@pytest.mark.parametrize("prefix", [PREFIX, PREFIX * 2], ids=["once", "twice"])
+def test_revise_writes_nothing_twice_for_the_prefixed_form_of_its_line(tmp_path, capsys, prefix):
+    gh = Gh(body=f"The intent.\n\n{PREFIX}Only the weekly run.\n")
+    status, gh = run(tmp_path, ["revise", "--file", "revised.txt"], gh=gh, revised_txt=f"{prefix}Only the weekly run.")
+    assert status == 0 and gh.writes() == [] and capsys.readouterr().out == f"unchanged {HOMELAB}#3001\n"
+
+
+@pytest.mark.parametrize("text", ["", "two\nlines", "x" * 501,"a" + chr(0x202E) + "b"], ids=["empty", "two-lines", "long", "format-character"])
 def test_revise_refuses_what_is_not_one_short_line(tmp_path, capsys, text):
     status, gh = run(tmp_path, ["revise", "--file", "revised.txt"], revised_txt=text)
     assert status == 1 and gh.calls == [] and capsys.readouterr().err.startswith("refused: ")

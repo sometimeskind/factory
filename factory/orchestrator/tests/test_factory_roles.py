@@ -501,6 +501,8 @@ def test_assess_goes_on_to_decide_after_revising_the_intent():
     assert "python3 kit/role/issue.py revise --file revised.txt" in step
     assert "the reconciler takes it as no change (#3843)" in step
     assert "So go on with step 6 in the same run" in step and "Revise once a run" in step
+    # homelab#4430: the script writes the dated prefix, so the file leaves it out.
+    assert "The file holds the change alone, without the `Intent revised <date>:` prefix, which the script adds" in step
     for gone in ("stop there", "will be assessed again", "Never write a `work` item", "stale at once"):
         assert gone not in step
 

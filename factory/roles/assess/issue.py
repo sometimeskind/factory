@@ -7,7 +7,9 @@ five things and nothing else, each to the one place the run's own item names.
     python3 kit/role/issue.py revise --file revised.txt
         Add `Intent revised <today, UTC>: <the file's one line>` to the end of the item's
         issue body. For an answer of the operator's that changes what the issue asks. The
-        reconciler takes that line, the App's last edit, as no change (#3843).
+        file holds the change alone, without the prefix: one it starts with all the same is
+        taken off first (homelab#4430). The reconciler takes the line, the App's last edit,
+        as no change (#3843).
     python3 kit/role/issue.py close --file comment.md
         Comment on the item's issue with the file, then close it as completed. Prints
         `comment <id>`: the `comment` of the run's result.
@@ -93,6 +95,8 @@ SOURCE = "Filed by the factory's assess stage for "
 # meaning is in docs/README.md ("Severity"). GitHub matches label names without case.
 SEVERITIES = ("P0", "P1", "P2", "P3")
 REVISED_MAX = 500
+# The prefix `revise` writes, once or repeated, where a run put it in the file itself (homelab#4430).
+REVISED_PREFIX = re.compile(r"(?:Intent revised [0-9]{4}-[0-9]{2}-[0-9]{2}:\s*)+")
 TITLE_MAX = 200
 # A friction entry's `where`, as the board takes it in a result: one line, a pointer.
 WHERE_MAX = 200
@@ -197,6 +201,10 @@ def _open_issue(repo: str, number: int, gh) -> dict:
 def revise(item: dict, path: Path, gh, today: str) -> str:
     repo, number = _subject(item, "issue")
     text = _one_line(path, REVISED_MAX, "the revised intent")
+    if prefix := REVISED_PREFIX.match(text):
+        text = text[prefix.end() :]
+    if not text:
+        raise Refused("the revised intent is empty")
     _no_credential(text, "the revised intent", _credentials())
     _no_source(text, "the revised intent")
     body = _open_issue(repo, number, gh).get("body") or ""
