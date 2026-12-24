@@ -95,9 +95,10 @@ The rules (docs/how-it-works.md, "Rules that hold across the stages"; docs/READM
   dependency bot, not from a fork, without a conflict, whose head has a failed check, gets
   its failed workflow runs run again (`gh run rerun --failed`), once a head (`reruns`; the
   heads asked are kept in `RERUNS_FILE`), and a run someone re-ran already is not run again
-  (`GitHub.failed_runs`). Not an item: the tick carries it out (`rerun`) and logs each run
-  re-run (`event=rerun`) and their count (`reruns=` on the tick line), so a flaky job can be
-  found and fixed (#3098). A draft gets none: a work run's draft fails on purpose.
+  (`GitHub.failed_runs`), nor any on a head the PR has left by the time of the re-run, which
+  would cancel the new head's CI (homelab#4410). Not an item: the tick carries it out
+  (`rerun`) and logs each run re-run (`event=rerun`) and their count (`reruns=` on the tick
+  line), so a flaky job can be found and fixed (#3098). A draft gets none: a work run's draft fails on purpose.
 - **pr-approve**: a ready PR with green checks whose diff touches a code-owned path (or any
   PR, with `[merge] approve_every_pr`, or in a repo whose entry sets it) and which the operator has not approved on its head,
   once the head has a passing verdict (`_passed`, homelab#4168): the review the board closed
@@ -1854,18 +1855,21 @@ def reruns(prs: list[PullRequest], cfg: Config, asked: frozenset[str]) -> list[A
 @dataclass(frozen=True)
 class Rerun:
     """A workflow run whose failed jobs a pass ran again, or, `run_id` None, a head asked about
-    with none to run: its failure is no workflow run's (a status), or each failed run was
-    re-run already."""
+    with none to run: its failure is no workflow run's (a status), each failed run was re-run
+    already, or, with `moved_to`, the PR has that head by now (homelab#4410)."""
 
     repo: str
     number: int
     head: str
     run_id: int | None
     workflow: str
+    moved_to: str | None = None
 
 
 class Rerunner(Protocol):
     def failed_runs(self, repo: str, sha: str) -> list[tuple[int, str]]: ...
+
+    def pr_head(self, repo: str, number: int) -> str: ...
 
     def rerun_failed_jobs(self, repo: str, run_id: int) -> None: ...
 
@@ -1873,7 +1877,12 @@ class Rerunner(Protocol):
 def rerun(actions: list[Action], github: Rerunner, *, write: bool) -> tuple[list[Rerun], list[str]]:
     """Run the failed workflow runs of each `rerun` action's head again (`gh run rerun
     --failed`). Returns what was run again, by run, and the errors; a refused run does not stop
-    the rest, and is not asked again: the head is recorded as asked (`record_asked`)."""
+    the rest, and is not asked again: the head is recorded as asked (`record_asked`).
+
+    The PR's head is read again just before each run: a push may have moved it since the pass
+    read the PR, and a re-run on the old head joins the ref's concurrency group and cancels
+    the new head's run (homelab#4410). Once it moved, or can't be read, nothing more is run
+    again for that action."""
     done: list[Rerun] = []
     errors: list[str] = []
     if not write:
@@ -1889,6 +1898,14 @@ def rerun(actions: list[Action], github: Rerunner, *, write: bool) -> tuple[list
         if not runs:
             done.append(Rerun(action.repo, action.number, action.head, None, ""))
         for run_id, workflow in runs:
+            try:
+                head = github.pr_head(action.repo, action.number)
+            except Exception as exc:  # noqa: BLE001 - GitHub's refusal is the message
+                errors.append(f"{action.key}: head before the rerun of run {run_id}: {str(exc)[:200]}")
+                break
+            if head != action.head:
+                done.append(Rerun(action.repo, action.number, action.head, None, "", moved_to=head))
+                break
             try:
                 github.rerun_failed_jobs(action.repo, run_id)
             except Exception as exc:  # noqa: BLE001 - GitHub's refusal is the message

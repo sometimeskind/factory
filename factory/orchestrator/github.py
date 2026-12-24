@@ -1214,6 +1214,18 @@ class GitHub:
                 found.append((run["id"], str(run.get("name") or "")))
         return sorted(found)
 
+    def pr_head(self, repo: str, number: int) -> str:
+        """The commit a PR's head is at, asked for now: the re-run's last look before it runs a
+        head again (homelab#4410). Raises when GitHub does not answer with a commit."""
+        done = self._rest(["api", f"repos/{repo}/pulls/{number}"], f"{repo}#{number} head")
+        try:
+            sha = json.loads(done.stdout)["head"]["sha"]
+        except (ValueError, KeyError, TypeError) as exc:
+            raise GitHubError(f"{repo}#{number} head: no head commit in the answer") from exc
+        if not isinstance(sha, str) or not _COMMIT.fullmatch(sha):
+            raise GitHubError(f"{repo}#{number} head: no head commit in the answer")
+        return sha
+
     def rerun_failed_jobs(self, repo: str, run_id: int) -> None:
         """Run the failed jobs of a workflow run again (`gh run rerun --failed`), as whoever `gh`
         is: on pilot the App, which needs actions: write for it (#3416). GitHub refuses a run
