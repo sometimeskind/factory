@@ -19,7 +19,7 @@ phase 0 tested (homelab#3001; docs/README.md, "The runner"):
   reach and nothing outside is.
 - `--strict-mcp-config`: no MCP server but the run's own `--mcp-config`, so never the board.
   A stage with `grafana = true` gets `kit/mcp.json`, the Grafana gate's socket (#3275,
-  docs/pilot/README.md, "Grafana in a run"); a stage without starts with no server at all.
+  docs/README.md, "Grafana in a run"); a stage without starts with no server at all.
 - `--session-id`: the runner picks it, so the run's record names the trace
   (`claude/projects/…/<session id>.jsonl` in the run's directory, kept as
   `~/transcripts/<run>/projects/…` in factory's home when the run is removed), and the
@@ -122,7 +122,7 @@ def argv(job: AgentJob) -> list[str]:
 
 
 # How Claude Code says the subscription's limit was reached. Read from 2.1.332's binary,
-# never seen live: the spike in docs/pilot/README.md ("The runner") is to see one.
+# never seen live: the spike in docs/README.md ("The runner") is to see one.
 _USAGE_WORDS = ("usage limit reached", "hit your limit", "limit reached")
 
 

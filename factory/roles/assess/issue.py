@@ -90,7 +90,7 @@ HOLD_LIFTED = "hold-lifted"
 # a run talked into it can't plant a hold on another repo (#3001).
 SOURCE = "Filed by the factory's assess stage for "
 # The severity scale (#3711): the labels github/labels.tf declares, most severe first. Their
-# meaning is in docs/pilot/README.md ("Severity"). GitHub matches label names without case.
+# meaning is in docs/README.md ("Severity"). GitHub matches label names without case.
 SEVERITIES = ("P0", "P1", "P2", "P3")
 REVISED_MAX = 500
 TITLE_MAX = 200

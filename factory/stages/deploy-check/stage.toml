@@ -12,7 +12,7 @@ cap_minutes = 30
 kubectl = true
 
 # The run reads Prometheus, alert state and Loki through the Grafana gate, its one MCP
-# server (#3275, docs/pilot/README.md "Grafana in a run").
+# server (#3275, docs/README.md "Grafana in a run").
 grafana = true
 
 # The run can call the tool gateway as itself (homelab#3991): its claim comes with a gateway

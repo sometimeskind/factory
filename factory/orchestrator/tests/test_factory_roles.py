@@ -2,6 +2,7 @@
 settings keep the limits every stage starts with."""
 
 import json
+import re
 
 import pytest
 from helpers_factory import RESULTS
@@ -829,3 +830,23 @@ def test_a_role_allows_the_gateway_s_tool_exactly_when_its_stage_has_the_gateway
 
 def test_only_the_deploy_check_stage_has_the_gateway():
     assert {name for name, stage in config.load().stages.items() if stage.gateway} == {"deploy-check"}
+
+
+@pytest.mark.parametrize("section", ["Grafana in a run", "The runner", "Severity"])
+def test_a_pointer_to_a_section_of_this_repos_docs_names_its_file(section):
+    """homelab#4381: these sections are in this repo's docs/README.md, not in homelab's
+    docs/pilot/README.md, where they were before the factory had a repo of its own."""
+    headings = {line.lstrip("#").strip() for line in (DEFINITION.parent / "docs" / "README.md").read_text().splitlines() if line.startswith("#")}
+    assert section in headings
+    stale = re.compile(rf'docs/pilot/README\.md\W+{section}"')
+    files = [
+        path for part in ("orchestrator", "stages", "roles") for path in sorted((DEFINITION / part).rglob("*"))
+        if path.suffix in (".py", ".toml", ".md") and "tests" not in path.parts
+    ]
+    assert files
+    assert [str(path.relative_to(DEFINITION)) for path in files if stale.search(path.read_text())] == []
+
+
+def test_the_assess_role_points_at_the_severity_scale_in_the_factory_clone():
+    text = (DEFINITION / "roles" / "assess" / "AGENTS.md").read_text()
+    assert '(`repos/factory/docs/README.md`, "Severity")' in text

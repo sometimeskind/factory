@@ -12,7 +12,7 @@ cap_minutes = 180
 kubectl = true
 
 # The run reads Prometheus, alert state and Loki through the Grafana gate, its one MCP
-# server (#3275, docs/pilot/README.md "Grafana in a run").
+# server (#3275, docs/README.md "Grafana in a run").
 grafana = true
 
 # A run is a background session, `claude --bg`, not `claude -p` (#3242): on this subscription
