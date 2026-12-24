@@ -7,6 +7,7 @@ from datetime import timedelta
 
 from helpers_factory import (
     APP,
+    HANDOFF,
     HEAD,
     HOMELAB,
     MERGE,
@@ -20,6 +21,7 @@ from helpers_factory import (
     pr,
     pr_assess_item,
     pr_item,
+    work_item,
 )
 
 from factory.orchestrator.reconciler import (
@@ -238,6 +240,63 @@ def test_a_closed_issue_a_pr_still_references_gets_nothing():
 
 def test_without_prs_or_operator_items_nothing_is_held():
     assert why(decide([issue()], [], [], CFG, NOW)) == [("assess", 101, ("new",))]
+
+
+# --- a draft a stopped work run left (homelab#4378) ---
+# A work run that gives up or forks leaves its PR a draft, and nothing on the PR side moves a
+# draft. It holds its issue only while a `work` item is open on that issue or on the PR.
+
+
+def factory_draft(**kw):
+    """The factory's own draft for issue 101: on fix/loop-101, by the App."""
+    return pr(**{"author": APP, "head_ref": "fix/loop-101", "is_draft": True, "issues": (101,), **kw})
+
+
+def test_an_issue_only_a_leftover_factory_draft_covers_is_an_orphan():
+    for repo in (HOMELAB, MUSIC):
+        assert why(sweep([issue()], prs=[factory_draft(repo=repo)])) == [("assess", 101, ("orphaned",))], repo
+    # The stopped run's own item is closed, and another issue's item is not this one's.
+    for item in (work_item(is_open=False), work_item(102)):
+        assert why(sweep([issue()], prs=[factory_draft()], items=[item])) == [("assess", 101, ("orphaned",))]
+    # Nor does the draft keep an edited issue from its usual item.
+    before = assessed(issue(body="old"))
+    assert why(held_decide([issue(body="new")], assessments=[before], prs=[factory_draft()])) == [("assess", 101, ("changed",))]
+
+
+def test_a_factory_draft_with_an_open_work_item_holds_its_issue():
+    # Queued or claimed, on the issue or, as a continuation, on the PR.
+    before = assessed(issue(body="old"))
+    for item in (work_item(), work_item(held_by="run:work-1"), pr_item("work", cause="conflict", held_by="run:work-1")):
+        assert sweep([issue()], prs=[factory_draft()], items=[item]) == []
+        assert held_decide([issue(body="new")], [item], [before], prs=[factory_draft()]) == []
+
+
+def test_an_operator_item_holds_an_issue_with_a_leftover_factory_draft():
+    before = assessed(issue(body="old"))
+    assert sweep([issue()], prs=[factory_draft()], operator=[operator_item()]) == []
+    assert held_decide([issue(body="new")], assessments=[before], prs=[factory_draft()], operator=[operator_item()]) == []
+    assert why(sweep([issue()], prs=[factory_draft()], operator=[operator_item(holds=False)])) == [("assess", 101, ("orphaned",))]
+
+
+def test_any_other_draft_and_a_ready_factory_pr_still_hold_the_issue():
+    for change in (
+        {"head_ref": "feat/101-a-change"}, {"head_ref": "fix/loop-101-again"}, {"author": "sometimeskind"}, {"author": HANDOFF},
+        {"is_draft": False},
+    ):
+        assert sweep([issue()], prs=[factory_draft(**change)]) == [], change
+        assert held_decide([issue()], prs=[factory_draft(**change)]) == [], change
+    # Beside a leftover draft too.
+    assert sweep([issue()], prs=[factory_draft(), pr(13, issues=(101,), is_draft=True)]) == []
+
+
+def test_the_wake_after_a_forks_answered_decision_is_kept_beside_the_factory_draft():
+    # The fork's decision holds the issue; its answer closes it, and the board wakes assess.
+    waiting = assess_item(reasons=["operator-items-closed"])
+    forked = work_item(is_open=False)
+    assert held_decide([issue()], [waiting, forked], [assessed(issue())], prs=[factory_draft()]) == []
+    # Someone else's draft covers the issue, so there the wake is superseded as before.
+    (action,) = held_decide([issue()], [waiting, forked], [assessed(issue())], prs=[pr(issues=(101,), is_draft=True)])
+    assert (action.kind, action.why) == ("supersede", ("held",))
 
 
 # --- a sub-issue closed (#3480) ---
