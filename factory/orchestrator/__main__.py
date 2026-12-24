@@ -629,6 +629,7 @@ async def _report_issues(
     branches: dict[str, tuple[Branch, ...] | None],
     items: list[dict],
     operator_items: list[dict],
+    now: datetime,
 ) -> None:
     """Send the board every open issue of the repos whose issues are read, with its state, from
     what this pass read (homelab#4338). Like the tick's status it is a view: a refused or failed
@@ -639,7 +640,7 @@ async def _report_issues(
     entries: list[dict] = []
     try:
         for repo in repos:
-            states = issue_state.compute(repo, issues, prs, branches, items, operator_items, cfg.parked_label)
+            states = issue_state.compute(repo, issues, prs, branches, items, operator_items, now, cfg.parked_label)
             entries += issue_state.report(issues, states, repo)
         await board.report_issues(repos, entries)
     except Exception as exc:  # noqa: BLE001 - the board's refusal is the message
@@ -841,7 +842,7 @@ async def tick(
     # After the writes, so it never holds one up, and whatever `errors` has: every read the
     # states rest on succeeded, or the pass would have ended there.
     if cfg.mode == "write":
-        await _report_issues(cfg, board, issues, prs, branches, items, operator_items)
+        await _report_issues(cfg, board, issues, prs, branches, items, operator_items, now)
     # The heartbeat says "a pass finished without an error": the board exports its time, and
     # the ReconcilerStale alert reads it. Only a pass that may write records one.
     beat = "no"

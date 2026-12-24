@@ -3,7 +3,7 @@ chunk 2 of homelab#4123): the rules and precedence of homelab's `scripts/backlog
 (`classify`, `pr_issues`, `claim_branches`, `through_sub_issues`, `compute`), plus
 `pipeline`, an issue a stage item is open on.
 
-Pure: issues, PRs, branches and board items in, states out. No `gh`, no board call, no I/O.
+Pure: issues, PRs, branches, board items and the pass's time in, states out. No `gh`, no board call, no I/O.
 Each writing pass of the tick calls `compute` and sends the board what `report` makes of the
 states (homelab#4338, `__main__._report_issues`).
 
@@ -15,11 +15,14 @@ States, first match wins:
                   `pipeline`: the operator's item holds the issue, whatever a stage does
     pipeline      a stage item (`STAGE_KINDS`) is open on it: its own issue, its ticket, or
                   a PR that references it (a `review` or `deploy-check` item on its PR).
-                  Ahead of every PR-based state: the factory is moving it
+                  Ahead of every PR-based state: the factory is moving it. An assess item
+                  that waits for a date (`waits_until`) is not counted: nothing moves until then
     blocked       an open, ready PR references it and its head's `pipeline/review` is
                   `failure`: the review blocked it (#3953)
     review        an open, ready PR references it
     someone-else  a draft PR references it, or a branch claims it (`claims`)
+    waiting       its assess item waits for a date still ahead (homelab#3538): an assess run
+                  closed as `wait`. The reason says the date
     queue         none of the above
 
 A PR references an issue as the script's `pr_issues` reads it: a factory branch
@@ -33,14 +36,14 @@ A branch claims an issue as the script's `claim_branches` reads it: named for an
 head of a closed or merged PR from it (a leftover). A branch whose closed heads could not be
 read (`Branch.closed_heads` None), or a repo whose branch list could not be read, claims
 nothing. The issue it might claim is marked `incomplete` when that could change its state:
-when, without the claim, the issue is in `queue`, where a claim would make it
+when, without the claim, the issue is in `waiting` or `queue`, where a claim would make it
 `someone-else`. `report` leaves an incomplete state out.
 
 Then the script's sub-issue pass (`through_sub_issues`, #3532): a parent in `queue` with an
 open sub-issue, every open sub-issue an issue of the issue repo in `operator`, `blocked` or
 `review` (`OPERATOR_STATES`), waits on the operator and moves to `operator`, repeated until
 nothing changes. A sub-issue in another repo, one the read of open issues does not have, or
-one in `pipeline` keeps the parent where it is. A parent it moves is `incomplete` when it was
+one in `pipeline` or `waiting` keeps the parent where it is. A parent it moves is `incomplete` when it was
 before, or when any of those sub-issues is, at any depth (homelab#4337).
 """
 
@@ -48,16 +51,21 @@ import re
 import unicodedata
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from typing import Any
 
 from .config import STAGE_NAMES
 from .github import DEPENDENCY_AUTHORS, NAMED_BRANCH, Branch, Issue, PullRequest
 
-STATES = ("parked", "operator", "pipeline", "blocked", "review", "someone-else", "queue")
+STATES = ("parked", "operator", "pipeline", "blocked", "review", "someone-else", "waiting", "queue")
 # The states that wait on the operator: a parent whose open sub-issues are all in one of
 # these waits on the operator too. `blocked` does, since an approval overrides the review's
-# block (#3953); `pipeline` does not, the factory is on it.
+# block (#3953); `pipeline` does not, the factory is on it, and neither does `waiting`.
 OPERATOR_STATES = ("operator", "blocked", "review")
+# The states a branch's claim would change to `someone-else`.
+UNCLAIMED_STATES = ("waiting", "queue")
+# The board's reason on the assess item it writes for an assess run's `wait` close.
+DATED = "dated"
 # The board's stage kinds: every stage a stage.toml may define, and `merge`, the tick's script.
 STAGE_KINDS = frozenset(STAGE_NAMES) | {"merge"}
 # The factory's branch is fix/loop-<N>; the first rollout's was fix/loop-<N>-<slug>.
@@ -142,6 +150,17 @@ def _about(item: Mapping[str, Any], by_pr: Mapping[tuple[str, int], set[int]] | 
     return found
 
 
+def waits_until(item: Mapping[str, Any], now: datetime) -> datetime | None:
+    """The date still ahead that an open assess item waits for, None when it waits for none
+    (homelab#3538). Only a `dated` item waits: a new issue's is deferred too, for the minutes
+    its filing takes to settle, and that one is in the pipeline. So is one whose date passed."""
+    until = item.get("deferred_until")
+    if item.get("kind") != "assess" or item.get("held_by") or DATED not in (item.get("reasons") or []) or not until:
+        return None
+    date = datetime.fromisoformat(until)
+    return date if date > now else None
+
+
 def _ref(pr: PullRequest) -> str:
     return f"{pr.repo.split('/')[-1]}#{pr.number}"
 
@@ -152,6 +171,7 @@ def _classify(
     branches: list[str],
     operator: int,
     stages: list[str],
+    until: datetime | None,
     parked_label: str,
 ) -> tuple[str, str]:
     ready = [pr for pr in prs if not pr.is_draft]
@@ -177,6 +197,8 @@ def _classify(
         if branches:
             said.append("branch " + ", ".join(branches))
         return "someone-else", "; ".join(said)
+    if until:
+        return "waiting", f"assess again on {until.astimezone(UTC):%Y-%m-%d}"
     return "queue", "no item, and nothing claims it"
 
 
@@ -217,6 +239,7 @@ def compute(
     branches: Mapping[str, Sequence[Branch] | None],
     pipeline_items: Sequence[Mapping[str, Any]],
     operator_items: Sequence[Mapping[str, Any]],
+    now: datetime,
     parked_label: str = "parked",
 ) -> list[IssueState]:
     """Every open issue of `issue_repo`, by number, with its state.
@@ -224,7 +247,8 @@ def compute(
     `issues` and `prs` are the pass's read (closed ones are left out here), `branches` the
     branches of each repo the read listed them for (`Read.branches`), `pipeline_items` the
     board's items as `list_pipeline_items` gives them (stage items are taken from them), and
-    `operator_items` the operator's open items as `list_operator_items` gives them."""
+    `operator_items` the operator's open items as `list_operator_items` gives them. `now` is
+    the pass's time, which a dated assess item's date is read against."""
     open_issues = sorted((i for i in issues if i.repo == issue_repo and i.is_open), key=lambda i: i.number)
     numbers = {issue.number for issue in open_issues}
     open_prs = [pr for pr in prs if pr.state == "open"]
@@ -243,10 +267,15 @@ def compute(
             for number in _about(item, None, issue_repo):
                 held.setdefault(number, set()).add(str(item.get("id") or f"#{index}"))
     staged: dict[int, list[str]] = {}
+    waits: dict[int, datetime] = {}
     for item in pipeline_items:
         if item.get("open") and item.get("kind") in STAGE_KINDS:
+            until = waits_until(item, now)
             for number in _about(item, by_pr, issue_repo):
-                staged.setdefault(number, []).append(item["kind"])
+                if until:
+                    waits[number] = min(until, waits.get(number, until))
+                else:
+                    staged.setdefault(number, []).append(item["kind"])
 
     states: dict[int, IssueState] = {}
     for issue in open_issues:
@@ -256,9 +285,10 @@ def compute(
             claimed.get(issue.number, []),
             len(held.get(issue.number, ())),
             staged.get(issue.number, []),
+            waits.get(issue.number),
             parked_label,
         )
-        states[issue.number] = IssueState(issue.number, state, reason, state == "queue" and issue.number in unread)
+        states[issue.number] = IssueState(issue.number, state, reason, state in UNCLAIMED_STATES and issue.number in unread)
     _through_sub_issues(states, open_issues, issue_repo)
     return list(states.values())
 

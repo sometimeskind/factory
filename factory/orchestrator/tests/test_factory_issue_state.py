@@ -1,6 +1,6 @@
 """Each open issue's state (issue_state.py, homelab#4204): homelab's
 `scripts/tests/test_backlog_queue.py` ported case by case, each named after the script's test
-it ports, and the cases of `pipeline`, the branch claims the read could not settle, and the
+it ports, and the cases of `pipeline` and `waiting`, the branch claims the read could not settle, and the
 module's purity.
 
 Not ported, since the module reads nothing itself: the script's board gauge reads
@@ -10,6 +10,7 @@ rendering (`compute`'s sort, `render`, `main`), which are a report's, not a stat
 
 import ast
 import dataclasses
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
@@ -74,7 +75,7 @@ def items_on(number, count):
 
 
 def states(issues, prs=(), items=(), branches=None, pipeline=()):
-    found = compute(HOMELAB, issues, prs, branches or {HOMELAB: ()}, pipeline, items)
+    found = compute(HOMELAB, issues, prs, branches or {HOMELAB: ()}, pipeline, items, NOW)
     return {row.number: row for row in found}
 
 
@@ -315,6 +316,62 @@ def test_a_pipeline_sub_issue_does_not_move_its_parent():
     assert "pipeline" not in OPERATOR_STATES
 
 
+# ---------------------------------------------------------------- waiting (homelab#3538)
+def dated(number=100, ahead=timedelta(days=17), reasons=("dated",), **kw):
+    """The assess item the board writes for a `wait` close, deferred `ahead` of the pass."""
+    return assess_item(number, reasons=reasons, **kw) | {"deferred_until": (NOW + ahead).isoformat()}
+
+
+def test_an_issue_whose_assess_waits_for_a_date_is_waiting():
+    got = state_of(iss(), pipeline=[dated()])
+    assert said(got) == ("waiting", "assess again on 2026-12-11") and not got.incomplete
+    assert STATES.index("someone-else") < STATES.index("waiting") < STATES.index("queue")
+    assert "waiting" not in OPERATOR_STATES
+
+
+@pytest.mark.parametrize("item", [
+    dated(ahead=-timedelta(minutes=1)),
+    dated(ahead=timedelta()),
+    dated(ahead=timedelta(minutes=10), reasons=("new",)),
+    dated(held_by="run:assess-1"),
+    assess_item(100, reasons=("dated",)),
+    assess_item(100, reasons=("dated",)) | {"deferred_until": None},
+], ids=["passed", "due-now", "a-new-issue-s-ten-minutes", "claimed", "no-date", "null-date"])
+def test_an_assess_item_that_waits_for_no_date_ahead_is_pipeline(item):
+    assert said(state_of(iss(), pipeline=[item])) == ("pipeline", "open stage item(s): assess")
+
+
+def test_every_other_state_wins_over_waiting():
+    wait = [dated()]
+    assert state_of(iss(labels=["parked"]), pipeline=wait).state == "parked"
+    assert state_of(iss(), items=1, pipeline=wait).state == "operator"
+    assert said(state_of(iss(), pipeline=[*wait, work_item(100)])) == ("pipeline", "open stage item(s): work")
+    assert state_of(iss(), [opr(1, "fix/loop-100", review=("failure", "why"))], pipeline=wait).state == "blocked"
+    assert state_of(iss(), [opr(1, "fix/loop-100")], pipeline=wait).state == "review"
+    assert state_of(iss(), [opr(1, "fix/loop-100", draft=True)], pipeline=wait).state == "someone-else"
+    claimed = {HOMELAB: [Branch("fix/100-live", "aaa", 100, ())]}
+    assert state_of(iss(), branches=claimed, pipeline=wait).state == "someone-else"
+
+
+def test_a_closed_dated_item_and_another_issues_are_not_waiting():
+    assert state_of(iss(), pipeline=[dated(is_open=False), dated(101)]).state == "queue"
+
+
+def test_a_waiting_issue_a_branch_might_claim_is_left_out_of_the_report():
+    unread = {HOMELAB: [Branch("fix/100-maybe", "aaa", 100, None)]}
+    got = state_of(iss(), branches=unread, pipeline=[dated()])
+    assert got.state == "waiting" and got.incomplete
+    one = issue(100, created_at=NOW)
+    assert reported(one, branches=unread, pipeline=[dated()]) == {}
+    assert reported(one, pipeline=[dated()])[100]["state"] == "waiting"
+
+
+def test_a_waiting_sub_issue_does_not_move_its_parent_and_a_waiting_parent_stays():
+    parent = iss(1, subs=[(2, "OPEN"), (3, "OPEN")])
+    assert states([parent, iss(2), iss(3)], items=items_on(2, 1), pipeline=[dated(3)])[1].state == "queue"
+    assert states([iss(1, subs=[(2, "OPEN")]), iss(2)], items=items_on(2, 1), pipeline=[dated(1)])[1].state == "waiting"
+
+
 # ---------------------------------------------------------------- the operator's items
 def test_an_item_that_does_not_hold_or_is_on_a_pr_is_not_the_operator():
     assert state_of(iss(), items=0).state == "queue"
@@ -379,8 +436,8 @@ def test_closed_issues_and_other_repos_issues_get_no_state():
 
 
 # ---------------------------------------------------------------- the board's report
-def reported(*issues, items=(), branches=None):
-    found = compute(HOMELAB, issues, [], branches or {HOMELAB: ()}, [], items)
+def reported(*issues, items=(), branches=None, pipeline=()):
+    found = compute(HOMELAB, issues, [], branches or {HOMELAB: ()}, pipeline, items, NOW)
     return {entry["number"]: entry for entry in report(issues, found, HOMELAB)}
 
 

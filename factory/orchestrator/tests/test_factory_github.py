@@ -2296,7 +2296,7 @@ def test_a_branch_in_a_satellite_named_for_an_open_issue_claims_it_unless_it_is_
     hub = GitHub(tmp_path / "satellite.json", gh)
     satellite = hub.settle_branches(MUSIC, hub.read(SATELLITE, now=NOW, **KW), {i.number for i in issues.issues if i.is_open})
     branches = {HOMELAB: issues.branches, MUSIC: satellite.branches}
-    states = {row.number: row for row in compute(HOMELAB, issues.issues, [*issues.prs, *satellite.prs], branches, [], [])}
+    states = {row.number: row for row in compute(HOMELAB, issues.issues, [*issues.prs, *satellite.prs], branches, [], [], NOW)}
     assert (states[103].state, states[103].incomplete) == (state, False)
     assert ("music-pipeline:fix/103-elsewhere" in states[103].reason) == (state == "someone-else")
 
