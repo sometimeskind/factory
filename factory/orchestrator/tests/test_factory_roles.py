@@ -624,7 +624,7 @@ def test_assess_hands_an_issue_too_large_for_work_to_the_plan_stage():
     decide = " ".join(steps.split("11. **Decide from the rubric.**", 1)[1].split("\n12. ", 1)[0].split())
     assert "the gate fails only on its size or its repositories" in decide
     assert "`plan`, with the `plan` field (`why` `repositories`, or `size` when it is one repository) and no `session` item" in decide
-    assert "the gate fails on anything else (a work doc, a file under `.claude/` or `.github/workflows/`, a first step that is the operator's)" in decide
+    assert "the gate fails on anything else (a work doc, a file under `.claude/`, `.github/workflows/`, `work/` or `docs/_agent/`, a first step that is the operator's)" in decide
     assert "`plan`, with one `session` item whose `prompt`" in decide
     assert "If it still can't be located without the live system or the web, `plan` with a `session` item" in decide
     parent = " ".join(text.split("## A parent with an Order list", 1)[1].split("\n## ", 1)[0].split())

@@ -213,9 +213,10 @@ answer.
       repository; the issue has no work doc (`work/<number>-*.md` on the default branch: an
       effort with one is an interactive session's); its first step is not the operator's;
       and no file it changes is under a `.claude/` directory at any depth (Claude Code
-      refuses an agent's edits there) or under `.github/workflows/` (the stage's token may
-      not push it). An image's digest bump in homelab is not a second repository when the
-      image is in `[[chain.images]]` of `factory/factory.toml` (a satellite's, and
+      refuses an agent's edits there), under `.github/workflows/` (the stage's token may
+      not push it), or under `work/` or `docs/_agent/` at the repository's root (the stage's
+      git script refuses both: they are an interactive session's to write). An image's
+      digest bump in homelab is not a second repository when the image is in `[[chain.images]]` of `factory/factory.toml` (a satellite's, and
       factory-board's since homelab#3864): Renovate opens that bump and the factory merges
       it, so an issue whose only homelab part is that bump is `work` in the image's own
       repository (a factory-board issue is `work` in `sometimeskind/factory-board`). Its
@@ -242,10 +243,10 @@ answer.
       (`why` `repositories`, or `size` when it is one repository) and no `session` item. The plan stage splits the issue
       into an Order list ([Handing an issue to the plan stage](#handing-an-issue-to-the-plan-stage)).
     - No check failed but the gate fails on anything else (a work doc, a file under
-      `.claude/` or `.github/workflows/`, a first step that is the operator's), whatever its
-      size or repositories: `plan`, with one `session` item whose `prompt` is one line a
-      fresh session can start from: the issue, what to plan or which step of its work doc
-      is next, what you found.
+      `.claude/`, `.github/workflows/`, `work/` or `docs/_agent/`, a first step that is the
+      operator's), whatever its size or repositories: `plan`, with one `session` item whose
+      `prompt` is one line a fresh session can start from: the issue, what to plan or which
+      step of its work doc is next, what you found.
     - Only `located` failed: read further first. If it still can't be located without the
       live system or the web, `plan` with a `session` item.
 12. **Write what the outcome needs, then the result.**
@@ -460,10 +461,10 @@ operator's item is needed. Its fields:
 - `note`: one line, what to look at: the files, the chunk or the unmet rows, what you found.
 
 The rest still goes to the operator as a `session` item, with no `plan` field, whatever the
-issue's size or repositories: an issue with a work doc, a change under `.claude/` or
-`.github/workflows/`, a first step that is the operator's, `located` still failing after
-reading further, a sub-issue whose link was refused, and an issue to revise with the
-operator (step 9).
+issue's size or repositories: an issue with a work doc, a change under `.claude/`,
+`.github/workflows/`, `work/` or `docs/_agent/`, a first step that is the operator's,
+`located` still failing after reading further, a sub-issue whose link was refused, and an
+issue to revise with the operator (step 9).
 
 ## An item about a pull request
 
