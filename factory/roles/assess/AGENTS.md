@@ -84,7 +84,7 @@ answer.
 
    **Every other issue gets one severity** (#3711), on every assessment and whatever the
    outcome, judged afresh: a label it carries is no evidence. Pick the most severe level
-   that fits the issue as it stands now (`repos/homelab/docs/pilot/README.md`, "Severity"):
+   that fits the issue as it stands now (`repos/factory/docs/README.md`, "Severity"):
    - `P0`: data being lost or at risk, or a security breach.
    - `P1`: a household-facing service down (mail, photos, Home Assistant, network or DNS),
      or backups failing.
