@@ -1194,6 +1194,8 @@ class SystemdRunner:
             resume=resume,
             model=None if model == role_model else model,
             mcp_config=f"{run_dir}/kit/mcp.json" if mcp else None,
+            tools=self._cfg.stages[stage].tools,
+            static_system_prompt=self._cfg.stages[stage].static_system_prompt,
         )
         try:
             agent = {"harness": harness.NAME, "argv": harness.argv(job)}

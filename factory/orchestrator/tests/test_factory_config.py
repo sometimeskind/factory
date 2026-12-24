@@ -2,6 +2,7 @@
 not a default."""
 
 import copy
+import json
 import re
 import tomllib
 from datetime import timedelta
@@ -405,6 +406,14 @@ def test_run_mode_takes_several_switched_on_stages():
         (lambda s: s["work"].update(harness="agy"), "harness is one of claude, claude-bg"),
         (lambda s: s["work"].update(harness="bg"), "harness is one of"),
         (lambda s: s["work"].update(harness=True), "harness must be a str"),
+        (lambda s: s["review"].update(tools="Bash"), "tools must be a list"),
+        (lambda s: s["review"].update(tools=[]), "tools names no tool"),
+        (lambda s: s["review"].update(tools=["Bash", "default"]), "is not a built-in tool's name"),
+        (lambda s: s["review"].update(tools=["Bash(git *)"]), "is not a built-in tool's name"),
+        (lambda s: s["review"].update(tools=[True]), "is not a built-in tool's name"),
+        (lambda s: s["review"].update(static_system_prompt="yes"), "static_system_prompt must be a bool"),
+        (lambda s: s["work"].update(harness="claude-bg", tools=["Bash"]), "only the claude harness"),
+        (lambda s: s["work"].update(harness="claude-bg", static_system_prompt=True), "only the claude harness"),
     ],
 )
 def test_a_wrong_stage_definition_is_refused(change, says):
@@ -431,6 +440,18 @@ def test_a_stage_may_have_the_tool_gateway():
     stages["work"]["gateway"] = "yes"
     with pytest.raises(config.ConfigError, match="gateway"):
         parse(stages=stages)
+
+
+def test_only_the_committed_deploy_check_runs_lean():
+    # homelab#3890, step 1: a trial on deploy-check alone; the other stages follow only if it holds.
+    stages = config.load().stages
+    assert {name for name, stage in stages.items() if stage.tools or stage.static_system_prompt} == {"deploy-check"}
+    lean = stages["deploy-check"]
+    assert lean.tools == ("Bash", "Read", "Write", "Edit") and lean.static_system_prompt
+    # Every built-in tool the role allows is one the run has.
+    settings = json.loads((config.DEFAULT_PATH.parent / "roles" / "deploy-check" / "settings.json").read_text())
+    allowed = {rule.split("(")[0] for rule in settings["permissions"]["allow"] if not rule.startswith("mcp__")}
+    assert allowed <= set(lean.tools)
 
 
 def test_only_the_committed_work_stage_runs_in_the_background():

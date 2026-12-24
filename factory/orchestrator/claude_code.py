@@ -20,6 +20,10 @@ phase 0 tested (homelab#3001; docs/README.md, "The runner"):
 - `--strict-mcp-config`: no MCP server but the run's own `--mcp-config`, so never the board.
   A stage with `grafana = true` gets `kit/mcp.json`, the Grafana gate's socket (#3275,
   docs/README.md, "Grafana in a run"); a stage without starts with no server at all.
+- `--tools` and `--exclude-dynamic-system-prompt-sections`, for a stage whose `stage.toml` has
+  `tools` or `static_system_prompt` (homelab#3890): only the built-in tools the role uses, on
+  top of the role's denies. Without `ToolSearch` among them the MCP tools are loaded at the
+  start, not searched for (seen with 2.1.358 on 2026-12-24).
 - `--session-id`: the runner picks it, so the run's record names the trace
   (`claude/projects/…/<session id>.jsonl` in the run's directory, kept as
   `~/transcripts/<run>/projects/…` in factory's home when the run is removed), and the
@@ -61,6 +65,12 @@ class AgentJob:
     model: str | None = None
     # The run's MCP config (`kit/mcp.json`: the Grafana gate, #3275), or None for no server.
     mcp_config: str | None = None
+    # The built-in tools the session has at all (`--tools`, homelab#3890). Empty: Claude Code's
+    # default set. MCP tools are not built-ins: they come with `mcp_config` either way.
+    tools: tuple[str, ...] = ()
+    # `--exclude-dynamic-system-prompt-sections`: the per-machine sections (directory,
+    # environment, git status) go into the first message, out of the system prompt.
+    static_system_prompt: bool = False
 
 
 @dataclass(frozen=True)
@@ -113,6 +123,9 @@ def argv(job: AgentJob) -> list[str]:
         *(("--model", job.model) if job.model else ()),
         "--append-system-prompt-file", job.system_prompt_file,
         "--permission-mode", "dontAsk",
+        # Variadic, as --mcp-config is: one value, and a flag always follows it.
+        *(("--tools", ",".join(job.tools)) if job.tools else ()),
+        *(("--exclude-dynamic-system-prompt-sections",) if job.static_system_prompt else ()),
         # Variadic: a flag must follow it, or the prompt would be read as a second config.
         *(("--mcp-config", job.mcp_config) if job.mcp_config else ()),
         "--strict-mcp-config",

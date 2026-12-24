@@ -19,6 +19,12 @@ grafana = true
 # token, which its unit holds as a credential. The gateway's one tool so far is whoami.
 gateway = true
 
+# A lean fixed prompt, on trial here alone (homelab#3890, step 1): only the built-in tools the
+# role uses, and the per-machine sections in the first message. The role's rules still decide
+# what each tool may do. To undo it, take both keys out.
+tools = ["Bash", "Read", "Write", "Edit"]
+static_system_prompt = true
+
 # Where a run sits while it holds its claim (see stages/assess/stage.toml).
 [[seats]]
 name = "nairobi"
