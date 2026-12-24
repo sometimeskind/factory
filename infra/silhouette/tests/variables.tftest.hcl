@@ -14,6 +14,10 @@ override_module {
 
 # The bootstrap charts, stubbed: the tests stay offline (no chart downloads).
 override_data {
+  target = data.helm_template.cilium
+  values = { manifest = "apiVersion: apps/v1\nkind: DaemonSet\nmetadata:\n  name: cilium\n  namespace: kube-system\n" }
+}
+override_data {
   target = data.helm_template.sealed_secrets
   values = { manifest = "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: sealed-secrets\n  namespace: sealed-secrets\n" }
 }

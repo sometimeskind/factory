@@ -30,6 +30,12 @@ variable "kubernetes_version" {
 
 # --- Bootstrap charts. Bumped by hand; a bump reaches the node through `talosctl upgrade-k8s` ---
 
+variable "cilium_version" {
+  description = "Cilium Helm chart version. Its compatibility matrix caps kubernetes_version (README.md, \"Upgrades\")"
+  type        = string
+  default     = "1.20.5"
+}
+
 variable "argocd_version" {
   description = "ArgoCD Helm chart version"
   type        = string

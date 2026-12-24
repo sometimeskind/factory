@@ -17,6 +17,10 @@ override_module {
 
 # The bootstrap charts, stubbed: the tests stay offline (no chart downloads).
 override_data {
+  target = data.helm_template.cilium
+  values = { manifest = "apiVersion: apps/v1\nkind: DaemonSet\nmetadata:\n  name: cilium\n  namespace: kube-system\n" }
+}
+override_data {
   target = data.helm_template.sealed_secrets
   values = { manifest = "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: sealed-secrets\n  namespace: sealed-secrets\n" }
 }
@@ -46,9 +50,9 @@ run "render" {
       for d in split("\n---\n", data.talos_machine_configuration.this.machine_configuration) :
       try(yamldecode(d).kind, "v1alpha1") if trimspace(d) != ""
       ])) == join(",", [
-      "DiscoveryIdentityConfig", "DiscoveryServiceConfig", "FilesystemTrimConfig", "HostnameConfig", "KubeAPIServerCAConfig", "KubeAPIServerConfig", "KubeAdmissionControlConfig", "KubeAggregatorCAConfig", "KubeAuditPolicyConfig", "KubeAuthenticationConfig", "KubeAuthorizerConfig", "KubeAuthorizerConfig", "KubeClusterConfig", "KubeControllerManagerConfig", "KubeCoreDNSConfig", "KubeEtcdEncryptionConfig", "KubeFlannelCNIConfig", "KubeInlineManifestConfig", "KubeInlineManifestConfig", "KubeNetworkConfig", "KubeNodeConfig", "KubePrismConfig", "KubeProxyConfig", "KubeSchedulerConfig", "KubeServiceAccountConfig", "KubeletConfig", "ResolverConfig", "SecurityProfileConfig", "UnattendedInstallConfig", "UserVolumeConfig", "VolumeConfig", "v1alpha1",
+      "DiscoveryIdentityConfig", "DiscoveryServiceConfig", "FilesystemTrimConfig", "HostnameConfig", "KubeAPIServerCAConfig", "KubeAPIServerConfig", "KubeAdmissionControlConfig", "KubeAggregatorCAConfig", "KubeAuditPolicyConfig", "KubeAuthenticationConfig", "KubeAuthorizerConfig", "KubeAuthorizerConfig", "KubeClusterConfig", "KubeControllerManagerConfig", "KubeCoreDNSConfig", "KubeEtcdEncryptionConfig", "KubeInlineManifestConfig", "KubeInlineManifestConfig", "KubeInlineManifestConfig", "KubeNetworkConfig", "KubeNodeConfig", "KubePrismConfig", "KubeProxyConfig", "KubeSchedulerConfig", "KubeServiceAccountConfig", "KubeletConfig", "ResolverConfig", "SecurityProfileConfig", "UnattendedInstallConfig", "UserVolumeConfig", "VolumeConfig", "v1alpha1",
     ])
-    error_message = "Document set changed. Flannel and kube-proxy stay (Talos defaults). Other changes mean the contract or provider moved (local.talos_config_contract)."
+    error_message = "Document set changed. No KubeFlannelCNIConfig (Cilium is the CNI). Other changes mean the contract or provider moved (local.talos_config_contract)."
   }
   assert {
     condition = alltrue([
@@ -89,12 +93,33 @@ run "render" {
   }
 
   assert {
+    condition     = [for d in split("\n---\n", data.talos_machine_configuration.this.machine_configuration) : yamldecode(d) if try(yamldecode(d).kind, "") == "KubeProxyConfig"][0].enabled == false
+    error_message = "KubeProxyConfig must set enabled: false (Cilium replaces kube-proxy). Deleting the document is not enough: Talos falls back to v1alpha1, which defaults kube-proxy to enabled."
+  }
+
+  assert {
+    condition = (
+      yamldecode([for d in split("\n---\n", data.talos_machine_configuration.this.machine_configuration) : yamldecode(d) if try(yamldecode(d).kind, "") == "KubeInlineManifestConfig" && try(yamldecode(d).name, "") == "cilium"][0].manifest).kind == "DaemonSet" &&
+      yamldecode([for d in split("\n---\n", data.talos_machine_configuration.this.machine_configuration) : yamldecode(d) if try(yamldecode(d).kind, "") == "KubeInlineManifestConfig" && try(yamldecode(d).name, "") == "cilium"][0].manifest).metadata.name == "cilium"
+    )
+    error_message = "The config must carry the Cilium chart's render as an inline manifest: with flannel gone, a rebuilt node has no other CNI."
+  }
+
+  assert {
+    condition = (
+      [for d in split("\n---\n", data.talos_machine_configuration.this.machine_configuration) : yamldecode(d) if try(yamldecode(d).kind, "") == "KubeNetworkConfig"][0].podSubnets == ["10.244.0.0/16"] &&
+      yamldecode(data.helm_template.cilium.values[1]).ipv4NativeRoutingCIDR == "10.244.0.0/16" &&
+      yamldecode(data.helm_template.cilium.values[0]).kubeProxyReplacement == true
+    )
+    error_message = "Cilium must replace kube-proxy, and its native routing CIDR must be the cluster's pod subnet: traffic outside it is masqueraded."
+  }
+
+  assert {
     condition = (
       [for d in split("\n---\n", data.talos_machine_configuration.this.machine_configuration) : yamldecode(d) if try(yamldecode(d).kind, "") == "SecurityProfileConfig"][0].workloadIsolation == true &&
-      [for d in split("\n---\n", data.talos_machine_configuration.this.machine_configuration) : yamldecode(d) if try(yamldecode(d).kind, "") == "VolumeConfig" && try(yamldecode(d).name, "") == "EPHEMERAL"][0].mount.secure == true &&
-      try([for d in split("\n---\n", data.talos_machine_configuration.this.machine_configuration) : yamldecode(d) if try(yamldecode(d).kind, "") == "KubeProxyConfig"][0].enabled, true) != false
+      [for d in split("\n---\n", data.talos_machine_configuration.this.machine_configuration) : yamldecode(d) if try(yamldecode(d).kind, "") == "VolumeConfig" && try(yamldecode(d).name, "") == "EPHEMERAL"][0].mount.secure == true
     )
-    error_message = "Keep the Talos defaults: workload isolation, a secure /var, and kube-proxy (flannel, no Cilium yet)."
+    error_message = "Keep the Talos defaults: workload isolation and a secure /var."
   }
   assert {
     condition = (
@@ -107,11 +132,11 @@ run "render" {
   }
   assert {
     condition = (
-      join(",", sort([for d in split("\n---\n", data.talos_machine_configuration.this.machine_configuration) : yamldecode(d).name if try(yamldecode(d).kind, "") == "KubeInlineManifestConfig"])) == "argocd,sealed-secrets" &&
+      join(",", sort([for d in split("\n---\n", data.talos_machine_configuration.this.machine_configuration) : yamldecode(d).name if try(yamldecode(d).kind, "") == "KubeInlineManifestConfig"])) == "argocd,cilium,sealed-secrets" &&
       strcontains([for d in split("\n---\n", data.talos_machine_configuration.this.machine_configuration) : yamldecode(d) if try(yamldecode(d).kind, "") == "KubeInlineManifestConfig" && try(yamldecode(d).name, "") == "argocd"][0].manifest, "path: deploy/silhouette") &&
       strcontains([for d in split("\n---\n", data.talos_machine_configuration.this.machine_configuration) : yamldecode(d) if try(yamldecode(d).kind, "") == "KubeInlineManifestConfig" && try(yamldecode(d).name, "") == "argocd"][0].manifest, "repoURL: https://github.com/sometimeskind/factory.git") &&
       strcontains([for d in split("\n---\n", data.talos_machine_configuration.this.machine_configuration) : yamldecode(d) if try(yamldecode(d).kind, "") == "KubeInlineManifestConfig" && try(yamldecode(d).name, "") == "sealed-secrets"][0].manifest, "\"kind\": \"Namespace\"")
     )
-    error_message = "silhouette bootstraps its own Sealed Secrets and ArgoCD, and the root app syncs deploy/silhouette of the factory repo."
+    error_message = "silhouette bootstraps Cilium and its own Sealed Secrets and ArgoCD, and the root app syncs deploy/silhouette of the factory repo."
   }
 }

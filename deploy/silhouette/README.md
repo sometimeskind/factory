@@ -40,8 +40,9 @@ Every PR here needs the operator's approval, and whatever merges here runs on th
   - A job pod runs as `runner`, never root, mounts only its runner's workspace volume `work-runner-<n>`, gets
     no service account token, and is held to 6 GB (`job-template.yaml`).
   - The runner's ServiceAccount may manage pods, Jobs and Secrets in `ci-runner` only.
-- **Egress is open**, as on pilot: flannel enforces no NetworkPolicy. Cilium or an egress proxy
-  is an open decision on homelab#4241.
+- **Egress is open**, as on pilot: no NetworkPolicy selects these pods. silhouette's CNI is Cilium
+  ([`infra/silhouette/`](../../infra/silhouette/README.md)), which enforces one where it exists.
+  The policies of the factory's run pods are homelab#4356.
 - **Cutover** is a homelab PR: Validate's `runs-on: [self-hosted, silhouette]` plus `container:`.
 
 ## The factory's read account (homelab#4349)

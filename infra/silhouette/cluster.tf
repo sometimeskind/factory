@@ -1,6 +1,7 @@
 # The factory host: one Talos node on the Beelink (N5095, 128 GB M.2 SATA SSD), a cluster of its
-# own, separate from the home cluster it changes (homelab#3898). Talos defaults (flannel, kube-proxy);
-# its workloads come from its own ArgoCD (bootstrap.tf, homelab#4239): the CI runner (homelab#4214) and the
+# own, separate from the home cluster it changes (homelab#3898). Cilium is its CNI, in place of
+# Talos's flannel and kube-proxy, so NetworkPolicy is enforced (homelab#4411).
+# Its workloads come from its own ArgoCD (bootstrap.tf, homelab#4239): the CI runner (homelab#4214) and the
 # factory's runs (homelab#3913) move onto it later. README.md.
 
 module "installer" {
@@ -17,6 +18,10 @@ locals {
   # var.talos_version, so a Talos upgrade never restructures the config. Moving it is a
   # migration: homelab docs/cluster/notes/talos-config-contract-pinned.md.
   talos_config_contract = "v1.14"
+
+  # Talos's default pod subnet, not set here but told to Cilium (bootstrap.tf), which must agree
+  # with it; tests/machine-config.tftest.hcl.
+  pod_cidr = "10.244.0.0/16"
 }
 
 resource "talos_machine_secrets" "this" {
@@ -46,11 +51,17 @@ data "talos_machine_configuration" "this" {
   docs               = false
   examples           = false
 
-  # Talos defaults wherever nothing needs otherwise: flannel + kube-proxy, NTP, weekly
-  # fstrim, workload isolation and a nosuid,nodev /var. Under the v1.14 contract every
+  # Talos defaults wherever nothing needs otherwise: NTP, weekly fstrim, workload isolation
+  # and a nosuid,nodev /var. Under the v1.14 contract every
   # patch targets the multi-doc document, never the matching v1alpha1 field
   # (homelab docs/cluster/notes/talos-config-contract-pinned.md); tests/machine-config.tftest.hcl.
   config_patches = concat(local.bootstrap_patches, [
+    # Cilium replaces flannel and kube-proxy, as on home (homelab talos/cluster.tf). Flannel is
+    # off when its document is absent. kube-proxy is not: without its document Talos falls back
+    # to v1alpha1, where it is on, so the document stays with enabled = false.
+    yamlencode({ apiVersion = "v1alpha1", kind = "KubeFlannelCNIConfig", "$patch" = "delete" }),
+    yamlencode({ apiVersion = "v1alpha1", kind = "KubeProxyConfig", enabled = false }),
+
     # Only read at install time: an installed node ignores it, and upgrades pass the
     # installer image explicitly (README.md, "Upgrades").
     yamlencode({
