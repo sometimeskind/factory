@@ -33,7 +33,8 @@ type = "urgent"
 
 # The run's GitHub token, minted per run and narrowed to these. Every listed repo, since a
 # page names none. Issues write for the issue script (roles/incident/issue.py), and no code
-# write: a fix goes through an issue and a `work` item.
+# write: a fix goes through an issue and a `work` item. The same set as assess's, checks read
+# with it (homelab#4379).
 [token]
 repos = "all"
 
@@ -42,4 +43,5 @@ issues = "write"
 contents = "read"
 pull_requests = "read"
 actions = "read"
+checks = "read"
 statuses = "read"

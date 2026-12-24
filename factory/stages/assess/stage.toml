@@ -32,7 +32,8 @@ name = "vienna"
 type = "urgent"
 
 # The run's GitHub token, minted per run and narrowed to these. Issues only, never code: the
-# token is the boundary, the issue script the guard.
+# token is the boundary, the issue script the guard. Checks and statuses read are what
+# `gh pr view --json statusCheckRollup` needs, the role's read of a pull request (homelab#4379).
 [token]
 repos = "all"
 
@@ -41,4 +42,5 @@ issues = "write"
 contents = "read"
 pull_requests = "read"
 actions = "read"
+checks = "read"
 statuses = "read"
