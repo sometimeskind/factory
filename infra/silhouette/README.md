@@ -14,7 +14,7 @@ the homelab's Terraform state bucket (`silhouette/terraform.tfstate`).
 | Path | Holds |
 |------|-------|
 | `cluster.tf` | Image Factory installer, secrets, machine config, apply, bootstrap, kubeconfig |
-| `bootstrap.tf`, `argocd-values.yaml`, `root-app.yaml` | Sealed Secrets, ArgoCD and the root app, as Talos inline manifests (Delivery) |
+| `bootstrap.tf`, `cilium-values.yaml`, `argocd-values.yaml`, `root-app.yaml` | Cilium, Sealed Secrets, ArgoCD and the root app, as Talos inline manifests (Delivery) |
 | `image/` | The Image Factory schematic (`intel-ucode`, `realtek-firmware`) and its installer and ISO URLs, copied from homelab's `talos/modules/talos-factory` |
 | `variables.tf`, `outputs.tf` | Name, versions, addresses, NIC, disks, `bootstrap_ip`; talosconfig, kubeconfig, installer, ISO |
 | `tests/` | `machine-config` renders the config with the real generator; `variables` covers the guards |
@@ -22,9 +22,14 @@ the homelab's Terraform state bucket (`silhouette/terraform.tfstate`).
 
 ## The node
 
-- **Talos defaults** wherever nothing needs otherwise: flannel, kube-proxy, workload isolation,
-  a secure `/var`. The machine config contract is pinned at v1.14 (not `talos_version`), so a
-  Talos upgrade never restructures the config.
+- **Cilium is the CNI** (`cilium-values.yaml`, homelab#4411), in place of Talos's flannel and
+  kube-proxy and set up as on the home cluster. flannel enforces no NetworkPolicy, and the
+  factory's run pods need one enforced to have a single exit (homelab#4356). Nothing here adds a
+  policy, so a pod's egress is open until one selects it. A node built before this is moved over
+  [by hand](#moving-a-running-node-to-cilium).
+- **Talos defaults** wherever nothing needs otherwise: workload isolation, a secure `/var`. The
+  machine config contract is pinned at v1.14 (not `talos_version`), so a Talos upgrade never
+  restructures the config.
 - **Static DMZ addressing**, OPNsense Unbound for DNS, and no control-plane taint.
 - **Disk.** The SSD is split at install. EPHEMERAL (`/var`: images, logs, etcd) is capped at
   `ephemeral_max_size` (60 GB), and the rest is the `local-path` user volume
@@ -49,17 +54,81 @@ the homelab's Terraform state bucket (`silhouette/terraform.tfstate`).
    ```
 
    The config goes to the lease. The node installs to the SSD, reboots onto `192.168.11.35`, and
-   bootstrap waits for it there (up to 20 minutes). The same apply bootstraps Sealed Secrets and
-   ArgoCD, and ArgoCD takes `deploy/silhouette/` from there.
+   bootstrap waits for it there (up to 20 minutes). The same apply bootstraps Cilium, Sealed
+   Secrets and ArgoCD, and ArgoCD takes `deploy/silhouette/` from there. The node is NotReady
+   until Cilium runs.
 4. Later runs pass no variables. With no `bootstrap_ip`, everything talks to the static address.
    A new NIC or disk means new `interface` and `install_disk_wwid` defaults: read them with
    `talosctl get links` and `talosctl get disks -o yaml` (`--insecure` in maintenance mode).
 
+## Moving a running node to Cilium
+
+For the node as it was built with flannel and kube-proxy (homelab#4411); a rebuilt one comes up
+with Cilium. It keeps the runners' registrations, the PVCs and the Sealed Secrets key, and it
+reboots the node, so homelab's Validate waits meanwhile. The operator runs it, with silhouette's
+admin credentials:
+
+```
+export KUBECONFIG=~/.kube/silhouette.yaml TALOSCONFIG=~/.talos/silhouette.yaml
+```
+
+1. Pick a quiet time: `kubectl -n ci-runner get pods` lists the three `runner-<n>` pods and no job
+   pod.
+2. Apply the config from this directory. The plan must change
+   `talos_machine_configuration_apply.this` in place, and nothing else.
+
+   ```
+   just tf plan
+   just tf apply
+   ```
+
+   Talos doesn't reboot for it. It creates Cilium's objects, since they are missing, and leaves
+   flannel and kube-proxy running, since it prunes nothing. Pods may lose their network from here
+   until the reboot: Cilium and flannel both hand out addresses from the node's pod subnet.
+3. Wait for Cilium. It runs on the host network, so it doesn't need flannel:
+
+   ```
+   kubectl -n kube-system rollout status daemonset/cilium --timeout=10m
+   kubectl -n kube-system rollout status deployment/cilium-operator --timeout=5m
+   ```
+
+4. Remove what Talos left. Only after the apply: before it, Talos creates them again. The first
+   two commands list what there is, and the deletes should cover all of it:
+
+   ```
+   kubectl -n kube-system get daemonset,configmap,serviceaccount -o name | grep -E 'flannel|kube-proxy'
+   kubectl get clusterrole,clusterrolebinding -o name | grep -E 'flannel|kube-proxy'
+
+   kubectl -n kube-system delete --ignore-not-found daemonset kube-flannel kube-proxy
+   kubectl -n kube-system delete --ignore-not-found configmap kube-flannel-cfg
+   kubectl -n kube-system delete --ignore-not-found serviceaccount flannel kube-proxy
+   kubectl delete --ignore-not-found clusterrole flannel
+   kubectl delete --ignore-not-found clusterrolebinding flannel kube-proxy
+   ```
+
+   Run the two lists again: both print nothing.
+5. Reboot. It clears flannel's interfaces and kube-proxy's rules, and every pod comes back on
+   Cilium:
+
+   ```
+   talosctl -n 192.168.11.35 reboot
+   talosctl -n 192.168.11.35 health
+   ```
+
+6. Run the [verification](#verification), the NetworkPolicy check included, then re-run a homelab
+   Validate job and see it complete on a `silhouette-<n>` runner.
+
+If the node doesn't come back on Cilium, the fallback is to wipe it (`talosctl reset`) and build it
+again ([First build](#first-build)). That costs registering the three runners again, re-sealing
+silhouette's secrets and saving new credentials.
+
 ## Delivery
 
-`bootstrap.tf` puts three things in the machine config as inline manifests, which Talos creates
+`bootstrap.tf` puts four things in the machine config as inline manifests, which Talos creates
 once and never updates (a chart bump goes through `talosctl upgrade-k8s`):
 
+- **Cilium** (`cilium-values.yaml`), without which no other pod gets a network. Its CRDs come from
+  its operator.
 - **Sealed Secrets, with silhouette's own key.** The homelab's key never comes here: with it,
   the factory host could open every home secret. Losing this key costs only a re-seal of
   silhouette's few secrets, so it has no backup.
@@ -85,6 +154,31 @@ talosctl --talosconfig ~/.talos/silhouette.yaml -n 192.168.11.35 health
 talosctl --talosconfig ~/.talos/silhouette.yaml -n 192.168.11.35 get extensions
 kubectl --kubeconfig ~/.kube/silhouette.yaml get nodes -o wide
 kubectl --kubeconfig ~/.kube/silhouette.yaml -n argocd get applications
+kubectl --kubeconfig ~/.kube/silhouette.yaml -n kube-system get daemonsets
+kubectl --kubeconfig ~/.kube/silhouette.yaml -n kube-system exec ds/cilium -- cilium-dbg status --brief
+```
+
+The DaemonSets are `cilium` and `cilium-envoy`, with no `kube-flannel` or `kube-proxy`.
+
+That NetworkPolicy is enforced: the same probe, a TCP connection to OPNsense's DNS, succeeds
+before the policy and fails under it.
+
+```
+export KUBECONFIG=~/.kube/silhouette.yaml
+kubectl create namespace netpol-check
+kubectl -n netpol-check run before --rm -i --restart=Never --image=busybox:1.37 -- nc -zv -w 5 192.168.11.1 53
+kubectl apply -f - <<'EOF'
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: deny-egress
+  namespace: netpol-check
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+EOF
+kubectl -n netpol-check run after --rm -i --restart=Never --image=busybox:1.37 -- nc -zv -w 5 192.168.11.1 53
+kubectl delete namespace netpol-check
 ```
 
 ## Upgrades
@@ -93,3 +187,6 @@ Dependabot bumps the providers. The Talos, Kubernetes and chart versions in `var
 bumped by hand: nothing reads variable defaults. The installer only takes effect at install, so a
 Talos upgrade is `talosctl upgrade --image $(just tf output -raw talos_installer)` on the one
 node, which reboots it. A Kubernetes or bootstrap-chart bump is `talosctl upgrade-k8s`.
+
+A Kubernetes minor waits for a Cilium release whose compatibility matrix lists it, as on the home
+cluster: Cilium 1.20 stops at Kubernetes 1.36.

@@ -6,7 +6,7 @@ terraform {
       source  = "siderolabs/talos"
       version = "0.12.0"
     }
-    # Renders the bootstrap charts (Sealed Secrets, ArgoCD) into inline manifests, as homelab talos/.
+    # Renders the bootstrap charts (Cilium, Sealed Secrets, ArgoCD) into inline manifests, as homelab talos/.
     helm = {
       source  = "hashicorp/helm"
       version = "3.3.0"

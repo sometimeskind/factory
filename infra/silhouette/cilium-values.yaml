@@ -1,0 +1,55 @@
+# silhouette's Cilium (homelab#4411), the CNI and kube-proxy replacement. The Talos settings are
+# home's (homelab helm/cilium-values.yaml). Left out is what one node with no Gateway, no
+# LoadBalancer and no Prometheus has no use for: Gateway API, BGP, L2 announcements, WireGuard,
+# IPv6 (the pod network is IPv4 only), metrics, and Hubble's relay and UI. bootstrap.tf adds
+# ipv4NativeRoutingCIDR.
+priorityClassName: "system-node-critical"
+ipam:
+  mode: kubernetes
+routingMode: native
+kubeProxyReplacement: true
+# KubePrism, Talos's API server proxy on every node: Cilium can't reach the API through the
+# kubernetes Service, which it serves itself.
+k8sServiceHost: localhost
+k8sServicePort: "7445"
+# Talos mounts the cgroup itself and lets no pod load kernel modules (no SYS_MODULE).
+cgroup:
+  autoMount:
+    enabled: false
+  hostRoot: /sys/fs/cgroup
+securityContext:
+  capabilities:
+    ciliumAgent:
+    - CHOWN
+    - KILL
+    - NET_ADMIN
+    - NET_RAW
+    - IPC_LOCK
+    - SYS_ADMIN
+    - SYS_RESOURCE
+    - DAC_OVERRIDE
+    - FOWNER
+    - SETGID
+    - SETUID
+    cleanCiliumState:
+    - NET_ADMIN
+    - SYS_ADMIN
+    - SYS_RESOURCE
+# cni.exclusive stays at the chart's default, true, unlike home (which runs multus beside Cilium):
+# it puts flannel's leftover CNI config out of the way on a node that was moved over (README.md).
+operator:
+  # The chart's default of 2 never fits: they refuse to share a node.
+  replicas: 1
+  priorityClassName: "system-cluster-critical"
+hubble:
+  # The default method (helm) makes a new CA and new certs at every render, so every plan would
+  # change the machine config (homelab#2083). cronJob makes them in the cluster.
+  tls:
+    auto:
+      method: cronJob
+resources:
+  requests:
+    cpu: "100m"
+    memory: "512Mi"
+  limits:
+    memory: "2Gi"
