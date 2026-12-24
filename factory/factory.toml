@@ -146,7 +146,7 @@ outside = ["prins.id"]
 # never verified. Take a name out once the digest homelab pins verifies. prins.id stays: it is in
 # no [[chain.images]].
 unattested = [
-  "bridge-monitor", "document-pipeline", "factory-board", "factory-gateway", "meals-mcp",
+  "document-pipeline", "factory-board", "factory-gateway", "meals-mcp",
   "music-mcp", "music-pipeline", "omada-exporter", "transaction-pipeline",
   "calendar-sync", "etcd-backup", "goimapnotify", "mail-sync", "proton-bridge",
   "prins.id",

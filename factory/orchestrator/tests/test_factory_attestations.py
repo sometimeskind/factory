@@ -82,18 +82,20 @@ def what(found, items=(), now=NOW, cfg=CFG):
     return [(a.kind, a.why[0]) for a in decide([found], list(items), {}, cfg, now=now)]
 
 
-# --- with every image exempt, as the committed config has it ---
+# --- what the committed config exempts ---
 
 
-def test_the_committed_config_exempts_every_image_and_can_verify_each_satellites():
+def test_the_committed_config_verifies_the_switched_on_images_and_can_verify_each():
     chain = config_module.load().chain
-    assert chain.unattested == {image.name for image in chain.images} | set(chain.outside)
+    # An image goes on this list once the digest homelab pins verifies (homelab#3152).
+    assert {image.name for image in chain.images} - chain.unattested == {"bridge-monitor"}
+    assert set(chain.outside) <= chain.unattested
     # homelab's own moved to a public repo (homelab#3152): GitHub attests nothing for a private one.
     assert [image.name for image in chain.images if image.workflow_file is None or image.repo == HOMELAB] == []
 
 
 def test_an_exempt_images_digest_pr_goes_as_before_and_nobody_is_asked(tmp_path, monkeypatch, capsys):
-    # The whole tick, over a PR that pins every image the committed config knows.
+    # The whole tick, over a PR that pins every image the committed config exempts.
     monkeypatch.setattr(attestations, "_gh", never)
     chain = config_module.load().chain
     names = sorted(chain.unattested)
