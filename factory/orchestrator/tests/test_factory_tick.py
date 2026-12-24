@@ -52,6 +52,9 @@ class FakeGitHub:
         # The failed workflow runs by head, as (run ID, workflow name); the heads asked about
         # and the runs re-run (#3416).
         self.runs, self.refuse_rerun, self.asked, self.reran = runs or {}, refuse_rerun, [], []
+        # The head a PR has by now, by number, where a push moved it since the pass's read
+        # (homelab#4410).
+        self.moved = {}
         # The bots asked to rebase (#3539).
         self.rebased = []
         # Each repo's branches, none for a repo not named here and None for a list that was not
@@ -73,6 +76,9 @@ class FakeGitHub:
     def failed_runs(self, repo, sha):
         self.asked.append((repo, sha))
         return self.runs.get(sha, [])
+
+    def pr_head(self, repo, number):
+        return self.moved.get(number) or next(pr.head_sha for pr in self._prs if (pr.repo, pr.number) == (repo, number))
 
     def rerun_failed_jobs(self, repo, run_id):
         if self.refuse_rerun:
@@ -354,6 +360,17 @@ def test_a_head_with_no_failed_run_is_logged_as_such(tmp_path, capsys):
     github = FakeGitHub([], [pr(checks="failed")])
     assert tick_with(github, FakeBoard(), tmp_path) == 0
     assert f"event=rerun pr={HOMELAB}#12 head={'a' * 12} run=none\n" in capsys.readouterr().out
+
+
+def test_a_head_that_moved_during_the_pass_is_logged_and_not_run_again(tmp_path, capsys):
+    # homelab#4410: the push came after the pass read the PR.
+    github = FakeGitHub([], [pr(checks="failed")], runs={HEAD: [(901, "Validate")]})
+    github.moved[12] = "b" * 40
+    board = FakeBoard()
+    assert tick_with(github, board, tmp_path) == 0 and github.reran == [] and board.heartbeats == 1
+    out = capsys.readouterr().out
+    assert f"event=rerun pr={HOMELAB}#12 head={'a' * 12} run=none moved_to={'b' * 12}\n" in out
+    assert "reruns=0 " in out
 
 
 def test_a_refused_rerun_fails_the_pass_once(tmp_path, capsys):
