@@ -823,6 +823,9 @@ async def tick(
     for done in rerun_done:
         # One line a run, so a flaky job can be counted by workflow (#3098).
         said = {"run": done.run_id, "workflow": json.dumps(done.workflow)} if done.run_id is not None else {"run": "none"}
+        if done.moved_to is not None:
+            # A push moved the head since the read: its runs were left alone (homelab#4410).
+            said["moved_to"] = done.moved_to[:12]
         _line(event="rerun", pr=f"{done.repo}#{done.number}", head=done.head[:12], **said)
     for action in _new_actions(actions, seen_path):
         does = "write" if cfg.mode == "write" else "would-write"
