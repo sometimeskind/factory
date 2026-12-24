@@ -2,6 +2,7 @@
 settings keep the limits every stage starts with."""
 
 import json
+import re
 
 import pytest
 from helpers_factory import RESULTS
@@ -502,6 +503,22 @@ def test_assess_goes_on_to_decide_after_revising_the_intent():
     assert "So go on with step 6 in the same run" in step and "Revise once a run" in step
     for gone in ("stop there", "will be assessed again", "Never write a `work` item", "stale at once"):
         assert gone not in step
+
+
+def test_the_severity_scale_is_where_assess_says_it_is():
+    """homelab#4380: step 2 names the file that holds the scale's meaning by its path among the
+    run's clones, and issue.py's comment by its path in this repository. The file has the
+    section both name."""
+    text = (DEFINITION / "roles" / "assess" / "AGENTS.md").read_text()
+    steps = text.split("## Steps", 1)[1].split("\n## ", 1)[0]
+    step = " ".join(steps.split("\n2. ", 1)[1].split("\n3. ", 1)[0].split())
+    [(repo, path)] = re.findall(r'`repos/([^/`]+)/([^`]+)`, "Severity"', step)
+    assert (repo, path) == ("factory", "docs/README.md")
+    headings = [line.lstrip("#").strip() for line in (DEFINITION.parent / path).read_text().splitlines() if line.startswith("#")]
+    assert "Severity" in headings
+    script = (DEFINITION / "roles" / "assess" / "issue.py").read_text()
+    comment = script.split("# The severity scale", 1)[1].split("\nSEVERITIES = ", 1)[0]
+    assert f'{path} ("Severity")' in comment
 
 
 def test_assess_tracks_a_fault_that_has_cleared():
