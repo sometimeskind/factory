@@ -25,18 +25,25 @@ their IDs, and each request's target and reason under it; then one line a capabi
 stages with the same `pattern` rule. The gateway's capabilities (`rollout-restart`) are not
 the result's (`run-code`), so they have lines of their own (`refused=`, `gateway=`).
 
+A grants section follows the refusals (homelab#4534): what the tool gateway let the runs do.
+The board lists its copy of each grant on the run's item, under `grants`. The section prints,
+per stage and capability, the count of grants, the runs, the minutes they were held in all and
+how they ended (`ends=`: `expired`, `claim-ended`, `revoked`, or `open`), and each grant's own
+under it with its target and justification. A grant is in the week the board recorded it in.
+
 It runs on pilot as `core`, by hand or from a later report (#3259), and only prints: it
 writes nothing to the board or anywhere else. Without the board (`--no-board`, or a board
-that does not answer) the counts are printed with no `why`, and no `where`, and the refusals,
-which only the board has, are `refused=unavailable`.
+that does not answer) the counts are printed with no `why`, and no `where`, and the refusals
+and the grants, which only the board has, are `refused=unavailable` and `granted=unavailable`.
 """
 
 import json
 import re
 import subprocess
+from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 # A capability asked for by this many runs in the window is a pattern retro answers.
@@ -253,7 +260,95 @@ def refusals_report(items: list[dict[str, Any]] | None, since: datetime) -> list
     return lines
 
 
-def places(items: Iterable[dict[str, Any]]) -> dict[str, list[tuple[str, str, str | None]]]:
+@dataclass(frozen=True)
+class Grant:
+    """What the tool gateway let a run do, from the board's copy on the item the run held.
+    `stage` is the item's kind; `held` the time from its record to its end, or to now; `end`
+    how it ended, or `open`; `said` its target and justification, one line."""
+
+    run: str
+    stage: str
+    capability: str
+    held: timedelta
+    end: str
+    said: str
+
+
+def _time(at: Any) -> datetime | None:
+    """A time the board gave, or None when it is not one with a UTC offset."""
+    try:
+        when = datetime.fromisoformat(at)
+    except (TypeError, ValueError):
+        return None
+    return when if when.tzinfo else None
+
+
+def grants(items: Iterable[dict[str, Any]], since: datetime, now: datetime) -> list[Grant]:
+    """The grants the board recorded since `since`. One from before is left out even when it
+    ended later, so two weeks never count it twice. So is an entry that names no run or no
+    capability, or whose record or expiry can't be read: it has no time held.
+
+    A grant ends when the gateway marked it ended (`ended_at`), else when the operator revoked
+    it (`revoked_at`), else at its expiry. One the operator revoked is `revoked` whatever the
+    gateway says of it, as in the board's own `state`."""
+    found: list[Grant] = []
+    for item in items:
+        listed = item.get("grants")
+        for entry in listed if isinstance(listed, list) else []:
+            if not isinstance(entry, dict):
+                continue
+            run, capability = entry.get("run"), entry.get("capability")
+            recorded, expires = _time(entry.get("recorded_at")), _time(entry.get("expires"))
+            if not (isinstance(run, str) and run and isinstance(capability, str) and capability):
+                continue
+            if recorded is None or expires is None or recorded < since:
+                continue
+            ended, revoked_at = entry.get("ended"), _time(entry.get("revoked_at"))
+            if revoked_at is not None:
+                end = "revoked"
+            elif isinstance(ended, str) and ended:
+                end = ended
+            else:
+                end = "open" if now < expires else "expired"
+            until = _time(entry.get("ended_at")) or revoked_at or min(expires, now)
+            # The board may get a grant only after its expiry: it was held for no time it knows.
+            held = max(until - recorded, timedelta())
+            texts = [one_line(text) for text in (entry.get("target"), entry.get("justification")) if isinstance(text, str)]
+            found.append(Grant(run, str(item.get("kind") or "-"), capability, held, end, ": ".join(text for text in texts if text)))
+    return found
+
+
+def _minutes(held: timedelta) -> str:
+    return f"{held.total_seconds() / 60:.1f}"
+
+
+def grants_report(items: list[dict[str, Any]] | None, since: datetime, now: datetime) -> list[str]:
+    """The grants section's lines (homelab#4534). `items` None is a report without the board,
+    which alone has them."""
+    header = f"grants since={since.isoformat(timespec='seconds')}"
+    if items is None:
+        return [header, "granted=unavailable"]
+    found = grants(items, since, now)
+    # stage → capability → its grants, in the order first seen.
+    table: dict[str, dict[str, list[Grant]]] = {}
+    for grant in found:
+        table.setdefault(grant.stage, {}).setdefault(grant.capability, []).append(grant)
+    lines = [f"{header} grants={len(found)} with_grants={len({grant.run for grant in found})}"]
+    for stage in sorted(table):
+        for capability in sorted(table[stage], key=lambda name: (-len(table[stage][name]), name)):
+            given = table[stage][capability]
+            ids = list(dict.fromkeys(grant.run for grant in given))
+            held = _minutes(sum((grant.held for grant in given), timedelta()))
+            counts = Counter(grant.end for grant in given)
+            ends = ",".join(f"{end}:{counts[end]}" for end in sorted(counts, key=lambda end: (-counts[end], end)))
+            lines.append(
+                f"stage={stage} granted={capability} grants={len(given)} runs={len(ids)} held_minutes={held} ends={ends} ids={','.join(ids)}"
+            )
+            lines.extend(f"  {grant.run}: {grant.end} held_minutes={_minutes(grant.held)} {grant.said or '(no target on the board)'}" for grant in given)
+    return lines
+
+
+def places(items: Iterable[dict[str, Any]]) ->dict[str, list[tuple[str, str, str | None]]]:
     """For each item whose result names `friction`: the item's ID, then each entry as
     `(where, kind, why)`, `where` and `why` cut to one line, `why` None when the entry has
     none. An entry with no `where` text is left out."""
