@@ -460,20 +460,31 @@ class Pods:
 
 
 class _Child:
-    """One mcp-grafana process. Its stdout and stderr are read by threads of their own: a hung
-    child blocks those reads, never the gate's wait, which has a deadline. The token is cut from
-    every line of both, so it reaches neither a run nor the log whatever the child says."""
+    """One mcp-grafana process. Its stdin is written and its stdout and stderr are read by threads
+    of their own: a hung child blocks those, never the gate's wait for a line, which has a
+    deadline. An empty line says that the child is gone. The token is cut from every line of
+    stdout and stderr, so it reaches neither a run nor the log whatever the child says."""
 
     def __init__(self, argv: list[str], env: dict[str, str], token: str, log: Log):
         self.lines: queue.Queue[str] = queue.Queue()
+        self._unsent: queue.Queue[str | None] = queue.Queue()
         self._token = token
         self._log = log
         self._proc = subprocess.Popen(
             argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             env=env, text=True, encoding="utf-8", errors="replace", bufsize=1,
         )
-        for read in (self._read_stdout, self._read_stderr):
-            threading.Thread(target=read, daemon=True).start()
+        for work in (self._write_stdin, self._read_stdout, self._read_stderr):
+            threading.Thread(target=work, daemon=True).start()
+
+    def _write_stdin(self) -> None:
+        assert self._proc.stdin is not None
+        # Closing it writes what is left in its buffer, so that can fail as a write does.
+        with contextlib.suppress(OSError), self._proc.stdin as stdin:
+            while (line := self._unsent.get()) is not None:
+                stdin.write(line)
+                stdin.flush()
+        self.lines.put("")
 
     def _read_stdout(self) -> None:
         assert self._proc.stdout is not None
@@ -489,12 +500,8 @@ class _Child:
                 self._log(json.dumps(line.replace(self._token, REDACTED).strip()[:500]))
 
     def send(self, message: dict[str, Any]) -> None:
-        assert self._proc.stdin is not None
-        try:
-            self._proc.stdin.write(json.dumps({"jsonrpc": "2.0", **message}) + "\n")
-            self._proc.stdin.flush()
-        except (OSError, ValueError):
-            raise GateError("mcp-grafana exited") from None
+        """Returns at once. A write that fails shows as the empty line in `lines`."""
+        self._unsent.put(json.dumps({"jsonrpc": "2.0", **message}) + "\n")
 
     def end(self) -> None:
         self._proc.terminate()
@@ -503,10 +510,9 @@ class _Child:
         except subprocess.TimeoutExpired:
             self._proc.kill()
             self._proc.wait()
-        # After the process: a write that was blocked on it has let go of the pipe.
-        with contextlib.suppress(OSError):
-            assert self._proc.stdin is not None
-            self._proc.stdin.close()
+        # The writing thread closes the pipe and ends. A write that was blocked on the child has
+        # failed with it.
+        self._unsent.put(None)
 
 
 class Upstream:
@@ -546,11 +552,7 @@ class Upstream:
     def _request(self, child: _Child, method: str, params: dict[str, Any], deadline: float) -> dict[str, Any]:
         msg_id = self._next
         self._next += 1
-        try:
-            child.send({"id": msg_id, "method": method, "params": params})
-        except GateError:
-            self._drop(child)
-            raise
+        child.send({"id": msg_id, "method": method, "params": params})
         while (left := deadline - time.monotonic()) > 0:
             try:
                 line = child.lines.get(timeout=left)
