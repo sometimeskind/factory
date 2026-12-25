@@ -72,7 +72,8 @@ the same two tools, the same policy, the same rule for when a call needs a reaso
 deploys it yet**: the directory has no manifest, and the root kustomization doesn't name it.
 
 - **It speaks** MCP over Streamable HTTP at `/mcp`. Each session has its own `mcp-grafana`, so a
-  hung call holds up no other run.
+  hung call holds up no other run. One limit of 100 s covers all a request waits for, the start
+  of `mcp-grafana` included, so a run gets the gate's error before its bridge gives up at 120 s.
 - **Who is calling** is the pod of `factory-runs` that has the connection's source address, read
   from the API on every request. No forwarding header is read, so nothing that rewrites the
   source address may sit in front of the gate. A session belongs to the pod that opened it.
