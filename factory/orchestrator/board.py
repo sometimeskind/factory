@@ -44,7 +44,9 @@ class Board(Protocol):
     async def write_operator_item(
         self, item: dict[str, Any], *, key: str | None = None, urgent: bool = False, holds: bool = True
     ) -> dict[str, Any]: ...
-    async def close_for_fact(self, item_id: str, cause: str, *, superseded: bool = True) -> dict[str, Any]: ...
+    async def close_for_fact(
+        self, item_id: str, cause: str, *, superseded: bool = True, comment: str | None = None
+    ) -> dict[str, Any]: ...
     async def heartbeat(self) -> dict[str, Any]: ...
     async def pause(self, reason: str) -> dict[str, Any]: ...
     async def record_lead(self, item_id: str, lead: dict[str, Any]) -> dict[str, Any]: ...
@@ -132,7 +134,7 @@ class NoBoard:
     async def write_operator_item(self, item, *, key=None, urgent=False, holds=True):
         raise RuntimeError("github-only mode has no board to write to")
 
-    async def close_for_fact(self, item_id, cause, *, superseded=True):
+    async def close_for_fact(self, item_id, cause, *, superseded=True, comment=None):
         raise RuntimeError("github-only mode has no board to write to")
 
     async def heartbeat(self):
@@ -425,8 +427,13 @@ class McpBoard(_McpClient):
             arguments["holds"] = False
         return await self._call("write_operator_item", arguments)
 
-    async def close_for_fact(self, item_id, cause, *, superseded=True):
-        return await self._call("close_for_fact", {"item_id": item_id, "cause": cause, "superseded": superseded})
+    async def close_for_fact(self, item_id, cause, *, superseded=True, comment=None):
+        """`comment`, the link of an issue comment, is sent only when set: the board needs it
+        for the cause `commented` and refuses it for every other (homelab#4506)."""
+        arguments = {"item_id": item_id, "cause": cause, "superseded": superseded}
+        if comment is not None:
+            arguments["comment"] = comment
+        return await self._call("close_for_fact", arguments)
 
     async def heartbeat(self):
         return await self._call("heartbeat", {})

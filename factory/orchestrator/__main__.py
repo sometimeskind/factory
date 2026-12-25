@@ -786,6 +786,10 @@ async def tick(
     found = await asyncio.to_thread(closes_on.read, github, older, cfg.issue_repo) if older else []
     closes, mismatches = closes_on.decide([*prs, *found], operator_items, cfg)
     actions += closes
+    # Those that close on a comment on their ticket (homelab#4506), each ticket read on its own.
+    talked = closes_on.tickets_to_read(operator_items)
+    comments = await asyncio.to_thread(closes_on.read_comments, github, talked) if talked else {}
+    actions += closes_on.decide_comments(comments, operator_items, cfg)
     # Every action is carried out: each decision is an item under its key (homelab#4095).
     writes = actions
     written, errors = await apply(writes, board, write=cfg.mode == "write")
