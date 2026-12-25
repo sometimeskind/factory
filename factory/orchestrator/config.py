@@ -99,8 +99,9 @@ class Repo:
     cluster_applied: tuple[tuple[str, str], ...] = ()
 
 
-# The Terraform root modules the board's terraform-apply item takes.
-TERRAFORM_MODULES = frozenset({"talos", "backblaze", "desec", "cloudflare", "tailscale", "hetzner", "uptimerobot"})
+# The Terraform root modules the board's terraform-apply item takes: homelab's, and silhouette,
+# this repo's infra/silhouette/ (homelab#4355).
+TERRAFORM_MODULES = frozenset({"talos", "backblaze", "desec", "cloudflare", "tailscale", "hetzner", "uptimerobot", "silhouette"})
 
 # The satellite chain's registry: ghcr.io and the owner the images are under. The revision
 # label is read with ghcr's anonymous pull token (chain.py), so no other registry is taken.

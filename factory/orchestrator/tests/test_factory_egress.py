@@ -5,13 +5,16 @@ with a hook event on stdin, as Claude Code runs them."""
 import json
 import subprocess
 import sys
+from fnmatch import fnmatchcase
 from pathlib import Path
 
 import pytest
 
-from factory.orchestrator import egress
+from factory.orchestrator import config, egress
 
 SCRIPT = Path(egress.__file__)
+# silhouette's read-only kubeconfig, as the deploy-check role names it (homelab#4375).
+SILHOUETTE = "--kubeconfig=/var/home/factory/.kube/silhouette.yaml"
 LINE = "2026-11-30T08:00:01Z level=error consumer failed to read the uploaded scan from the inbox folder"
 COPY = "The consumer failed to read the uploaded scan from the inbox folder, since 08:00."
 OWN_WORDS = "The consumer has logged read errors since 08:00 (kubectl logs -n paperless deploy/consumer)."
@@ -100,10 +103,77 @@ def test_shapes(text, kinds):
         # Inside a quoted word, or maybe the value of the flag before it: can't tell.
         ('echo "run kubectl logs"', {""}),
         ("kubectl logs -c -n music pod/x", {"", "music"}),
+        # Another cluster's kubeconfig, before or after the namespace, hides none of it.
+        (f"kubectl get pods -n ci-runner {SILHOUETTE} -o json", {"ci-runner"}),
+        (f"kubectl get pods {SILHOUETTE} -n ci-runner", {"ci-runner"}),
     ],
 )
 def test_kubectl_namespaces(command, namespaces):
     assert egress.kubectl_namespaces(command) == namespaces
+
+
+# --- A deploy check on silhouette (homelab#4375) ----------------------------------------------
+
+
+@pytest.fixture
+def deploy_check(run_dir):
+    """A run directory with the committed deploy-check settings, which the hook reads too."""
+    settings = config.DEFAULT_PATH.parent / "roles" / "deploy-check" / "settings.json"
+    (run_dir / "kit" / "role" / "settings.json").write_bytes(settings.read_bytes())
+    return run_dir
+
+
+def permitted(run_dir, command):
+    """Whether the role's rules let the line run, as Claude Code reads them under `dontAsk`:
+    each command on it needs an allow rule that matches from its first word, and no deny."""
+    rules = json.loads((run_dir / "kit" / "role" / "settings.json").read_text())["permissions"]
+
+    def matched(words, kind):
+        patterns = [rule[5:-1] for rule in rules[kind] if rule.startswith("Bash(")]
+        return any(fnmatchcase(" ".join(words), pattern) for pattern in patterns)
+
+    pieces = egress._pieces(command)
+    return bool(pieces) and all(matched(words, "allow") and not matched(words, "deny") for words in pieces)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        f"kubectl get application silhouette -n argocd {SILHOUETTE} -o json",
+        f"kubectl get application silhouette -n argocd {SILHOUETTE} -o json | jq .status.sync",
+        f"kubectl get pods -A {SILHOUETTE}",
+        f"kubectl describe pod runner-0 -n ci-runner {SILHOUETTE}",
+        f"kubectl events -n ci-runner {SILHOUETTE} --types=Warning",
+    ],
+)
+def test_a_deploy_check_may_read_silhouette(deploy_check, command):
+    assert permitted(deploy_check, command)
+    done = bash(deploy_check, command)
+    assert done.returncode == 0, done.stderr
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        f"kubectl delete pod runner-0 -n ci-runner {SILHOUETTE}",
+        f"kubectl apply -f result.json {SILHOUETTE}",
+        f"kubectl patch application silhouette -n argocd {SILHOUETTE} --type=merge -p x",
+        f"kubectl annotate application silhouette -n argocd {SILHOUETTE} x=y",
+        f"kubectl rollout restart statefulset/runner -n ci-runner {SILHOUETTE}",
+        f"kubectl exec runner-0 -n ci-runner {SILHOUETTE} -- true",
+        f"kubectl create token factory-agent -n kube-system {SILHOUETTE}",
+        # The flag before the verb matches no rule, a read's included: the role says where it goes.
+        f"kubectl {SILHOUETTE} delete pod runner-0 -n ci-runner",
+        f"kubectl {SILHOUETTE} get pods -A",
+        # Nor does a write behind a read on the same line.
+        f"kubectl get pods -A {SILHOUETTE} && kubectl delete pod runner-0 -n ci-runner {SILHOUETTE}",
+        f"kubectl get pod runner-0 -n ci-runner {SILHOUETTE} -o json | kubectl replace {SILHOUETTE} -f -",
+    ],
+)
+def test_a_deploy_check_may_not_write_to_silhouette(deploy_check, command):
+    """The role's rules. The account behind the kubeconfig has no write and no Secret either:
+    test_factory_silhouette_rbac.py."""
+    assert not permitted(deploy_check, command)
 
 
 # --- The hooks --------------------------------------------------------------------------------

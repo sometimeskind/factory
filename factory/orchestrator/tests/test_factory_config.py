@@ -46,9 +46,10 @@ def test_the_committed_definition_has_the_pr_sides_keys():
 def test_the_committed_definition_says_what_each_repos_merge_deploys():
     homelab, *others = config.load().repos
     assert "kubernetes/" in homelab.deploy_paths and "talos/" in homelab.deploy_paths and homelab.deploys_through is None
-    # The factory's own repo (homelab#3254) deploys nothing: the tick picks its trunk up itself.
+    # The factory's own repo (homelab#3254): the tick picks the program up from trunk itself, and
+    # what silhouette runs deploys (homelab#4375).
     factory = next(repo for repo in others if repo.name == "sometimeskind/factory")
-    assert factory.deploys_through is None and factory.deploy_paths == ()
+    assert factory.deploys_through is None and factory.deploy_paths == ("deploy/silhouette/", "infra/silhouette/")
     satellites = [repo for repo in others if repo is not factory]
     assert all(repo.deploys_through == homelab.name and repo.deploy_paths == () for repo in satellites)
 
@@ -82,9 +83,12 @@ def test_a_wrong_hand_applied_table_is_refused(hand_applied, says):
 def test_the_committed_definition_has_talos_and_helm_wait_on_the_talos_apply():
     # Only the operator applies talos/ and helm/ (Talos's inline manifests), and the cluster
     # shows what they change: their deploy check waits on the apply and still looks (#3857).
-    homelab, *satellites = config.load().repos
+    homelab, *others = config.load().repos
     assert dict(homelab.cluster_applied) == {"helm/": "talos", "talos/": "talos"}
-    assert all(repo.cluster_applied == () for repo in satellites)
+    # So does infra/silhouette/ in the factory's own repo, shown by silhouette (homelab#4375).
+    assert {repo.name: dict(repo.cluster_applied) for repo in others if repo.cluster_applied} == {
+        "sometimeskind/factory": {"infra/silhouette/": "silhouette"},
+    }
 
 
 @pytest.mark.parametrize(
