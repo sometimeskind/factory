@@ -23,8 +23,9 @@ Lines name issues and PRs by number only, never by title, and never show a token
 
 `python -m factory.orchestrator wanted`: what a week's runs said they lacked, by stage and
 `capability:effect`, read from the tick's `event=run` lines and the board (wanted_report.py),
-then what the tool gateway refused them, by stage and capability, from the board alone; then
-what cost them (`friction`), by stage and `kind:cost` and by `where`.
+then what the tool gateway refused them and what it granted them, with the time held and how
+each grant ended, by stage and capability, from the board alone; then what cost them
+(`friction`), by stage and `kind:cost` and by `where`.
 It prints and writes nothing.
 
 `python -m factory.orchestrator invariants`: whether the trail of the last day kept three
@@ -1006,9 +1007,10 @@ async def _main(args: argparse.Namespace) -> int:
 async def _wanted(args: argparse.Namespace, board: Board | None = None, now: datetime | None = None) -> int:
     """The `wanted` report: the run lines since `--days` ago, from the journal or from
     `--journal` (`-` for stdin), and the `why` of each from the board's items, read with the
-    reconciler's token; then what the tool gateway refused the runs, from the same items; then
-    the friction section, its `where` and `why` from them too. A board that does not answer
-    leaves the counts without a `where` or a `why`, and the refusals unread."""
+    reconciler's token; then what the tool gateway refused the runs and what it granted them,
+    from the same items; then the friction section, its `where` and `why` from them too. A
+    board that does not answer leaves the counts without a `where` or a `why`, and the
+    refusals and the grants unread."""
     now = now or datetime.now(UTC)
     since = now - timedelta(days=args.days)
     if args.journal is None:
@@ -1028,7 +1030,8 @@ async def _wanted(args: argparse.Namespace, board: Board | None = None, now: dat
         except Exception as exc:  # noqa: BLE001 - the counts are still worth printing
             print(f"board: {type(exc).__name__}: {str(exc)[:200]}", file=sys.stderr, flush=True)
     found = wanted_report.runs(lines)
-    lines = wanted_report.report(found, items, since) + wanted_report.refusals_report(items, since)
+    lines = wanted_report.report(found, items, since)
+    lines += wanted_report.refusals_report(items, since) + wanted_report.grants_report(items, since, now)
     for line in lines + wanted_report.friction_report(found, items, since):
         print(line, flush=True)
     return 0

@@ -141,8 +141,9 @@ The rules (docs/how-it-works.md, "Rules that hold across the stages"; docs/READM
   of the pass: a closed one wakes assess for an issue no open deploy-check names yet. A
   merge under one of the repo's `hand_applied` prefixes first gets one `terraform-apply`
   item per module for the operator, and its deploy-check waits on them (`after`, #3312).
-  One under a `cluster_applied` prefix (talos/, helm/) gets the same item and wait, but the
-  check does not name the module: the run still looks for the change (#3857).
+  One under a `cluster_applied` prefix (talos/ and what it reads: helm/, three directories
+  under kubernetes/) gets the same item and wait, but the check does not name the module:
+  the run still looks for the change (#3857).
   A Markdown file under a prefix does not count (#3389). A merged bump whose `session` item
   is open waits on that item too, by its ID (`after`, #3738). A dependency PR's deploy check
   names the repo's bumps merged before it whose own check is still open (`alongside`,
@@ -885,8 +886,8 @@ def _apply_items(
     """The operator's terraform-apply items for the modules a merged PR touches, as (key,
     item), by module; `applied` is the repo's `hand_applied` and `cluster_applied` (prefix,
     module) pairs. The deploy-check waits on them: for a hand-applied module their Done is
-    the deploy fact, since nothing at home shows the change (#3312); for talos/ and helm/
-    the run starts once the apply is done, and still looks for the change on the cluster
+    the deploy fact, since nothing at home shows the change (#3312); for a cluster-applied
+    one (talos) the run starts once the apply is done, and still looks for the change on the cluster
     (#3857). The key, `apply:<repo>:<pr>:<module>`
     (the tripwire keys' spelling: the board's keys take no `#` or `/`), keeps one open per PR
     and module; the ticket is the first issue the PR references, if any. Only the files the

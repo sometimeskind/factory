@@ -897,10 +897,40 @@ def test_a_merge_that_changes_only_markdown_under_talos_and_helm_gets_no_apply_i
     assert action.after_items == () and "hand_applied" not in action.item
 
 
+COMMITTED = config(repos=load().repos)
+
+
+# The directories under kubernetes/ that talos/ reads into inline manifests, by homelab's
+# committed entry: ArgoCD applies none of them (homelab#4537).
+@pytest.mark.parametrize(
+    "files",
+    [
+        ("kubernetes/agent-rbac/clusterrole.yaml",),
+        ("kubernetes/gateway-rbac/clusterrole.yaml",),
+        ("kubernetes/argocd-bootstrap/app.yaml",),
+        ("kubernetes/agent-rbac/clusterrole.yaml", "kubernetes/gateway-rbac/clusterrole.yaml", "talos/locals.tf"),
+    ],
+)
+def test_a_merge_of_an_inline_manifest_under_kubernetes_gets_one_talos_apply_item_and_a_deploy_check_after_it(files):
+    action = one([merged(files=files, issues=(101,))], cfg=COMMITTED)
+    assert (action.kind, action.why, action.closed_as) == ("deploy-check", ("merged",), None)
+    ((key, apply),) = action.after_items
+    assert key == "apply:homelab:12:talos"
+    assert (apply["kind"], apply["module"], apply["pr"]) == ("terraform-apply", "talos", {"repo": HOMELAB, "number": 12})
+    assert all(f"{path.rpartition('/')[0]}/" in apply["expected_plan"] for path in files)
+    # The cluster shows the change, so the run still looks for it: the module is not named.
+    assert "hand_applied" not in action.item
+
+
+def test_a_merge_of_what_argocd_applies_under_kubernetes_waits_on_no_apply():
+    action = one([merged(files=("kubernetes/apps/made-up/app.yaml", "kubernetes/kustomization.yaml"))], cfg=COMMITTED)
+    assert (action.kind, action.why, action.closed_as) == ("deploy-check", ("merged",), None)
+    assert action.after_items == ()
+
+
 # The factory's own repo, by its committed entry: what silhouette runs deploys, and the program
 # does not (homelab#4375).
 FACTORY = "sometimeskind/factory"
-COMMITTED = config(repos=load().repos)
 
 
 def test_a_merge_of_what_silhouette_syncs_gets_an_open_deploy_check_that_waits_on_nothing():

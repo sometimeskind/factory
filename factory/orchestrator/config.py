@@ -93,7 +93,7 @@ class Repo:
     # rest on a file in that repo (homelab#3254).
     approve_every_pr: bool = False
     # Path prefixes, each with its Terraform root module, whose change only the operator
-    # applies and the cluster then shows (talos/, helm/). A merged PR that touches one gets a
+    # applies and the cluster then shows (talos/ and what it reads). A merged PR that touches one gets a
     # terraform-apply item per module, as `hand_applied` does, and its deploy-check waits on
     # them, but does not name them: the run still looks for the change (#3857).
     cluster_applied: tuple[tuple[str, str], ...] = ()
