@@ -1220,6 +1220,18 @@ def test_comments_that_can_t_be_read_raise_so_the_run_is_not_started():
         github.issue_file(HOMELAB, 7, TRUSTED, gh, comments=True)
 
 
+def test_an_issue_s_comments_are_read_with_their_author_time_and_link(tmp_path):
+    """homelab#4506: an App's login is spelled as `trusted_authors` has it, a person's as it is."""
+    gh = FakeView({}, {}, [a_comment("sometimeskind-pilot[bot]", "One.", 11), {**a_comment("x", None, 12), "user": None}])
+    reader = GitHub(tmp_path / "cache.json", gh)
+    url = f"https://github.com/{HOMELAB}/issues/7#issuecomment-"
+    assert reader.issue_comments(HOMELAB, 7) == [
+        github.Comment("app/sometimeskind-pilot", "One.", "2026-11-20T10:00:00Z", f"{url}11"),
+        github.Comment("", "", "2026-11-20T10:00:00Z", f"{url}12"),
+    ]
+    assert reader.rest_calls == 1
+
+
 def test_an_untrusted_author_s_issue_is_named_and_its_text_withheld():
     gh = FakeView({"body": "Closes #7", "closingIssuesReferences": []}, {7: an_issue("somebody-else")})
     (text,) = github.issue_files(HOMELAB, 5, HOMELAB, TRUSTED, gh).values()

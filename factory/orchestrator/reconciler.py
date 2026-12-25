@@ -189,11 +189,15 @@ class Action:
     # A PR's review, merge or deploy-check item written urgent: the PR references an issue
     # with an open urgent item, or came from an urgent `work` item (#3460).
     urgent: bool = False
+    # The link of the comment a `done` closes on, for the cause `commented` only (homelab#4506).
+    comment: str | None = None
 
     @property
     def key(self) -> str:
         if self.subject == "issue":
-            return f"{self.kind} {self.repo}#{self.number} {','.join(self.why)}"
+            # Several items on one issue may close on comments, each an action of its own.
+            of = f" {self.item_id}" if self.comment else ""
+            return f"{self.kind} {self.repo}#{self.number} {','.join(self.why)}{of}"
         return f"{self.kind} pr {self.repo}#{self.number} {','.join(self.why)} {(self.head or '')[:12]}"
 
 
@@ -745,7 +749,7 @@ async def apply(actions: list[Action], board: Board, *, write: bool) -> tuple[in
                 # changes nothing, and the next pass decides nothing for it.
                 await board.record_lead(action.item_id, action.item)
             elif action.kind in ("supersede", "done"):
-                await board.close_for_fact(action.item_id, action.why[0], superseded=action.kind == "supersede")
+                await board.close_for_fact(action.item_id, action.why[0], superseded=action.kind == "supersede", comment=action.comment)
             else:
                 # A verdict is verdicts.py's to write, a bot-rebase pull_requests.ask_rebases'
                 # and a rerun pull_requests.rerun's.

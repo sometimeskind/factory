@@ -967,6 +967,16 @@ def test_apply_closes_as_done_or_as_superseded():
     assert board.closes == [("appr0001", "approved", False), ("rev00001", "head-moved", True)]
 
 
+def test_apply_sends_the_link_of_the_comment_a_close_rests_on():
+    # homelab#4506; two items closed on one issue are two actions, so the tick logs both.
+    link = f"https://github.com/{HOMELAB}/issues/101#issuecomment-1"
+    board = FakeBoard()
+    actions = [Action("done", HOMELAB, 101, ("commented",), item_id=item_id, comment=link) for item_id in ("sess0001", "sess0002")]
+    assert asyncio.run(apply(actions, board, write=True)) == (2, [])
+    assert board.closes == [("sess0001", "commented", False, link), ("sess0002", "commented", False, link)]
+    assert len({action.key for action in actions}) == 2
+
+
 def test_apply_writes_an_orphans_assess_item_without_a_date():
     board = FakeBoard()
     assert asyncio.run(apply([Action("assess", HOMELAB, 101, ("orphaned",))], board, write=True)) == (1, [])

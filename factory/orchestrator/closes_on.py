@@ -1,9 +1,9 @@
-"""The operator's items that close on a fact on GitHub (homelab#3605, homelab#4104).
+"""The operator's items that close on a fact on GitHub (homelab#3605, homelab#4104, homelab#4506).
 
 An item a person holds may name, in `closes_on`, the one fact that shows its step is done; the
 board writes it on a session's `pr-approve` item itself. The board refuses to close such an item
-on anything else (`close_for_fact`, factory-board's migrations 0022 and 0024), and this is the
-only place that asks it to. pull_requests.py closes the items the reconciler holds and leaves
+on anything else (`close_for_fact`, factory-board's migrations 0022, 0024 and 0043), and this is
+the only place that asks it to. pull_requests.py closes the items the reconciler holds and leaves
 these alone.
 
 | Fact | Holds when | Cause |
@@ -11,6 +11,7 @@ these alone.
 | `pr-approved` | the operator approved the PR at the item's head, or the PR merged | `approved`, `merged` |
 | `pr-merged` | the PR is merged | `merged` |
 | `pr-ready` | a PR from the branch is open and out of draft, or merged | `ready` |
+| `comment-done` | a comment on the item's ticket says the item is done | `commented` |
 
 `applied` is homelab#3565's, and a type this module does not know closes nothing.
 
@@ -20,33 +21,46 @@ written. A closed item can't be reopened: a fact that holds and fails a guard le
 open and is a mismatch, which the tick logs. `pr-approved` has neither: the board writes it
 from the PR the item itself is about.
 
+`comment-done` names no repo and no number: the item's own ticket is where the comment stands
+(`decide_comments`). The comment says it with a line of its own, `Board item <id>: done`, outside
+code blocks and quotes (`says_done`), is by an account in `trusted_authors`, and was written after
+the item. Any other comment is just a comment, so there is no mismatch to log. The close sends
+the comment's link, which the board needs for this cause and refuses for every other. Known
+limit (homelab#4443): all agents comment through the same few accounts, so the author says that
+one of ours wrote it, not which. Each ticket costs a read of its comments a pass while such an
+item is open on it.
+
 Never asked for, since the board refuses it and a refused close fails the pass: an item that
 waits on another (it closes on the pass after the other did) and a `decision`, which only the
 operator's answer closes.
 """
 
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import Any
 
 from .config import Config
-from .github import PullRequest
+from .github import Comment, PullRequest
 from .reconciler import Action, _aware
 
 PR_APPROVED, PR_MERGED, PR_READY = "pr-approved", "pr-merged", "pr-ready"
+COMMENT_DONE = "comment-done"
 # A branch that names its issue, as homelab#3605 settled it.
 ISSUE_BRANCH = re.compile(r"(?:feat|fix|chore)/(\d+)-")
 # No mismatch: GitHub or the board gave no time, and a later read may.
 TIME_UNKNOWN = "time-unknown"
-# A PR as a fact names it: (repo, number).
+# A PR as a fact names it, or an item's ticket: (repo, number).
 Ref = tuple[str, int]
+# The start of a Markdown line that may open a block inside list items.
+_NEST = r" *(?:(?:[-*+]|[0-9]+[.)]) +)*"
+# What opens a fenced code block (one in backticks has none after them), and a quote.
+_FENCE = re.compile(_NEST + r"(`{3,}(?!.*`)|~{3,})")
+_QUOTE = re.compile(_NEST + ">")
 
 
-def _watched(operator_items: Sequence[dict[str, Any]], cfg: Config) -> list[tuple[dict[str, Any], dict[str, Any]]]:
-    """The open items a person holds that the board would close on a fact, with their fact, on
-    a repo the reconciler reads."""
-    repos = {repo.name for repo in cfg.repos}
+def _closable(operator_items: Sequence[dict[str, Any]]) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+    """The open items a person holds that the board would close on a fact, with their fact."""
     found = []
     for item in operator_items:
         fact = item.get("closes_on")
@@ -54,8 +68,24 @@ def _watched(operator_items: Sequence[dict[str, Any]], cfg: Config) -> list[tupl
             continue
         if not item.get("open", True) or not str(item.get("held_by")).startswith("human:"):
             continue
-        if isinstance(fact, dict) and fact.get("repo") in repos:
+        if isinstance(fact, dict):
             found.append((item, fact))
+    return found
+
+
+def _watched(operator_items: Sequence[dict[str, Any]], cfg: Config) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+    """Those whose fact is about a PR or a branch of a repo the reconciler reads."""
+    repos = {repo.name for repo in cfg.repos}
+    return [(item, fact) for item, fact in _closable(operator_items) if fact.get("repo") in repos]
+
+
+def _commented(operator_items: Sequence[dict[str, Any]]) -> list[tuple[dict[str, Any], Ref]]:
+    """Those that close on a comment (`comment-done`), with their ticket."""
+    found = []
+    for item, fact in _closable(operator_items):
+        ticket = (item.get("fields") or {}).get("ticket") or {}
+        if fact.get("type") == COMMENT_DONE and ticket.get("repo") and type(ticket.get("number")) is int:
+            found.append((item, (ticket["repo"], ticket["number"])))
     return found
 
 
@@ -135,3 +165,71 @@ def decide(
         else:
             mismatches += [act(one, item["id"], cause, str(why), kind="mismatch") for one, why in guarded if why not in (None, TIME_UNKNOWN)]
     return closes, mismatches
+
+
+def tickets_to_read(operator_items: Sequence[dict[str, Any]]) -> list[Ref]:
+    """The tickets whose comments may close an item, each once: `read_comments` asks for them."""
+    return sorted({ticket for _, ticket in _commented(operator_items)})
+
+
+def read_comments(github: Any, tickets: Sequence[Ref]) -> dict[Ref, list[Comment]]:
+    """Each ticket's comments as GitHub has them now. A ticket it did not answer for is left out,
+    which closes nothing and fails nothing: the next pass asks again."""
+    found: dict[Ref, list[Comment]] = {}
+    for repo, number in tickets:
+        try:
+            found[(repo, number)] = github.issue_comments(repo, number)
+        except Exception:  # noqa: BLE001 - an unread fact waits for the next pass
+            continue
+    return found
+
+
+def says_done(body: str, item_id: str) -> bool:
+    """Whether the comment has the line `Board item <id>: done`: from the line's first column,
+    with nothing else on it, and outside code blocks and quotes. It reads as much of Markdown as
+    that takes, and where a line may be either it is taken as code or a quote: an item left open
+    can still be closed, a closed one can't be reopened. An indented code block needs no rule,
+    since its lines don't start at the first column."""
+    wanted = f"Board item {item_id}: done"
+    fence: re.Match[str] | None = None
+    quoted = False
+    for raw in re.split(r"\r\n|\r|\n", body):
+        line = raw.expandtabs(4).rstrip()
+        if fence is not None:
+            mark, column = fence.group(1), fence.start(1)
+            in_list = column > 3 or bool(fence.string[:column].strip())
+            if in_list and line and line[0] != " ":
+                # Text at the first column ends the list item, and the code block in it.
+                fence = None
+            else:
+                bare = line.lstrip(" ")
+                if len(bare) >= len(mark) and not bare.strip(mark[0]) and len(line) - len(bare) <= column + 3:
+                    fence = None
+                continue
+        opened = _FENCE.match(line)
+        if opened is not None:
+            fence, quoted = opened, False
+        elif not line:
+            quoted = False
+        elif _QUOTE.match(line):
+            quoted = True
+        elif line == wanted and not quoted:
+            # `quoted` holds until a blank line: GitHub shows a line right under a quote in it.
+            return True
+    return False
+
+
+def decide_comments(comments: Mapping[Ref, Sequence[Comment]], operator_items: Sequence[dict[str, Any]], cfg: Config) -> list[Action]:
+    """The closes (`done`) of the `comment-done` items, each with the link of the first comment
+    that says so. `comments`: `read_comments`'s."""
+    closes = []
+    for item, ticket in _commented(operator_items):
+        written = _aware(item.get("created_at"))
+        for comment in comments.get(ticket, ()):
+            at = _aware(comment.created_at)
+            if comment.author not in cfg.trusted_authors or written is None or at is None or at <= written:
+                continue
+            if comment.url and says_done(comment.body, item["id"]):
+                closes.append(Action("done", *ticket, ("commented",), item_id=item["id"], comment=comment.url))
+                break
+    return closes
