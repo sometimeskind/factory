@@ -19,7 +19,11 @@
       "Edit(result.json)",
       "mcp__grafana__grafana_search",
       "mcp__grafana__grafana_execute",
-      "mcp__gateway__whoami"
+      "mcp__gateway__whoami",
+      "mcp__gateway__request_action",
+      "mcp__gateway__rollout-restart",
+      "mcp__gateway__create-job",
+      "mcp__gateway__annotate"
     ],
     "deny": [
       "Agent",
@@ -36,7 +40,7 @@
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Write|Edit|MultiEdit|NotebookEdit|Bash",
+        "matcher": "Write|Edit|MultiEdit|NotebookEdit|Bash|mcp__gateway__request_action",
         "hooks": [
           {
             "type": "command",

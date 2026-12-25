@@ -119,11 +119,16 @@ merge = true
 approve_every_pr = true
 
 # The factory's own program (homelab#3254): the tick on pilot runs this repo's trunk, so every
-# PR waits on the operator's approval of its head, as factory-board's do. A merge deploys
-# nothing through homelab (the tick picks trunk up itself), so no deploy_paths: its
-# deploy-check closes as nothing-to-deploy.
+# PR waits on the operator's approval of its head, as factory-board's do. The program deploys
+# nothing through homelab (the tick picks trunk up itself), so a merge that changes only it
+# closes its deploy-check as nothing-to-deploy. What silhouette, the factory host, runs does
+# deploy (homelab#4375): its own ArgoCD syncs deploy/silhouette/, and the operator applies
+# infra/silhouette/, whose change silhouette then shows. The deploy-check judges both there,
+# with silhouette's read-only kubeconfig (roles/deploy-check/AGENTS.md, "A factory merge").
 [[github.repos]]
 name = "sometimeskind/factory"
+deploy_paths = ["deploy/silhouette/", "infra/silhouette/"]
+cluster_applied = { "infra/silhouette/" = "silhouette" }
 merge = true
 approve_every_pr = true
 

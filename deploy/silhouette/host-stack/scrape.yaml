@@ -1,0 +1,44 @@
+# What VictoriaMetrics scrapes (homelab#4162, chunk 8). kustomization.yaml makes a ConfigMap of it,
+# so a change rolls VictoriaMetrics.
+global:
+  scrape_interval: 30s
+scrape_configs:
+# Each container's CPU and memory, the CI job pods' included. Every 15 s, for jobs that last a
+# minute or two; the kubelet itself refreshes them about every 10 to 15 s.
+- job_name: cadvisor
+  scrape_interval: 15s
+  scheme: https
+  metrics_path: /metrics/cadvisor
+  bearer_token_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+  # The kubelet signs its own certificate, so there is no CA to check it with.
+  tls_config: &kubelet_tls
+    insecure_skip_verify: true
+  kubernetes_sd_configs: &nodes
+  - role: node
+  relabel_configs: &node_name
+  - source_labels: [__meta_kubernetes_node_name]
+    target_label: node
+- job_name: kubelet
+  scheme: https
+  bearer_token_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+  tls_config: *kubelet_tls
+  kubernetes_sd_configs: *nodes
+  relabel_configs: *node_name
+- job_name: node-exporter
+  scrape_interval: 15s
+  static_configs:
+  - targets: ["node-exporter:9100"]
+# Its series carry the namespace and pod they are about, which must win over the target's own.
+- job_name: kube-state-metrics
+  honor_labels: true
+  static_configs:
+  - targets: ["kube-state-metrics:8080"]
+- job_name: victoria-metrics
+  static_configs:
+  - targets: ["127.0.0.1:8428"]
+- job_name: victoria-logs
+  static_configs:
+  - targets: ["victoria-logs:9428"]
+- job_name: grafana
+  static_configs:
+  - targets: ["grafana:3000"]

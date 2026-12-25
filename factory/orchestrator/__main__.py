@@ -23,7 +23,8 @@ Lines name issues and PRs by number only, never by title, and never show a token
 
 `python -m factory.orchestrator wanted`: what a week's runs said they lacked, by stage and
 `capability:effect`, read from the tick's `event=run` lines and the board (wanted_report.py),
-then what cost them (`friction`), by stage and `kind:cost` and by `where`.
+then what the tool gateway refused them, by stage and capability, from the board alone; then
+what cost them (`friction`), by stage and `kind:cost` and by `where`.
 It prints and writes nothing.
 
 `python -m factory.orchestrator invariants`: whether the trail of the last day kept three
@@ -795,6 +796,10 @@ async def tick(
     found = await asyncio.to_thread(closes_on.read, github, older, cfg.issue_repo) if older else []
     closes, mismatches = closes_on.decide([*prs, *found], operator_items, cfg)
     actions += closes
+    # Those that close on a comment on their ticket (homelab#4506), each ticket read on its own.
+    talked = closes_on.tickets_to_read(operator_items)
+    comments = await asyncio.to_thread(closes_on.read_comments, github, talked) if talked else {}
+    actions += closes_on.decide_comments(comments, operator_items, cfg)
     # Every action is carried out: each decision is an item under its key (homelab#4095).
     writes = actions
     written, errors = await apply(writes, board, write=cfg.mode == "write")
@@ -1001,8 +1006,9 @@ async def _main(args: argparse.Namespace) -> int:
 async def _wanted(args: argparse.Namespace, board: Board | None = None, now: datetime | None = None) -> int:
     """The `wanted` report: the run lines since `--days` ago, from the journal or from
     `--journal` (`-` for stdin), and the `why` of each from the board's items, read with the
-    reconciler's token; then the friction section, its `where` and `why` from the same items.
-    A board that does not answer leaves the counts without a `where` or a `why`."""
+    reconciler's token; then what the tool gateway refused the runs, from the same items; then
+    the friction section, its `where` and `why` from them too. A board that does not answer
+    leaves the counts without a `where` or a `why`, and the refusals unread."""
     now = now or datetime.now(UTC)
     since = now - timedelta(days=args.days)
     if args.journal is None:
@@ -1022,7 +1028,8 @@ async def _wanted(args: argparse.Namespace, board: Board | None = None, now: dat
         except Exception as exc:  # noqa: BLE001 - the counts are still worth printing
             print(f"board: {type(exc).__name__}: {str(exc)[:200]}", file=sys.stderr, flush=True)
     found = wanted_report.runs(lines)
-    for line in wanted_report.report(found, items, since) + wanted_report.friction_report(found, items, since):
+    lines = wanted_report.report(found, items, since) + wanted_report.refusals_report(items, since)
+    for line in lines + wanted_report.friction_report(found, items, since):
         print(line, flush=True)
     return 0
 
@@ -1097,7 +1104,7 @@ def main() -> int:
     wanted.add_argument("--config", type=Path, default=config_module.DEFAULT_PATH)
     wanted.add_argument("--days", type=float, default=7, help="the window, in days back from now")
     wanted.add_argument("--journal", type=Path, help="read the run lines from this file (- for stdin), not the journal")
-    wanted.add_argument("--no-board", action="store_true", help="counts only: no `where` or `why` from the board")
+    wanted.add_argument("--no-board", action="store_true", help="counts only: no `where`, `why` or gateway refusal from the board")
     checked = sub.add_parser("invariants", help="whether the trail kept its rules: merges, assess closes, closers")
     checked.add_argument("--config", type=Path, default=config_module.DEFAULT_PATH)
     checked.add_argument("--hours", type=float, default=24, help="the window, in hours back from now")

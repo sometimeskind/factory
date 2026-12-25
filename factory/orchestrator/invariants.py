@@ -47,7 +47,8 @@ out. It checks facts and fields, never an item's or a PR's text.
   `not_planned` decision the board did not give (`decision-unread`).
 - `closer-held`: an item with no `closed_by` (`no-closer`). **Today that is every item**: the
   board records the closer (factory-board's migration 0026, `items.closed_by`) and shows it
-  only in `factory_history`, the history gate's tool; `list_pipeline_items` leaves it out.
+  only in `factory_history`, which the tool gateway calls for an assess run;
+  `list_pipeline_items` leaves it out.
   Until the board's item view carries `closed_by`, this rule checks nothing and says so. An
   item closed before that migration has none either.
 

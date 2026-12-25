@@ -309,8 +309,9 @@ class FakeBoard:
         self.leads.append((item_id, lead))
         return {"status": "recorded"}
 
-    async def close_for_fact(self, item_id, cause, *, superseded=True):
-        self.closes.append((item_id, cause, superseded))
+    async def close_for_fact(self, item_id, cause, *, superseded=True, comment=None):
+        # A close that sends a comment's link has it as a fourth value (homelab#4506).
+        self.closes.append((item_id, cause, superseded) if comment is None else (item_id, cause, superseded, comment))
         return {"status": "superseded" if superseded else "done"}
 
     async def report_issues(self, repos, issues):

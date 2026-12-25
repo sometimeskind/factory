@@ -17,6 +17,8 @@ Every PR here needs the operator's approval, and whatever merges here runs on th
 | `local-path/` | rancher/local-path-provisioner, the default StorageClass, on the `local-path` user volume (`/var/mnt/local-path`). One disk, no replication: only rebuildable data goes there |
 | `ci-runner/` | homelab's Validate runner, each job in its own pod (below) |
 | `factory-agent/` | The read-only account of the factory's runs (below) |
+| `grafana-gate/` | The Grafana gate of the factory's run pods: a program and its policy, not deployed yet (below) |
+| `host-stack/` | silhouette's own metrics and logs: VictoriaMetrics, VictoriaLogs and a Grafana (below) |
 
 ## The CI runner (homelab#4241)
 
@@ -48,7 +50,9 @@ Every PR here needs the operator's approval, and whatever merges here runs on th
 ## The factory's read account (homelab#4349)
 
 The ServiceAccount `kube-system/factory-agent`, named as on the home cluster, is bound to the
-ClusterRole `factory-agent-read` and nothing else. No run uses it yet.
+ClusterRole `factory-agent-read` and nothing else. The deploy check of a merge that changes
+`deploy/silhouette/` or `infra/silhouette/` reads silhouette with it (homelab#4375; the
+[role](../../factory/roles/deploy-check/AGENTS.md), "A factory merge"). No other stage uses it.
 
 - **It may** get, list and watch the core resources the home cluster's read role lists, and
   everything in the API groups silhouette serves, ArgoCD's among them. The groups are named one
@@ -59,6 +63,111 @@ ClusterRole `factory-agent-read` and nothing else. No run uses it yet.
   would let it.
 - **No token is in the cluster or in git.** The operator mints a bound one through the
   TokenRequest API.
+
+## The Grafana gate (homelab#4464)
+
+`grafana-gate/grafana-gate.py` serves Grafana to the factory's run pods, as homelab's
+`ucore/factory/grafana-gate.py` does on the dev box ([Grafana in a run](../../docs/README.md#grafana-in-a-run)):
+the same two tools, the same policy, the same rule for when a call needs a reason. **Nothing
+deploys it yet**: the directory has no manifest, and the root kustomization doesn't name it.
+
+- **It speaks** MCP over Streamable HTTP at `/mcp`. Each session has its own `mcp-grafana`, so a
+  hung call holds up no other run. One limit of 100 s covers all a request waits for, the start
+  of `mcp-grafana` included, so a run gets the gate's error before its bridge gives up at 120 s.
+- **Who is calling** is the pod of `factory-runs` that has the connection's source address, read
+  from the API on every request. No forwarding header is read, so nothing that rewrites the
+  source address may sit in front of the gate. A session belongs to the pod that opened it.
+- **The two labels** that name a pod's run. Whatever makes a run pod sets both, and they are
+  defined once, in the program:
+
+  | Label | Value |
+  |-------|-------|
+  | `factory.prins.id/run` | The run ID, `<stage>-<YYYYMMDD>T<HHMMSS>Z-<6 hex>` |
+  | `factory.prins.id/stage` | The stage, the same as in the run ID |
+
+  They are the whole of a pod's identity here, so only what starts runs may create or label pods
+  in `factory-runs`, and a run that must not read Grafana (an `agy` one) gets no labels.
+- **Refused**, before `mcp-grafana` is started or asked: an address that is no pod there, or more
+  than one live pod; a pod that isn't Running, is on the node's network, or whose labels are
+  missing, malformed or of a stage the policy doesn't list; another pod's session; a request whose
+  `X-Factory-Run` header names a run other than the pod's (the header is optional and never names
+  the caller); and every request while the API can't be read.
+- **Its account** needs `get` and `list` on the pods of `factory-runs`, and nothing else.
+- **The log** has one `event=grafana-call` line a call with the run ID, as on the dev box, and an
+  `event=grafana-refused` line for a refused request. **The counts** are one `<run>.json` a run
+  (`calls`, `gated`, `refused`), kept a week.
+- **The policy** `grafana-gate-policy.toml` is a copy of homelab's
+  `ucore/factory/grafana-gate-policy.toml`: a change is made there first, then here. The gate
+  reads it when it starts.
+
+It is standard library only and runs as `python3 -I grafana-gate.py`. A probe is a TCP connect,
+since an HTTP request from the node is refused. Its settings are environment variables:
+
+| Variable | Default | Holds |
+|----------|---------|-------|
+| `GRAFANA_GATE_LISTEN` | `0.0.0.0:8080` | The address and port to serve on |
+| `GRAFANA_GATE_POLICY` | `grafana-gate-policy.toml` beside the program | The policy |
+| `GRAFANA_GATE_TOKEN_FILE` | `/etc/grafana-gate/token` | Grafana's token. Read when a session's `mcp-grafana` starts and passed in that child's environment only. Without it the gate starts, and refuses the calls |
+| `GRAFANA_GATE_UPSTREAM` | `/usr/local/bin/mcp-grafana` | The `mcp-grafana` binary |
+| `GRAFANA_GATE_COUNTS_DIR` | `/var/lib/grafana-gate` | The runs' counts, a directory it can write |
+| `GRAFANA_GATE_API_URL` | `https://kubernetes.default.svc` | The API |
+| `GRAFANA_GATE_API_CREDENTIALS` | `/var/run/secrets/kubernetes.io/serviceaccount` | The directory of its ServiceAccount's `token` and `ca.crt` |
+
+## The metrics and logs stack (homelab#4318)
+
+`host-stack/` is how silhouette is observed without the home cluster: VictoriaMetrics,
+VictoriaLogs and a Grafana with both as datasources, in the namespace `host-stack`.
+**VictoriaLogs is empty yet**: nothing ships logs into it until homelab#4162's chunk 9.
+
+| Store | Keeps | Disk bound |
+|-------|-------|------------|
+| VictoriaMetrics | 30 days | Takes no new samples while the volume has under 10 GiB free. It has no cap on its own size |
+| VictoriaLogs | 14 days | Drops its oldest days past 4 GiB |
+
+What VictoriaMetrics scrapes (`scrape.yaml`):
+
+| Job | Gives |
+|-----|-------|
+| `cadvisor` | Each container's CPU and memory, the CI job pods' included, every 15 s |
+| `kubelet` | The kubelet itself |
+| `node-exporter` | The node's CPU, memory, pressure, disks and temperature, every 15 s |
+| `kube-state-metrics` | Pods and workloads: requests, limits, phase, restarts |
+| `victoria-metrics`, `victoria-logs`, `grafana` | The stack itself |
+
+node-exporter has no access to the host, so the node's network counters are not there, and the
+free space of the two volumes is `node_filesystem_avail_bytes` (EPHEMERAL) and
+`vm_free_disk_space_bytes` (local-path).
+
+What the CI jobs use, in Grafana's Explore: CPU in cores, memory in bytes, and the share of time
+something waited for a CPU:
+
+```
+sum by (pod) (rate(container_cpu_usage_seconds_total{namespace="ci-runner", pod!~"runner-[0-9]+", container!=""}[1m]))
+sum by (pod) (container_memory_working_set_bytes{namespace="ci-runner", pod!~"runner-[0-9]+", container!=""})
+rate(node_pressure_cpu_waiting_seconds_total[1m])
+```
+
+- **The bounds are the stores' own flags.** local-path enforces no size, so a claim's is only a
+  number, and the volume is shared with the CI workspaces: a full one stops the metrics.
+- **The data is not backed up.** Losing it is accepted, as for everything on local-path.
+- **Only pods of `host-stack` can connect** (`networkpolicy.yaml`): the stores have no login, and
+  CI jobs run a pull request's code on this node.
+- **Grafana** is reached by a port-forward from the workstation, then `http://localhost:3000`. The
+  first login is `admin` / `admin` and asks for a new password, which its volume keeps:
+
+  ```
+  kubectl --kubeconfig ~/.kube/silhouette.yaml -n host-stack port-forward svc/grafana 3000
+  ```
+
+- **Bumps**: Dependabot has the images. The VictoriaLogs plugin's version, in `grafana.yaml`,
+  is bumped by hand. Grafana downloads it at its first start, so that start needs the internet.
+
+After the first sync, and again after a reboot of the node, five pods are Ready and three claims
+Bound:
+
+```
+kubectl --kubeconfig ~/.kube/silhouette.yaml -n host-stack get pods,pvc
+```
 
 ## Checks
 

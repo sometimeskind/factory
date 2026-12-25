@@ -394,6 +394,19 @@ class Branch:
     closed_heads: tuple[str, ...] | None = None
 
 
+@dataclass(frozen=True)
+class Comment:
+    """A comment on an issue (`GitHub.issue_comments`)."""
+
+    # As Issue.author.
+    author: str
+    body: str
+    # When it was written, as GitHub gives it; "" when it gave none.
+    created_at: str
+    # Its link; "" when GitHub gave none.
+    url: str
+
+
 # A read's note when its closed issues are cut: an issue missing from it may still be
 # inside the window (reconciler.decide's `cut`, #3238).
 CLOSED_CUT = "over 100 closed issues in the window: the oldest are left out"
@@ -957,7 +970,10 @@ def issue_file(
 
 
 @dataclass(frozen=True)
-class Comment:
+class TrustedComment:
+    """A trusted account's comment in an `IssueText`. Its time is read, where a `Comment` has
+    GitHub's text for it: one that can't be read fails the read."""
+
     # As `Issue.author`.
     author: str
     at: datetime
@@ -975,7 +991,7 @@ class IssueText:
     # "" when the issue was opened by an account that is not trusted, as `issue_file` withholds it.
     body: str
     # The trusted comments, oldest first.
-    comments: tuple[Comment, ...] = ()
+    comments: tuple[TrustedComment, ...] = ()
 
 
 def issue_text(repo: str, number: int, trusted: Collection[str], run: Run = _run) -> IssueText:
@@ -995,7 +1011,7 @@ def issue_text(repo: str, number: int, trusted: Collection[str], run: Run = _run
         login = _rest_login(comment.get("user"))
         if login in trusted:
             at = datetime.fromisoformat(comment["created_at"])
-            comments.append(Comment(login, at, comment.get("html_url") or "", comment.get("body") or ""))
+            comments.append(TrustedComment(login, at, comment.get("html_url") or "", comment.get("body") or ""))
     return IssueText(repo, number, state == "OPEN", (found.get("body") or "") if by_trusted else "", tuple(comments))
 
 
@@ -1205,6 +1221,17 @@ class GitHub:
         except (ValueError, AttributeError):
             return None
         return states.get(str(state).upper())
+
+    def issue_comments(self, repo: str, number: int) -> list[Comment]:
+        """An issue's comments as they are now, oldest first, whoever wrote them: the caller
+        decides whom it trusts (closes_on.py, homelab#4506). Raises when GitHub does not answer."""
+        found = _issue_comments(repo, number, self._run)
+        with self._lock:
+            self.rest_calls += 1
+        return [
+            Comment(_rest_login(one.get("user")), one.get("body") or "", one.get("created_at") or "", one.get("html_url") or "")
+            for one in found
+        ]
 
     def write_verdict(self, repo: str, sha: str, state: str, description: str, url: str | None = None) -> None:
         """Write the `pipeline/review` status on the commit, as whoever `gh` is: on pilot the

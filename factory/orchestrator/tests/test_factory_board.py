@@ -226,6 +226,18 @@ def test_get_item_reads_one_item_by_its_id(answer):
     assert board.calls == [("get_item", {"item_id": "dec00001"})]
 
 
+def test_a_close_sends_a_comment_s_link_only_when_it_has_one():
+    # homelab#4506: the board refuses `comment` with every cause but `commented`.
+    link = "https://github.com/sometimeskind/homelab/issues/101#issuecomment-1"
+    board = ReconcilerCalls()
+    asyncio.run(board.close_for_fact("sess0001", "commented", superseded=False, comment=link))
+    asyncio.run(board.close_for_fact("sess0001", "merged", superseded=False))
+    assert board.calls == [
+        ("close_for_fact", {"item_id": "sess0001", "cause": "commented", "superseded": False, "comment": link}),
+        ("close_for_fact", {"item_id": "sess0001", "cause": "merged", "superseded": False}),
+    ]
+
+
 def test_a_stage_item_is_sent_urgent_only_when_it_is():
     # #3460: the board's write_stage_item takes `urgent` (factory-board#11); an ordinary
     # write sends the arguments it always did.

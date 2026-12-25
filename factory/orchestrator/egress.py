@@ -19,9 +19,14 @@ at the evidence, never quote it), and this module is its check, in three places:
   a log message in the code it read. What it can't read (an unknown file tool,
   an open quote, stdin, a command substitution on a writing line) it refuses. A line that
   is one `git_read.py` command and nothing else sends nothing, whatever it searches for:
-  only its own text is checked (homelab#4373).
+  only its own text is checked (homelab#4373). A request to the tool gateway
+  (`request_action`, homelab#4526) is prose too: the board keeps its target and its
+  justification. Only a role that allows the tool has it in its hook's matcher.
 - `check_result`, from the runner, as `core`, on the collected `result.json` and record,
   so a result is checked by something the run can't change.
+
+A word is a run of letters and digits, and an image reference with its digest is one word, in
+what is recorded and in what is checked, so a run can name the image it saw (homelab#4523).
 
 Paraphrase is not caught: a run that retells a line in its own words passes. The hooks are
 the role's (`kit/role/settings.json`, read-only in the unit) and run on every call of the
@@ -49,8 +54,21 @@ CONFIG = "egress.json"
 
 # The files a role writes whose text leaves pilot as prose.
 GRAFANA_TOOL = "mcp__grafana__grafana_execute"
+# A run's request for an action, whose text the tool gateway hands to the board.
+REQUEST_TOOL = "mcp__gateway__request_action"
 
-_WORD = re.compile(r"[^\W_]+")
+# An image reference that carries a digest, `repository[:tag]@sha256:<64 hex>`, is one word
+# (homelab#4523): split up it is eight or more, so naming an image the run saw would be a copy.
+# It starts after `//` (`docker-pullable://…`) or where no path is under way: trying again at
+# each part of a long path would take quadratic time.
+_IMAGE = (
+    r"(?:(?<=//)|(?<![\w./-]))"
+    r"[a-z0-9]+(?:[._-]+[a-z0-9]+)*(?::[0-9]+(?=/))?"  # the host with its port, or the first part
+    r"(?:/[a-z0-9]+(?:[._-]+[a-z0-9]+)*)*"
+    r"(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?"
+    r"@sha256:[0-9a-f]{64}(?!\w)"
+)
+_WORD = re.compile(rf"{_IMAGE}|[^\W_]+")
 _EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@([A-Za-z0-9-]+\.)+[A-Za-z]{2,}")
 # Addresses that are no one's: the commit trailer's, GitHub's noreply, and documentation's.
 _EMAIL_OK = re.compile(r"(?i)^(noreply@anthropic\.com|[^@]+@users\.noreply\.github\.com|[^@]+@example\.(com|org|net))$")
@@ -520,6 +538,10 @@ def check(event: dict[str, Any], run_dir: Path) -> str | None:
             critical = critical - shingles(_before(path))
         why = verdict(text, critical, other, prose=not code)
         return None if why is None else f"{name} can't be written: {why}"
+    if tool == REQUEST_TOOL:
+        # Every text of the call, whatever its field is called.
+        why = verdict("\n".join(_strings(tool_input)), critical, other, prose=True)
+        return None if why is None else f"this request can't be sent: {why}"
     if tool == "Bash":
         command = tool_input.get("command", "")
         if not isinstance(command, str):

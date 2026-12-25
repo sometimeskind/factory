@@ -14,7 +14,7 @@ from helpers_factory import APP, HOMELAB, MUSIC, NOW
 from factory.orchestrator import __main__ as command
 from factory.orchestrator import done_scan, github
 from factory.orchestrator.done_scan import LOOKS_DONE, STILL_NEEDED, Unjudged, Verdict
-from factory.orchestrator.github import Comment, GitHubError, IssueText
+from factory.orchestrator.github import GitHubError, IssueText, TrustedComment
 
 WRITTEN = NOW - timedelta(days=3)
 TRUSTED = frozenset({"sometimeskind", APP})
@@ -33,7 +33,7 @@ def item(item_id=ITEM, number=101, *, repo=HOMELAB, created_at=WRITTEN, **change
 
 
 def comment(body, *, after=timedelta(hours=1), author="sometimeskind", number=11):
-    return Comment(author, WRITTEN + after, f"https://github.com/{HOMELAB}/issues/101#issuecomment-{number}", body)
+    return TrustedComment(author, WRITTEN + after, f"https://github.com/{HOMELAB}/issues/101#issuecomment-{number}", body)
 
 
 def an_issue(number=101, *, repo=HOMELAB, is_open=True, body="A made-up issue.", comments=()):
@@ -132,7 +132,7 @@ def test_only_trusted_accounts_comments_are_read_so_another_accounts_makes_no_ca
     # The App's own, which REST spells `<slug>[bot]`, counts.
     gh.comments.append(rest_comment("sometimeskind-pilot[bot]", said))
     found = github.issue_text(HOMELAB, 101, TRUSTED, gh)
-    assert found.comments == (Comment(APP, WRITTEN + timedelta(hours=1), COMMENT_URL, said),) and done_scan.is_candidate(item(), found)
+    assert found.comments == (TrustedComment(APP, WRITTEN + timedelta(hours=1), COMMENT_URL, said),) and done_scan.is_candidate(item(), found)
 
 
 def test_a_strangers_issue_has_its_body_withheld():

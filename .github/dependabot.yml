@@ -19,6 +19,7 @@ updates:
     directories:
       - /images/homelab-ci
       - /deploy/silhouette/ci-runner
+      - /deploy/silhouette/host-stack
     schedule:
       interval: weekly
   # silhouette's Terraform providers (homelab#4224). The Talos, Kubernetes and chart versions
