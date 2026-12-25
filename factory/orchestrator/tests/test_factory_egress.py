@@ -5,6 +5,7 @@ with a hook event on stdin, as Claude Code runs them."""
 import json
 import subprocess
 import sys
+import time
 from fnmatch import fnmatchcase
 from pathlib import Path
 
@@ -266,6 +267,95 @@ def test_check_result(run_dir):
     assert "copies a log line" in egress.check_result(copied, record)
     assert egress.check_result(json.dumps({"close": {"summary": OWN_WORDS}}).encode(), record) is None
     assert "an IBAN" in egress.check_result(json.dumps({"close": {"summary": "to NL91ABNA0417164300"}}).encode(), {})
+
+
+# --- An image reference with a digest is one word (homelab#4523) --------------------------------
+
+DIGEST = "sha256:" + "0123456789abcdef" * 4
+IMAGE = f"ghcr.io/sometimeskind/some-app:v1.2.3-rc.1@{DIGEST}"
+PULL_LINE = f'Warning Failed kubelet Failed to pull image "{IMAGE}": the registry refused this request after three slow attempts'
+
+
+def record_files(run_dir):
+    return {path.name: path.read_bytes() for path in (run_dir / "egress").iterdir()}
+
+
+@pytest.mark.parametrize("namespace", ["music", "paperless"])
+@pytest.mark.parametrize(
+    "output",
+    [
+        json.dumps({"spec": {"containers": [{"name": "some-app", "image": IMAGE}]}}, indent=2),
+        f"    Image:          {IMAGE}\n    Image ID:       docker-pullable://{IMAGE}\n",
+        IMAGE,
+    ],
+)
+def test_a_result_may_name_the_image_a_read_showed(run_dir, namespace, output):
+    read_logs(run_dir, f"kubectl get pods -n {namespace} -o json", output)
+    result = json.dumps({"close": {"outcome": "healthy", "live": {"by": "image", "value": IMAGE}}})
+    done = write(run_dir, "result.json", result)
+    assert done.returncode == 0, done.stderr
+    # Nothing recorded at all is a pass for the runner too.
+    record = record_files(run_dir) if (run_dir / "egress").exists() else {}
+    assert egress.check_result(result.encode(), record) is None
+
+
+@pytest.mark.parametrize(
+    "copy",
+    [
+        # After the reference, up to it, and across it.
+        "The registry refused this request after three slow attempts.",
+        f"warning failed kubelet failed to pull image {IMAGE}",
+        f"It failed to pull image {IMAGE}: the registry refused this.",
+        # The reference beside a copy hides nothing.
+        f"{IMAGE}: the registry refused this request after three slow attempts",
+    ],
+)
+def test_a_copied_line_that_holds_an_image_is_still_refused(run_dir, copy):
+    read_logs(run_dir, "kubectl describe pod -n music some-app", PULL_LINE)
+    result = json.dumps({"close": {"summary": copy}})
+    refused = write(run_dir, "result.json", result)
+    assert refused.returncode == 2 and "copies a log line" in refused.stderr
+    assert "copies a log line" in egress.check_result(result.encode(), record_files(run_dir))
+
+
+@pytest.mark.parametrize(
+    "reference",
+    [
+        IMAGE,
+        f"ghcr.io/sometimeskind/some-app@{DIGEST}",
+        f"localhost:5000/team/some_app:Latest@{DIGEST}",
+        f"postgres:17@{DIGEST}",
+    ],
+)
+def test_an_image_with_a_digest_is_one_word(reference):
+    assert egress._words(f'pulled "{reference}", then') == ["pulled", reference.lower(), "then"]
+    assert egress._words(f"--image={reference}") == ["image", reference.lower()]
+    assert egress._words(f"docker-pullable://{reference}") == ["docker", "pullable", reference.lower()]
+
+
+@pytest.mark.parametrize(
+    "text, words",
+    [
+        ("ghcr.io/sometimeskind/some-app:v1.2", 7),  # a tag, no digest
+        (DIGEST, 2),
+        (f"some-app@{DIGEST[:-1]}", 4),  # one digit short
+        (f"some-app@{DIGEST}0", 4),  # one digit over
+        (f"read failed {IMAGE}", 3),
+        # Words that only touch a reference are not part of it.
+        (f"a:b:c:d:some-app:v1@{DIGEST}", 5),
+    ],
+)
+def test_everything_else_is_counted_by_its_words(text, words):
+    assert len(egress._words(text)) == words
+
+
+@pytest.mark.parametrize("piece", ["a", "a.", "a/", "a:", "a//", "a--", "a__", "a:1/"])
+def test_a_long_word_that_is_no_image_is_read_in_linear_time(piece):
+    # What a run reads may hold anything, and a hook that stalls on it records nothing.
+    # Linear takes milliseconds here, quadratic minutes.
+    start = time.process_time()
+    assert egress._words(piece * 50_000)
+    assert time.process_time() - start < 5
 
 
 def test_the_check_fails_closed(run_dir):
