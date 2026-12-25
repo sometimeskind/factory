@@ -18,7 +18,9 @@ kubectl = true
 grafana = true
 
 # The run can call the tool gateway as itself (homelab#3991): its claim comes with a gateway
-# token, which its unit holds as a credential. The role calls its whoami only.
+# token, which its unit holds as a credential. The role allows whoami, request_action and the
+# three action tools, which work only under a grant (homelab#4526); the gateway's own policy
+# table says what this stage may be granted.
 gateway = true
 
 # A lean fixed prompt, on trial here alone (homelab#3890, step 1): only the built-in tools the

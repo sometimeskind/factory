@@ -3,6 +3,7 @@ check before a write, and the runner's check of a result. The hooks run as the r
 with a hook event on stdin, as Claude Code runs them."""
 
 import json
+import re
 import subprocess
 import sys
 import time
@@ -255,6 +256,64 @@ def test_the_record_stops_at_its_size(run_dir, monkeypatch):
                    "tool_response": {"stdout": " ".join(f"w{i}" for i in range(20))}}, run_dir, run_dir / "kit")
     assert (run_dir / "egress" / "critical.bin").stat().st_size == 3 * egress.HASH_BYTES
     assert (run_dir / "egress" / "full").exists()
+
+
+# --- A request to the tool gateway (homelab#4526) ---------------------------------------------
+
+
+def request(run_dir, **change):
+    call = {
+        "capability": "rollout-restart",
+        "target": "music/deployment/navidrome",
+        "justification": "The changed ConfigMap is live and the pod still runs with the one from before the merge.",
+        "time_limit_minutes": 15,
+    }
+    return hook(run_dir, "check", {"hook_event_name": "PreToolUse", "tool_name": egress.REQUEST_TOOL, "tool_input": call | change})
+
+
+@pytest.mark.parametrize("namespace", ["music", "paperless"])
+@pytest.mark.parametrize("field", ["justification", "target"])
+def test_a_request_that_copies_a_line_the_run_read_is_stopped(deploy_check, namespace, field):
+    # A request is prose: a copy from any namespace is refused.
+    read_logs(deploy_check, f"kubectl describe pod -n {namespace} consumer")
+    refused = request(deploy_check, **{field: COPY})
+    assert refused.returncode == 2
+    assert "this request can't be sent: it copies a log line" in refused.stderr
+    assert "inbox folder" not in refused.stderr
+
+
+@pytest.mark.parametrize("field", ["justification", "target"])
+@pytest.mark.parametrize(
+    "text, kind",
+    [
+        ("mail for someone@prins.id waits", "an email address"),
+        ("the payee NL91ABNA0417164300 waits", "an IBAN"),
+        ("https://share.prins.id/share/AbCdEfGhIjKlMnOpQrStUv", "a share key"),
+    ],
+)
+def test_a_request_that_holds_a_personal_shape_is_stopped(deploy_check, field, text, kind):
+    refused = request(deploy_check, **{field: text})
+    assert refused.returncode == 2 and kind in refused.stderr
+
+
+def test_a_plain_request_passes(deploy_check):
+    read_logs(deploy_check, "kubectl logs -n paperless deploy/consumer")
+    done = request(deploy_check)
+    assert done.returncode == 0, done.stderr
+    assert request(deploy_check, justification=OWN_WORDS).returncode == 0
+
+
+def test_a_request_that_cant_be_read_is_refused(deploy_check):
+    event = {"hook_event_name": "PreToolUse", "tool_name": egress.REQUEST_TOOL, "tool_input": "x"}
+    assert hook(deploy_check, "check", event).returncode == 2
+
+
+def test_the_deploy_check_role_s_hook_covers_a_request(deploy_check):
+    hooks = json.loads((deploy_check / "kit" / "role" / "settings.json").read_text())["hooks"]["PreToolUse"]
+    covering = [
+        command["command"] for entry in hooks if re.fullmatch(entry["matcher"], egress.REQUEST_TOOL) for command in entry["hooks"]
+    ]
+    assert covering == ['python3 -I "$CLAUDE_PROJECT_DIR/kit/check/egress.py" check']
 
 
 # --- The runner's check -----------------------------------------------------------------------

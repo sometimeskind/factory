@@ -19,7 +19,9 @@ at the evidence, never quote it), and this module is its check, in three places:
   a log message in the code it read. What it can't read (an unknown file tool,
   an open quote, stdin, a command substitution on a writing line) it refuses. A line that
   is one `git_read.py` command and nothing else sends nothing, whatever it searches for:
-  only its own text is checked (homelab#4373).
+  only its own text is checked (homelab#4373). A request to the tool gateway
+  (`request_action`, homelab#4526) is prose too: the board keeps its target and its
+  justification. Only a role that allows the tool has it in its hook's matcher.
 - `check_result`, from the runner, as `core`, on the collected `result.json` and record,
   so a result is checked by something the run can't change.
 
@@ -52,6 +54,8 @@ CONFIG = "egress.json"
 
 # The files a role writes whose text leaves pilot as prose.
 GRAFANA_TOOL = "mcp__grafana__grafana_execute"
+# A run's request for an action, whose text the tool gateway hands to the board.
+REQUEST_TOOL = "mcp__gateway__request_action"
 
 # An image reference that carries a digest, `repository[:tag]@sha256:<64 hex>`, is one word
 # (homelab#4523): split up it is eight or more, so naming an image the run saw would be a copy.
@@ -534,6 +538,10 @@ def check(event: dict[str, Any], run_dir: Path) -> str | None:
             critical = critical - shingles(_before(path))
         why = verdict(text, critical, other, prose=not code)
         return None if why is None else f"{name} can't be written: {why}"
+    if tool == REQUEST_TOOL:
+        # Every text of the call, whatever its field is called.
+        why = verdict("\n".join(_strings(tool_input)), critical, other, prose=True)
+        return None if why is None else f"this request can't be sent: {why}"
     if tool == "Bash":
         command = tool_input.get("command", "")
         if not isinstance(command, str):
