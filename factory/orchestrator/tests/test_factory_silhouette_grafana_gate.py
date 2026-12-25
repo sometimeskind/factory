@@ -128,6 +128,12 @@ def pod(address, run=RUN, uid="uid-1", phase="Running", stage=None, **changes):
     }
 
 
+def serve(server):
+    """In a thread, looking for its shutdown often: the default is twice a second, and each test
+    ends two servers."""
+    threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
+
+
 class FakeApi(ThreadingHTTPServer):
     """The pods of factory-runs, filtered by address as the API does it."""
 
@@ -136,7 +142,7 @@ class FakeApi(ThreadingHTTPServer):
         self.pods = []
         self.answer = None  # (status, body), in place of the pods
         self.seen = []
-        threading.Thread(target=self.serve_forever, daemon=True).start()
+        serve(self)
 
     @property
     def url(self):
@@ -239,7 +245,7 @@ class World:
         }
         self.logs = []
         self.server = gate_mod.Server(gate_mod.read_settings(self.env), self.logs.append)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        serve(self.server)
 
     def client(self, address=ADDRESS, headers=None):
         return Client(self.server.server_port, address, headers)
