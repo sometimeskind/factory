@@ -46,8 +46,8 @@ import time
 import tomllib
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterator, Mapping
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -70,8 +70,10 @@ REASON_MIN, REASON_MAX = 10, 300
 COUNTS = ("calls", "gated", "refused")
 # A run's counts are kept a week.
 COUNTS_DAYS = 7
-# Below the 120 s after which the runs' bridge (homelab's ucore/mcp-http-stdio.py) stops
-# waiting, so a run reads the gate's error and not its own timeout.
+# For one request of a run, from when the gate receives it: the wait for the session's call before
+# it and all that mcp-grafana is asked for it, its start included. Below the 120 s after which the
+# runs' bridge (homelab's ucore/mcp-http-stdio.py) stops waiting, with room to end the child, so a
+# run reads the gate's error and not its own timeout.
 UPSTREAM_TIMEOUT = 100.0
 API_TIMEOUT = 5.0
 CLIENT_TIMEOUT = 30.0
@@ -510,18 +512,30 @@ class _Child:
 class Upstream:
     """mcp-grafana over stdio for one session, started on the first call that needs it. The
     session makes one call at a time; `close` may come from another thread at any moment, and
-    ends a call that is waiting."""
+    ends a call that is waiting. A `deadline` is a time.monotonic() that everything done for one
+    request of the run shares."""
 
     def __init__(self, argv: list[str], env: dict[str, str], read_token: Callable[[], str], log: Log):
         self._argv = argv
         self._env = env
         self._read_token = read_token
         self._log = log
+        # One call at a time: mcp-grafana's answers are read in the order of the calls.
+        self._busy = threading.Lock()
         self._state = threading.Lock()
         self._child: _Child | None = None
         self._closed = False
         self._next = 1
         self.tools: dict[str, dict[str, Any]] = {}
+
+    @contextlib.contextmanager
+    def _turn(self, deadline: float) -> Iterator[None]:
+        if not self._busy.acquire(timeout=max(0.0, deadline - time.monotonic())):
+            raise GateError(f"the call before this one did not end within this call's {UPSTREAM_TIMEOUT:.0f}s")
+        try:
+            yield
+        finally:
+            self._busy.release()
 
     def _drop(self, child: _Child) -> None:
         with self._state:
@@ -529,7 +543,7 @@ class Upstream:
                 self._child = None
         child.end()
 
-    def _request(self, child: _Child, method: str, params: dict[str, Any]) -> dict[str, Any]:
+    def _request(self, child: _Child, method: str, params: dict[str, Any], deadline: float) -> dict[str, Any]:
         msg_id = self._next
         self._next += 1
         try:
@@ -537,7 +551,6 @@ class Upstream:
         except GateError:
             self._drop(child)
             raise
-        deadline = time.monotonic() + UPSTREAM_TIMEOUT
         while (left := deadline - time.monotonic()) > 0:
             try:
                 line = child.lines.get(timeout=left)
@@ -561,9 +574,9 @@ class Upstream:
         # A late answer would be read as the next call's: this child is ended, and the next call
         # starts a new one.
         self._drop(child)
-        raise GateError(f"mcp-grafana did not answer {method} in {UPSTREAM_TIMEOUT:.0f}s")
+        raise GateError(f"mcp-grafana did not answer {method} within the call's {UPSTREAM_TIMEOUT:.0f}s")
 
-    def start(self) -> _Child:
+    def _start(self, deadline: float) -> _Child:
         with self._state:
             if self._closed:
                 raise GateError("the session has ended")
@@ -577,12 +590,12 @@ class Upstream:
                 raise GateError(f"mcp-grafana can't be started: {exc.strerror}") from None
         try:
             self._request(child, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
-                                                "clientInfo": {"name": "factory-grafana-gate", "version": "1"}})
+                                                "clientInfo": {"name": "factory-grafana-gate", "version": "1"}}, deadline)
             child.send({"method": "notifications/initialized"})
             tools: list[dict[str, Any]] = []
             cursor = None
             while True:
-                result = self._request(child, "tools/list", {"cursor": cursor} if cursor else {})
+                result = self._request(child, "tools/list", {"cursor": cursor} if cursor else {}, deadline)
                 tools.extend(result.get("tools", []))
                 cursor = result.get("nextCursor")
                 if not cursor:
@@ -594,8 +607,13 @@ class Upstream:
         self.tools = {tool["name"]: tool for tool in tools if isinstance(tool, dict) and "name" in tool}
         return child
 
-    def call(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        return self._request(self.start(), "tools/call", {"name": name, "arguments": arguments})
+    def start(self, deadline: float) -> None:
+        with self._turn(deadline):
+            self._start(deadline)
+
+    def call(self, name: str, arguments: dict[str, Any], deadline: float) -> dict[str, Any]:
+        with self._turn(deadline):
+            return self._request(self._start(deadline), "tools/call", {"name": name, "arguments": arguments}, deadline)
 
     def close(self) -> None:
         with self._state:
@@ -655,11 +673,9 @@ class Gate:
     upstream: Upstream
     counts: Counts
     log: Log
-    # One call at a time: mcp-grafana's answers are read in the order of the calls.
-    lock: threading.Lock = field(default_factory=threading.Lock)
 
-    def _allowed(self) -> dict[str, tuple[dict[str, Any], str]]:
-        self.upstream.start()
+    def _allowed(self, deadline: float) -> dict[str, tuple[dict[str, Any], str]]:
+        self.upstream.start(deadline)
         return {name: (tool, self.policy.tools[name]) for name, tool in self.upstream.tools.items()
                 if name in self.policy.tools}
 
@@ -674,13 +690,13 @@ class Gate:
     def _effective(self, cls: str, arguments: dict[str, Any]) -> str:
         return "gated" if needs_reason(cls, arguments, self.policy.critical) else "open"
 
-    def search(self, arguments: dict[str, Any]) -> dict[str, Any]:
+    def search(self, arguments: dict[str, Any], deadline: float) -> dict[str, Any]:
         query = arguments.get("query") or ""
         if not isinstance(query, str):
             return _error("`query` is a string")
         word = query.lower()
         try:
-            allowed = self._allowed()
+            allowed = self._allowed(deadline)
         except GateError as exc:
             return _error(str(exc))
         found = []
@@ -692,7 +708,7 @@ class Gate:
                           "inputSchema": tool.get("inputSchema", {})})
         return _text(json.dumps({"tools": found}, indent=1))
 
-    def execute(self, arguments: dict[str, Any]) -> dict[str, Any]:
+    def execute(self, arguments: dict[str, Any], deadline: float) -> dict[str, Any]:
         tool = arguments.get("tool")
         args = arguments.get("arguments")
         reason = arguments.get("reason")
@@ -701,7 +717,7 @@ class Gate:
         if reason is not None and not isinstance(reason, str):
             return _error("`reason` is a string")
         try:
-            allowed = self._allowed()
+            allowed = self._allowed(deadline)
         except GateError as exc:
             known = self.policy.tools.get(tool)
             self._record(tool, self._effective(known, args) if known else "unknown", exc.outcome, reason, args)
@@ -721,14 +737,14 @@ class Gate:
                     " outside the critical namespaces, which needs none."
                 )
         try:
-            result = self.upstream.call(tool, args)
+            result = self.upstream.call(tool, args, deadline)
         except GateError as exc:
             self._record(tool, effective, exc.outcome, reason, args)
             return _error(str(exc))
         self._record(tool, effective, "forwarded", reason, args)
         return result
 
-    def answer(self, method: str, params: Any) -> dict[str, Any]:
+    def answer(self, method: str, params: Any, deadline: float) -> dict[str, Any]:
         """The `result` or `error` member of the answer to one request but `initialize`."""
         if method == "ping":
             return {"result": {}}
@@ -742,8 +758,7 @@ class Gate:
         tool = {"grafana_search": self.search, "grafana_execute": self.execute}.get(str(name))
         if tool is None:
             return {"error": {"code": -32602, "message": f"unknown tool {name}"}}
-        with self.lock:
-            return {"result": tool(arguments)}
+        return {"result": tool(arguments, deadline)}
 
 
 def _text(text: str) -> dict[str, Any]:
@@ -878,6 +893,7 @@ class Handler(BaseHTTPRequestHandler):
             self._fail(400, f"a request but initialize names its session in {SESSION_HEADER}")
 
     def do_POST(self) -> None:
+        deadline = time.monotonic() + UPSTREAM_TIMEOUT
         admitted = self._admit()
         if admitted is None:
             return
@@ -905,7 +921,7 @@ class Handler(BaseHTTPRequestHandler):
         elif method is None or msg_id is None:
             self._send(202)  # a notification, or an answer: nothing to answer
         else:
-            self._send(200, {"id": msg_id, **session.gate.answer(str(method), params)})
+            self._send(200, {"id": msg_id, **session.gate.answer(str(method), params, deadline)})
 
     def do_DELETE(self) -> None:
         admitted = self._admit()
