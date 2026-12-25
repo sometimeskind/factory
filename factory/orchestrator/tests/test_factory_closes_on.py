@@ -305,6 +305,10 @@ def test_the_line_inside_a_quote_does_not(body):
         f"- ```\n  {LINE}\n  ```",
         # An indented fence opens no block that the next one would close.
         f"    ```\n\n```\n{LINE}\n```",
+        # A line left of a list item's fence ends the item, so the next fence opens a block.
+        f"- Ran:\n  ```\n  ran\n```\n{LINE}\n```",
+        f"- Ran:\n  ```\n  ran\nThen:\n  ```\n{LINE}\n  ```",
+        f"- ```\n ran\n  ```\n{LINE}\n  ```",
     ],
 )
 def test_the_line_inside_a_code_block_does_not(body):

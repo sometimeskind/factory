@@ -197,15 +197,19 @@ def says_done(body: str, item_id: str) -> bool:
         line = raw.expandtabs(4).rstrip()
         if fence is not None:
             mark, column = fence.group(1), fence.start(1)
-            in_list = column > 3 or bool(fence.string[:column].strip())
-            if in_list and line and line[0] != " ":
-                # Text at the first column ends the list item, and the code block in it.
-                fence = None
-            else:
-                bare = line.lstrip(" ")
-                if len(bare) >= len(mark) and not bare.strip(mark[0]) and len(line) - len(bare) <= column + 3:
+            bare = line.lstrip(" ")
+            indent = len(line) - len(bare)
+            if not line or indent >= column:
+                if len(bare) >= len(mark) and not bare.strip(mark[0]) and indent <= column + 3:
                     fence = None
                 continue
+            # A line left of the fence ends the code block when a list item holds the two, and
+            # is code when none does. Only a list marker, or an indent too deep for a fence of
+            # its own, says that one does; without either, the rest can't be told apart.
+            in_list = column > 3 or bool(fence.string[:column].strip())
+            if indent or not in_list:
+                return False
+            fence = None
         opened = _FENCE.match(line)
         if opened is not None:
             fence, quoted = opened, False
