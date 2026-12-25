@@ -173,14 +173,14 @@ def tickets_to_read(operator_items: Sequence[dict[str, Any]]) -> list[Ref]:
 
 
 def read_comments(github: Any, tickets: Sequence[Ref]) -> dict[Ref, list[Comment]]:
-    """Each ticket's comments as GitHub has them now. A ticket it did not answer for is left out,
-    which closes nothing and fails nothing: the next pass asks again."""
+    """Each ticket's comments as GitHub has them now. A ticket it did not answer for has none
+    here, which closes nothing and fails nothing: the next pass asks again."""
     found: dict[Ref, list[Comment]] = {}
     for repo, number in tickets:
         try:
             found[(repo, number)] = github.issue_comments(repo, number)
         except Exception:  # noqa: BLE001 - an unread fact waits for the next pass
-            continue
+            found[(repo, number)] = []
     return found
 
 
