@@ -34,11 +34,18 @@ head, no issue closed by an assess `close` without evidence for each done-when r
 closed by an actor that did not hold it. Read-only against GitHub and the board; it prints
 its lines and writes a JSON report on pilot. Exit code 0: every rule held and everything was
 checked; 1: a rule was broken; 3: none was seen broken, and something could not be checked.
+
+`python -m factory.orchestrator done-scan --report <file>`: which of the operator's open items
+look done already (done_scan.py, homelab#4469), by a model's judgement of each candidate. It
+closes nothing, and writes nothing to GitHub or the board: a JSON report, and the verdicts it
+remembers in the state directory. Exit code 0 with a report; 1, and no report, when the board
+or GitHub could not be read.
 """
 
 import argparse
 import asyncio
 import dataclasses
+import functools
 import json
 import os
 import re
@@ -56,6 +63,7 @@ from . import (
     closes_on,
     dependencies,
     dispatcher,
+    done_scan,
     invariants,
     issue_state,
     pull_requests,
@@ -89,6 +97,7 @@ from .github import (
     issue_closed,
     issue_file,
     issue_files,
+    issue_text,
     pr_author,
     pr_branch,
     pr_lines,
@@ -1058,6 +1067,34 @@ async def _invariants(
     return report.exit_code
 
 
+async def _done_scan(
+    args: argparse.Namespace,
+    board: McpBoard | None = None,
+    read: done_scan.ReadIssue | None = None,
+    ask: done_scan.Judge = done_scan.judge,
+    now: datetime | None = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> int:
+    """The `done-scan`: the operator's open items with the reconciler's token, each one's issue
+    through pilot's `gh`, the model through the root wrapper, and the JSON report at `--report`
+    (done_scan.py). A board or a GitHub that can't be read raises before the report is written."""
+    began = clock()
+    cfg = config_module.load(args.config)
+    if board is None:
+        board = McpBoard(cfg.board_url, TokenCache(cfg.reconciler_token, _runtime_dir() / "reconciler-token"))
+    # One read. The connection is closed before the judging, which can take minutes.
+    async with board:
+        items = await board.list_operator_items()
+    read = read or functools.partial(issue_text, trusted=cfg.trusted_authors)
+    # Not off the event loop: nothing else runs on it.
+    report = done_scan.scan(
+        items, read, ask, _state_dir() / done_scan.VERDICTS_DIR, now or datetime.now(UTC), lambda: clock() - began, _line
+    )
+    args.report.parent.mkdir(parents=True, exist_ok=True)
+    args.report.write_text(json.dumps(report.as_json(), indent=1) + "\n")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(prog="python -m factory.orchestrator")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1075,12 +1112,17 @@ def main() -> int:
     checked.add_argument("--config", type=Path, default=config_module.DEFAULT_PATH)
     checked.add_argument("--hours", type=float, default=24, help="the window, in hours back from now")
     checked.add_argument("--report", type=Path, help="write the JSON report here, not in the state directory")
+    scanned = sub.add_parser("done-scan", help="which of the operator's open items look done already; closes nothing")
+    scanned.add_argument("--config", type=Path, default=config_module.DEFAULT_PATH)
+    scanned.add_argument("--report", type=Path, required=True, help="write the JSON report here")
     args = parser.parse_args()
     try:
         if args.command == "wanted":
             return asyncio.run(_wanted(args))
         if args.command == "invariants":
             return asyncio.run(_invariants(args))
+        if args.command == "done-scan":
+            return asyncio.run(_done_scan(args))
         return asyncio.run(_main(args))
     except Exception as exc:  # noqa: BLE001 - one line in the journal, and a failed unit
         _line(event="failed", error=json.dumps(f"{type(exc).__name__}: {str(exc)[:300]}"))
