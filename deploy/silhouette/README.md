@@ -115,13 +115,36 @@ since an HTTP request from the node is refused. Its settings are environment var
 ## The metrics and logs stack (homelab#4318)
 
 `host-stack/` is how silhouette is observed without the home cluster: VictoriaMetrics,
-VictoriaLogs and a Grafana with both as datasources, in the namespace `host-stack`. **It holds no
-data yet**: nothing scrapes or ships into it until homelab#4162's chunks 8 and 9.
+VictoriaLogs and a Grafana with both as datasources, in the namespace `host-stack`.
+**VictoriaLogs is empty yet**: nothing ships logs into it until homelab#4162's chunk 9.
 
 | Store | Keeps | Disk bound |
 |-------|-------|------------|
 | VictoriaMetrics | 30 days | Takes no new samples while the volume has under 10 GiB free. It has no cap on its own size |
 | VictoriaLogs | 14 days | Drops its oldest days past 4 GiB |
+
+What VictoriaMetrics scrapes (`scrape.yaml`):
+
+| Job | Gives |
+|-----|-------|
+| `cadvisor` | Each container's CPU and memory, the CI job pods' included, every 15 s |
+| `kubelet` | The kubelet itself |
+| `node-exporter` | The node's CPU, memory, pressure, disks and temperature, every 15 s |
+| `kube-state-metrics` | Pods and workloads: requests, limits, phase, restarts |
+| `victoria-metrics`, `victoria-logs`, `grafana` | The stack itself |
+
+node-exporter has no access to the host, so the node's network counters are not there, and the
+free space of the two volumes is `node_filesystem_avail_bytes` (EPHEMERAL) and
+`vm_free_disk_space_bytes` (local-path).
+
+What the CI jobs use, in Grafana's Explore: CPU in cores, memory in bytes, and the share of time
+something waited for a CPU:
+
+```
+sum by (pod) (rate(container_cpu_usage_seconds_total{namespace="ci-runner", pod!~"runner-[0-9]+", container!=""}[1m]))
+sum by (pod) (container_memory_working_set_bytes{namespace="ci-runner", pod!~"runner-[0-9]+", container!=""})
+rate(node_pressure_cpu_waiting_seconds_total[1m])
+```
 
 - **The bounds are the stores' own flags.** local-path enforces no size, so a claim's is only a
   number, and the volume is shared with the CI workspaces: a full one stops the metrics.
@@ -135,10 +158,10 @@ data yet**: nothing scrapes or ships into it until homelab#4162's chunks 8 and 9
   kubectl --kubeconfig ~/.kube/silhouette.yaml -n host-stack port-forward svc/grafana 3000
   ```
 
-- **Bumps**: Dependabot has the three images. The VictoriaLogs plugin's version, in `grafana.yaml`,
+- **Bumps**: Dependabot has the images. The VictoriaLogs plugin's version, in `grafana.yaml`,
   is bumped by hand. Grafana downloads it at its first start, so that start needs the internet.
 
-After the first sync, and again after a reboot of the node, three pods are Ready and three claims
+After the first sync, and again after a reboot of the node, five pods are Ready and three claims
 Bound:
 
 ```

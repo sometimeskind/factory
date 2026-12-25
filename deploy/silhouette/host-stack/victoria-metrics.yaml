@@ -29,7 +29,7 @@ spec:
       labels:
         app: victoria-metrics
     spec:
-      automountServiceAccountToken: false
+      serviceAccountName: victoria-metrics
       securityContext:
         runAsNonRoot: true
         runAsUser: 1000
@@ -44,6 +44,7 @@ spec:
         - -storageDataPath=/storage
         - -retentionPeriod=30d
         - -storage.minFreeDiskSpaceBytes=10GiB
+        - -promscrape.config=/etc/victoria-metrics/scrape.yaml
         ports:
         - name: http
           containerPort: 8428
@@ -72,6 +73,13 @@ spec:
         volumeMounts:
         - name: storage
           mountPath: /storage
+        - name: scrape
+          mountPath: /etc/victoria-metrics
+          readOnly: true
+      volumes:
+      - name: scrape
+        configMap:
+          name: victoria-metrics-scrape
   volumeClaimTemplates:
   - metadata:
       name: storage
