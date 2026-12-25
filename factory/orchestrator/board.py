@@ -238,7 +238,8 @@ class McpDispatcherBoard(_McpClient):
     ) -> Claimed | NotClaimed:
         """Claim the item for the run `run_id`, from `seat`. `input_hash` is the issue's
         current hash, for an assess or a plan item on an issue and a work item that carries
-        one."""
+        one; for a plan or a work item it may be the one from before an assess run's own
+        revision (`dispatcher._claimable`)."""
         arguments: dict[str, Any] = {
             "item_id": item_id,
             "run_id": run_id,

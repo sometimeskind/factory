@@ -21,7 +21,9 @@ The rules (docs/how-it-works.md, "The loop"; docs/README.md, "The factory's tick
     hash, whose issue the reconciler did not read in this pass, so there is no current hash
     to claim it with. An `assess` item on a PR (factory-board#18: `pr` set, `issue` null)
     carries no hash and is claimed without one. A `plan` item (homelab#4078) is claimed with
-    its issue's current hash, as an assess item is.
+    its issue's current hash, as an assess item is, unless it carries the one from before the
+    assess run's own line: then with that one, as a `work` item is (homelab#4461). One with
+    any other old hash is not skipped as `stale`: the claim closes it as superseded.
   - `no-stage`: a stage with no `factory/stages/<stage>/stage.toml`, so no seat and no cap.
 - The pause: while the operator's pause stands on the board (`paused` in the answer of
   `list_claimable`), only a `health` or a `digest` item is considered. With none of those
@@ -142,9 +144,13 @@ MEMINFO = Path("/proc/meminfo")
 # read (`usage-share`) or the factory's own points are (`own-share`).
 STARTS_WHEN_PAUSED = frozenset({"health", "digest"})
 USAGE_SHARES = frozenset({"usage-share", "own-share"})
-# The stages whose item on an issue is claimed with the issue's current hash: the board stamps
-# it on the item (homelab#4078 for `plan`). A `work` item carries its own (`_claimable`).
+# The stages whose item on an issue is claimed with the issue's current hash, whatever the item
+# carries (homelab#4078 for `plan`), but for the exception below.
 CLAIMED_WITH_THE_HASH = frozenset({"assess", "plan"})
+# The stages whose item an assessment writes, stamped by the board with the hash that assessment
+# was claimed under: claimed with it while it is the issue's current one or the one from before
+# the assess run's own revision (#3843, homelab#4461 for `plan`).
+WRITTEN_BY_AN_ASSESSMENT = frozenset({"work", "plan"})
 
 
 @dataclass(frozen=True)
@@ -416,20 +422,21 @@ def _claimable(
     revised = revised or {}
     kept, skipped = [], []
     for item in queue:
-        kind, issue = item["kind"], _issue(item)
+        kind, issue, own = item["kind"], _issue(item), item.get("input_hash")
         current = hashes.get(issue) if issue else None
-        # The board stamps an assess or a plan item on an issue with the hash and checks a work
-        # item's; an assess item on a PR has no issue, so no hash, and is claimed without one.
-        carries = (kind in CLAIMED_WITH_THE_HASH and issue is not None) or (kind == "work" and item.get("input_hash") is not None)
+        # An assess or a plan item on an issue is claimed with the hash, and so is a work item
+        # that has one; an assess item on a PR has no issue, so no hash, and is claimed without one.
+        carries = (kind in CLAIMED_WITH_THE_HASH and issue is not None) or (kind == "work" and own is not None)
+        # Its own hash still holds: the current one, or the one before the run's own revision.
+        holds = kind in WRITTEN_BY_AN_ASSESSMENT and own is not None and own in (current, revised.get(issue))
         if kind not in cfg.stages:
             skipped.append((item["id"], "no-stage"))
         elif carries and current is None:
             skipped.append((item["id"], "no-hash"))
-        elif kind == "work" and carries and item["input_hash"] not in (current, revised.get(issue)):
+        elif kind == "work" and carries and not holds:
             skipped.append((item["id"], "stale"))
-        elif kind == "work" and carries:
-            # Its own hash: the current one, or the one before the run's own revision.
-            kept.append((item, item["input_hash"]))
+        elif holds:
+            kept.append((item, own))
         else:
             kept.append((item, current if carries else None))
     return kept, skipped
