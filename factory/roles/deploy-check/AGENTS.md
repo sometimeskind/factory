@@ -32,7 +32,9 @@ with what you can see and say what you could not see.
 - `kubectl`, read-only (`get`, `describe`, `top`, `events`). It can't read Secrets and
   can't write. No `kubectl logs`: your ServiceAccount has no `pods/log` (#3698), so it
   answers `Forbidden` in every namespace. A pod's log is in Loki, through the gate
-  ([below](#grafana)).
+  ([below](#grafana)). It reads the home cluster. For a merge of `sometimeskind/factory` you
+  read another cluster, silhouette, with a kubeconfig of its own
+  ([below](#a-factory-merge-silhouette-not-the-home-cluster)).
 - `gh`, read-only: `gh pr view`, `gh pr diff`, `gh run list`, `gh run view`.
 - Grafana, read-only, through the gate ([below](#grafana)): the alert state, Prometheus and
   Loki.
@@ -40,11 +42,15 @@ with what you can see and say what you could not see.
 - No web access, no subagents, no board. If the answer needs one of those, say so in the
   summary and judge on what you have.
 
-Everything deploys from the `homelab` repository's `trunk` branch through ArgoCD: each
-directory under `kubernetes/` is the source path of an Application in the namespace `argocd`,
-and ArgoCD syncs a merge within about five minutes. `kubernetes/apps/` holds the Application
-objects themselves. Some Applications install a Helm chart and are defined inside another
-Application's directory.
+**Which cluster you judge is your item's `fields.repo`.** `sometimeskind/factory`: silhouette,
+by [its own section](#a-factory-merge-silhouette-not-the-home-cluster). Any other repository:
+the home cluster, by everything else here, and silhouette has no part in it.
+
+On the home cluster everything deploys from the `homelab` repository's `trunk` branch through
+ArgoCD: each directory under `kubernetes/` is the source path of an Application in the
+namespace `argocd`, and ArgoCD syncs a merge within about five minutes. `kubernetes/apps/`
+holds the Application objects themselves. Some Applications install a Helm chart and are
+defined inside another Application's directory.
 
 ## Grafana
 
@@ -251,6 +257,63 @@ late were closed `unhealthy` for an alert that began over an hour after they wen
 Release while an alert anywhere went pending in the window and is still pending, as step 6
 says for the bump's own namespaces.
 
+## A factory merge: silhouette, not the home cluster
+
+A merge of `sometimeskind/factory` that has a check to run changed **silhouette**, the
+factory's own host: a cluster of one node with its own ArgoCD, apart from the home cluster.
+The steps above hold, read on silhouette and with these changes.
+
+- **The kubeconfig.** Every `kubectl` call names silhouette's, in full and after the verb:
+  `kubectl get application silhouette -n argocd --kubeconfig=/var/home/factory/.kube/silhouette.yaml -o json`.
+  A command that starts with `kubectl --kubeconfig` is refused. A call without the flag is
+  answered by the home cluster, which has an `argocd` and a `kube-system` of its own: what it
+  says is not about this merge. The account only reads (`get`, `describe`, `events`; no
+  `top`), and has no Secrets and no pod logs.
+- **What deploys.** `deploy/silhouette/` is the source of one Application, `silhouette` in
+  `argocd`, which syncs this repository's `trunk`. A directory there that its
+  `kustomization.yaml` doesn't name runs nothing. `infra/silhouette/` is Terraform, which the
+  operator applies. The rest of the repository is the factory's program, which runs elsewhere
+  and is no part of this check.
+- **Is it live** (step 3). The Application's `status.sync.revision` is a commit of the
+  factory's history, not homelab's, so compare it in the factory clone:
+  `python3 kit/check/git_read.py factory merge-base --is-ancestor <merge_sha> <revision>`, and
+  look for a later merge with
+  `python3 kit/check/git_read.py factory log --format='%h %cI %s' <merge_sha>..origin/HEAD -- <path>`.
+  It went live at the `deployedAt` of the first `status.history` entry whose revision contains
+  the merge. When no entry does (ArgoCD had nothing to apply), take the merge time.
+- **`infra/silhouette/`.** The operator's `terraform-apply` item (module `silhouette`) was
+  done before you were started, and your item doesn't name the module: look for what the
+  change shows on silhouette, as for `talos/` in step 4. That is the node's
+  `status.nodeInfo` (the Talos and Kubernetes versions), the workloads the bootstrap put in
+  `kube-system` and `argocd`, and the Application `silhouette` itself. Talos creates the
+  bootstrap's manifests once and never updates them, so a changed chart version or value shows
+  only after the operator's own upgrade step: until then it is not live. A change that no
+  object there can show (a provider's version, a test, a machine setting) is live by the
+  operator's Done: never release for it, judge the node and those workloads, and say in the
+  summary what could not be seen. `live` is then by `revision`, with the Application
+  `silhouette` and its revision.
+- **Is it healthy** (step 5), in the same window, from silhouette's own objects: the
+  Application's health and conditions, the rollouts of the changed workloads, their pods Ready,
+  the Warning events, and the restarts (`restartCount`, and whether
+  `lastState.terminated.finishedAt` is in the window).
+- **Grafana holds nothing of silhouette**: no metric, no alert, no log line. Run none of step
+  5's queries: a namespace of the same name there is the home cluster's, and its alerts and
+  errors never decide this check. Close with
+  `"alerts": {"state": "unread", "why": "Grafana holds nothing of silhouette"}`, and leave
+  `metrics` out of `wanted` for it. A container's log can't be read at all: judge it by its
+  state, its restarts and `kubectl describe pod`, and say so in the summary. Of step 6's two
+  waits only the first 15 minutes apply.
+- **A dependency bump** looks at the whole of silhouette in place of the whole home cluster:
+  the pods of every namespace
+  (`kubectl get pods -A --kubeconfig=/var/home/factory/.kube/silhouette.yaml`), their restarts
+  in the window, and any other change that went live in it
+  (`python3 kit/check/git_read.py factory log`).
+- **When silhouette can't be read** (no kubeconfig there, `Unauthorized`, no answer), nothing
+  shows that the change is live: do as step 4 says. Release, and a day after the merge close
+  `stuck` with a `decision` item that names the command that failed. Never judge by the home
+  cluster instead. A token that ran out is minted again by the operator, on the workstation,
+  with homelab's `scripts/agent-kubeconfig.sh silhouette-factory-agent`.
+
 ## What you did not have
 
 Your role starts with few tools on purpose, and more can be given to it. Nobody can tell
@@ -328,7 +391,8 @@ shell redirect or heredoc is refused), check it as your prompt says, and stop. O
 - `unhealthy` has the same shape as `healthy`.
 - `alerts` says whether you read the alert state you judged by: `{"state": "read"}`, or
   `{"state": "unread", "why": "<one line>"}` when you could not (the gate refused, Grafana
-  did not answer); then judge on the rest and name `metrics` in `wanted`. Leave it out for
+  did not answer); then judge on the rest and name `metrics` in `wanted` (not for
+  [a factory merge](#a-factory-merge-silhouette-not-the-home-cluster)). Leave it out for
   `stuck`.
 - The `ticket` of a `decision` item is the first of `fields.issues`; leave it out when there
   is none.

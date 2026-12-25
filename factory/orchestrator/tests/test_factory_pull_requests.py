@@ -27,7 +27,7 @@ from helpers_factory import (
 )
 
 from factory.orchestrator import chain, verdicts
-from factory.orchestrator.config import Chain, ChainImage, Repo
+from factory.orchestrator.config import Chain, ChainImage, Repo, load
 from factory.orchestrator.github import BUILD_FAILED, BUILDING, BUILT, NO_BUILD
 from factory.orchestrator.pull_requests import (
     answered_decision,
@@ -895,6 +895,41 @@ def test_a_merge_that_changes_only_markdown_under_talos_and_helm_gets_no_apply_i
     action = one([merged(files=("talos/README.md", "helm/made-up/NOTES.md"))], cfg=APPLIED)
     assert (action.kind, action.why, action.closed_as) == ("deploy-check", ("merged",), None)
     assert action.after_items == () and "hand_applied" not in action.item
+
+
+# The factory's own repo, by its committed entry: what silhouette runs deploys, and the program
+# does not (homelab#4375).
+FACTORY = "sometimeskind/factory"
+COMMITTED = config(repos=load().repos)
+
+
+def test_a_merge_of_what_silhouette_syncs_gets_an_open_deploy_check_that_waits_on_nothing():
+    files = ("deploy/silhouette/ci-runner/statefulset.yaml", "factory/orchestrator/config.py")
+    action = one([merged(repo=FACTORY, files=files, issues=(101,))], cfg=COMMITTED)
+    assert (action.kind, action.why, action.closed_as) == ("deploy-check", ("merged",), None)
+    assert action.not_before is not None and action.after_items == ()
+    assert action.item == {
+        "kind": "deploy-check", "repo": FACTORY, "number": 12, "merge_sha": MERGE, "issues": [{"repo": HOMELAB, "number": 101}],
+    }
+
+
+def test_a_merge_of_silhouettes_terraform_gets_its_apply_item_and_a_deploy_check_after_it():
+    files = ("infra/silhouette/variables.tf", "infra/silhouette/README.md", "deploy/silhouette/kustomization.yaml")
+    action = one([merged(repo=FACTORY, files=files, issues=(101,))], cfg=COMMITTED)
+    assert (action.kind, action.why, action.closed_as) == ("deploy-check", ("merged",), None)
+    ((key, apply),) = action.after_items
+    assert key == "apply:factory:12:silhouette"
+    assert (apply["kind"], apply["module"], apply["pr"]) == ("terraform-apply", "silhouette", {"repo": FACTORY, "number": 12})
+    assert apply["ticket"] == {"repo": HOMELAB, "number": 101} and "infra/silhouette/" in apply["expected_plan"]
+    # silhouette shows the change, so the run still looks for it: the module is not named.
+    assert "hand_applied" not in action.item
+
+
+@pytest.mark.parametrize("path", ["factory/orchestrator/config.py", "docs/README.md", "images/homelab-ci/Containerfile", "deploy/made-up.yaml"])
+def test_a_factory_merge_that_changes_nothing_on_silhouette_closes_as_nothing_to_deploy(path):
+    action = one([merged(repo=FACTORY, files=(path,))], cfg=COMMITTED)
+    assert (action.kind, action.why, action.closed_as) == ("deploy-check", ("nothing-to-deploy",), "nothing-to-deploy")
+    assert action.after_items == () and action.not_before is None
 
 
 def test_a_deploy_check_is_written_once_per_merged_pr():

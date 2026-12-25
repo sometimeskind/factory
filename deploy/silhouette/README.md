@@ -49,7 +49,9 @@ Every PR here needs the operator's approval, and whatever merges here runs on th
 ## The factory's read account (homelab#4349)
 
 The ServiceAccount `kube-system/factory-agent`, named as on the home cluster, is bound to the
-ClusterRole `factory-agent-read` and nothing else. No run uses it yet.
+ClusterRole `factory-agent-read` and nothing else. The deploy check of a merge that changes
+`deploy/silhouette/` or `infra/silhouette/` reads silhouette with it (homelab#4375; the
+[role](../../factory/roles/deploy-check/AGENTS.md), "A factory merge"). No other stage uses it.
 
 - **It may** get, list and watch the core resources the home cluster's read role lists, and
   everything in the API groups silhouette serves, ArgoCD's among them. The groups are named one

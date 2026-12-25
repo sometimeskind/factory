@@ -804,6 +804,36 @@ def test_step_4_names_the_runner_s_refusal_of_a_release():
     assert "When `kit/check/release.json` refuses a release (step 4), don't wait" in decide
 
 
+def test_a_factory_merge_is_judged_on_silhouette_and_any_other_at_home():
+    """homelab#4375: the check of a factory merge reads silhouette with its own kubeconfig, by
+    its Application and the factory's history; the item's repository decides which cluster.
+    Grafana holds nothing of silhouette, so the home cluster's alerts never decide there."""
+    text = (DEFINITION / "roles" / "deploy-check" / "AGENTS.md").read_text()
+    have = " ".join(text.split("## What you have", 1)[1].split("\n## ", 1)[0].split())
+    assert "**Which cluster you judge is your item's `fields.repo`.**" in have
+    assert "Any other repository: the home cluster, by everything else here" in have
+    heading = "## A factory merge: silhouette, not the home cluster"
+    assert "(#a-factory-merge-silhouette-not-the-home-cluster)" in have
+    section = " ".join(text.split(f"\n{heading}\n", 1)[1].split("\n## ", 1)[0].split())
+    # The kubeconfig goes after the verb, or no allow rule matches (test_factory_egress.py).
+    commands = [part for part in section.split("`") if "--kubeconfig=" in part]
+    assert commands and all(part.startswith("kubectl get ") for part in commands)
+    assert all("--kubeconfig=/var/home/factory/.kube/silhouette.yaml" in part for part in commands)
+    assert "one Application, `silhouette` in `argocd`" in section
+    root = (DEFINITION.parent / "infra" / "silhouette" / "root-app.yaml").read_text()
+    assert "\n  name: silhouette\n  namespace: argocd\n" in root and "\n    path: deploy/silhouette\n" in root
+    assert "`python3 kit/check/git_read.py factory merge-base --is-ancestor <merge_sha> <revision>`" in section
+    assert "(module `silhouette`)" in section and "never release for it" in section
+    # The close it shows is one the board takes.
+    example = section.split('`"alerts": ', 1)[1].split("`", 1)[0]
+    result = {"close": {
+        "outcome": "healthy", "summary": "s", "evidence": ["e"], "alerts": json.loads(example),
+        "live": {"by": "revision", "on": "silhouette", "value": "a" * 40},
+    }}
+    assert result_check.check(result, result_check.load_schema(RESULTS / "deploy-check.json")) == []
+    assert "Never judge by the home cluster instead" in section
+
+
 def test_review_agy_settings_match_the_shadow_allowlist_and_disable_auto_mode():
     """homelab#3410: the review role's agy settings pin default/request-review mode (never
     `auto`, which auto-approves workspace edits and sandboxed/safe commands), deny MCP, web

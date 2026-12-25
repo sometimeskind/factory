@@ -8,7 +8,9 @@
 cap_minutes = 30
 
 # The run reads the cluster with factory's read-only kubeconfig (ServiceAccount
-# kube-system/factory-agent): its unit checks the kubeconfig before the agent starts.
+# kube-system/factory-agent): its unit checks the kubeconfig before the agent starts. For a
+# merge of this repo it reads silhouette with the kubeconfig beside it, silhouette.yaml
+# (homelab#4375), which nothing checks at the start: the role says what to do when it fails.
 kubectl = true
 
 # The run reads Prometheus, alert state and Loki through the Grafana gate, its one MCP
