@@ -236,7 +236,7 @@ def test_the_command_prints_the_refusals_apart_from_what_the_results_wanted(tmp_
     assert asyncio.run(_wanted(args(tmp_path), board=FakeBoard(ITEMS + REFUSED_ITEMS), now=NOW)) == 0
     out = capsys.readouterr().out.splitlines()
     start = out.index("refusals since=2026-11-23T19:00:00+00:00 requests=5 with_refusals=3")
-    end = next(i for i, line in enumerate(out) if line.startswith("friction since="))
+    end = next(i for i, line in enumerate(out) if line.startswith("grants since="))
     # The lines before are those of a week with no refusal.
     assert out[:start] == wanted_report.report(wanted_report.runs(JOURNAL.splitlines()), ITEMS, SINCE)
     assert out[start:end] == wanted_report.refusals_report(REFUSED_ITEMS, SINCE)
@@ -245,6 +245,136 @@ def test_the_command_prints_the_refusals_apart_from_what_the_results_wanted(tmp_
 def test_a_board_that_does_not_answer_leaves_the_refusals_unread(tmp_path, capsys):
     assert asyncio.run(_wanted(args(tmp_path), board=FakeBoard(fails=True), now=NOW)) == 0
     assert "refused=unavailable" in capsys.readouterr().out.splitlines()
+
+
+# Grants (homelab#4534): items as `list_pipeline_items` lists the board's copy of what the tool
+# gateway granted their runs, under `grants` (factory-board, `grant_view`). `ended` and
+# `ended_at` are there once the gateway marked it ended, `revoked_by` and `revoked_at` once the
+# operator revoked it.
+def granted(run, capability, recorded, expires, state, target="widgets/deployment/press", justification="It still runs the old config.", **end):
+    return {
+        "grant": f"g-{run}-{recorded}",
+        "run": run,
+        "state": state,
+        "capability": capability,
+        "target": target,
+        "justification": justification,
+        "granted_by": "policy",
+        "expires": expires,
+        "recorded_at": recorded,
+    } | end
+
+
+EXPIRED = granted(
+    "dc-1", "rollout-restart", "2026-11-29T08:00:00+00:00", "2026-11-29T08:30:00+00:00", "expired", ended="expired", ended_at="2026-11-29T08:30:00+00:00"
+)
+CLAIM_ENDED = granted(
+    "dc-1",
+    "rollout-restart",
+    "2026-11-29T09:00:00+00:00",
+    "2026-11-29T10:00:00+00:00",
+    "claim-ended",
+    target="widgets/deployment/lathe",
+    ended="claim-ended",
+    ended_at="2026-11-29T09:12:30+00:00",
+)
+# The operator revoked it, and the gateway has not marked it ended yet.
+REVOKED = granted(
+    "dc-1",
+    "annotate",
+    "2026-11-29T09:00:00+00:00",
+    "2026-11-29T10:00:00+00:00",
+    "revoked",
+    justification="Marks the\nrestart it made.",
+    revoked_by="human:operator",
+    revoked_at="2026-11-29T09:05:00+00:00",
+)
+# Past its expiry, and the gateway has not marked it ended.
+LAPSED = granted("dc-2", "rollout-restart", "2026-11-29T11:00:00+00:00", "2026-11-29T12:00:00+00:00", "expired")
+OPEN = granted("inc-1", "rollout-restart", "2026-11-30T18:40:00+00:00", "2026-11-30T19:40:00+00:00", "live", justification="z" * 400)
+# Recorded a minute before the window, and ended in it.
+BEFORE = granted(
+    "inc-0", "annotate", "2026-11-23T18:59:00+00:00", "2026-11-23T20:00:00+00:00", "expired", ended="expired", ended_at="2026-11-23T20:00:00+00:00"
+)
+
+GRANTED_ITEMS = [
+    {"id": "it-g-1", "kind": "deploy-check", "result": {"outcome": "healthy"}, "grants": [EXPIRED, CLAIM_ENDED, REVOKED, LAPSED]},
+    {"id": "it-g-2", "kind": "incident", "result": None, "grants": [BEFORE, OPEN]},
+    {"id": "it-g-3", "kind": "review", "result": {"verdict": "pass"}},
+]
+
+
+def test_the_grants_are_counted_by_stage_and_capability_with_the_time_held_and_the_ends():
+    assert wanted_report.grants_report(GRANTED_ITEMS, SINCE, NOW) == [
+        "grants since=2026-11-23T19:00:00+00:00 grants=5 with_grants=3",
+        "stage=deploy-check granted=rollout-restart grants=3 runs=2 held_minutes=102.5 ends=expired:2,claim-ended:1 ids=dc-1,dc-2",
+        "  dc-1: expired held_minutes=30.0 widgets/deployment/press: It still runs the old config.",
+        "  dc-1: claim-ended held_minutes=12.5 widgets/deployment/lathe: It still runs the old config.",
+        "  dc-2: expired held_minutes=60.0 widgets/deployment/press: It still runs the old config.",
+        "stage=deploy-check granted=annotate grants=1 runs=1 held_minutes=5.0 ends=revoked:1 ids=dc-1",
+        "  dc-1: revoked held_minutes=5.0 widgets/deployment/press: Marks the restart it made.",
+        "stage=incident granted=rollout-restart grants=1 runs=1 held_minutes=20.0 ends=open:1 ids=inc-1",
+        "  inc-1: open held_minutes=20.0 widgets/deployment/press: " + "z" * (wanted_report.WHY_CHARS - 1) + "…",
+    ]
+
+
+def ends(*entries):
+    found = wanted_report.grants([{"id": "i", "kind": "deploy-check", "grants": list(entries)}], SINCE, NOW)
+    return [(grant.run, grant.end, grant.held) for grant in found]
+
+
+def test_a_grant_still_open_is_held_until_now():
+    assert ends(OPEN) == [("inc-1", "open", timedelta(minutes=20))]
+
+
+def test_a_revoked_grant_is_held_until_the_revoke_or_the_gateway_s_end():
+    assert ends(REVOKED) == [("dc-1", "revoked", timedelta(minutes=5))]
+    # The gateway read the revoke a minute later, or marked the grant ended for another reason.
+    at = "2026-11-29T09:06:00+00:00"
+    assert ends(REVOKED | {"ended": "revoked", "ended_at": at}) == [("dc-1", "revoked", timedelta(minutes=6))]
+    assert ends(REVOKED | {"ended": "claim-ended", "ended_at": at}) == [("dc-1", "revoked", timedelta(minutes=6))]
+    # The gateway's word alone is a revoke too.
+    assert ends(LAPSED | {"ended": "revoked", "ended_at": "2026-11-29T11:10:00+00:00"}) == [("dc-2", "revoked", timedelta(minutes=10))]
+
+
+def test_a_grant_recorded_before_the_window_is_left_out_whenever_it_ended():
+    assert ends(BEFORE) == []
+    assert ends(granted("inc-0", "annotate", "2026-11-23T18:59:00+00:00", "2026-11-30T19:30:00+00:00", "live")) == []
+    assert ends(BEFORE | {"recorded_at": SINCE.isoformat()}) == [("inc-0", "expired", timedelta(hours=1))]
+
+
+def test_a_grant_the_board_got_after_its_expiry_was_held_for_no_time():
+    assert ends(LAPSED | {"recorded_at": "2026-11-29T12:30:00+00:00"}) == [("dc-2", "expired", timedelta())]
+
+
+def test_an_entry_that_is_no_grant_or_has_no_time_is_left_out():
+    entries = ["x", EXPIRED | {"run": None}, EXPIRED | {"capability": ""}, EXPIRED | {"recorded_at": None}, EXPIRED | {"expires": "2026-11-29T08:30:00"}]
+    assert ends(*entries, LAPSED) == [("dc-2", "expired", timedelta(hours=1))]
+    assert wanted_report.grants([{"id": "j", "kind": "work", "grants": "x"}], SINCE, NOW) == []
+
+
+def test_a_week_with_no_grant_prints_the_grants_header_only():
+    assert wanted_report.grants_report(ITEMS, SINCE, NOW) == ["grants since=2026-11-23T19:00:00+00:00 grants=0 with_grants=0"]
+
+
+def test_without_the_board_the_report_says_the_grants_are_unavailable(tmp_path, capsys):
+    unread = ["grants since=2026-11-23T19:00:00+00:00", "granted=unavailable"]
+    assert wanted_report.grants_report(None, SINCE, NOW) == unread
+    for said, board in (({"no_board": True}, FakeBoard(GRANTED_ITEMS)), ({}, FakeBoard(fails=True))):
+        assert asyncio.run(_wanted(args(tmp_path, **said), board=board, now=NOW)) == 0
+        out = capsys.readouterr().out.splitlines()
+        start = out.index(unread[0])
+        assert out[start : start + 2] == unread
+
+
+def test_the_command_prints_the_grants_after_the_refusals(tmp_path, capsys):
+    assert asyncio.run(_wanted(args(tmp_path), board=FakeBoard(ITEMS + REFUSED_ITEMS + GRANTED_ITEMS), now=NOW)) == 0
+    out = capsys.readouterr().out.splitlines()
+    refused_at = next(i for i, line in enumerate(out) if line.startswith("refusals since="))
+    start = next(i for i, line in enumerate(out) if line.startswith("grants since="))
+    end = next(i for i, line in enumerate(out) if line.startswith("friction since="))
+    assert out[refused_at:start] == wanted_report.refusals_report(REFUSED_ITEMS, SINCE)
+    assert out[start:end] == wanted_report.grants_report(GRANTED_ITEMS, SINCE, NOW)
 
 
 # Friction (homelab#3982): run lines with `friction=<kind>:<cost>,…` as the runner writes them

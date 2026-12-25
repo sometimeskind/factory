@@ -131,6 +131,17 @@ and reason under it; then one line a capability across stages (`gateway=`) with 
 result's (`run-code`). A refusal from before the window is left out. Without the board the
 section says `refused=unavailable`.
 
+**What the tool gateway granted them** (homelab#4534) follows the refusals, from the board
+alone too: it lists its copy of each grant on the run's item, under `grants`. One line per
+stage and capability (`granted=`) with the count of grants and of runs, the minutes held in
+all (`held_minutes=`), how they ended (`ends=`, each with its count: `expired`, `claim-ended`,
+`revoked`, or `open`) and the run IDs; then each grant's own end, minutes, target and
+justification under it. A grant is held from the time the board recorded it to `ended_at`,
+else `revoked_at`, else its expiry or now, whichever is earlier. `ended_at` is when the
+gateway told the board of the end, so the minutes can run past the expiry. A grant counts in
+the window it was recorded in, so one from before is left out even when it ended later.
+Without the board the section says `granted=unavailable`.
+
 ```
 cd ~/src/factory && ~/.local/share/factory/venv/bin/python -m factory.orchestrator wanted
 ```
@@ -141,7 +152,7 @@ the code or the tooling cost the run (`kind` `slow`, `misleading`, `flaky`, `toi
 in each role beside `wanted`. The run line carries `friction=<kind>:<cost>,…` (homelab#3907),
 words off the board's lists only: `where` and `why` are free text and the line is unquoted,
 so they stay on the board, in the item's `result`. The `wanted` report prints it too
-(homelab#3982), in a friction section after the refusals: a header with the window, the
+(homelab#3982), in a friction section after the grants: a header with the window, the
 run count and how many runs named friction; one line per stage and `kind:cost` with the
 count and the run IDs, from the run lines; then one line per `where`, read from the board
 items the runs closed (the same last-claim rule as a `why`), with its kinds, the count of runs
