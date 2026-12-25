@@ -124,8 +124,11 @@ def test_a_work_item_from_before_someone_elses_edit_is_still_stale():
     assert (decision.does, decision.gate, decision.skipped) == ("none", "empty", (("wrk00001", "stale"),))
 
 
-def test_an_assess_item_on_a_revised_issue_is_claimed_with_its_current_hash():
-    decision = decide([item("assess", "ass00001")], [], [], HASHES, Gates(), config(), revised={(HOMELAB, 101): OLD})
+@pytest.mark.parametrize("carried", [None, OLD])
+def test_an_assess_item_on_a_revised_issue_is_claimed_with_its_current_hash(carried):
+    # Whatever hash the item has: an assessment is of the issue as it is now.
+    assess = item("assess", "ass00001", input_hash=carried)
+    decision = decide([assess], [], [], HASHES, Gates(), config(), revised={(HOMELAB, 101): OLD})
     assert decision.does == "start" and decision.input_hash == CURRENT
 
 
@@ -136,6 +139,25 @@ PLAN = Stage("plan", 60, (Seat("bern", "normal"),))
 def test_a_plan_item_is_claimed_with_its_issues_current_hash():
     decision = run([item("plan", "pln00001", on_issue=True)], stages={**STAGES, "plan": PLAN}, switched_on=frozenset({"plan"}))
     assert (decision.does, decision.input_hash, decision.cap_minutes, decision.seat) == ("start", CURRENT, 60, Seat("bern", "normal"))
+
+
+def test_a_plan_item_written_after_its_assessments_own_revision_is_claimed_with_its_own_hash():
+    # homelab#4461: the board stamped it as it does a `work` item, with the hash from before the line.
+    old, now = issue_hash(BEFORE, "parked"), after_line()
+    plan = item("plan", "pln00001", on_issue=True, input_hash=old)
+    cfg = config(stages={**STAGES, "plan": PLAN}, switched_on=frozenset({"plan"}))
+    decision = decide([plan], [], [], {(HOMELAB, 101): issue_hash(now, "parked")}, Gates(), cfg, revised=revised_hashes(now))
+    assert (decision.does, decision.item["id"], decision.input_hash, decision.skipped) == ("start", "pln00001", old, ())
+
+
+def test_a_plan_item_under_any_other_old_hash_is_claimed_with_the_current_one():
+    # Neither the current hash nor the one before the line: the board closes it as stale at the claim.
+    now = after_line()
+    current = issue_hash(now, "parked")
+    plan = item("plan", "pln00001", on_issue=True, input_hash=OLD)
+    cfg = config(stages={**STAGES, "plan": PLAN}, switched_on=frozenset({"plan"}))
+    decision = decide([plan], [], [], {(HOMELAB, 101): current}, Gates(), cfg, revised=revised_hashes(now))
+    assert (decision.does, decision.input_hash, decision.skipped) == ("start", current, ())
 
 
 def test_a_plan_item_whose_issue_was_not_read_is_passed_over():
