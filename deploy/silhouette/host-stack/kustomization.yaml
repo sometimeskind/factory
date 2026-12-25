@@ -6,10 +6,16 @@ namespace: host-stack
 resources:
 - namespace.yaml
 - networkpolicy.yaml
+- rbac.yaml
 - victoria-metrics.yaml
 - victoria-logs.yaml
 - grafana.yaml
+- node-exporter.yaml
+- kube-state-metrics.yaml
 configMapGenerator:
 - name: grafana-datasources
   files:
   - datasources.yaml=grafana-datasources.yaml
+- name: victoria-metrics-scrape
+  files:
+  - scrape.yaml
