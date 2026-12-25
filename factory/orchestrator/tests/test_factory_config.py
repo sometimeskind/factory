@@ -80,11 +80,18 @@ def test_a_wrong_hand_applied_table_is_refused(hand_applied, says):
         parse(data)
 
 
-def test_the_committed_definition_has_talos_and_helm_wait_on_the_talos_apply():
-    # Only the operator applies talos/ and helm/ (Talos's inline manifests), and the cluster
-    # shows what they change: their deploy check waits on the apply and still looks (#3857).
+def test_the_committed_definition_has_all_that_talos_reads_wait_on_the_talos_apply():
+    # Only the operator applies talos/, helm/ and the three directories under kubernetes/ that
+    # talos/ reads into inline manifests (homelab#4537), and the cluster shows what they change:
+    # their deploy check waits on the apply and still looks (#3857).
     homelab, *others = config.load().repos
-    assert dict(homelab.cluster_applied) == {"helm/": "talos", "talos/": "talos"}
+    assert dict(homelab.cluster_applied) == {
+        "helm/": "talos",
+        "kubernetes/agent-rbac/": "talos",
+        "kubernetes/argocd-bootstrap/": "talos",
+        "kubernetes/gateway-rbac/": "talos",
+        "talos/": "talos",
+    }
     # So does infra/silhouette/ in the factory's own repo, shown by silhouette (homelab#4375).
     assert {repo.name: dict(repo.cluster_applied) for repo in others if repo.cluster_applied} == {
         "sometimeskind/factory": {"infra/silhouette/": "silhouette"},
