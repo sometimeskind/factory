@@ -41,12 +41,14 @@ deploy_paths = [
 # count: Terraform reads none, so a PR that changes only Markdown there gets no item (#3389).
 # talos/ and helm/ are not here: the cluster shows what they change (cluster_applied, below).
 hand_applied = { "backblaze/" = "backblaze", "desec/" = "desec", "cloudflare/" = "cloudflare", "tailscale/" = "tailscale", "hetzner/" = "hetzner", "uptimerobot/" = "uptimerobot" }
-# The modules only the operator applies whose change the cluster then shows: talos/, and helm/
-# (Talos's inline manifests' values, applied with talos). A merged PR under one (Markdown aside,
+# The modules only the operator applies whose change the cluster then shows: talos/, and what
+# talos/ reads into its inline manifests from elsewhere: helm/ (their values) and, under
+# kubernetes/, agent-rbac/, gateway-rbac/ and argocd-bootstrap/, which ArgoCD doesn't apply
+# (#4537). A directory talos/ starts to read is added here. A merged PR under one (Markdown aside,
 # as above) gets the terraform-apply item for the module, and its deploy-check waits on it, so
 # no run polls before the apply is done. The check doesn't name the module in hand_applied:
 # the run still looks for the change on the cluster, and may release while it doesn't show (#3857).
-cluster_applied = { "talos/" = "talos", "helm/" = "talos" }
+cluster_applied = { "talos/" = "talos", "helm/" = "talos", "kubernetes/agent-rbac/" = "talos", "kubernetes/gateway-rbac/" = "talos", "kubernetes/argocd-bootstrap/" = "talos" }
 # A dependency bump under one of these rolls out through an apply (an infra window, or the
 # workstation for the edge and the providers): the dependency-upgrades skill's types B to E.
 # The factory never merges a bot's PR that touches one; the operator's interactive session
