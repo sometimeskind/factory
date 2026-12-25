@@ -99,7 +99,9 @@ as `issue.py revise` appends it, the hash of the issue without that line
 (`reconciler.revised_from`) counts as its current one. So the run that took an operator's
 answer in goes on to decide, no `changed` assess item follows, the orphaned sweep reads it
 as assessed, and the dispatcher claims a `work` item that run wrote (the board stamped it with
-the hash from before the line) with the item's own hash instead of skipping it as `stale`.
+the hash from before the line) with the item's own hash instead of skipping it as `stale`. A
+`plan` item that run wrote is claimed with its own hash too (homelab#4461); one with any other
+old hash is claimed with the current one, and the board closes it as superseded (`stale`).
 Any other edit, a second line, or a line by anyone else still differs. To try it by hand without touching
 anything (it reads GitHub only and writes to the state directory):
 

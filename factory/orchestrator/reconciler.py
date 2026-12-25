@@ -17,7 +17,7 @@ The rules (docs/how-it-works.md, "The loop"):
   factory's App's (`FACTORY_APP`) and only appended one `Intent revised` line (the assess
   role's `issue.py revise`), the hash the issue had without that line (`revised_from`)
   counts as its current one. Any other edit, or one by anyone else, still differs. The
-  dispatcher takes a `work` item written after the revision the same way.
+  dispatcher takes a `work` or a `plan` item written after the revision the same way.
 - A closed issue gets no item: assess's own rule gives it the outcome `none` (#3750). Only
   issues closed within the lookback window are looked at. An unclaimed assess item on an
   issue closed inside the window is closed as superseded (`closed`), whoever wrote it (the
