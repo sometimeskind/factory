@@ -93,6 +93,8 @@ FAKE_UPSTREAM = textwrap.dedent(
         if "id" not in msg:
             continue
         method, result, error = msg["method"], None, None
+        with open({delays!r}) as delays:
+            time.sleep(json.load(delays).get(method, 0))
         if method == "initialize":
             result = {{"protocolVersion": "2025-06-18", "capabilities": {{"tools": {{}}}}, "serverInfo": {{"name": "fake"}}}}
         elif method == "tools/list":
@@ -229,8 +231,12 @@ class World:
         self.token_file = tmp_path / "token"
         self.token_file.write_text(TOKEN + "\n")
         self.record = tmp_path / "upstream.jsonl"
+        self.delays = tmp_path / "delays.json"
+        self.slow({})
         upstream = tmp_path / "mcp-grafana"
-        upstream.write_text(FAKE_UPSTREAM.format(python=sys.executable, record=str(self.record), tools=UPSTREAM_TOOLS))
+        upstream.write_text(FAKE_UPSTREAM.format(
+            python=sys.executable, record=str(self.record), delays=str(self.delays), tools=UPSTREAM_TOOLS,
+        ))
         upstream.chmod(0o755)
         credentials = tmp_path / "api"
         credentials.mkdir()
@@ -254,6 +260,10 @@ class World:
         client = self.client(address)
         client.open()
         return client
+
+    def slow(self, delays):
+        """How many seconds mcp-grafana takes to answer each method, from its next request on."""
+        self.delays.write_text(json.dumps(delays))
 
     def upstream(self):
         """What mcp-grafana saw: one entry a start and one a call. Empty when it never ran."""
@@ -672,6 +682,56 @@ def test_an_mcp_grafana_that_does_not_answer_is_ended_and_started_again(world, m
     assert json.loads(text_of(client.execute("query_prometheus", METRIC)))["arguments"] == METRIC
     assert sum("start" in seen for seen in world.upstream()) == 2
     assert world.counts(RUN) == (2, 0, 1)
+
+
+@pytest.mark.parametrize(
+    ("ask", "delays"),
+    [
+        (lambda client: client.execute("query_prometheus", METRIC),
+         {"initialize": 0.75, "tools/list": 0.75, "tools/call": 1.5}),
+        (lambda client: client.search(), {"initialize": 1.5, "tools/list": 1.5}),
+    ],
+    ids=["execute", "search"],
+)
+def test_one_limit_covers_the_start_and_the_call(world, monkeypatch, ask, delays):
+    """homelab#4485: each request to mcp-grafana is shorter than the limit, all of them longer."""
+    limit = 2.25
+    assert max(delays.values()) < limit < sum(delays.values())
+    client = world.opened()
+    world.slow(delays)
+    monkeypatch.setattr(gate_mod, "UPSTREAM_TIMEOUT", limit)
+    asked = time.monotonic()
+    result = ask(client)
+    took = time.monotonic() - asked
+    assert result["isError"] is True and "did not answer" in text_of(result)
+    # Before the last answer could come. What it has over the limit is for ending the child.
+    assert limit <= took < sum(delays.values())
+
+    # The next call is served by a new child, which has the whole limit again.
+    world.slow({})
+    monkeypatch.setattr(gate_mod, "UPSTREAM_TIMEOUT", 30.0)
+    assert json.loads(text_of(client.execute("query_prometheus", METRIC)))["arguments"] == METRIC
+    assert sum("start" in seen for seen in world.upstream()) == 2
+
+
+def test_the_limit_covers_the_wait_for_the_sessions_call_before(world, monkeypatch):
+    """homelab#4485: a call that waits behind a hung one is answered within its own limit, and
+    leaves the hung one's child alone."""
+    client, answers = world.opened(), []
+    monkeypatch.setattr(gate_mod, "UPSTREAM_TIMEOUT", 15.0)
+    thread = threading.Thread(target=lambda: answers.append(client.execute("query_prometheus", {"do": "hang"})))
+    thread.start()
+    wait_for(lambda: world.calls() == ["query_prometheus"])
+    monkeypatch.setattr(gate_mod, "UPSTREAM_TIMEOUT", 0.5)
+    for result in (client.execute("query_prometheus", METRIC), client.search()):
+        assert result["isError"] is True and "call before" in text_of(result)
+    assert thread.is_alive() and answers == []
+    assert sum("start" in seen for seen in world.upstream()) == 1
+    # The one that waited is logged and counted as any other call.
+    assert world.counts(RUN) == (1, 0, 1)
+    assert client.send("DELETE")[0].status == 204
+    thread.join(timeout=20)
+    assert answers[0]["isError"] is True
 
 
 def test_an_mcp_grafana_that_dies_is_started_again(world):
