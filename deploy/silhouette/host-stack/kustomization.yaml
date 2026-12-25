@@ -1,0 +1,15 @@
+# silhouette's own metrics and logs stack (homelab#4318); deploy/silhouette/README.md has the
+# design and how it is reached.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: host-stack
+resources:
+- namespace.yaml
+- networkpolicy.yaml
+- victoria-metrics.yaml
+- victoria-logs.yaml
+- grafana.yaml
+configMapGenerator:
+- name: grafana-datasources
+  files:
+  - datasources.yaml=grafana-datasources.yaml

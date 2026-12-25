@@ -6,3 +6,4 @@ resources:
 - local-path
 - ci-runner
 - factory-agent
+- host-stack

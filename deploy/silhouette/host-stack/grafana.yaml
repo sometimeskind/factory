@@ -1,0 +1,100 @@
+---
+# Grafana over both stores (homelab#4318). Its datasources come from grafana-datasources.yaml, and
+# its volume holds only its own database and the plugin. Nothing outside the cluster reaches it:
+# README.md has the port-forward. The admin password is set at the first login, never here.
+apiVersion: v1
+kind: Service
+metadata:
+  name: grafana
+spec:
+  selector:
+    app: grafana
+  ports:
+  - name: http
+    port: 3000
+    targetPort: http
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: grafana
+spec:
+  serviceName: grafana
+  replicas: 1
+  selector:
+    matchLabels:
+      app: grafana
+  template:
+    metadata:
+      labels:
+        app: grafana
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 472
+        runAsGroup: 472
+        fsGroup: 472
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: grafana
+        image: docker.io/grafana/grafana:13.4.1@sha256:5733544633c2af3000acf7cb689848aaa9a87f8562d15e3f27b3f0f1341263a7
+        env:
+        # VictoriaLogs' datasource is a plugin, not in the image. Installed before Grafana starts,
+        # onto its volume, from grafana.com. Bumped by hand: Dependabot reads no plugin version.
+        # Grafana also fetches a few apps of its own, unpinned; GF_PLUGINS_PREINSTALL_DISABLED would
+        # stop those and this one alike.
+        - name: GF_PLUGINS_PREINSTALL_SYNC
+          value: victoriametrics-logs-datasource@0.36.1
+        - name: GF_ANALYTICS_REPORTING_ENABLED
+          value: "false"
+        ports:
+        - name: http
+          containerPort: 3000
+        # The first start downloads the plugin and fills the database, about a minute on pilot.
+        startupProbe:
+          httpGet:
+            path: /api/health
+            port: http
+          periodSeconds: 10
+          failureThreshold: 60
+        readinessProbe:
+          httpGet:
+            path: /api/health
+            port: http
+        livenessProbe:
+          httpGet:
+            path: /api/health
+            port: http
+          periodSeconds: 30
+          failureThreshold: 5
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
+        resources:
+          requests:
+            cpu: 50m
+            memory: 256Mi
+          limits:
+            memory: 1Gi
+        volumeMounts:
+        - name: storage
+          mountPath: /var/lib/grafana
+        - name: datasources
+          mountPath: /etc/grafana/provisioning/datasources
+          readOnly: true
+      volumes:
+      - name: datasources
+        configMap:
+          name: grafana-datasources
+  volumeClaimTemplates:
+  - metadata:
+      name: storage
+    spec:
+      accessModes: ["ReadWriteOnce"]
+      storageClassName: local-path
+      resources:
+        requests:
+          storage: 1Gi

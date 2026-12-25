@@ -18,6 +18,7 @@ Every PR here needs the operator's approval, and whatever merges here runs on th
 | `ci-runner/` | homelab's Validate runner, each job in its own pod (below) |
 | `factory-agent/` | The read-only account of the factory's runs (below) |
 | `grafana-gate/` | The Grafana gate of the factory's run pods: a program and its policy, not deployed yet (below) |
+| `host-stack/` | silhouette's own metrics and logs: VictoriaMetrics, VictoriaLogs and a Grafana (below) |
 
 ## The CI runner (homelab#4241)
 
@@ -110,6 +111,39 @@ since an HTTP request from the node is refused. Its settings are environment var
 | `GRAFANA_GATE_COUNTS_DIR` | `/var/lib/grafana-gate` | The runs' counts, a directory it can write |
 | `GRAFANA_GATE_API_URL` | `https://kubernetes.default.svc` | The API |
 | `GRAFANA_GATE_API_CREDENTIALS` | `/var/run/secrets/kubernetes.io/serviceaccount` | The directory of its ServiceAccount's `token` and `ca.crt` |
+
+## The metrics and logs stack (homelab#4318)
+
+`host-stack/` is how silhouette is observed without the home cluster: VictoriaMetrics,
+VictoriaLogs and a Grafana with both as datasources, in the namespace `host-stack`. **It holds no
+data yet**: nothing scrapes or ships into it until homelab#4162's chunks 8 and 9.
+
+| Store | Keeps | Disk bound |
+|-------|-------|------------|
+| VictoriaMetrics | 30 days | Takes no new samples while the volume has under 10 GiB free. It has no cap on its own size |
+| VictoriaLogs | 14 days | Drops its oldest days past 4 GiB |
+
+- **The bounds are the stores' own flags.** local-path enforces no size, so a claim's is only a
+  number, and the volume is shared with the CI workspaces: a full one stops the metrics.
+- **The data is not backed up.** Losing it is accepted, as for everything on local-path.
+- **Only pods of `host-stack` can connect** (`networkpolicy.yaml`): the stores have no login, and
+  CI jobs run a pull request's code on this node.
+- **Grafana** is reached by a port-forward from the workstation, then `http://localhost:3000`. The
+  first login is `admin` / `admin` and asks for a new password, which its volume keeps:
+
+  ```
+  kubectl --kubeconfig ~/.kube/silhouette.yaml -n host-stack port-forward svc/grafana 3000
+  ```
+
+- **Bumps**: Dependabot has the three images. The VictoriaLogs plugin's version, in `grafana.yaml`,
+  is bumped by hand. Grafana downloads it at its first start, so that start needs the internet.
+
+After the first sync, and again after a reboot of the node, three pods are Ready and three claims
+Bound:
+
+```
+kubectl --kubeconfig ~/.kube/silhouette.yaml -n host-stack get pods,pvc
+```
 
 ## Checks
 
