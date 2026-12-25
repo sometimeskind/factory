@@ -26,8 +26,8 @@ from the PR the item itself is about.
 code blocks and quotes (`says_done`), is by an account in `trusted_authors`, and was written after
 the item. Any other comment is just a comment, so there is no mismatch to log. The close sends
 the comment's link, which the board needs for this cause and refuses for every other. Known
-limit (homelab#4443): all agents comment through the same few accounts, so the author says that
-one of ours wrote it, not which. Each ticket costs a read of its comments a pass while such an
+limit (homelab#4443): the factory's sessions and runs share their GitHub logins, so the author
+says that one of ours wrote it, not which. Each ticket costs a read of its comments a pass while such an
 item is open on it.
 
 Never asked for, since the board refuses it and a refused close fails the pass: an item that
