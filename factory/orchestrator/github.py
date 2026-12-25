@@ -956,6 +956,49 @@ def issue_file(
     return {f"issues/{number}.md": text.encode()[:KIT_ISSUE_BYTES]}
 
 
+@dataclass(frozen=True)
+class Comment:
+    # As `Issue.author`.
+    author: str
+    at: datetime
+    url: str
+    body: str
+
+
+@dataclass(frozen=True)
+class IssueText:
+    """An issue as the done-scan judges it (done_scan.py): what trusted accounts wrote there."""
+
+    repo: str
+    number: int
+    is_open: bool
+    # "" when the issue was opened by an account that is not trusted, as `issue_file` withholds it.
+    body: str
+    # The trusted comments, oldest first.
+    comments: tuple[Comment, ...] = ()
+
+
+def issue_text(repo: str, number: int, trusted: Collection[str], run: Run = _run) -> IssueText:
+    """An issue's state, body and trusted comments as they are now: two reads. A number that is
+    a pull request's reads as one, closed once it merged. Raises when GitHub does not answer,
+    or answers with a state that is none of its own."""
+    done = run(["issue", "view", str(number), "--repo", repo, "--json", "body,state,author"])
+    if done.returncode != 0:
+        raise GitHubError(f"gh issue view {number} --repo {repo}: {done.stderr.strip()[:200]}")
+    found = json.loads(done.stdout)
+    state = found.get("state")
+    if state not in ("OPEN", "CLOSED", "MERGED"):
+        raise GitHubError(f"gh issue view {number} --repo {repo}: no state in the answer")
+    by_trusted = (found.get("author") or {}).get("login") in trusted
+    comments = []
+    for comment in _issue_comments(repo, number, run):
+        login = _rest_login(comment.get("user"))
+        if login in trusted:
+            at = datetime.fromisoformat(comment["created_at"])
+            comments.append(Comment(login, at, comment.get("html_url") or "", comment.get("body") or ""))
+    return IssueText(repo, number, state == "OPEN", (found.get("body") or "") if by_trusted else "", tuple(comments))
+
+
 class GitHub:
     def __init__(self, cache_path: Path, run: Run = _run) -> None:
         self._path = cache_path
