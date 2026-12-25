@@ -8,7 +8,15 @@ import re
 import pytest
 from helpers_factory import RESULTS
 
-from factory.orchestrator import agy, claude_bg, config, egress, incidents, result_check, runner
+from factory.orchestrator import (
+    agy,
+    claude_bg,
+    config,
+    egress,
+    incidents,
+    result_check,
+    runner,
+)
 
 DEFINITION = config.DEFAULT_PATH.parent
 ROLES = sorted(path.name for path in (DEFINITION / "roles").iterdir() if path.is_dir())
