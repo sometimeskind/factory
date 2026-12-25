@@ -31,6 +31,11 @@ the homelab's Terraform state bucket (`silhouette/terraform.tfstate`).
   machine config contract is pinned at v1.14 (not `talos_version`), so a Talos upgrade never
   restructures the config.
 - **Static DMZ addressing**, OPNsense Unbound for DNS, and no control-plane taint.
+- **A host route to the home cluster's private gateway**, `192.168.11.21/32` via the router
+  (homelab#4483), so that pods here can reach Grafana. The address is in the node's own /24 but
+  answers no ARP there, so without the route the node looks for it on the link and finds nothing.
+  IPv4 only, as the pod network is. A node built before this gets it
+  [by an apply](#the-route-to-the-home-private-gateway).
 - **Disk.** The SSD is split at install. EPHEMERAL (`/var`: images, logs, etcd) is capped at
   `ephemeral_max_size` (60 GB), and the rest is the `local-path` user volume
   (`/var/mnt/local-path`), behind the default StorageClass. Neither can fill the other. Changing
@@ -121,6 +126,53 @@ export KUBECONFIG=~/.kube/silhouette.yaml TALOSCONFIG=~/.talos/silhouette.yaml
 If the node doesn't come back on Cilium, the fallback is to wipe it (`talosctl reset`) and build it
 again ([First build](#first-build)). That costs registering the three runners again, re-sealing
 silhouette's secrets and saving new credentials.
+
+## The route to the home private gateway
+
+For a node that runs without the route to `192.168.11.21` (homelab#4483); a rebuilt one comes up
+with it. The operator runs it, with the same credentials as
+[the move to Cilium](#moving-a-running-node-to-cilium).
+
+What has to hold first:
+
+- **The node is on Cilium.** An apply carries the whole machine config, not only the route, so on a
+  node still on flannel it starts the move to Cilium too. The plan doesn't show which: Terraform
+  hides the config as sensitive. Look at the node instead:
+
+  ```
+  kubectl -n kube-system get daemonsets
+  ```
+
+  With `kube-flannel` or `kube-proxy` in the list, or no `cilium`, do
+  [the move](#moving-a-running-node-to-cilium) first, all of it. Its apply brings the route with
+  it, so skip to step 2 here afterwards.
+- **For step 3, the router lets the node through.** OPNsense blocks the DMZ from the home
+  cluster's service addresses. It needs a pair of rules for silhouette to `192.168.11.21` on 443
+  (homelab#4423), which are not in this repo. The apply doesn't wait for them, only the check does.
+
+1. Apply the config from this directory. The plan must change
+   `talos_machine_configuration_apply.this` in place, and nothing else. Talos adds a route without
+   a reboot.
+
+   ```
+   just tf plan
+   just tf apply
+   ```
+
+2. See the route on the node, `192.168.11.21/32` with gateway `192.168.11.1`, and both default
+   routes still there:
+
+   ```
+   talosctl -n 192.168.11.35 get routes
+   ```
+
+3. Open a TCP connection to the gateway from a pod:
+
+   ```
+   kubectl run gateway-check --rm -i --restart=Never --image=busybox:1.37 -- nc -zv -w 5 192.168.11.21 443
+   ```
+
+   It prints `open`. When it times out with the route in place, look at the router's rules.
 
 ## Delivery
 

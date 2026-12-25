@@ -75,6 +75,15 @@ run "render" {
   }
 
   assert {
+    condition = [for d in split("\n---\n", data.talos_machine_configuration.this.machine_configuration) : yamldecode(d) if !can(yamldecode(d).kind) && can(yamldecode(d).machine)][0].machine.network.interfaces[0].routes == [
+      { network = "0.0.0.0/0", gateway = "192.168.11.1" },
+      { network = "::/0", gateway = "fd00:0:0:11::1" },
+      { network = "192.168.11.21/32", gateway = "192.168.11.1" },
+    ]
+    error_message = "The node needs both default routes, and a host route through the router to the home cluster's private gateway, 192.168.11.21: it is in the node's subnet but answers no ARP there."
+  }
+
+  assert {
     condition = (
       [for d in split("\n---\n", data.talos_machine_configuration.this.machine_configuration) : yamldecode(d) if try(yamldecode(d).kind, "") == "KubeNodeConfig"][0].nodeIP.validSubnets == ["192.168.11.35/32"] &&
       !can([for d in split("\n---\n", data.talos_machine_configuration.this.machine_configuration) : yamldecode(d) if try(yamldecode(d).kind, "") == "KubeNodeConfig"][0].taints["node-role.kubernetes.io/control-plane"])
