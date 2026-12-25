@@ -159,6 +159,94 @@ def test_no_board_asks_no_board(tmp_path, capsys):
     assert "whys=unavailable" in capsys.readouterr().out.splitlines()
 
 
+# Refusals (homelab#4526): items as `list_pipeline_items` lists what the tool gateway refused
+# their runs, under the item's own `wanted` (factory-board, `refusals_view`).
+def refused(run, capability, target="widgets/deployment/press", reason="It still runs the old config.", at="2026-11-29T08:00:00+00:00"):
+    return {"from": "gateway", "run": run, "capability": capability, "target": target, "reason": reason, "at": at}
+
+
+REFUSED_ITEMS = [
+    {
+        "id": "it-r-1",
+        "kind": "deploy-check",
+        # The run's own word stays in its result: `metrics` is no gateway capability.
+        "result": {"outcome": "healthy", "wanted": [{"capability": "metrics", "effect": "slower", "why": "x"}]},
+        "wanted": [
+            # One run asked twice for one capability, and the item's later run once.
+            refused("dc-1", "rollout-restart"),
+            refused("dc-1", "rollout-restart", target="widgets/deployment/lathe"),
+            refused("dc-1", "delete", target=None, reason="A finished\nJob is in the way."),
+            refused("dc-2", "rollout-restart"),
+        ],
+    },
+    # An open item: its refusals count too, but not one from before the window.
+    {
+        "id": "it-r-2",
+        "kind": "incident",
+        "result": None,
+        "wanted": [refused("inc-0", "annotate", at="2026-11-01T08:00:00+00:00"), refused("inc-1", "rollout-restart", reason="y" * 400)],
+    },
+    {"id": "it-r-3", "kind": "review", "result": {"verdict": "pass"}},
+]
+
+
+def test_the_refusals_are_counted_by_stage_and_capability_once_a_run():
+    assert wanted_report.refusals_report(REFUSED_ITEMS, SINCE) == [
+        "refusals since=2026-11-23T19:00:00+00:00 requests=5 with_refusals=3",
+        "stage=deploy-check refused=rollout-restart runs=2 ids=dc-1,dc-2",
+        "  dc-1: widgets/deployment/press: It still runs the old config.",
+        "  dc-1: widgets/deployment/lathe: It still runs the old config.",
+        "  dc-2: widgets/deployment/press: It still runs the old config.",
+        "stage=deploy-check refused=delete runs=1 ids=dc-1",
+        "  dc-1: A finished Job is in the way.",
+        "stage=incident refused=rollout-restart runs=1 ids=inc-1",
+        "  inc-1: widgets/deployment/press: " + "y" * (wanted_report.WHY_CHARS - 1) + "…",
+        "gateway=rollout-restart runs=3 stages=deploy-check,incident pattern=yes ids=dc-1,dc-2,inc-1",
+        "gateway=delete runs=1 stages=deploy-check pattern=no ids=dc-1",
+    ]
+
+
+def test_one_run_that_asks_three_times_is_no_pattern():
+    items = [{"id": "i", "kind": "deploy-check", "wanted": [refused("dc-1", "annotate") for _ in range(3)]}]
+    assert wanted_report.refusals_report(items, SINCE) == [
+        "refusals since=2026-11-23T19:00:00+00:00 requests=3 with_refusals=1",
+        "stage=deploy-check refused=annotate runs=1 ids=dc-1",
+        "  dc-1: widgets/deployment/press: It still runs the old config.",
+        "gateway=annotate runs=1 stages=deploy-check pattern=no ids=dc-1",
+    ]
+
+
+def test_an_entry_that_is_no_refusal_is_left_out_and_an_unreadable_time_counts():
+    entries = [
+        "x",
+        refused("dc-0", "annotate") | {"from": "run"},
+        refused(None, "annotate"),
+        refused("dc-1", ""),
+        refused("dc-2", "annotate", at=None),
+    ]
+    items = [{"id": "i", "kind": "deploy-check", "wanted": entries}, {"id": "j", "kind": "work", "wanted": "x"}]
+    assert [refusal.run for refusal in wanted_report.refusals(items, SINCE)] == ["dc-2"]
+
+
+def test_without_the_board_the_report_says_the_refusals_were_not_read():
+    assert wanted_report.refusals_report(None, SINCE) == ["refusals since=2026-11-23T19:00:00+00:00", "refused=unavailable"]
+
+
+def test_the_command_prints_the_refusals_apart_from_what_the_results_wanted(tmp_path, capsys):
+    assert asyncio.run(_wanted(args(tmp_path), board=FakeBoard(ITEMS + REFUSED_ITEMS), now=NOW)) == 0
+    out = capsys.readouterr().out.splitlines()
+    start = out.index("refusals since=2026-11-23T19:00:00+00:00 requests=5 with_refusals=3")
+    end = next(i for i, line in enumerate(out) if line.startswith("friction since="))
+    # The lines before are those of a week with no refusal.
+    assert out[:start] == wanted_report.report(wanted_report.runs(JOURNAL.splitlines()), ITEMS, SINCE)
+    assert out[start:end] == wanted_report.refusals_report(REFUSED_ITEMS, SINCE)
+
+
+def test_a_board_that_does_not_answer_leaves_the_refusals_unread(tmp_path, capsys):
+    assert asyncio.run(_wanted(args(tmp_path), board=FakeBoard(fails=True), now=NOW)) == 0
+    assert "refused=unavailable" in capsys.readouterr().out.splitlines()
+
+
 # Friction (homelab#3982): run lines with `friction=<kind>:<cost>,…` as the runner writes them
 # (runner.py, `_friction`), and the board items whose results carry `where` and `why`.
 FRICTION_JOURNAL = """\

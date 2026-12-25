@@ -17,9 +17,18 @@ the count and the run IDs from the lines; then one line a `where`, read from the
 the run closed, with its kinds, the count of runs that named it, `pattern=yes` at
 `PATTERN_RUNS` runs or more, the run IDs, and each run's `why` under it.
 
+Between the two is a refusals section (homelab#4526): what the tool gateway refused the runs.
+The board lists each refused request on the run's item, under the item's own `wanted` (not
+its result's), with the run, the gateway's name for the capability, the target, the run's
+reason and the time. The section prints, per stage and capability, the count of runs and
+their IDs, and each request's target and reason under it; then one line a capability across
+stages with the same `pattern` rule. The gateway's capabilities (`rollout-restart`) are not
+the result's (`run-code`), so they have lines of their own (`refused=`, `gateway=`).
+
 It runs on pilot as `core`, by hand or from a later report (#3259), and only prints: it
 writes nothing to the board or anywhere else. Without the board (`--no-board`, or a board
-that does not answer) the counts are printed with no `why`, and no `where`.
+that does not answer) the counts are printed with no `why`, and no `where`, and the refusals,
+which only the board has, are `refused=unavailable`.
 """
 
 import json
@@ -174,6 +183,73 @@ def report(found: list[RunWants], items: list[dict[str, Any]] | None, since: dat
         stages = ",".join(sorted({run.stage for run in asked}))
         pattern = "yes" if len(asked) >= PATTERN_RUNS else "no"
         lines.append(f"capability={capability} runs={len(asked)} stages={stages} pattern={pattern} ids={','.join(run.run for run in asked)}")
+    return lines
+
+
+@dataclass(frozen=True)
+class Refusal:
+    """A request of a run that the tool gateway refused, as the board lists it on the item the
+    run held. `stage` is the item's kind; `said` is its target and the run's reason, one line."""
+
+    run: str
+    stage: str
+    capability: str
+    said: str
+
+
+def _since(at: Any, since: datetime) -> bool:
+    """Whether a refusal's time is in the window. One whose time can't be read counts."""
+    try:
+        return datetime.fromisoformat(at) >= since
+    except (TypeError, ValueError):
+        return True
+
+
+def refusals(items: Iterable[dict[str, Any]], since: datetime) -> list[Refusal]:
+    """The refusals the board lists on the items since `since`: an item that is still open may
+    list a run of long before. An entry that is not the gateway's, or names no run or no
+    capability, is left out."""
+    found: list[Refusal] = []
+    for item in items:
+        listed = item.get("wanted")
+        for entry in listed if isinstance(listed, list) else []:
+            if not isinstance(entry, dict) or entry.get("from") != "gateway" or not _since(entry.get("at"), since):
+                continue
+            run, capability = entry.get("run"), entry.get("capability")
+            if not (isinstance(run, str) and run and isinstance(capability, str) and capability):
+                continue
+            texts = [one_line(text) for text in (entry.get("target"), entry.get("reason")) if isinstance(text, str)]
+            found.append(Refusal(run, str(item.get("kind") or "-"), capability, ": ".join(text for text in texts if text)))
+    return found
+
+
+def refusals_report(items: list[dict[str, Any]] | None, since: datetime) -> list[str]:
+    """The refusals section's lines (homelab#4526). A run counts once for a capability, however
+    often it asked. `items` None is a report without the board, which alone has them."""
+    header = f"refusals since={since.isoformat(timespec='seconds')}"
+    if items is None:
+        return [header, "refused=unavailable"]
+    found = refusals(items, since)
+    # stage → capability → run → what it asked, each in the order first seen.
+    table: dict[str, dict[str, dict[str, list[str]]]] = {}
+    # capability → the runs it was refused, in any stage, each with its stage.
+    capabilities: dict[str, dict[str, str]] = {}
+    for refusal in found:
+        said = table.setdefault(refusal.stage, {}).setdefault(refusal.capability, {}).setdefault(refusal.run, [])
+        if refusal.said not in said:
+            said.append(refusal.said)
+        capabilities.setdefault(refusal.capability, {}).setdefault(refusal.run, refusal.stage)
+    lines = [f"{header} requests={len(found)} with_refusals={len({refusal.run for refusal in found})}"]
+    for stage in sorted(table):
+        for capability in sorted(table[stage], key=lambda name: (-len(table[stage][name]), name)):
+            by_run = table[stage][capability]
+            lines.append(f"stage={stage} refused={capability} runs={len(by_run)} ids={','.join(by_run)}")
+            for run_id, said in by_run.items():
+                lines.extend(f"  {run_id}: {text or '(no reason on the board)'}" for text in said)
+    for capability in sorted(capabilities, key=lambda name: (-len(capabilities[name]), name)):
+        asked = capabilities[capability]
+        pattern = "yes" if len(asked) >= PATTERN_RUNS else "no"
+        lines.append(f"gateway={capability} runs={len(asked)} stages={','.join(sorted(set(asked.values())))} pattern={pattern} ids={','.join(asked)}")
     return lines
 
 
