@@ -8,7 +8,7 @@ import re
 import pytest
 from helpers_factory import RESULTS
 
-from factory.orchestrator import agy, claude_bg, config, incidents, result_check, runner
+from factory.orchestrator import agy, claude_bg, config, egress, incidents, result_check, runner
 
 DEFINITION = config.DEFAULT_PATH.parent
 ROLES = sorted(path.name for path in (DEFINITION / "roles").iterdir() if path.is_dir())
@@ -18,12 +18,21 @@ ALWAYS_DENIED = {"ListAgents", "SendMessage", "Bash(herdr *)"}
 # The Grafana gate's two tools (#3275): an MCP tool is allowed by its bare name.
 GRAFANA_TOOLS = {"mcp__grafana__grafana_search", "mcp__grafana__grafana_execute"}
 # What each stage with `gateway = true` may call on the tool gateway: deploy-check checks who it
-# is (homelab#3991), assess reads the factory's history (homelab#3540).
+# is (homelab#3991) and may ask for an action and use it under a grant (homelab#4526), assess
+# reads the factory's history (homelab#3540).
 GATEWAY_TOOLS_OF = {
-    "deploy-check": {"mcp__gateway__whoami"},
+    "deploy-check": {
+        "mcp__gateway__whoami",
+        "mcp__gateway__request_action",
+        "mcp__gateway__rollout-restart",
+        "mcp__gateway__create-job",
+        "mcp__gateway__annotate",
+    },
     "assess": {"mcp__gateway__factory_history"},
 }
 GATEWAY_TOOLS = set().union(*GATEWAY_TOOLS_OF.values())
+# The tools a role's PreToolUse hook covers beside the file tools and Bash.
+CHECKED_TOO = {"deploy-check": [egress.REQUEST_TOOL]}
 EGRESS = 'python3 -I "$CLAUDE_PROJECT_DIR/kit/check/egress.py"'
 
 
@@ -32,7 +41,7 @@ def settings(role):
 
 
 def tool_rules(permissions):
-    """The allow rules that are neither a command nor a Grafana tool: the files it writes."""
+    """The allow rules that are no command and no Grafana or gateway tool: the files it writes."""
     return {
         rule for rule in permissions["allow"]
         if not rule.startswith("Bash(") and rule not in GRAFANA_TOOLS | GATEWAY_TOOLS
@@ -71,8 +80,9 @@ def test_a_roles_settings_name_a_model_and_keep_the_denies(role):
     assert set(data["permissions"]) == {"allow", "deny"}
     assert ALWAYS_DENIED <= set(data["permissions"]["deny"])
     # A bare tool name allows every use of it: only the Grafana gate's, whose every call
-    # the gate checks, and the tool gateway's two, which only read: whoami takes no argument,
-    # and the board checks what factory_history is asked for, and for which run.
+    # the gate checks, and the tool gateway's: whoami takes no argument, the board checks what
+    # factory_history is asked for, and for which run, and the gateway decides on each request
+    # and refuses an action with no grant for it.
     assert {rule for rule in data["permissions"]["allow"] if "(" not in rule} <= GRAFANA_TOOLS | GATEWAY_TOOLS
 
 
@@ -97,14 +107,18 @@ def test_a_role_has_grafana_and_the_egress_hooks(role):
         assert "grafana_search" in text and "grafana_execute" in text
     hooks = data["hooks"]
     assert set(hooks) == {"PreToolUse", "PostToolUse"}
-    assert hooks["PreToolUse"] == [{"matcher": "Write|Edit|MultiEdit|NotebookEdit|Bash", "hooks": [{"type": "command", "command": f"{EGRESS} check"}]}]
+    checked = "|".join(["Write", "Edit", "MultiEdit", "NotebookEdit", "Bash", *CHECKED_TOO.get(role, [])])
+    assert hooks["PreToolUse"] == [{"matcher": checked, "hooks": [{"type": "command", "command": f"{EGRESS} check"}]}]
+    # A role that may send a request has it checked (homelab#4526).
+    assert (egress.REQUEST_TOOL in data["permissions"]["allow"]) is (egress.REQUEST_TOOL in checked.split("|"))
     assert hooks["PostToolUse"] == [
         {"matcher": "Bash|mcp__grafana__grafana_execute", "hooks": [{"type": "command", "command": f"{EGRESS} record"}]}
     ]
     assert "## What you write leaves this network" in text and "kit/check/egress.py" in text
 
 
-def test_deploy_check_reads_only():
+def test_deploy_check_s_own_commands_only_read():
+    """What it may do on the cluster goes through the tool gateway alone, under a grant."""
     permissions = settings("deploy-check")["permissions"]
     assert {"Agent", "Task", "WebSearch", "WebFetch"} <= set(permissions["deny"])
     commands = [rule.removeprefix("Bash(") for rule in permissions["allow"] if rule.startswith("Bash(")]
@@ -907,22 +921,39 @@ def test_every_stage_on_bg_has_a_role_that_keeps_its_edits_in_its_clones():
 
 
 @pytest.mark.parametrize("role", ROLES)
-def test_a_role_allows_the_gateway_s_tool_exactly_when_its_stage_has_the_gateway(role):
+def test_a_role_allows_the_gateway_s_tools_exactly_when_its_stage_has_the_gateway(role):
     """homelab#3991: a stage with `gateway = true` gets the tool gateway as an MCP server, and
-    its role allows that stage's one tool there and says what to do with it. No role allows
+    its role allows that stage's tools there and says what to do with them. No role allows
     another stage's, and none names a tool it lacks."""
     data = settings(role)
     text = (DEFINITION / "roles" / role / "AGENTS.md").read_text()
     has = config.load().stages[role].gateway
     own = GATEWAY_TOOLS_OF.get(role, set())
     assert bool(own) is has
-    assert GATEWAY_TOOLS & set(data["permissions"]["allow"]) == own
+    # Every rule for the server, a tool this test does not know and a wildcard included.
+    assert {rule for rule in data["permissions"]["allow"] if rule.startswith("mcp__gateway")} == own
     for tool in GATEWAY_TOOLS:
         assert (tool.removeprefix("mcp__gateway__") in text) is (tool in own)
 
 
 def test_only_deploy_check_and_assess_have_the_gateway():
     assert {name for name, stage in config.load().stages.items() if stage.gateway} == set(GATEWAY_TOOLS_OF)
+
+
+def test_the_deploy_check_role_says_what_a_grant_and_a_refusal_are():
+    """homelab#4526: the role names each tool and its target, the grant an action needs, and
+    what a refusal means, and no longer says the gateway can do nothing."""
+    text = (DEFINITION / "roles" / "deploy-check" / "AGENTS.md").read_text()
+    section = text.split("\n## The tool gateway\n", 1)[1].split("\n## ", 1)[0]
+    for tool in GATEWAY_TOOLS_OF["deploy-check"]:
+        assert f"\n| `{tool.removeprefix('mcp__gateway__')}` |" in section
+    said = " ".join(section.split())
+    assert "can do nothing" not in said
+    assert "An action tool works only under a grant `request_action` gave this run, for that same capability and that same target" in said
+    assert "**A refusal is final.**" in said and "records the refusal on the board as `wanted`" in said
+    assert "**When to ask.**" in said and "Never ask in order to repair a fault" in said
+    # The gateway acts on the home cluster, and a factory merge is judged on silhouette.
+    assert "a check of a factory merge never asks" in said
 
 
 def test_the_assess_role_sends_a_dated_check_to_the_history_and_not_to_the_journal():
