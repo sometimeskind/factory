@@ -471,15 +471,16 @@ run writes, not on what it reads (CLAUDE.md, Personal Data).
 ## The tool gateway in a run
 
 A run can call the homelab's tool gateway as itself (homelab#3991, chunk 2 of homelab#3699).
-Its one tool so far is `whoami`; grants and cluster actions are homelab#3699's later chunks.
+It can ask who it is (`whoami`), and an assess run can read what the factory did
+(`factory_history`, homelab#3540); grants and cluster actions are homelab#3699's later chunks.
 The gateway's own account is in homelab's `docs/pilot/README.md`, "Run identity at the tool
 gateway".
 
 | | |
 |---|---|
 | The token | The board answers a claim with two tokens: the run's board token, and `gateway_token`, good at the gateway only. `board.py` keeps both as `Secret`s. The board token stays `core`'s, as before: the runner calls the board for the run |
-| Which runs | A stage with `gateway = true` in its `stage.toml` (`deploy-check` only), when its claim came with a gateway token. A board that mints none starts the run without the gateway: `manifest.json` says `"gateway": false` |
+| Which runs | A stage with `gateway = true` in its `stage.toml` (`deploy-check` and `assess`), when its claim came with a gateway token. A board that mints none starts the run without the gateway: `manifest.json` says `"gateway": false` |
 | In the run | `kit/mcp.json` names a second server, `gateway`: the stdio bridge `/usr/local/libexec/factory/bin/gateway-mcp`, installed root-owned by homelab's bootstrap. The bridge knows the endpoint itself. Neither the endpoint nor the token is in the kit |
 | The credential | The runner writes the token to `core`'s runtime directory as `gateway-token`, beside `github-token`, for the unit's `LoadCredential=`, and deletes the file once the start returns. The wrapper loads it when the file is there. Only the bridge reads it, from the unit's credentials directory, on demand |
-| The role | `deploy-check` allows `mcp__gateway__whoami` and calls it once before its checks. An answer that names another run, stage or item, or a failed call, is a `bug-seen` entry in `friction`, which wakes assess; it never changes the run's outcome |
+| The role | `deploy-check` allows `mcp__gateway__whoami` and calls it once before its checks. An answer that names another run, stage or item, or a failed call, is a `bug-seen` entry in `friction`, which wakes assess; it never changes the run's outcome. `assess` allows `mcp__gateway__factory_history` alone: the runs' records and the closed items of a window of at most 30 days, for a row or a dated re-check that asks what the factory did. A failed call leaves the row unjudged |
 | When it ends | The gateway asks the board whose token it is for every tool call, so the token is refused there from the moment the item closes or the claim is released or runs out |
