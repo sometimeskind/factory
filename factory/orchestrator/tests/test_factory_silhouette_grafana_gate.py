@@ -116,6 +116,8 @@ FAKE_UPSTREAM = textwrap.dedent(
             result = {{"content": [{{"type": "text", "text": text}}]}}
         member = {{"error": error}} if error else {{"result": result}}
         print(json.dumps({{"jsonrpc": "2.0", "id": msg["id"], **member}}), flush=True)
+        if method == "tools/call" and do == "answer, then stop reading":
+            time.sleep(600)
     """
 )
 
@@ -732,6 +734,31 @@ def test_the_limit_covers_the_wait_for_the_sessions_call_before(world, monkeypat
     assert client.send("DELETE")[0].status == 204
     thread.join(timeout=20)
     assert answers[0]["isError"] is True
+
+
+def test_the_limit_covers_the_write_to_an_mcp_grafana_that_stopped_reading(world, monkeypatch):
+    """homelab#4507: arguments larger than the pipe holds can't be written to it, and the call is
+    answered all the same."""
+    client, answers = world.opened(), []
+    assert "isError" not in client.execute("query_prometheus", {"do": "answer, then stop reading"})
+    limit, to_end_the_child = 1.0, 5.0
+    monkeypatch.setattr(gate_mod, "UPSTREAM_TIMEOUT", limit)
+    # A pipe holds 64 KiB.
+    large = {**METRIC, "padding": "x" * (gate_mod.MAX_BODY // 2)}
+    thread = threading.Thread(target=lambda: answers.append(client.execute("query_prometheus", large)), daemon=True)
+    asked = time.monotonic()
+    thread.start()
+    thread.join(timeout=limit + to_end_the_child)
+    took = time.monotonic() - asked
+    assert answers, "the call was not answered"
+    assert limit <= took
+    assert answers[0]["isError"] is True and "did not answer tools/call" in text_of(answers[0])
+    assert world.counts(RUN) == (2, 0, 1)
+
+    # The next call is served by a new child, which is given arguments of that size whole.
+    monkeypatch.setattr(gate_mod, "UPSTREAM_TIMEOUT", 30.0)
+    assert json.loads(text_of(client.execute("query_prometheus", large)))["arguments"] == large
+    assert sum("start" in seen for seen in world.upstream()) == 2
 
 
 def test_an_mcp_grafana_that_dies_is_started_again(world):
