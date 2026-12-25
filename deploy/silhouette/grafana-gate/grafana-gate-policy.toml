@@ -1,0 +1,74 @@
+# silhouette's Grafana gate (homelab#4464): what a stage's run may read from Grafana, and which
+# reads need a reason. A copy of homelab's ucore/factory/grafana-gate-policy.toml, the policy of
+# the dev box's gate, with the same values: a change is made there and copied here. The gate
+# (grafana-gate.py) reads it once, when it starts.
+# The design and why each line is so: docs/README.md, "Grafana in a run".
+
+grafana_url = "https://grafana.prins.id"
+
+# The stages whose runs are served. Another stage's run (or anything that is not a run) is
+# refused before mcp-grafana starts.
+stages = ["assess", "incident", "work", "review", "deploy-check"]
+
+# mcp-grafana's own flags. The token is never one: the gate passes it in the child's
+# environment only. --disable-api closes grafana_api_request, which reaches Loki around the
+# enforced matcher; --disable-rendering closes panel images, which would too. The enforced
+# matcher keeps immich-public-proxy's streams out of every Loki tool (its URLs hold share
+# keys, homelab#2780); the label tools can't be scoped by a negative matcher, so they list label
+# metadata unfiltered (never a log line).
+upstream_args = [
+  "--disable-write",
+  "--disable-api",
+  "--disable-rendering",
+  "--enabled-tools", "prometheus,loki,alerting,datasource,search,dashboard,annotations",
+  "--usage-stats", "disabled",
+  "--loki-enforced-matchers", 'namespace!="immich-public-proxy"',
+  "--loki-label-enumeration-fallback", "unfiltered",
+  "--loki-guardrail-mode", "enforce",
+  "--loki-guardrail-max-range", "24h",
+  "--max-loki-log-limit", "50",
+]
+
+# The namespaces whose log lines need a reason: a Loki query that returns lines in one of them,
+# or in a namespace its selector does not pin with `=`.
+critical_namespaces = [
+  "mail", "paperless", "immich", "stalwart", "firefly-iii", "transaction-pipeline",
+  "wallabag", "grimmory", "home-assistant", "bulwark", "scan-bridge", "prefect",
+  "postgres", "pocket-id", "matrix",
+]
+
+# Every tool a run may call, and its class. A tool mcp-grafana offers that is not named here
+# is hidden from the run and refused.
+#   open         no reason
+#   gated        a reason, always
+#   loki-logs    open for a metric query with no parser or formatting stage, or for a query
+#                whose every selector pins a namespace outside critical_namespaces; gated
+#                otherwise
+#   loki-pinned  open only when every selector pins such a namespace; gated otherwise
+[tools]
+list_datasources = "open"
+get_datasource = "open"
+check_datasources_health = "open"
+query_prometheus = "open"
+query_prometheus_histogram = "open"
+list_prometheus_metric_names = "open"
+list_prometheus_metric_metadata = "open"
+list_prometheus_label_names = "open"
+list_prometheus_label_values = "open"
+alerting_rules_read = "open"
+alerting_silences_read = "open"
+list_loki_label_names = "open"
+list_loki_label_values = "open"
+query_loki_stats = "open"
+query_loki_logs = "loki-logs"
+query_loki_patterns = "loki-pinned"
+alerting_manage_routing = "gated"
+search_dashboards = "gated"
+search_folders = "gated"
+get_dashboard_by_uid = "gated"
+get_dashboard_summary = "gated"
+get_dashboard_property = "gated"
+get_dashboard_panel_queries = "gated"
+list_dashboard_versions = "gated"
+get_annotations = "gated"
+get_annotation_tags = "gated"

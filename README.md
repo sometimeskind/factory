@@ -26,14 +26,16 @@ private.
 ## What stays in the homelab repo
 
 The host side: the launcher, the systemd units, the tick script, the in-run `gh`, and the
-Grafana gate with its policy (`ucore/factory/`), installed by the dev box's bootstrap. Two
+Grafana gate with its policy (`ucore/factory/`), installed by the dev box's bootstrap. Three
 contracts cross the repos:
 
 - `ucore/gh-app-token.sh narrow` mints a run's GitHub token, as
   `factory/orchestrator/tokens.py` asks for it;
 - the runner reads the gate's installed policy,
   `/usr/local/libexec/factory/grafana-gate-policy.toml`, for the namespaces whose reads its
-  egress check counts as critical.
+  egress check counts as critical;
+- silhouette's own Grafana gate, for run pods, has a copy of that policy in
+  `deploy/silhouette/grafana-gate/`.
 
 A change that needs both repos lands in homelab first and is installed, then here.
 

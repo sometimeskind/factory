@@ -17,6 +17,7 @@ Every PR here needs the operator's approval, and whatever merges here runs on th
 | `local-path/` | rancher/local-path-provisioner, the default StorageClass, on the `local-path` user volume (`/var/mnt/local-path`). One disk, no replication: only rebuildable data goes there |
 | `ci-runner/` | homelab's Validate runner, each job in its own pod (below) |
 | `factory-agent/` | The read-only account of the factory's runs (below) |
+| `grafana-gate/` | The Grafana gate of the factory's run pods: a program and its policy, not deployed yet (below) |
 
 ## The CI runner (homelab#4241)
 
@@ -59,6 +60,54 @@ ClusterRole `factory-agent-read` and nothing else. No run uses it yet.
   would let it.
 - **No token is in the cluster or in git.** The operator mints a bound one through the
   TokenRequest API.
+
+## The Grafana gate (homelab#4464)
+
+`grafana-gate/grafana-gate.py` serves Grafana to the factory's run pods, as homelab's
+`ucore/factory/grafana-gate.py` does on the dev box ([Grafana in a run](../../docs/README.md#grafana-in-a-run)):
+the same two tools, the same policy, the same rule for when a call needs a reason. **Nothing
+deploys it yet**: the directory has no manifest, and the root kustomization doesn't name it.
+
+- **It speaks** MCP over Streamable HTTP at `/mcp`. Each session has its own `mcp-grafana`, so a
+  hung call holds up no other run.
+- **Who is calling** is the pod of `factory-runs` that has the connection's source address, read
+  from the API on every request. No forwarding header is read, so nothing that rewrites the
+  source address may sit in front of the gate. A session belongs to the pod that opened it.
+- **The two labels** that name a pod's run. Whatever makes a run pod sets both, and they are
+  defined once, in the program:
+
+  | Label | Value |
+  |-------|-------|
+  | `factory.prins.id/run` | The run ID, `<stage>-<YYYYMMDD>T<HHMMSS>Z-<6 hex>` |
+  | `factory.prins.id/stage` | The stage, the same as in the run ID |
+
+  They are the whole of a pod's identity here, so only what starts runs may create or label pods
+  in `factory-runs`, and a run that must not read Grafana (an `agy` one) gets no labels.
+- **Refused**, before `mcp-grafana` is started or asked: an address that is no pod there, or more
+  than one live pod; a pod that isn't Running, is on the node's network, or whose labels are
+  missing, malformed or of a stage the policy doesn't list; another pod's session; a request whose
+  `X-Factory-Run` header names a run other than the pod's (the header is optional and never names
+  the caller); and every request while the API can't be read.
+- **Its account** needs `get` and `list` on the pods of `factory-runs`, and nothing else.
+- **The log** has one `event=grafana-call` line a call with the run ID, as on the dev box, and an
+  `event=grafana-refused` line for a refused request. **The counts** are one `<run>.json` a run
+  (`calls`, `gated`, `refused`), kept a week.
+- **The policy** `grafana-gate-policy.toml` is a copy of homelab's
+  `ucore/factory/grafana-gate-policy.toml`: a change is made there first, then here. The gate
+  reads it when it starts.
+
+It is standard library only and runs as `python3 -I grafana-gate.py`. A probe is a TCP connect,
+since an HTTP request from the node is refused. Its settings are environment variables:
+
+| Variable | Default | Holds |
+|----------|---------|-------|
+| `GRAFANA_GATE_LISTEN` | `0.0.0.0:8080` | The address and port to serve on |
+| `GRAFANA_GATE_POLICY` | `grafana-gate-policy.toml` beside the program | The policy |
+| `GRAFANA_GATE_TOKEN_FILE` | `/etc/grafana-gate/token` | Grafana's token. Read when a session's `mcp-grafana` starts and passed in that child's environment only. Without it the gate starts, and refuses the calls |
+| `GRAFANA_GATE_UPSTREAM` | `/usr/local/bin/mcp-grafana` | The `mcp-grafana` binary |
+| `GRAFANA_GATE_COUNTS_DIR` | `/var/lib/grafana-gate` | The runs' counts, a directory it can write |
+| `GRAFANA_GATE_API_URL` | `https://kubernetes.default.svc` | The API |
+| `GRAFANA_GATE_API_CREDENTIALS` | `/var/run/secrets/kubernetes.io/serviceaccount` | The directory of its ServiceAccount's `token` and `ca.crt` |
 
 ## Checks
 
