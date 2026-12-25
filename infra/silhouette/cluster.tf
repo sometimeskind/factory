@@ -119,6 +119,9 @@ data "talos_machine_configuration" "this" {
             routes = [
               { network = "0.0.0.0/0", gateway = "192.168.11.1" },
               { network = "::/0", gateway = "fd00:0:0:11::1" },
+              # The home cluster's private gateway, for Grafana (homelab#4483). Its address is in the
+              # node's own /24 but answers no ARP there: only the router knows the way.
+              { network = "192.168.11.21/32", gateway = "192.168.11.1" },
             ]
           }]
         }
