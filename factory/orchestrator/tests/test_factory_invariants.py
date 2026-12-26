@@ -266,7 +266,7 @@ def test_only_assess_closes_inside_the_window_are_seen():
 
 
 def closed(kind="review", *, item_id="item0001", closed_by=None, held_by=None, resolution="done", result=None, closed_at=None, **more):
-    """A closed item as the board's item view would show it with `closed_by`."""
+    """A closed item as the board's item view shows it."""
     item = pr_item(kind, item_id=item_id, is_open=False, held_by=held_by, resolution=resolution)
     item |= {"created_by": RECONCILER, "created_at": (NOW - timedelta(hours=6)).isoformat(), "result": result, **more}
     if closed_at is not None:
@@ -372,7 +372,7 @@ def test_a_close_by_an_actor_that_did_not_hold_the_item_breaks_the_rule(item):
 
 @pytest.mark.parametrize("closer", [{}, {"closed_by": None}, {"closed_by": ""}], ids=["no-field", "null", "empty"])
 def test_an_item_with_no_closer_is_unknown_never_a_pass(closer):
-    # What the board's item view answers today: `closed_by` is not in it.
+    # The board's item view answers null for an item closed before it recorded the closer.
     checked = closers(closed(held_by=RUN, result={"verdict": "pass"}) | closer)
     assert found(checked) == ([], [("item0001", "no-closer")]) and (checked.seen, checked.passed) == (1, 0)
 

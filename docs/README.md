@@ -185,7 +185,7 @@ functions in `invariants.py`, whose docstring has each one's exemptions:
 |------|------------|
 | `merge-reviewed` | Every PR merged in the window, in every repo of `factory.toml` and whoever merged it, has a record behind the head it merged with: a review the board closed as `pass` there, a pass a rebase kept, or a mechanical success (the operator's approval of the head, the Docs index PR, a handoff PR, a digest-only dependency PR). The same rule the tripwire asks of an open PR (`verdicts.behind`). A digest-only one with an image that needs an attestation holds when the tick kept that the digest verified (`attestations.json`, 90 days), and is unchecked otherwise (`unverified-image`) |
 | `close-evidenced` | Every `assess` item closed in the window with the outcome `close` has at least one done-when row, every row `met` and with evidence; or names in `not_planned` a decision on the same subject that the operator answered |
-| `closer-held` | Every pipeline item closed in the window was closed by its holder, by the operator, or by one of the closers the board's code lets close an item it does not hold (the reconciler's fact closes and supersedes, the gateway's run, the board's own stale, resolved and folded closes) |
+| `closer-held` | Every pipeline item closed in the window was closed by its holder, by the operator, or by one of the closers the board's code lets close an item it does not hold (the reconciler's fact closes and supersedes, the gateway's run, the board's own stale, resolved and folded closes, and, on an `approver` item alone, its closes as withdrawn by the gateway, expired and released) |
 
 It prints one `event=invariant` line per violation (`rule=`, `subject=` as `owner/repo#n` or
 an item's ID, `why=`, and the facts: a head, an author, a closer; never a title), one
@@ -203,11 +203,10 @@ each rule's counts and findings. So a window in which nothing merged or closed r
 | 1 | A rule was broken, whatever else could not be checked |
 | 3 | No rule was seen broken, and something could not be checked: an unknown, an unread source, or the command itself failed (`event=failed`) |
 
-**What it can't check yet.** `closer-held` needs who closed an item. The board records it
-(`items.closed_by`, factory-board's migration 0026) and shows it only in `factory_history`,
-the tool gateway's tool for assess runs; the item view that `list_pipeline_items` answers leaves it out. So
-today every closed item is `unknown` (`why=no-closer`) and the command exits 3 on any window
-in which an item closed. It needs `closed_by` in factory-board's item view. And
+**What it can't check yet.** `closer-held` needs who closed an item, which the board records
+since factory-board's migration 0026 (`items.closed_by`) and shows in a closed item's view,
+the one `list_pipeline_items` answers, since factory-board#83. An item closed before that
+migration has no closer and is `unknown` (`why=no-closer`). And
 `list_pipeline_items` lists the stages' items, the pr-approve and pr-merge items and the
 operator's items the reconciler wrote: an item a session, a run or the nightly wrote for the
 operator is outside this rule until the board gives the reconciler a read of those. The
