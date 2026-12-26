@@ -17,9 +17,13 @@ fallback_model = "claude-opus-5-6"
 # writes nothing there; the tool gateway's actions are homelab#3699's.
 kubectl = true
 
-# The run reads Prometheus, alert state and Loki through the Grafana gate, its one MCP
+# The run reads Prometheus, alert state and Loki through the Grafana gate, an MCP
 # server (#3275, docs/README.md "Grafana in a run").
 grafana = true
+
+# The run may ask the tool gateway for the web, and for nothing else there (homelab#4576;
+# docs/README.md, "The tool gateway in a run"). It starts and goes on without a gateway.
+gateway = true
 
 # Where a run sits while it holds its claim (see stages/assess/stage.toml). The board makes a
 # page urgent when its alert is critical, or its group shares no severity.

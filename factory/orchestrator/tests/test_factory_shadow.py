@@ -327,6 +327,35 @@ def test_a_neon_run_starts_with_a_read_only_token_no_mcp_and_a_shadow_prompt(tmp
     assert lines(capsys.readouterr().out)[-1]["does"] == "started"
 
 
+class SecretsSudo(FakeSudo):
+    """Notes the secret files that are there while the wrapper's start runs."""
+
+    def __init__(self, runs):
+        super().__init__()
+        self._runs, self.seen = runs, set()
+
+    def __call__(self, args, stdin):
+        if args[0] == "start":
+            self.seen = {path.name for path in (self._runs / args[1]).iterdir()}
+        return super().__call__(args, stdin)
+
+
+@pytest.mark.parametrize(("arm", "servers"), [(NEON, None), (OPUS, {"grafana"})], ids=["agy", "claude"])
+def test_a_shadow_run_gets_no_tool_gateway_though_its_stage_has_it(tmp_path, arm, servers):
+    """homelab#4576: the review stage has `gateway = true`, and a shadow run has no claim, so
+    its kit names no gateway server, its manifest says so and it gets no token."""
+    assert config_module.load(FACTORY / "factory.toml").stages["review"].gateway is True
+    sudo = SecretsSudo(tmp_path / "runtime" / "runs")
+    runner = queued(tmp_path, arm, sudo=sudo)
+    review = dataclasses.replace(runner._cfg.stages["review"], gateway=True)
+    runner._cfg = dataclasses.replace(runner._cfg, stages={**runner._cfg.stages, "review": review})
+    step(runner)
+    kit = sudo.kit()
+    assert json.loads(kit["manifest.json"])["gateway"] is False
+    assert (set(json.loads(kit["mcp.json"])["mcpServers"]) if "mcp.json" in kit else None) == servers
+    assert "github-token" in sudo.seen and "gateway-token" not in sudo.seen
+
+
 def test_an_opus_run_gets_the_grafana_gate_and_its_model(tmp_path):
     sudo = FakeSudo()
     runner = queued(tmp_path, OPUS, sudo=sudo)

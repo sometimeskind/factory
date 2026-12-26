@@ -25,7 +25,8 @@
       "mcp__gateway__request_outcome",
       "mcp__gateway__rollout-restart",
       "mcp__gateway__create-job",
-      "mcp__gateway__annotate"
+      "mcp__gateway__annotate",
+      "mcp__gateway__web-fetch"
     ],
     "deny": [
       "Agent",
@@ -42,7 +43,7 @@
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Write|Edit|MultiEdit|NotebookEdit|Bash|mcp__gateway__request_action",
+        "matcher": "Write|Edit|MultiEdit|NotebookEdit|Bash|mcp__gateway__request_action|mcp__gateway__web-fetch",
         "hooks": [
           {
             "type": "command",

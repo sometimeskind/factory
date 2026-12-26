@@ -81,7 +81,7 @@ harness's output, and then:
 | A result file that checks | Creates its items, then closes or releases with the run's token |
 | A result file that does not check, or that the board refuses | Releases as `result-refused`, which the board counts like an expiry, and logs why |
 | A deploy check's release the role forbids (`release_refused`, #3657) | Releases as `result-refused` without submitting it, logged as `outcome=release-refused` |
-| Every call of one tool failed, DEAD_TOOL_CALLS or more of them (a hollow run, homelab#3483) | Submits nothing, whatever result it left, and releases as `result-refused`, logged as `outcome=hollow` with the tools in `dead_tools` |
+| Every call of one tool failed, DEAD_TOOL_CALLS or more of them (a hollow run, homelab#3483; a request to the tool gateway or a web fetch is never that tool, homelab#4576) | Submits nothing, whatever result it left, and releases as `result-refused`, logged as `outcome=hollow` with the tools in `dead_tools` |
 | No result file | Releases as `result-refused`: it counts the same, and the seat is free in this tick, not when the claim runs out |
 | The run's board token is gone (a reboot empties `/run/user`) | Releases as `stopped` |
 
@@ -183,7 +183,7 @@ EGRESS_COLLECTED = {f"{egress.RECORD_DIR}/{name}" for name in (egress.CRITICAL, 
 COLLECTED = {"result.json", "harness.tail", "stopped.json"} | EGRESS_COLLECTED
 # The Grafana gate's counts of a run's calls (ucore/factory/grafana-gate.py), for the run line.
 GRAFANA_COUNTS = Path("/run/factory-grafana")
-# A stage with `grafana = true` gets this as its one MCP server (#3275): the gate's socket.
+# A stage with `grafana = true` gets this as an MCP server (#3275): the gate's socket.
 GRAFANA_SOCKET = "/run/factory-grafana-mcp.sock"
 GRAFANA_MCP = {"mcpServers": {"grafana": {"type": "stdio", "command": "/usr/bin/socat",
                                           "args": ["STDIO", f"UNIX-CONNECT:{GRAFANA_SOCKET}"]}}}
@@ -225,6 +225,9 @@ HANDOFF_FILE = "handoff.md"
 # A tool is dead in a run when every call of it failed, and there were at least this many
 # (homelab#3483, the operator's rule): one or two failed calls are a session's ordinary course.
 DEAD_TOOL_CALLS = 3
+# The tools a run may ask the tool gateway with and get only refusals or no answer (homelab#4576):
+# its role says to go on without them, so a gateway that refuses or is down costs no result.
+ASKS = frozenset({egress.REQUEST_TOOL, egress.FETCH_TOOL})
 # How much of the board's refusal of a result the log keeps (_refusal).
 REFUSAL_CHARS = 1000
 # A deploy check is never released this long after its merge: the role's step 4 closes it,
@@ -540,8 +543,11 @@ def _wanted(data: dict[str, Any]) -> str:
 
 def dead_tools(tools: dict[str, list[int]] | None) -> list[str]:
     """The tools of which every call failed, DEAD_TOOL_CALLS or more: what makes a run hollow.
-    None (the calls could not be counted) names none."""
-    return sorted(name for name, (calls, failed) in (tools or {}).items() if calls >= DEAD_TOOL_CALLS and failed >= calls)
+    None (the calls could not be counted) names none, and a tool of ASKS is never one."""
+    return sorted(
+        name for name, (calls, failed) in (tools or {}).items()
+        if name not in ASKS and calls >= DEAD_TOOL_CALLS and failed >= calls
+    )
 
 
 def _friction(data: dict[str, Any]) -> str:

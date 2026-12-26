@@ -13,15 +13,15 @@ cap_minutes = 30
 # (homelab#4375), which nothing checks at the start: the role says what to do when it fails.
 kubectl = true
 
-# The run reads Prometheus, alert state and Loki through the Grafana gate, its one MCP
+# The run reads Prometheus, alert state and Loki through the Grafana gate, an MCP
 # server (#3275, docs/README.md "Grafana in a run").
 grafana = true
 
 # The run can call the tool gateway as itself (homelab#3991): its claim comes with a gateway
 # token, which its unit holds as a credential. The role allows whoami, request_action,
 # request_outcome (for a request that waits for an approver run, homelab#4574) and the three
-# action tools, which work only under a grant (homelab#4526); the gateway's own policy table
-# says what this stage may be granted.
+# action tools, which work only under a grant (homelab#4526), and web-fetch, which does too
+# (homelab#4576); the gateway's own policy table says what this stage may be granted.
 gateway = true
 
 # A lean fixed prompt, on trial here alone (homelab#3890, step 1): only the built-in tools the
