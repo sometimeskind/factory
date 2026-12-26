@@ -13,6 +13,7 @@ from helpers_factory import (
     NOW,
     STAGES,
     config,
+    daily_item,
     issue,
     pr_assess_item,
 )
@@ -180,6 +181,19 @@ def test_a_continuation_item_carries_no_hash_and_is_never_stale():
 def test_a_stage_without_a_stage_toml_is_passed_over():
     decision = run([item("retro", "ret00001")])
     assert (decision.does, decision.gate, decision.skipped) == ("none", "empty", (("ret00001", "no-stage"),))
+
+
+@pytest.mark.parametrize("paused", [False, True])
+@pytest.mark.parametrize("kind", ["health", "digest"])
+def test_the_days_item_starts_no_run_while_its_stage_is_not_configured(kind, paused):
+    # homelab#3975: the reconciler writes the item before its stage has a stage.toml.
+    daily = daily_item(kind, "2026-11-24", item_id="day00001")
+    alone = run([daily], paused=paused)
+    assert (alone.does, alone.gate, alone.skipped) == ("none", "empty", (("day00001", "no-stage"),))
+    assert fields(alone, dry_run=False)["skipped"] == "day00001:no-stage"
+    # It holds nothing behind it.
+    behind = run([daily, item("assess", "ass00001")], paused=paused)
+    assert (behind.does, behind.gate, behind.item["id"]) == (("none", "paused", "ass00001") if paused else ("start", None, "ass00001"))
 
 
 def test_after_two_assess_claims_a_waiting_work_item_goes_first():

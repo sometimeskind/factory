@@ -21,9 +21,9 @@ page carries what of it is still true (homelab#3899).
 | The orchestrator | The deterministic part: the reconciler, the dispatcher and the merge script, run once a minute in the tick (`factory/orchestrator/`) |
 | Reconciler | Reads GitHub and writes the items that follow from it. It keeps nothing between ticks: every tick reads again and writes only what is missing, so a lost, repeated or late tick changes nothing (`reconciler.py`) |
 | Dispatcher | Claims the next claimable stage item for a free seat and starts its run (`dispatcher.py`). No run starts on a schedule, only because an item is claimable |
-| Stage | `assess`, `work`, `review`, `deploy-check`, `plan` or `incident`: a queue of items, its seats, its time cap, its run's GitHub token and the role its runs start with (`factory/stages/<stage>/stage.toml`). The `retro`, `health` and `digest` stages are planned (homelab#3001 build step 7) and have no `stage.toml` |
+| Stage | `assess`, `work`, `review`, `deploy-check`, `plan`, `incident` or `approver`: a queue of items, its seats, its time cap, its run's GitHub token and the role its runs start with (`factory/stages/<stage>/stage.toml`). The `retro`, `health` and `digest` stages are planned (homelab#3001 build step 7) and have no `stage.toml` |
 | Role | What a stage's run is: `AGENTS.md`, `settings.json` and its scripts (`factory/roles/<stage>/`) |
-| Seat | A place at a stage, a capital city's name and a type, `normal` or `urgent`; it shows only on a claim |
+| Seat | A place at a stage, a capital city's name and a type, `normal`, `urgent` or, at the approver stage alone, `approver`; it shows only on a claim |
 | Claim | A run's hold on one item, until a time. It carries the run's token, which dies when the item closes |
 | Run | One unattended session started for one item. Its ID is `<stage>-<UTC time>-<6 hex>`, used once ever, and every commit a `work` run makes carries the trailer `Factory-Run: <run id>` (`__main__.py`, `roles/work/git_work.py`) |
 | The verdict | The commit status `pipeline/review` on a PR's head, written from a closed `review` item (`verdicts.py`) |
@@ -57,6 +57,9 @@ for a paging alert (factory-board's README, "What the board does by itself").
 so (homelab#4070). It finds the cause, sets the severity, folds in pages with the same cause
 and closes `resolved`, `handed-off` (the operator's items) or `none`. A fix is an issue and
 usually a `work` item on it, so it joins the loop above. A page never pauses the factory.
+
+**Approver** is outside the loop (homelab#4574). It answers another run's request at the tool
+gateway while that run waits, from a seat of its own type (README.md, "An approver run").
 
 **The staleness hash** (`input_hash`, `hashing.py`) covers the issue's title, body, open state,
 the `parked` label, its sub-issues and the blob SHAs of its work docs on the default branch.
@@ -143,6 +146,14 @@ observation is a dated `assess` item, not a PR state.
   | `chain-build:<repo>:<pr>`, `chain-digest:<repo>:<pr>` | A digest PR carries the merge, or the merge's deploy check is written | `carried` |
   | `orphaned-limit:<repo>:<issue>` | The issue closed, or an assess run closed on it after the decision was written | `closed`, `assessed` |
 
+- **The reconciler writes the day's items** (homelab#3975), since the board has no clock
+  (`reconciler.decide_daily`). A `health` item, keyed `health:<YYYY-MM-DD>` by the UTC date,
+  from `health_at_utc` (05:30) on; a `digest` item, keyed `digest:<YYYY-MM-DD>`, once that
+  day's `health` item is closed, or from `digest_at_utc` (07:00) on when it is still open or
+  was never written, so a failed health run still gets a digest. Each is written once a day: a
+  key the board lists, open or closed, is not written again. A day with no pass after the hour
+  is skipped, never caught up. Neither stage has a `stage.toml` yet, so the dispatcher passes
+  the items over (`no-stage`) and they stay open.
 - **No run starts a subagent** or writes into another session: every role's settings deny
   `Agent`, `Task`, `ListAgents`, `SendMessage` and `herdr`.
 - **A run's GitHub token lasts an hour** and isn't renewed, while a `work` run may take 180

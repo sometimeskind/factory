@@ -3,8 +3,9 @@ issues and a fake board."""
 
 import asyncio
 import dataclasses
-from datetime import timedelta
+from datetime import UTC, datetime, time, timedelta, timezone
 
+import pytest
 from helpers_factory import (
     APP,
     HANDOFF,
@@ -16,6 +17,7 @@ from helpers_factory import (
     FakeBoard,
     assess_item,
     config,
+    daily_item,
     issue,
     merged,
     pr,
@@ -29,6 +31,7 @@ from factory.orchestrator.reconciler import (
     Action,
     apply,
     decide,
+    decide_daily,
     decide_orphans,
     decide_waits,
     issue_hash,
@@ -1335,3 +1338,122 @@ def test_apply_writes_a_wake_due_at_once_with_its_facts():
     item = {"kind": "assess", "issue": {"repo": HOMELAB, "number": 101}, "woken_by": [closed_fact(150)]}
     assert asyncio.run(apply([Action("wake", HOMELAB, 101, ("waited-fact",), item=item)], board, write=True)) == (1, [])
     assert board.writes == [(item, None, ["waited-fact"], None)]
+
+
+# --- the day's health and digest items (homelab#3975) ---
+
+DAILY = config(health_at=time(5, 30), digest_at=time(7, 0))
+DAY, NEXT_DAY = "2026-11-24", "2026-11-25"
+
+
+def at(hour, minute=0, day=DAY):
+    return datetime.fromisoformat(f"{day}T{hour:02}:{minute:02}:00+00:00")
+
+
+def passes(items, *times):
+    """Run a writing pass at each time against `items`, the board's list, which keeps what a
+    pass writes open. What was written, as (time, key)."""
+    written = []
+    for now in times:
+        board = FakeBoard()
+        actions = decide_daily(items, DAILY, now)
+        assert asyncio.run(apply(actions, board, write=True)) == (len(actions), [])
+        # The board takes the kind alone, with no reason and no date (factory-board#85).
+        assert board.writes == [(item, None, [], None) for item, _ in board.keyed]
+        for item, key in board.keyed:
+            kind, _, day = key.partition(":")
+            assert item == {"kind": kind}
+            items.append(daily_item(kind, day))
+            written.append((f"{now:%H:%M}", key))
+    return written
+
+
+def test_the_health_item_is_written_once_from_its_hour_on_keyed_by_the_utc_date():
+    items = []
+    assert passes(items, at(0), at(5), at(5, 29)) == []
+    assert passes(items, at(5, 30), at(5, 31), at(6, 59)) == [("05:30", f"health:{DAY}")]
+
+
+def test_a_first_pass_after_the_hour_still_writes_the_days_health_item():
+    assert passes([], at(6, 12)) == [("06:12", f"health:{DAY}")]
+
+
+def test_a_closed_health_item_is_not_written_again():
+    # The board keeps one open a key, and would take a second write once the first closed.
+    items = [daily_item("health", DAY, is_open=False), daily_item("digest", DAY, is_open=False)]
+    assert passes(items, at(5, 45), at(7), at(23, 59)) == []
+
+
+def test_the_day_is_the_utc_date_whatever_zone_the_time_is_in():
+    # 01:00 on the 25th at +02:00 is 23:00 UTC on the 24th.
+    now = datetime(2026, 11, 25, 1, 0, tzinfo=timezone(timedelta(hours=2)))
+    assert [action.item_key for action in decide_daily([], DAILY, now)] == [f"health:{DAY}", f"digest:{DAY}"]
+    assert now.astimezone(UTC).date().isoformat() == DAY
+
+
+def test_the_digest_item_is_written_when_the_days_health_item_closes_and_only_once():
+    items = [daily_item("health", DAY)]
+    assert passes(items, at(5, 40), at(6, 10)) == []
+    items[0] = daily_item("health", DAY, is_open=False)
+    assert passes(items, at(6, 11), at(6, 12), at(7), at(23, 59)) == [("06:11", f"digest:{DAY}")]
+
+
+def test_the_digest_item_is_written_at_its_hour_when_the_health_item_is_still_open_and_only_once():
+    items = [daily_item("health", DAY, held_by="run:health-20261124T053000Z-abcdef")]
+    assert passes(items, at(6, 59), at(7), at(7, 1)) == [("07:00", f"digest:{DAY}")]
+    # Its close afterwards writes no second one, nor does the digest's own.
+    items[0] = daily_item("health", DAY, is_open=False)
+    items[1] = daily_item("digest", DAY, is_open=False)
+    assert passes(items, at(7, 30), at(23, 59)) == []
+
+
+def test_a_first_pass_after_the_digests_hour_writes_both():
+    # No health item was ever written: the digest does not wait for one.
+    assert passes([], at(9), at(9, 1)) == [("09:00", f"health:{DAY}"), ("09:00", f"digest:{DAY}")]
+
+
+def test_yesterdays_items_say_nothing_about_today():
+    closed_yesterday = [daily_item("health", DAY, is_open=False), daily_item("digest", DAY, is_open=False)]
+    assert passes(closed_yesterday, at(5, 29, NEXT_DAY)) == []
+    # Yesterday's health item is closed, today's is open: today's digest waits.
+    assert passes(closed_yesterday, at(5, 30, NEXT_DAY), at(6, 0, NEXT_DAY)) == [("05:30", f"health:{NEXT_DAY}")]
+
+
+def test_a_day_with_no_pass_after_the_hour_is_not_caught_up_the_next_day():
+    # The last pass of the first day is before 05:30, the next one after midnight.
+    items = []
+    assert passes(items, at(5, 29), at(0, 0, NEXT_DAY), at(5, 29, NEXT_DAY)) == []
+    assert passes(items, at(5, 30, NEXT_DAY), at(7, 0, NEXT_DAY)) == [("05:30", f"health:{NEXT_DAY}"), ("07:00", f"digest:{NEXT_DAY}")]
+
+
+def test_a_missed_digest_is_not_caught_up_the_next_day():
+    # The health item closed after the first day's last pass.
+    items = [daily_item("health", DAY, is_open=False)]
+    assert passes(items, at(0, 0, NEXT_DAY), at(5, 29, NEXT_DAY)) == []
+
+
+def test_the_days_hours_come_from_the_config():
+    later = config(health_at=time(13, 0), digest_at=time(14, 0))
+    assert decide_daily([], later, at(12, 59)) == []
+    assert [action.kind for action in decide_daily([], later, at(13))] == ["health"]
+    assert decide_daily([], CFG, NOW) == []
+
+
+@pytest.mark.parametrize("kind", ["health", "digest"])
+def test_a_refused_daily_item_names_its_key_and_the_other_is_still_written(kind):
+    board = FakeBoard(refuse={kind})
+    written, errors = asyncio.run(apply(decide_daily([], DAILY, at(9)), board, write=True))
+    assert (written, errors) == (1, [f"{kind}:{DAY} due: the board refused it"])
+
+
+def test_no_daily_item_is_written_when_the_pass_does_not_write():
+    board = FakeBoard()
+    actions = decide_daily([], DAILY, at(9))
+    assert len(actions) == 2 and asyncio.run(apply(actions, board, write=False)) == (0, [])
+    assert board.writes == []
+
+
+def test_the_days_items_change_nothing_about_the_issues():
+    days = [daily_item("health", DAY), daily_item("digest", DAY, is_open=False)]
+    assert why(decide([issue()], days, [], CFG, NOW)) == why(decide([issue()], [], [], CFG, NOW))
+    assert why(sweep([issue(101)], items=days)) == [("assess", 101, ("orphaned",))]

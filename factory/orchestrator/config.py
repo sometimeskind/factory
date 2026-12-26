@@ -5,7 +5,7 @@ import re
 import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import time, timedelta
 from pathlib import Path
 from types import MappingProxyType
 
@@ -27,9 +27,14 @@ CONTINUATIONS = ("resume", "handoff", "split")
 # The stages a stage.toml may define: the board's stage kinds but `merge`, which is a script
 # in the tick and takes no seat. A misspelt directory must not leave a stage unread. `plan`
 # (homelab#4078, the board's since factory-board#63) writes an issue's `## Order` list.
-# `incident` (homelab#4070) works a page.
-STAGE_NAMES = ("assess", "work", "review", "deploy-check", "plan", "incident", "retro", "health", "digest")
-SEAT_TYPES = ("normal", "urgent")
+# `incident` (homelab#4070) works a page. `approver` (homelab#4574, the board's since
+# factory-board#101) judges one request that is pending at the tool gateway.
+APPROVER = "approver"
+STAGE_NAMES = ("assess", "work", "review", "deploy-check", "plan", "incident", APPROVER, "retro", "health", "digest")
+# A seat's types. The third is the approver stage's, and that stage has no other (the board's
+# rule too): the run that asked holds a normal or an urgent seat while it waits for the verdict.
+APPROVER_SEAT = "approver"
+SEAT_TYPES = ("normal", "urgent", APPROVER_SEAT)
 # The board's rule for a seat's name (factory-board, kinds.py `Seat`).
 SEAT_NAME = re.compile(r"[a-z]+(-[a-z]+)*")
 SEAT_NAME_MAX = 40
@@ -158,7 +163,8 @@ class Chain:
 class Seat:
     # A capital city's name, unique across the factory: the board shows it on the claim.
     name: str
-    # "normal" takes any item, "urgent" an urgent item only.
+    # "normal" takes any item but an approver's, "urgent" an urgent one only, "approver" an
+    # approver's only.
     type: str
 
 
@@ -260,8 +266,8 @@ class Config:
     dispatcher_mode: str
     # The stages a run may be started for. A defined stage that is not listed starts nothing.
     switched_on: frozenset[str]
-    # Pilot's limit: at most this many seats of each type ("normal", "urgent") occupied at
-    # once, across every stage.
+    # Pilot's limit: at most this many seats of each of SEAT_TYPES occupied at once, across
+    # every stage.
     pilot_seats: Mapping[str, int]
     memory_floor_mb: int
     # Starts in any hour, across every stage but deploy-check: a guard against runaway starts.
@@ -298,6 +304,11 @@ class Config:
     # One of CONTINUATIONS: `[runner] continuation`. "resume" is how a ticket went on before
     # homelab#3693.
     continuation: str = "resume"
+    # The day's items (homelab#3975): from when each day, in UTC, the `health` item is written,
+    # and the `digest` item although `health` is still open. The committed definition needs
+    # both; None, which only a Config built by hand has, writes neither item.
+    health_at: time | None = None
+    digest_at: time | None = None
 
     @property
     def issue_repo(self) -> str:
@@ -318,6 +329,16 @@ def _take(table: dict, name: str, keys: dict[str, type], optional: frozenset[str
         if type(table[key]) is not kind:
             raise ConfigError(f"[{name}] {key} must be a {kind.__name__}")
     return table
+
+
+# An hour of the day as factory.toml writes it: 05:30, never 5:30 or 24:00.
+HOUR_OF_DAY = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]")
+
+
+def _hour(table: dict, name: str, key: str) -> time:
+    if not HOUR_OF_DAY.fullmatch(table[key]):
+        raise ConfigError(f"[{name}] {key} {table[key]!r} is not a time of day: HH:MM, from 00:00 to 23:59")
+    return time.fromisoformat(table[key])
 
 
 def _token(where: str, table: dict) -> TokenSpec:
@@ -431,8 +452,9 @@ def _stage(name: str, table: dict) -> Stage:
                 f"[[{where} seats]] {entry['name']!r} is not a seat's name: lower-case letters and"
                 f" single hyphens, at most {SEAT_NAME_MAX}"
             )
-        if entry["type"] not in SEAT_TYPES:
-            raise ConfigError(f"[[{where} seats]] {entry['name']} is normal or urgent, not {entry['type']!r}")
+        types = [kind for kind in SEAT_TYPES if (kind == APPROVER_SEAT) == (name == APPROVER)]
+        if entry["type"] not in types:
+            raise ConfigError(f"[[{where} seats]] {entry['name']} is {' or '.join(types)}, not {entry['type']!r}")
         seats.append(Seat(entry["name"], entry["type"]))
     token = _token(where, table["token"]) if "token" in table else None
     return Stage(
@@ -526,10 +548,15 @@ def parse(data: dict, stages: dict[str, dict]) -> Config:
             "ticket_points": int,
             "orphan_sweep": bool,
             "orphan_limit": int,
+            "health_at_utc": str,
+            "digest_at_utc": str,
         },
     )
     if rec["mode"] not in MODES:
         raise ConfigError(f"[reconciler] mode must be one of: {', '.join(MODES)}")
+    health_at, digest_at = (_hour(rec, "reconciler", key) for key in ("health_at_utc", "digest_at_utc"))
+    if digest_at <= health_at:
+        raise ConfigError("[reconciler] digest_at_utc must be after health_at_utc: the digest waits for the health item until then")
     disp = _take(
         data.get("dispatcher", {}),
         "dispatcher",
@@ -686,6 +713,8 @@ def parse(data: dict, stages: dict[str, dict]) -> Config:
         own_seven_day_share=disp.get("own_seven_day_share"),
         chain=_chain(data.get("chain", {}), repos),
         continuation=runner.get("continuation", "resume"),
+        health_at=health_at,
+        digest_at=digest_at,
     )
 
 

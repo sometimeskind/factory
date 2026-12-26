@@ -8,7 +8,7 @@ import re
 import stat
 import threading
 import unicodedata
-from datetime import datetime, timedelta
+from datetime import datetime, time, timedelta
 
 import pytest
 from helpers_factory import (
@@ -21,6 +21,7 @@ from helpers_factory import (
     FakeBoard,
     assess_item,
     config,
+    daily_item,
     issue,
     merged,
     merging,
@@ -172,6 +173,40 @@ def test_no_title_or_body_reaches_the_log(tmp_path, capsys):
 def test_a_refused_write_fails_the_tick(tmp_path, capsys):
     status, _ = run("write", FakeBoard(refuse={101}), tmp_path)
     assert status == 1 and "event=error" in capsys.readouterr().out
+
+
+# homelab#3975: the day's items, at NOW (12:00 UTC) past both hours.
+HOURS = {"health_at": time(5, 30), "digest_at": time(7, 0)}
+TODAY = NOW.date().isoformat()
+
+
+def test_a_writing_pass_writes_the_days_items_under_their_keys(tmp_path, capsys):
+    board = FakeBoard()
+    status, _ = run("write", board, tmp_path, issues=[], **HOURS)
+    assert status == 0 and board.heartbeats == 1
+    assert board.keyed == [({"kind": "health"}, f"health:{TODAY}"), ({"kind": "digest"}, f"digest:{TODAY}")]
+    out = capsys.readouterr().out
+    assert f"event=action does=write kind=health key=health:{TODAY} why=due\n" in out
+    assert f"event=action does=write kind=digest key=digest:{TODAY} why=due\n" in out
+    assert "actions=2 written=2 errors=0" in out
+
+
+def test_a_pass_that_lists_the_days_items_writes_none_and_goes_on_as_before(tmp_path):
+    # Items about no issue and no PR go through every rule of the pass.
+    days = [daily_item("health", TODAY), daily_item("digest", TODAY, is_open=False)]
+    board = FakeBoard(pipeline=days)
+    status, _ = run("write", board, tmp_path, prs=[pr()], orphan_sweep=True, **HOURS)
+    assert status == 0 and board.keyed == [] and board.closes == []
+    assert [write[0]["kind"] for write in board.writes] == ["assess", "review"]
+
+
+@pytest.mark.parametrize("mode", ["log-only", "github-only"])
+def test_a_pass_outside_write_mode_writes_no_daily_item(tmp_path, capsys, mode):
+    board = FakeBoard()
+    status, _ = run(mode, board, tmp_path, issues=[], **HOURS)
+    assert status == 0 and board.writes == [] and board.keyed == []
+    out = capsys.readouterr().out
+    assert f"does=would-write kind=health key=health:{TODAY}" in out and "actions=2 written=0" in out
 
 
 def test_the_repos_are_read_side_by_side_and_used_in_the_configs_order(tmp_path, capsys):

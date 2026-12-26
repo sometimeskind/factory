@@ -551,10 +551,12 @@ them). There is no issue, so `issue.py` has none to revise, close or comment on.
 1. Read the group's state through the gate (`ALERTS{alertname="<alertname>"}` over the last
    few hours), then the metric the rule reads and the workload it names; the rule is in
    `repos/homelab` (`git_read.py homelab grep` for the alertname). Each of the item's
-   `leads`, if any, is a factory merge deployed to the alert's namespace in the two hours
-   before the page (`repo`, `number`, `merged_at`, `namespaces`): a place to look first, not
-   a cause. Compare when the alert started with `merged_at`, read the diff against the
-   workload, and say in the summary whether the merge caused the page and what shows it.
+   `leads`, if any, is a pull request that went live in the alert's namespace in the two
+   hours before the page (`repo`, `number`, `merged_at`, `namespaces`): a factory merge, or a
+   `talos/` or `helm/` change the operator applied by hand, whose `merged_at` is when they
+   marked the apply done, shortly after it, and not the merge. It is a place to look first,
+   not a cause. Compare when the alert started with `merged_at`, read the diff against the
+   workload, and say in the summary whether the change caused the page and what shows it.
 2. Then one of these, with no `work` object (a fix goes through an issue):
    - **It has resolved**, and nothing says it will be back: `none`, the summary saying when
      it fired and resolved and what you saw.

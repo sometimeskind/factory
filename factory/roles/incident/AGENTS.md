@@ -17,9 +17,12 @@ names which.
 - `kit/item.json`: your page. `fields.alert.labels` has the `alertname`, and `namespace` and
   `severity` when the whole group shares them. `timeline` is what earlier runs on this page
   found and did, and what the board added: **read it first**, and go on from it. `leads` are
-  factory merges deployed to the alert's namespace in the two hours before the page (`repo`,
-  `number`, `merged_at`, `namespaces`). `resolved_at` is there when the group had resolved
-  by the time you started.
+  pull requests that went live in the alert's namespace in the two hours before the page
+  (`repo`, `number`, `merged_at`, `namespaces`): a factory merge, or a `talos/` or `helm/`
+  change the operator applied by hand. For an applied one `merged_at` is when the operator
+  marked the apply done, not the merge, which may be days older; the apply itself came
+  shortly before. A `talos/` change is a lead in every namespace. `resolved_at` is there
+  when the group had resolved by the time you started.
 - `kit/incidents.json`: `open`, the other open pages (`key`, `labels`, `timeline`, and
   `held`: another run is on it now), and `earlier`, the closed pages of your own alert group,
   each with its timeline and result: whether this has happened before, and what was done.

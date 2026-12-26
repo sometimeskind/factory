@@ -1,0 +1,34 @@
+{
+  "board": {
+    "commit": "8a02457e77052383ee73515fe0750157746d9552",
+    "note": "written by hand from the model ApproverResult at this commit, not exported by the board",
+    "repo": "sometimeskind/factory-board"
+  },
+  "close": {
+    "additionalProperties": false,
+    "description": "An approver run's close (homelab#4538): it is finished, and nothing else. The verdict\nwent to the tool gateway, and the board has no place for one: there is no summary, and no\n`wanted` or `friction`, whose text is the run's own\n(migrations/0044_approver_kind.sql holds the stored result to this).",
+    "properties": {
+      "kind": {
+        "const": "approver",
+        "default": "approver",
+        "title": "Kind",
+        "type": "string"
+      },
+      "outcome": {
+        "const": "finished",
+        "title": "Outcome",
+        "type": "string"
+      }
+    },
+    "required": [
+      "outcome"
+    ],
+    "title": "ApproverResult",
+    "type": "object"
+  },
+  "creates": {},
+  "format": "result.json is {\"close\": <close>} or {\"release\": {\"reason\": ..., \"not_before\": ...}}, with an optional \"create\": [{\"item\": <one of creates>, \"key\": ..., \"as\": <close field>}] and, where work is not null, on a close an optional \"work\": <work>, whose item's ID becomes the close's `work`",
+  "releases": {},
+  "stage": "approver",
+  "work": null
+}

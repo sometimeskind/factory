@@ -40,6 +40,7 @@ class Board(Protocol):
         after: list[str] | None = None,
         urgent: bool = False,
         carried_by: str | None = None,
+        key: str | None = None,
     ) -> dict[str, Any]: ...
     async def write_operator_item(
         self, item: dict[str, Any], *, key: str | None = None, urgent: bool = False, holds: bool = True
@@ -128,7 +129,7 @@ class NoBoard:
     async def get_item(self, item_id: str) -> dict[str, Any]:
         raise RuntimeError(f"github-only mode has no board to read item {item_id} from")
 
-    async def write_stage_item(self, item, not_before, reasons, *, closed_as=None, after=None, urgent=False, carried_by=None):
+    async def write_stage_item(self, item, not_before, reasons, *, closed_as=None, after=None, urgent=False, carried_by=None, key=None):
         raise RuntimeError("github-only mode has no board to write to")
 
     async def write_operator_item(self, item, *, key=None, urgent=False, holds=True):
@@ -398,12 +399,14 @@ class McpBoard(_McpClient):
         found = answer.get("item")
         return found if isinstance(found, dict) else answer
 
-    async def write_stage_item(self, item, not_before, reasons, *, closed_as=None, after=None, urgent=False, carried_by=None):
+    async def write_stage_item(self, item, not_before, reasons, *, closed_as=None, after=None, urgent=False, carried_by=None, key=None):
         """`after` (factory-board#32) is sent only when set: a hand-applied change's check.
         `urgent` (the tool's since factory-board#11) only when true: a PR's item for an urgent
         fix (#3460). An item that is already open keeps its own urgency. `carried_by`
         (factory-board#55) only when set: a chained merge's deploy-check closed with the
-        outcome of the digest PR's check it names (#3978)."""
+        outcome of the digest PR's check it names (#3978). `key` (factory-board#85) only when
+        set: the board needs it for a `health` or a `digest` item (`<kind>:<YYYY-MM-DD>`,
+        homelab#3975) and refuses it for every other kind."""
         arguments = {"item": item, "not_before": not_before, "reasons": reasons}
         if closed_as is not None:
             arguments["closed_as"] = closed_as
@@ -413,6 +416,8 @@ class McpBoard(_McpClient):
             arguments["after"] = after
         if urgent:
             arguments["urgent"] = True
+        if key is not None:
+            arguments["key"] = key
         return await self._call("write_stage_item", arguments)
 
     async def write_operator_item(self, item, *, key=None, urgent=False, holds=True):

@@ -107,6 +107,7 @@ from .reconciler import (
     Action,
     apply,
     decide,
+    decide_daily,
     decide_orphans,
     decide_waits,
     issue_hash,
@@ -781,12 +782,18 @@ async def tick(
     actions += pull_requests.hold_nudges(issues, items, cfg, now)
     if cfg.orphan_sweep:
         actions += decide_orphans(issues, prs, items, assessments, operator_items, actions, cfg, chained=chained)
+    # The day's health and digest items, by the clock (homelab#3975).
+    actions += decide_daily(items, cfg, now)
     actions += verdicts.decide_tripwire(prs, items, cfg)
     # A page soon after a factory merge in its namespace gets the merge as a lead (#3475,
-    # #3697). The manifests are read only once the board lists a page: until then no route
-    # is needed.
+    # #3697), and so does one soon after the operator's apply (homelab#4571). The manifests are
+    # read only once the board lists a page: until then no route is needed. A PR applied after
+    # it left the read's window is asked for on its own, off the event loop; one GitHub does
+    # not answer for is no lead in this pass, and the next asks again.
     if selfstop.pages(items):
-        actions += selfstop.decide(prs, items, selfstop.routes(checkout), cfg)
+        late = selfstop.to_read(prs, items, cfg)
+        applied = await asyncio.to_thread(closes_on.read, github, late, cfg.issue_repo) if late else []
+        actions += selfstop.decide([*prs, *applied], items, selfstop.routes(checkout), cfg)
     # After the PR side: a review item it supersedes on a head that stays is a review cancelled.
     actions += verdicts.decide(prs, items, cfg, actions)
     # After the orphaned sweep, which a re-run must not stand in for: it is no item.
@@ -845,7 +852,8 @@ async def tick(
         _line(event="rerun", pr=f"{done.repo}#{done.number}", head=done.head[:12], **said)
     for action in _new_actions(actions, seen_path):
         does = "write" if cfg.mode == "write" else "would-write"
-        about = {action.subject: f"{action.repo}#{action.number}"}
+        # The day's items are about no issue and no PR: their key names the day.
+        about = {"key": action.item_key} if action.subject == "day" else {action.subject: f"{action.repo}#{action.number}"}
         if action.head:
             about["head"] = action.head[:12]
         _line(event="action", does=does, kind=action.kind, **about, why=",".join(action.why))

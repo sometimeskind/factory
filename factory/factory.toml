@@ -289,6 +289,13 @@ ticket_points = 30
 orphan_sweep = true
 # After this many assessments in a row woken only by the sweep, the next is a decision item.
 orphan_limit = 2
+# The day's items (homelab#3975), written once a UTC date, since the board has no clock. Both
+# are times of day in UTC, HH:MM, the digest's after the health's.
+# The `health` item is written from this time on; a day with no pass after it is skipped.
+health_at_utc = "05:30"
+# The `digest` item is written once the day's `health` item is closed, and from this time on
+# although it isn't, so a failed health run still gets a digest.
+digest_at_utc = "07:00"
 
 [dispatcher]
 # off:     the tick ends after the reconciler.
@@ -307,7 +314,9 @@ mode = "run"
 # requests.
 # incident since homelab#4070. It has an item only while the board writes pages as incidents
 # (FACTORY_BOARD_ALERT_STAGE in homelab's kubernetes/factory-board/).
-switched_on = ["deploy-check", "review", "assess", "work", "plan", "incident"]
+# approver since homelab#4574. It has an item only while a row of the tool gateway's policy
+# table says `approver`.
+switched_on = ["deploy-check", "review", "assess", "work", "plan", "incident", "approver"]
 # Nothing starts while pilot has less memory available than this.
 memory_floor_mb = 1536
 # At most this many starts in any hour, of every stage but deploy-check. Since #3240 the usage
@@ -345,9 +354,12 @@ usage_reading_minutes = 10
 
 # Pilot's limit on occupied seats, across every stage: one run at a time, and one more for an
 # urgent item. A stage's seats say how many runs it may hold; this says how many pilot holds.
+# The approver's is counted apart (homelab#4574): the run that waits for its verdict holds one
+# of the other two.
 [dispatcher.pilot_seats]
 normal = 1
 urgent = 1
+approver = 1
 
 # The merge script (factory/orchestrator/merge.py), which runs in the tick after the
 # dispatcher's read of the pause and merges nothing while the factory is paused.

@@ -77,12 +77,13 @@ section.
 ## The tool gateway
 
 When `kit/manifest.json` says `"gateway": true`, you have a second MCP server, the homelab's
-tool gateway, with five tools for you:
+tool gateway, with six tools for you:
 
 | Tool | What it does |
 |---|---|
 | `whoami` | Answers with the run, the stage and the item the gateway takes you for |
-| `request_action` | Asks for one action on one target, for a time. It calls nothing on the cluster: the answer is a grant or a refusal |
+| `request_action` | Asks for one action on one target, for a time. It calls nothing on the cluster: the answer is a grant, a refusal, or that the request is pending |
+| `request_outcome` | Answers how a pending request stands (`request`, the ID the pending answer gave) |
 | `rollout-restart` | Restarts one Deployment, StatefulSet or DaemonSet (`namespace`, `resource`, `name`) |
 | `create-job` | Creates a Job from a CronJob (`namespace`, `cronjob`, `job`, the new Job's name) |
 | `annotate` | Refreshes one ArgoCD Application (`application`, and `hard` for a hard refresh); it sets no other annotation |
@@ -114,9 +115,19 @@ most 300 characters, in your own words. The board keeps it, so it leaves this ne
 the check of [your writes](#what-you-write-leaves-this-network) reads the request before it
 is sent: when that check stops it, say it in other words and send it again.
 
+**A pending request.** When the answer's `status` is `pending`, there is no grant yet: another
+run, which knows nothing of yours, decides on it. Poll `request_outcome` with the request's ID
+about every 20 seconds until `status` is `granted` or `refused`. Go on with your other checks
+between two polls, and when none is left, run `sleep 20` on its own. Keep polling until you have
+the answer, since a grant is made only when you ask for it. The answer comes by the `deadline`,
+ten minutes after the request at the latest. **Act only on a grant**: while the request is
+pending, don't call the action tool and don't ask again. If `request_outcome` still fails or
+still says `pending` two minutes after the `deadline`, take the request as refused.
+
 **The grant.** An action tool works only under a grant `request_action` gave this run, for
 that same capability and that same target, until it `expires`, your claim ends or the
-operator revokes it. Without one the call is refused, so never call an action tool first.
+operator revokes it. For a request that was pending, the grant is the one `request_outcome`
+answers with. Without one the call is refused, so never call an action tool first.
 When the answer says `"recorded": false`, the board does not have the grant yet: try the
 action again a few seconds later. An action tool's error that starts with `refused` called
 nothing. One that starts with `failed` may have taken effect: look at the cluster, and don't
