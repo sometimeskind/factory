@@ -282,6 +282,13 @@ def operators(kind="kubectl", **kw):
     return closed("pr-approve", **kw) | {"kind": kind}
 
 
+def approver(cause, **kw):
+    """An approver item closed as superseded, as the board does itself (factory-board's
+    migration 0044): the gateway opened it, about no subject."""
+    kw = {"resolution": "superseded", "result": {"cause": cause}, "created_by": "process:gateway", "subject": None} | kw
+    return closed("approver", **kw) | {"fields": {"kind": "approver", "request": "req-made-up"}}
+
+
 def closers(*items):
     return invariants.closers(list(items), SINCE, UNTIL)
 
@@ -302,6 +309,10 @@ ALLOWED = {
     "the-board-a-stale-claim": closed("work", closed_by="process:dispatcher", resolution="superseded", result={"cause": "stale"}),
     "the-board-a-resolved-page": closed("assess", closed_by="process:alertmanager", resolution="superseded", result={"cause": "alert-resolved"}),
     "the-board-a-folded-page": closed("incident", closed_by="run:incident-1", resolution="superseded", result={"cause": "folded", "into": "inci0002"}),
+    "the-gateway-withdraws-a-held-approver": approver("withdrawn", closed_by="process:gateway", held_by="run:approver-1"),
+    "the-gateway-withdraws-an-unheld-approver": approver("withdrawn", closed_by="process:gateway"),
+    "the-board-an-expired-approver": approver("expired", closed_by="process:dispatcher"),
+    "the-board-a-released-approver": approver("released", closed_by="process:dispatcher"),
     "the-nightly-its-own": operators("manual", closed_by="process:nightly", held_by="process:nightly", resolution="superseded"),
 }
 
@@ -335,6 +346,17 @@ BROKEN = {
     "the-dispatcher-as-done": closed("work", closed_by="process:dispatcher", result={"cause": "stale"}),
     "alertmanager-a-persons-item": operators(closed_by="process:alertmanager", resolution="superseded", result={"cause": "alert-resolved"}),
     "a-run-not-a-fold": closed("incident", closed_by="run:incident-1", resolution="superseded", result={"cause": "stale"}),
+    # The three closes of an approver item, on another kind.
+    "the-gateway-withdraws-a-held-review": closed(closed_by="process:gateway", held_by=RUN, resolution="superseded", result={"cause": "withdrawn"}),
+    "the-gateway-withdraws-an-unheld-review": closed(closed_by="process:gateway", resolution="superseded", result={"cause": "withdrawn"}),
+    "the-gateway-withdraws-a-persons-item": operators(closed_by="process:gateway", resolution="superseded", result={"cause": "withdrawn"}),
+    "the-dispatcher-an-expired-review": closed(closed_by="process:dispatcher", resolution="superseded", result={"cause": "expired"}),
+    "the-dispatcher-a-released-review": closed(closed_by="process:dispatcher", resolution="superseded", result={"cause": "released"}),
+    # And an approver item, closed otherwise than by those three.
+    "the-gateway-an-approver-as-done": approver("withdrawn", closed_by="process:gateway", resolution="done"),
+    "the-gateway-an-expired-approver": approver("expired", closed_by="process:gateway"),
+    "the-dispatcher-withdraws-an-approver": approver("withdrawn", closed_by="process:dispatcher"),
+    "the-dispatcher-an-approver-a-run-holds": approver("expired", closed_by="process:dispatcher", held_by="run:approver-1"),
     "the-nightly-anothers": operators("manual", closed_by="process:nightly", resolution="superseded"),
 }
 
