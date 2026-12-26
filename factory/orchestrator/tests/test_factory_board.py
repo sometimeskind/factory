@@ -249,3 +249,12 @@ def test_a_stage_item_is_sent_urgent_only_when_it_is():
         ("write_stage_item", {"item": review, "not_before": None, "reasons": [], "urgent": True}),
         ("write_stage_item", {"item": review, "not_before": None, "reasons": []}),
     ]
+
+
+def test_a_days_item_is_sent_with_its_key():
+    # homelab#3975: factory-board#85's `key`, required for these two kinds and refused for the rest.
+    board = ReconcilerCalls()
+    asyncio.run(board.write_stage_item({"kind": "health"}, None, [], key="health:2026-11-24"))
+    assert board.calls == [
+        ("write_stage_item", {"item": {"kind": "health"}, "not_before": None, "reasons": [], "key": "health:2026-11-24"}),
+    ]

@@ -101,7 +101,8 @@ The rules (docs/how-it-works.md, "The loop"; docs/README.md, "The factory's tick
   choice (nothing is decided on a queue the reconciler could not refresh in this tick),
   the second is a tick with nothing to claim.
 - Neither `health` nor `digest` has a stage.toml yet (the nightly and the digest still run
-  from their own timers), so today a pause stops every start.
+  from their own timers), so today a pause stops every start, and the items the reconciler
+  writes for them each day (homelab#3975) are passed over as `no-stage`.
 
 A start in `run` mode appends its time to `starts.json` once the claim succeeds
 (`record_start`), so a claim whose run then fails to start still counts against the hour. A

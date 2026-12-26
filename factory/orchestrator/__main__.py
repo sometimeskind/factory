@@ -98,6 +98,7 @@ from .reconciler import (
     Action,
     apply,
     decide,
+    decide_daily,
     decide_orphans,
     decide_waits,
     issue_hash,
@@ -772,6 +773,8 @@ async def tick(
     actions += pull_requests.hold_nudges(issues, items, cfg, now)
     if cfg.orphan_sweep:
         actions += decide_orphans(issues, prs, items, assessments, operator_items, actions, cfg, chained=chained)
+    # The day's health and digest items, by the clock (homelab#3975).
+    actions += decide_daily(items, cfg, now)
     actions += verdicts.decide_tripwire(prs, items, cfg)
     # A page soon after a factory merge in its namespace gets the merge as a lead (#3475,
     # #3697). The manifests are read only once the board lists a page: until then no route
@@ -836,7 +839,8 @@ async def tick(
         _line(event="rerun", pr=f"{done.repo}#{done.number}", head=done.head[:12], **said)
     for action in _new_actions(actions, seen_path):
         does = "write" if cfg.mode == "write" else "would-write"
-        about = {action.subject: f"{action.repo}#{action.number}"}
+        # The day's items are about no issue and no PR: their key names the day.
+        about = {"key": action.item_key} if action.subject == "day" else {action.subject: f"{action.repo}#{action.number}"}
         if action.head:
             about["head"] = action.head[:12]
         _line(event="action", does=does, kind=action.kind, **about, why=",".join(action.why))

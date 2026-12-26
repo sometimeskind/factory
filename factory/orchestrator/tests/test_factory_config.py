@@ -5,7 +5,7 @@ import copy
 import json
 import re
 import tomllib
-from datetime import timedelta
+from datetime import time, timedelta
 
 import pytest
 from helpers_factory import homelab_tree_only
@@ -188,6 +188,43 @@ def test_a_wrong_definition_is_refused(change):
     data = copy.deepcopy(raw())
     change(data)
     with pytest.raises(config.ConfigError):
+        parse(data)
+
+
+def test_the_days_hours_are_read_from_the_committed_definition():
+    # homelab#3975: the health item from 05:30 UTC, the digest item from 07:00 at the latest.
+    cfg = config.load()
+    assert (cfg.health_at, cfg.digest_at) == (time(5, 30), time(7, 0))
+    data = copy.deepcopy(raw())
+    data["reconciler"].update(health_at_utc="00:00", digest_at_utc="23:59")
+    cfg = parse(data)
+    assert (cfg.health_at, cfg.digest_at) == (time(0, 0), time(23, 59))
+
+
+@pytest.mark.parametrize("key", ["health_at_utc", "digest_at_utc"])
+@pytest.mark.parametrize(
+    "value", ["", "6", "6:30", "06:3", "24:00", "06:60", "06:30:00", "06:30Z", "06:30+02:00", " 06:30", "06:30\n", "0630", "half past six", 6, 6.5, True, time(6, 30)]
+)
+def test_a_malformed_hour_is_refused(key, value):
+    data = copy.deepcopy(raw())
+    data["reconciler"][key] = value
+    with pytest.raises(config.ConfigError, match=key):
+        parse(data)
+
+
+@pytest.mark.parametrize("key", ["health_at_utc", "digest_at_utc"])
+def test_a_missing_hour_is_refused(key):
+    data = copy.deepcopy(raw())
+    data["reconciler"].pop(key)
+    with pytest.raises(config.ConfigError, match=f"needs {key}"):
+        parse(data)
+
+
+@pytest.mark.parametrize("digest_at", ["05:30", "05:29"])
+def test_a_digest_hour_that_is_not_after_the_healths_is_refused(digest_at):
+    data = copy.deepcopy(raw())
+    data["reconciler"].update(health_at_utc="05:30", digest_at_utc=digest_at)
+    with pytest.raises(config.ConfigError, match="after health_at_utc"):
         parse(data)
 
 

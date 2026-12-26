@@ -143,6 +143,14 @@ observation is a dated `assess` item, not a PR state.
   | `chain-build:<repo>:<pr>`, `chain-digest:<repo>:<pr>` | A digest PR carries the merge, or the merge's deploy check is written | `carried` |
   | `orphaned-limit:<repo>:<issue>` | The issue closed, or an assess run closed on it after the decision was written | `closed`, `assessed` |
 
+- **The reconciler writes the day's items** (homelab#3975), since the board has no clock
+  (`reconciler.decide_daily`). A `health` item, keyed `health:<YYYY-MM-DD>` by the UTC date,
+  from `health_at_utc` (05:30) on; a `digest` item, keyed `digest:<YYYY-MM-DD>`, once that
+  day's `health` item is closed, or from `digest_at_utc` (07:00) on when it is still open or
+  was never written, so a failed health run still gets a digest. Each is written once a day: a
+  key the board lists, open or closed, is not written again. A day with no pass after the hour
+  is skipped, never caught up. Neither stage has a `stage.toml` yet, so the dispatcher passes
+  the items over (`no-stage`) and they stay open.
 - **No run starts a subagent** or writes into another session: every role's settings deny
   `Agent`, `Task`, `ListAgents`, `SendMessage` and `herdr`.
 - **A run's GitHub token lasts an hour** and isn't renewed, while a `work` run may take 180

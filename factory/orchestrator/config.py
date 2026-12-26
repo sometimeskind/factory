@@ -5,7 +5,7 @@ import re
 import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import time, timedelta
 from pathlib import Path
 from types import MappingProxyType
 
@@ -298,6 +298,11 @@ class Config:
     # One of CONTINUATIONS: `[runner] continuation`. "resume" is how a ticket went on before
     # homelab#3693.
     continuation: str = "resume"
+    # The day's items (homelab#3975): from when each day, in UTC, the `health` item is written,
+    # and the `digest` item although `health` is still open. The committed definition needs
+    # both; None, which only a Config built by hand has, writes neither item.
+    health_at: time | None = None
+    digest_at: time | None = None
 
     @property
     def issue_repo(self) -> str:
@@ -318,6 +323,16 @@ def _take(table: dict, name: str, keys: dict[str, type], optional: frozenset[str
         if type(table[key]) is not kind:
             raise ConfigError(f"[{name}] {key} must be a {kind.__name__}")
     return table
+
+
+# An hour of the day as factory.toml writes it: 05:30, never 5:30 or 24:00.
+HOUR_OF_DAY = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]")
+
+
+def _hour(table: dict, name: str, key: str) -> time:
+    if not HOUR_OF_DAY.fullmatch(table[key]):
+        raise ConfigError(f"[{name}] {key} {table[key]!r} is not a time of day: HH:MM, from 00:00 to 23:59")
+    return time.fromisoformat(table[key])
 
 
 def _token(where: str, table: dict) -> TokenSpec:
@@ -526,10 +541,15 @@ def parse(data: dict, stages: dict[str, dict]) -> Config:
             "ticket_points": int,
             "orphan_sweep": bool,
             "orphan_limit": int,
+            "health_at_utc": str,
+            "digest_at_utc": str,
         },
     )
     if rec["mode"] not in MODES:
         raise ConfigError(f"[reconciler] mode must be one of: {', '.join(MODES)}")
+    health_at, digest_at = (_hour(rec, "reconciler", key) for key in ("health_at_utc", "digest_at_utc"))
+    if digest_at <= health_at:
+        raise ConfigError("[reconciler] digest_at_utc must be after health_at_utc: the digest waits for the health item until then")
     disp = _take(
         data.get("dispatcher", {}),
         "dispatcher",
@@ -686,6 +706,8 @@ def parse(data: dict, stages: dict[str, dict]) -> Config:
         own_seven_day_share=disp.get("own_seven_day_share"),
         chain=_chain(data.get("chain", {}), repos),
         continuation=runner.get("continuation", "resume"),
+        health_at=health_at,
+        digest_at=digest_at,
     )
 
 

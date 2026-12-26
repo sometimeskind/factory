@@ -289,6 +289,13 @@ ticket_points = 30
 orphan_sweep = true
 # After this many assessments in a row woken only by the sweep, the next is a decision item.
 orphan_limit = 2
+# The day's items (homelab#3975), written once a UTC date, since the board has no clock. Both
+# are times of day in UTC, HH:MM, the digest's after the health's.
+# The `health` item is written from this time on; a day with no pass after it is skipped.
+health_at_utc = "05:30"
+# The `digest` item is written once the day's `health` item is closed, and from this time on
+# although it isn't, so a failed health run still gets a digest.
+digest_at_utc = "07:00"
 
 [dispatcher]
 # off:     the tick ends after the reconciler.

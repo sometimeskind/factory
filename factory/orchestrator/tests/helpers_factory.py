@@ -191,6 +191,18 @@ def work_item(issue_number=101, *, item_id="wrk00001", repo=HOMELAB, urgent=Fals
     return item
 
 
+def daily_item(kind, day, *, item_id=None, is_open=True, held_by=None):
+    """The day's `health` or `digest` item as the board's `view` returns it (factory-board#85):
+    about no issue and no PR, its fields the kind alone, the day in its key."""
+    item = {
+        "id": item_id or f"{kind[:3]}{day[-5:].replace('-', '')}0", "assignee": kind, "kind": kind, "subject": None,
+        "key": f"{kind}:{day}", "urgent": False, "held_by": held_by, "open": is_open, "fields": {"kind": kind},
+    }
+    if not is_open:
+        item |= {"closed_at": NOW.isoformat(), "resolution": "done", "result": None}
+    return item
+
+
 # The board's table of the decisions the reconciler may take back from the operator, by key, and
 # the causes it accepts for each: a copy of `SUPERSEDE_CAUSES` in factory-board's
 # `factory_board/kinds.py` at c45bc96 (factory-board#90), which the tests can't import. The
@@ -250,6 +262,8 @@ class FakeBoard:
         self.urgent_writes = []
         # The stage writes that named a carrying check, as (item, its ID) (#3978).
         self.carried = []
+        # The stage writes under a key, as (item, key): the day's items (homelab#3975).
+        self.keyed = []
         # The items `get_item` answers, by ID, and the IDs it was asked for (#3746). An ID in
         # `refuse` is refused.
         self.items, self.item_reads = dict(items or {}), []
@@ -275,9 +289,11 @@ class FakeBoard:
         if (item.get("issue") or item).get("number", item.get("kind")) in self.refuse:
             raise RuntimeError("the board refused it")
 
-    async def write_stage_item(self, item, not_before, reasons, *, closed_as=None, after=None, urgent=False, carried_by=None):
+    async def write_stage_item(self, item, not_before, reasons, *, closed_as=None, after=None, urgent=False, carried_by=None, key=None):
         self._refuse(item)
         self.writes.append((item, not_before, reasons, closed_as))
+        if key is not None:
+            self.keyed.append((item, key))
         if after:
             self.afters.append(list(after))
         if carried_by is not None:
