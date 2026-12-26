@@ -27,9 +27,14 @@ CONTINUATIONS = ("resume", "handoff", "split")
 # The stages a stage.toml may define: the board's stage kinds but `merge`, which is a script
 # in the tick and takes no seat. A misspelt directory must not leave a stage unread. `plan`
 # (homelab#4078, the board's since factory-board#63) writes an issue's `## Order` list.
-# `incident` (homelab#4070) works a page.
-STAGE_NAMES = ("assess", "work", "review", "deploy-check", "plan", "incident", "retro", "health", "digest")
-SEAT_TYPES = ("normal", "urgent")
+# `incident` (homelab#4070) works a page. `approver` (homelab#4574, the board's since
+# factory-board#101) judges one request that is pending at the tool gateway.
+APPROVER = "approver"
+STAGE_NAMES = ("assess", "work", "review", "deploy-check", "plan", "incident", APPROVER, "retro", "health", "digest")
+# A seat's types. The third is the approver stage's, and that stage has no other (the board's
+# rule too): the run that asked holds a normal or an urgent seat while it waits for the verdict.
+APPROVER_SEAT = "approver"
+SEAT_TYPES = ("normal", "urgent", APPROVER_SEAT)
 # The board's rule for a seat's name (factory-board, kinds.py `Seat`).
 SEAT_NAME = re.compile(r"[a-z]+(-[a-z]+)*")
 SEAT_NAME_MAX = 40
@@ -158,7 +163,8 @@ class Chain:
 class Seat:
     # A capital city's name, unique across the factory: the board shows it on the claim.
     name: str
-    # "normal" takes any item, "urgent" an urgent item only.
+    # "normal" takes any item but an approver's, "urgent" an urgent one only, "approver" an
+    # approver's only.
     type: str
 
 
@@ -260,8 +266,8 @@ class Config:
     dispatcher_mode: str
     # The stages a run may be started for. A defined stage that is not listed starts nothing.
     switched_on: frozenset[str]
-    # Pilot's limit: at most this many seats of each type ("normal", "urgent") occupied at
-    # once, across every stage.
+    # Pilot's limit: at most this many seats of each of SEAT_TYPES occupied at once, across
+    # every stage.
     pilot_seats: Mapping[str, int]
     memory_floor_mb: int
     # Starts in any hour, across every stage but deploy-check: a guard against runaway starts.
@@ -446,8 +452,9 @@ def _stage(name: str, table: dict) -> Stage:
                 f"[[{where} seats]] {entry['name']!r} is not a seat's name: lower-case letters and"
                 f" single hyphens, at most {SEAT_NAME_MAX}"
             )
-        if entry["type"] not in SEAT_TYPES:
-            raise ConfigError(f"[[{where} seats]] {entry['name']} is normal or urgent, not {entry['type']!r}")
+        types = [kind for kind in SEAT_TYPES if (kind == APPROVER_SEAT) == (name == APPROVER)]
+        if entry["type"] not in types:
+            raise ConfigError(f"[[{where} seats]] {entry['name']} is {' or '.join(types)}, not {entry['type']!r}")
         seats.append(Seat(entry["name"], entry["type"]))
     token = _token(where, table["token"]) if "token" in table else None
     return Stage(

@@ -1,0 +1,23 @@
+# The approver stage (homelab#4574; docs/README.md, "An approver run"). Read by
+# factory/orchestrator/config.py, which refuses a key it does not know. The stage is started
+# only while factory.toml's [dispatcher] switched_on lists it.
+# The role that does the work is factory/roles/approver/.
+
+# Minutes a run may take. The gateway refuses a request ten minutes after it was made, the
+# start of this run included, so a longer run could decide nothing.
+cap_minutes = 10
+
+# The tool gateway is the run's one MCP server and the one thing it reaches: there it reads the
+# request its item was opened for, and gives its verdict. It has no [token], so no GitHub token
+# and no clone, and neither `kubectl` nor `grafana`: it judges on the gateway's fields alone.
+gateway = true
+
+# The built-in tools its runs have at all: what handing in result.json needs. Without Read among
+# them the run reads nothing but the gateway's answer.
+tools = ["Bash", "Write", "Edit"]
+
+# A seat of its own type (config.APPROVER_SEAT, the board's rule too): the run that asked sits in
+# a normal or an urgent seat until it has its answer.
+[[seats]]
+name = "reykjavik"
+type = "approver"

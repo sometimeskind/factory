@@ -146,7 +146,7 @@ from .secret import Secret
 from .tokens import GitHubToken, Mint
 
 # The run ID as new_run_id makes it; the wrapper checks the same shape.
-RUN_ID = re.compile(r"(assess|work|review|deploy-check|plan|incident|retro|health|digest)-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6}")
+RUN_ID = re.compile(r"(assess|work|review|deploy-check|plan|incident|approver|retro|health|digest)-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6}")
 WRAPPER = Path("/usr/local/libexec/factory/factory-run")
 # Where a run's directory is, as the unit sees it (the wrapper's RUNS).
 FACTORY_RUNS = "/var/home/factory/runs"
@@ -695,9 +695,11 @@ def release_refused(fields: dict[str, Any], merge: Merge | None, repo: Repo | No
 def prompt(manifest: dict[str, Any]) -> str:
     """The agent's prompt: the run's contract, the same for every harness. The role's own
     instructions are its system prompt."""
+    # A run with no GitHub token has no clone (an approver's, homelab#4574).
+    clones = "this run has no repository" if manifest.get("clone") == [] else "the repositories are under repos/"
     return (
         f"You are run {manifest['run_id']} of the factory's {manifest['stage']} stage, in the seat"
-        f" {manifest['seat']}. Your item is kit/item.json; the repositories are under repos/."
+        f" {manifest['seat']}. Your item is kit/item.json; {clones}."
         " When your work is done, write your result to result.json in this directory, in the"
         " format kit/check/result.schema.json describes (its `format` line), and check it with"
         " `python3 kit/check/result_check.py kit/check/result.schema.json result.json` until it"
