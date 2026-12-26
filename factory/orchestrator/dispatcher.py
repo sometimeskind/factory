@@ -52,6 +52,12 @@ The rules (docs/how-it-works.md, "The loop"; docs/README.md, "The factory's tick
   stops it. The counts are in `start-failures.json` beside `starts.json`: a missing file
   backs nothing off, and so does one that can't be read or parsed. The back-off is a guard,
   not a gate, so a broken file must not stop every start.
+- An approver first (homelab#4574): a run waits on an `approver` item, holding its own seat, and
+  the gateway refuses the request ten minutes after it was made. So with an approver seat free
+  the item goes before every other, one the seats would hold at the head of the queue
+  included. With none free it is skipped as `seat` when another item waits, and holds nothing
+  up. Every other gate below holds it as any urgent item, and so does a pause: its request
+  then runs out, which grants nothing.
 - Alternation: after two `assess` claims in a row, an ordinary `assess` item gives way to
   the oldest ordinary `work` item, if one waits.
 - The gates, in the order they are reported. The first that stops the start is logged:
@@ -92,7 +98,9 @@ The rules (docs/how-it-works.md, "The loop"; docs/README.md, "The factory's tick
     its type (`[dispatcher.pilot_seats]`) is not reached. A normal seat takes any item, an
     urgent seat an urgent item only (the board's rules), and an urgent item takes its
     stage's urgent seat first, so the normal seat stays for the next ordinary item. A
-    running claim from before seats has no type and counts as normal.
+    running claim from before seats has no type and counts as normal. An `approver` item
+    takes a seat of type `approver` and nothing else does (homelab#4574, the board's rule
+    too), so it starts while the normal and the urgent seats are held.
 - A gate whose file is missing is open: that is the state before anything wrote it. A
   gate whose file is there and can't be read or parsed is closed, and the line names it
   under `unreadable`: a corrupt `starts.json` (or `deploy-check-starts.json`) must not lift
@@ -124,7 +132,7 @@ from pathlib import Path
 from typing import Any
 
 from . import usage as usage_module
-from .config import Config, Seat, Stage
+from .config import APPROVER, APPROVER_SEAT, Config, Seat, Stage
 
 INFRA_WINDOW = "infra-session"
 USAGE_LIMIT_FLAG = "usage-limit"
@@ -197,7 +205,7 @@ class Decision:
     # The seat the run would take, on a start.
     seat: Seat | None = None
     # (item ID, reason) for each item passed over: stale, no-hash, no-stage, a start limit,
-    # start-backoff.
+    # start-backoff, seat (an approver's only).
     skipped: tuple[tuple[str, str], ...] = ()
     alternated: bool = False
     # The gates that are closed because their file could not be read.
@@ -444,19 +452,25 @@ def _claimable(
 
 
 def _occupied(running: list[dict[str, Any]]) -> dict[str, int]:
-    counts = {"normal": 0, "urgent": 0}
+    counts = {"normal": 0, "urgent": 0, APPROVER_SEAT: 0}
     for claim in running:
         # A claim from before seats has no type: counted as normal, the type any item takes.
-        counts["urgent" if claim.get("seat_type") == "urgent" else "normal"] += 1
+        seat_type = claim.get("seat_type")
+        counts[seat_type if seat_type in counts else "normal"] += 1
     return counts
 
 
 def _free_seat(stage: Stage, urgent: bool, running: list[dict[str, Any]], cfg: Config) -> Seat | None:
-    """The seat at `stage` the item would take, or None. An urgent item tries the urgent
-    seats first; an ordinary one may take a normal seat only."""
+    """The seat at `stage` the item would take, or None. An approver item takes an approver
+    seat only. Of the others an urgent item tries the urgent seats first; an ordinary one may
+    take a normal seat only."""
     taken = {claim.get("seat") for claim in running}
     occupied = _occupied(running)
-    for seat_type in ("urgent", "normal") if urgent else ("normal",):
+    if stage.name == APPROVER:
+        seat_types: tuple[str, ...] = (APPROVER_SEAT,)
+    else:
+        seat_types = ("urgent", "normal") if urgent else ("normal",)
+    for seat_type in seat_types:
         if occupied[seat_type] >= cfg.pilot_seats[seat_type]:
             continue
         for seat in stage.seats:
@@ -529,6 +543,17 @@ def decide(
             return Decision("none", "start-backoff", candidates[0][0], **counts, skipped=tuple(skipped), off=off)
         skipped += [(item_id, "start-backoff") for item_id in backing]
         candidates = [(i, h) for i, h in candidates if i["id"] not in backing]
+
+    # A run waits on an approver item, for ten minutes at most, in a seat of its own type
+    # (homelab#4574): it goes first while an approver seat is free, and else holds nothing up.
+    approvers = [(i, h) for i, h in candidates if i["kind"] == APPROVER]
+    others = [(i, h) for i, h in candidates if i["kind"] != APPROVER]
+    if approvers and others:
+        if _free_seat(cfg.stages[APPROVER], True, running, cfg) is None:
+            skipped += [(i["id"], "seat") for i, _ in approvers]
+            candidates = others
+        else:
+            candidates = [*approvers, *others]
 
     # An item its own stage's start limit holds gives way to the first one behind it that its
     # own limit does not hold (#3414): a deploy check at its limit at the head of the queue

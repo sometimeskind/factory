@@ -232,8 +232,8 @@ def test_the_committed_definition_runs_three_stages_with_the_designs_values():
     # Phase B switches the stages on one at a time, least dangerous first.
     cfg = config.load()
     assert cfg.dispatcher_mode == "run" and cfg.dispatcher_token.startswith("op://")
-    assert cfg.switched_on == frozenset({"deploy-check", "review", "assess", "work", "plan", "incident"})
-    assert dict(cfg.pilot_seats) == {"normal": 1, "urgent": 1}
+    assert cfg.switched_on == frozenset({"deploy-check", "review", "assess", "work", "plan", "incident", "approver"})
+    assert dict(cfg.pilot_seats) == {"normal": 1, "urgent": 1, "approver": 1}
     assert (cfg.memory_floor_mb, cfg.starts_per_hour) == (1536, 12)
     # Deploy checks have a start limit of their own (#3414).
     assert cfg.deploy_check_starts_per_hour == 12
@@ -248,12 +248,15 @@ def test_the_committed_stages_have_the_designs_caps_and_a_normal_and_an_urgent_s
     stages = config.load().stages
     assert {name: stage.cap_minutes for name, stage in stages.items()} == {
         "assess": 40, "work": 180, "review": 40, "deploy-check": 30, "plan": 60, "incident": 40,
+        "approver": 10,
     }
+    # A plan is never urgent (homelab#4078): one normal seat, and no urgent one. An approver sits
+    # in a seat of its own type (homelab#4574).
+    alone = {"plan": ["normal"], "approver": ["approver"]}
     for name, stage in stages.items():
-        # A plan is never urgent (homelab#4078): one normal seat, and no urgent one.
-        assert sorted(seat.type for seat in stage.seats) == (["normal"] if name == "plan" else ["normal", "urgent"])
+        assert sorted(seat.type for seat in stage.seats) == alone.get(name, ["normal", "urgent"])
     names = [seat.name for stage in stages.values() for seat in stage.seats]
-    assert len(names) == len(set(names)) == 11
+    assert len(names) == len(set(names)) == 12
 
 
 def test_the_committed_plan_stage_is_defined_and_switched_on():
@@ -267,10 +270,18 @@ def test_the_committed_plan_stage_is_defined_and_switched_on():
     assert "plan" in config.STAGE_NAMES
 
 
+def test_the_committed_approver_stage_reaches_the_tool_gateway_alone():
+    """homelab#4574: no GitHub token (so no clone), no cluster, no Grafana."""
+    cfg = config.load()
+    approver = cfg.stages["approver"]
+    assert "approver" in cfg.switched_on
+    assert (approver.token, approver.kubectl, approver.grafana, approver.gateway) == (None, False, False, True)
+
+
 def test_the_committed_stages_tokens_are_the_designs():
     # "The stages at a glance": no stage writes statuses or workflows, and only assess,
-    # plan and incident reach every repo.
-    stages = config.load().stages
+    # plan and incident reach every repo. The approver has none.
+    stages = {name: stage for name, stage in config.load().stages.items() if name != "approver"}
     # review reaches homelab, the issue repo, to read a done-when fact there (homelab#3952,
     # the operator's answer to decision sp8frvzx).
     assert {name: stage.token.repos for name, stage in stages.items()} == {
@@ -352,6 +363,7 @@ def test_the_stages_that_read_the_cluster_say_so():
         lambda d: d["dispatcher"]["pilot_seats"].update(normal=-1),
         lambda d: d["dispatcher"]["pilot_seats"].update(normal=True),
         lambda d: d["dispatcher"]["pilot_seats"].pop("urgent"),
+        lambda d: d["dispatcher"]["pilot_seats"].pop("approver"),
         lambda d: d["dispatcher"]["pilot_seats"].update(spare=1),
         lambda d: d["board"].pop("dispatcher_token"),
         lambda d: d.pop("dispatcher"),
@@ -437,6 +449,9 @@ def test_run_mode_takes_several_switched_on_stages():
         (lambda s: s["work"]["seats"][0].update(name="review/1"), "seat's name"),
         (lambda s: s["work"]["seats"][0].update(name="a" * 41), "seat's name"),
         (lambda s: s["work"]["seats"][0].update(type="spare"), "normal or urgent"),
+        # The approver's seat type is its stage's alone, and that stage has no other (homelab#4574).
+        (lambda s: s["work"]["seats"][0].update(type="approver"), "is normal or urgent, not 'approver'"),
+        (lambda s: s["approver"]["seats"][0].update(type="urgent"), "is approver, not 'urgent'"),
         (lambda s: s["work"]["seats"][0].update(runs_on="pilot"), "unknown"),
         (lambda s: s["work"]["seats"][0].update(name="lisbon"), "unique"),
         (lambda s: s.update(deploy_check=s.pop("deploy-check")), "not a stage"),
@@ -492,8 +507,10 @@ def test_a_stage_may_have_the_tool_gateway():
 
 def test_only_the_committed_deploy_check_runs_lean():
     # homelab#3890, step 1: a trial on deploy-check alone; the other stages follow only if it holds.
+    # The approver's `tools` are no trial: they keep its runs from reading a file (homelab#4574).
     stages = config.load().stages
-    assert {name for name, stage in stages.items() if stage.tools or stage.static_system_prompt} == {"deploy-check"}
+    assert {name for name, stage in stages.items() if stage.static_system_prompt} == {"deploy-check"}
+    assert {name for name, stage in stages.items() if stage.tools} == {"deploy-check", "approver"}
     lean = stages["deploy-check"]
     assert lean.tools == ("Bash", "Read", "Write", "Edit") and lean.static_system_prompt
     # Every built-in tool the role allows is one the run has.

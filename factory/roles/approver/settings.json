@@ -1,0 +1,50 @@
+{
+  "model": "claude-opus-5-6",
+  "effortLevel": "high",
+  "permissions": {
+    "allow": [
+      "Bash(python3 kit/check/result_check.py kit/check/result.schema.json result.json)",
+      "Write(result.json)",
+      "Edit(result.json)",
+      "mcp__gateway__approval_request",
+      "mcp__gateway__approval_verdict"
+    ],
+    "deny": [
+      "Agent",
+      "Task",
+      "ListAgents",
+      "SendMessage",
+      "WebSearch",
+      "WebFetch",
+      "NotebookEdit",
+      "Bash(herdr *)",
+      "Bash(git *)",
+      "mcp__grafana__grafana_search",
+      "mcp__grafana__grafana_execute"
+    ]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Write|Edit|MultiEdit|NotebookEdit|Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I \"$CLAUDE_PROJECT_DIR/kit/check/egress.py\" check"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Bash|mcp__grafana__grafana_execute",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I \"$CLAUDE_PROJECT_DIR/kit/check/egress.py\" record"
+          }
+        ]
+      }
+    ]
+  }
+}

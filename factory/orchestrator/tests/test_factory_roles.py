@@ -27,11 +27,14 @@ ALWAYS_DENIED = {"ListAgents", "SendMessage", "Bash(herdr *)"}
 GRAFANA_TOOLS = {"mcp__grafana__grafana_search", "mcp__grafana__grafana_execute"}
 # What each stage with `gateway = true` may call on the tool gateway: deploy-check checks who it
 # is (homelab#3991) and may ask for an action and use it under a grant (homelab#4526), assess
-# reads the factory's history (homelab#3540).
+# reads the factory's history (homelab#3540), approver reads one pending request and gives its
+# verdict (homelab#4574).
 GATEWAY_TOOLS_OF = {
+    "approver": {"mcp__gateway__approval_request", "mcp__gateway__approval_verdict"},
     "deploy-check": {
         "mcp__gateway__whoami",
         "mcp__gateway__request_action",
+        "mcp__gateway__request_outcome",
         "mcp__gateway__rollout-restart",
         "mcp__gateway__create-job",
         "mcp__gateway__annotate",
@@ -89,19 +92,23 @@ def test_a_roles_settings_name_a_model_and_keep_the_denies(role):
     assert ALWAYS_DENIED <= set(data["permissions"]["deny"])
     # A bare tool name allows every use of it: only the Grafana gate's, whose every call
     # the gate checks, and the tool gateway's: whoami takes no argument, the board checks what
-    # factory_history is asked for, and for which run, and the gateway decides on each request
-    # and refuses an action with no grant for it.
+    # factory_history is asked for, and for which run, and the gateway decides on each request,
+    # refuses an action with no grant for it and takes a verdict from that request's run alone.
     assert {rule for rule in data["permissions"]["allow"] if "(" not in rule} <= GRAFANA_TOOLS | GATEWAY_TOOLS
 
 
 # The roles that read no Grafana: plan reads the code, the issue and the cluster's objects
-# (homelab#4078), so its stage has no `grafana` and its role denies the gate's tools.
-NO_GRAFANA = {"plan"}
+# (homelab#4078), and approver the tool gateway's answer alone (homelab#4574), so their stages
+# have no `grafana` and their roles deny the gate's tools.
+NO_GRAFANA = {"plan", "approver"}
+# The roles whose close has no `wanted` and no `friction`: the board takes no text of an
+# approver's, which could carry its verdict (factory-board#101).
+NO_TEXT = {"approver"}
 
 
 @pytest.mark.parametrize("role", ROLES)
 def test_a_role_has_grafana_and_the_egress_hooks(role):
-    """#3275: every stage but plan reads Grafana through the gate, and what every stage writes
+    """#3275: every stage but NO_GRAFANA's reads Grafana through the gate, and what every stage writes
     out is checked against what it read (factory/orchestrator/egress.py)."""
     data = settings(role)
     text = (DEFINITION / "roles" / role / "AGENTS.md").read_text()
@@ -230,13 +237,15 @@ def test_plan_runs_on_opus_and_writes_its_issue_s_order_list_through_its_script_
 def test_a_role_reaches_git_through_the_read_script_alone(role):
     """`git -C repos/* <verb> *` also matched `-c diff.external=<cmd>` and `grep -O<cmd>`
     (#3229, seen live): no role allows git, every role denies it, and the one way to a
-    clone is the script the runner packs, which checks every option."""
+    clone is the script the runner packs, which checks every option. A stage with no GitHub
+    token has no clone (homelab#4574), and its role has no use for the script."""
     permissions = settings(role)["permissions"]
+    clones = config.load().stages[role].token is not None
     assert not [rule for rule in permissions["allow"] if "git " in rule and "git_read.py" not in rule]
-    assert "Bash(python3 kit/check/git_read.py *)" in permissions["allow"]
+    assert ("Bash(python3 kit/check/git_read.py *)" in permissions["allow"]) is clones
     assert "Bash(git *)" in permissions["deny"]
     text = (DEFINITION / "roles" / role / "AGENTS.md").read_text()
-    assert "git -C" not in text and "kit/check/git_read.py" in text
+    assert "git -C" not in text and ("kit/check/git_read.py" in text) is clones
 
 
 def test_work_changes_its_clone_and_pushes_through_its_script_alone():
@@ -286,7 +295,14 @@ def test_work_writes_a_handoff_note_and_reads_the_one_in_its_kit():
     assert result.count('"handoff": "…"') == 3
 
 
-@pytest.mark.parametrize("role", ROLES)
+@pytest.mark.parametrize("role", sorted(NO_TEXT))
+def test_a_role_whose_close_takes_no_text_asks_for_none(role):
+    text = (DEFINITION / "roles" / role / "AGENTS.md").read_text()
+    assert set(json.loads((RESULTS / f"{role}.json").read_text())["close"]["properties"]) == {"kind", "outcome"}
+    assert "## What you did not have" not in text and "## What cost you time" not in text
+
+
+@pytest.mark.parametrize("role", sorted(set(ROLES) - NO_TEXT))
 def test_a_role_says_how_a_run_names_what_it_did_not_have(role):
     """Roles start with few tools; `wanted` in the close is how the operator learns which
     one a run needed. Every capability the board lists is explained to the agent."""
@@ -299,7 +315,7 @@ def test_a_role_says_how_a_run_names_what_it_did_not_have(role):
     assert all(f"`{name}`" in text for name in capabilities)
 
 
-@pytest.mark.parametrize("role", ROLES)
+@pytest.mark.parametrize("role", sorted(set(ROLES) - NO_TEXT))
 def test_a_role_says_how_a_run_names_what_cost_it(role):
     """homelab#3907: `friction` in the close is how the operator learns what in the code or
     the tooling cost a run. Every role describes it right after `wanted`: each kind and cost
@@ -944,7 +960,7 @@ def test_a_role_allows_the_gateway_s_tools_exactly_when_its_stage_has_the_gatewa
         assert (tool.removeprefix("mcp__gateway__") in text) is (tool in own)
 
 
-def test_only_deploy_check_and_assess_have_the_gateway():
+def test_only_deploy_check_assess_and_approver_have_the_gateway():
     assert {name for name, stage in config.load().stages.items() if stage.gateway} == set(GATEWAY_TOOLS_OF)
 
 
@@ -962,6 +978,19 @@ def test_the_deploy_check_role_says_what_a_grant_and_a_refusal_are():
     assert "**When to ask.**" in said and "Never ask in order to repair a fault" in said
     # The gateway acts on the home cluster, and a factory merge is judged on silhouette.
     assert "a check of a factory merge never asks" in said
+
+
+def test_the_deploy_check_role_polls_a_pending_request_and_acts_only_on_a_grant():
+    """homelab#4574: a request that an approver run decides on is answered `pending`."""
+    allow = settings("deploy-check")["permissions"]["allow"]
+    assert "mcp__gateway__request_outcome" in allow
+    text = (DEFINITION / "roles" / "deploy-check" / "AGENTS.md").read_text()
+    section = " ".join(text.split("\n## The tool gateway\n", 1)[1].split("\n## ", 1)[0].split())
+    assert "When the answer's `status` is `pending`, there is no grant yet" in section
+    assert "Poll `request_outcome` with the request's ID about every 20 seconds until `status` is `granted` or `refused`" in section
+    assert "**Act only on a grant**: while the request is pending, don't call the action tool" in section
+    # The one wait the role allows, written as the role writes it.
+    assert [rule for rule in allow if "sleep" in rule] == ["Bash(sleep 20)"] and "`sleep 20`" in section
 
 
 def test_the_assess_role_sends_a_dated_check_to_the_history_and_not_to_the_journal():

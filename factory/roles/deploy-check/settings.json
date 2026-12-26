@@ -14,6 +14,7 @@
       "Bash(python3 kit/check/git_read.py *)",
       "Bash(jq *)",
       "Bash(date *)",
+      "Bash(sleep 20)",
       "Bash(python3 kit/check/result_check.py kit/check/result.schema.json result.json)",
       "Write(result.json)",
       "Edit(result.json)",
@@ -21,6 +22,7 @@
       "mcp__grafana__grafana_execute",
       "mcp__gateway__whoami",
       "mcp__gateway__request_action",
+      "mcp__gateway__request_outcome",
       "mcp__gateway__rollout-restart",
       "mcp__gateway__create-job",
       "mcp__gateway__annotate"
