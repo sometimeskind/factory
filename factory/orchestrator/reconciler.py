@@ -160,8 +160,9 @@ class Action:
     # written to GitHub by pull_requests.ask_rebases, not here; its `item` has the PR's
     # `author` and the `base_sha` it was decided at.
     # "tripwire": a verdict nothing on the board accounts for: the pause and an urgent decision.
-    # "lead": a page soon after a factory merge in its namespace (selfstop.py): the merge is
-    # recorded on the page's item (`item_id`) as a lead (`item`); nothing is paused (#3697).
+    # "lead": a page soon after a factory merge in its namespace, or after the operator's
+    # apply of a merged PR (selfstop.py): the PR is recorded on the page's item (`item_id`)
+    # as a lead (`item`); nothing is paused (#3697).
     # "pr-decision": the operator's `decision` on a PR (the continuation or fixable limit, a
     # PR closed unmerged, a reverted version; pull_requests.py), and "orphan-decision": the
     # operator's `decision` on an issue at the orphaned sweep's limit; each under its

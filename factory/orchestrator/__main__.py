@@ -777,10 +777,14 @@ async def tick(
     actions += decide_daily(items, cfg, now)
     actions += verdicts.decide_tripwire(prs, items, cfg)
     # A page soon after a factory merge in its namespace gets the merge as a lead (#3475,
-    # #3697). The manifests are read only once the board lists a page: until then no route
-    # is needed.
+    # #3697), and so does one soon after the operator's apply (homelab#4571). The manifests are
+    # read only once the board lists a page: until then no route is needed. A PR applied after
+    # it left the read's window is asked for on its own, off the event loop; one GitHub does
+    # not answer for is no lead in this pass, and the next asks again.
     if selfstop.pages(items):
-        actions += selfstop.decide(prs, items, selfstop.routes(checkout), cfg)
+        late = selfstop.to_read(prs, items, cfg)
+        applied = await asyncio.to_thread(closes_on.read, github, late, cfg.issue_repo) if late else []
+        actions += selfstop.decide([*prs, *applied], items, selfstop.routes(checkout), cfg)
     # After the PR side: a review item it supersedes on a head that stays is a review cancelled.
     actions += verdicts.decide(prs, items, cfg, actions)
     # After the orphaned sweep, which a re-run must not stand in for: it is no item.
