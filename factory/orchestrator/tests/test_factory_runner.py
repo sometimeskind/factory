@@ -1136,6 +1136,23 @@ def test_a_run_that_failed_some_calls_is_submitted(tmp_path, definition, capsys,
     assert "dead_tools" not in fields and queue.releases == [] and log[1:] == [("close_my_item", HEALTHY["close"])]
 
 
+@pytest.mark.parametrize("tool", ["mcp__gateway__request_action", "mcp__gateway__web-fetch"])
+def test_a_run_whose_every_ask_at_the_tool_gateway_failed_is_submitted(tmp_path, definition, capsys, tool):
+    # homelab#4576: a gateway that is down, or whose tools the run never got, costs no result.
+    log, queue = hollow_run(tmp_path, definition, tool_stream(*[(tool, True)] * 4, ("Write", False)))
+    fields = run_line(capsys.readouterr().out)
+    assert (fields["outcome"], fields["tool_errors"], fields["tool_calls"]) == ("closed", "4", "5")
+    assert "dead_tools" not in fields and queue.releases == [] and log[1:] == [("close_my_item", HEALTHY["close"])]
+
+
+def test_a_dead_tool_beside_a_failing_gateway_still_makes_a_run_hollow(tmp_path, definition, capsys):
+    calls = [("mcp__gateway__request_action", True)] * 3
+    log, queue = hollow_run(tmp_path, definition, tool_stream(*calls, *DEAD_BASH, ("Write", False)))
+    fields = run_line(capsys.readouterr().out)
+    assert (fields["outcome"], fields["dead_tools"]) == ("hollow", "Bash")
+    assert log == [("my_item",)] and queue.releases == [("dck00001", "result-refused")]
+
+
 def test_the_calls_are_counted_over_the_whole_stream_not_its_tail(tmp_path, definition, capsys):
     # The last calls all failed, and an early one did not: only the whole stream shows it.
     stream = tool_stream(("Bash", False), *[("Bash", True)] * 400)

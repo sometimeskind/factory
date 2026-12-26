@@ -17,9 +17,14 @@ dependency_model = "claude-sonnet-5-6"
 # No small_model (#3429) since #3701: it was Opus, now the role's own model for every PR, so
 # asking GitHub for a PR's size would change nothing.
 
-# The run reads Prometheus, alert state and Loki through the Grafana gate, its one MCP
+# The run reads Prometheus, alert state and Loki through the Grafana gate, an MCP
 # server (#3275, docs/README.md "Grafana in a run").
 grafana = true
+
+# The run may ask the tool gateway for the web, and for nothing else there (homelab#4576;
+# docs/README.md, "The tool gateway in a run"). It starts and goes on without a gateway, and a
+# shadow arm never has one.
+gateway = true
 
 # The shadow reviewers (#3410, factory/orchestrator/shadow.py): every closed review is reviewed
 # again by each arm, one shadow run at a time, with no claim and no seat, a read-only copy of the

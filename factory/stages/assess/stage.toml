@@ -21,8 +21,9 @@ kubectl = true
 grafana = true
 
 # The run reads the factory's own history from the tool gateway (homelab#3540), signed in as
-# itself with the gateway token its claim came with (homelab#3991). The role allows that one
-# tool: an action the gateway gains later is not assess's by this line.
+# itself with the gateway token its claim came with (homelab#3991), and may ask it for the web
+# (homelab#4576; docs/README.md, "The tool gateway in a run"). The role allows those tools alone:
+# an action the gateway has or gains later is not assess's by this line.
 gateway = true
 
 # Where a run sits while it holds its claim: a capital city's name, unique across the

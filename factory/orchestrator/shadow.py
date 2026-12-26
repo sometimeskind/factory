@@ -24,7 +24,8 @@ is never retried. It holds no claim and no seat and never sees the board. What m
 
 The run is a review run as the wrapper sees it: its ID is `review-<time>-<hex>`, so the launcher
 and the Grafana gate treat it as one. The kit is the review role's, with the arm's harness and
-model, `kubectl` false and the Grafana gate only for an arm with `grafana` (never agy: the
+model, `kubectl` false, no tool gateway whatever the stage says (homelab#4576: a run without a
+claim has no token for it) and the Grafana gate only for an arm with `grafana` (never agy: the
 config refuses it, and the wrapper refuses an agy kit with an `mcp.json`). Its prompt says it is
 a shadow run and must write nothing to GitHub. Its GitHub token is the stage's, narrowed to read
 only (READ_ONLY): a comment it tried anyway is refused by GitHub, whatever the role allows. Its
@@ -317,6 +318,9 @@ class ShadowRunner:
             "kubectl": False,
             "model": arm.model,
             "grafana": arm.grafana,
+            # Whatever the stage says: a shadow run has no claim, so no token for the tool
+            # gateway (homelab#4576), and the role goes by this.
+            "gateway": False,
             "shadow": arm.name,
         }
         job = claude_code.AgentJob(

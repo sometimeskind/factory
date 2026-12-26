@@ -9,6 +9,7 @@ import sys
 import time
 from fnmatch import fnmatchcase
 from pathlib import Path
+from urllib.parse import quote, quote_plus
 
 import pytest
 
@@ -308,11 +309,109 @@ def test_a_request_that_cant_be_read_is_refused(deploy_check):
     assert hook(deploy_check, "check", event).returncode == 2
 
 
-def test_the_deploy_check_role_s_hook_covers_a_request(deploy_check):
-    hooks = json.loads((deploy_check / "kit" / "role" / "settings.json").read_text())["hooks"]["PreToolUse"]
-    covering = [
-        command["command"] for entry in hooks if re.fullmatch(entry["matcher"], egress.REQUEST_TOOL) for command in entry["hooks"]
-    ]
+# --- The web, through the tool gateway (homelab#4576) -----------------------------------------
+
+
+def fetch(run_dir, url):
+    return hook(run_dir, "check", {"hook_event_name": "PreToolUse", "tool_name": egress.FETCH_TOOL, "tool_input": {"url": url}})
+
+
+def search(run_dir, query):
+    return request(run_dir, capability="web-search", target=query)
+
+
+def page(run_dir, url):
+    return request(run_dir, capability="web-fetch", target=url)
+
+
+def reason(run_dir, text):
+    return request(run_dir, capability="web-fetch", target="https://example.org/notes", justification=text)
+
+
+# Each way a text leaves with a call for the web, and what the refusal calls the call.
+WAYS = [(fetch, "fetch"), (page, "request"), (search, "request"), (reason, "request")]
+
+
+def twice(text):
+    return quote(quote(text, safe=""), safe="")
+
+
+def every_character(text):
+    return "".join(f"%{byte:02x}" for byte in text.encode())
+
+
+ENCODINGS = [str, quote, quote_plus, twice, every_character]
+
+
+@pytest.mark.parametrize("encode", ENCODINGS)
+@pytest.mark.parametrize(("way", "called"), WAYS)
+def test_a_call_for_the_web_that_copies_a_line_the_run_read_is_stopped(run_dir, way, called, encode):
+    read_logs(run_dir, "kubectl logs -n music deploy/navidrome")
+    refused = way(run_dir, f"https://example.org/search?q={encode(COPY)}")
+    assert refused.returncode == 2
+    assert f"this {called} can't be sent: it copies a log line" in refused.stderr
+    assert "inbox folder" not in refused.stderr
+
+
+@pytest.mark.parametrize("encode", ENCODINGS)
+@pytest.mark.parametrize(("way", "called"), WAYS)
+@pytest.mark.parametrize(
+    ("text", "kind"),
+    [
+        ("someone@prins.id", "an email address"),
+        ("NL91ABNA0417164300", "an IBAN"),
+        ("NL91 ABNA 0417 1643 00", "an IBAN"),
+        ("https://share.prins.id/share/AbCdEfGhIjKlMnOpQrStUv", "a share key"),
+    ],
+)
+def test_a_call_for_the_web_that_holds_a_personal_shape_is_stopped(run_dir, way, called, encode, text, kind):
+    refused = way(run_dir, f"https://example.org/search?q={encode(text)}")
+    assert refused.returncode == 2 and f"this {called} can't be sent: it holds {kind}" in refused.stderr
+
+
+@pytest.mark.parametrize("between", ["%0A", "%0D%0A", "%09", "\n", "+", "%2B", "/", "-"])
+def test_no_separator_hides_a_copied_line_in_a_url(run_dir, between):
+    read_logs(run_dir, "kubectl logs -n paperless deploy/consumer")
+    refused = fetch(run_dir, f"https://example.org/{between.join(COPY.split())}")
+    assert refused.returncode == 2 and "it copies a log line" in refused.stderr
+
+
+def test_a_text_encoded_too_deep_to_read_is_refused(run_dir):
+    text = "a b"
+    for _ in range(egress.DECODE_MAX):
+        text = quote(text, safe="")
+    assert fetch(run_dir, f"https://example.org/{text}").returncode == 0
+    refused = fetch(run_dir, f"https://example.org/{quote(text, safe='')}")
+    assert refused.returncode == 2 and "percent-encoded more than" in refused.stderr
+
+
+@pytest.mark.parametrize("way", [way for way, _ in WAYS])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "https://github.com/paperless-ngx/paperless-ngx/releases/tag/v2.20.1",
+        "https://docs.example.org/a%20page?version=1.2%2B3&q=read+error+after+upgrade#100%25",
+        "https://cdn.jsdelivr.net/npm/react@18.3.1/package.json",
+        "paperless consumer read error after upgrade to 2.20",
+    ],
+)
+def test_a_plain_call_for_the_web_passes(run_dir, way, text):
+    read_logs(run_dir, "kubectl logs -n paperless deploy/consumer")
+    done = way(run_dir, text)
+    assert done.returncode == 0, done.stderr
+
+
+def test_a_fetch_that_cant_be_read_is_refused(run_dir):
+    event = {"hook_event_name": "PreToolUse", "tool_name": egress.FETCH_TOOL, "tool_input": "x"}
+    assert hook(run_dir, "check", event).returncode == 2
+
+
+@pytest.mark.parametrize("tool", [egress.REQUEST_TOOL, egress.FETCH_TOOL])
+@pytest.mark.parametrize("role", ["assess", "deploy-check", "incident", "plan", "review", "work"])
+def test_each_role_s_hook_covers_a_request_and_a_fetch(role, tool):
+    settings = config.DEFAULT_PATH.parent / "roles" / role / "settings.json"
+    hooks = json.loads(settings.read_text())["hooks"]["PreToolUse"]
+    covering = [command["command"] for entry in hooks if re.fullmatch(entry["matcher"], tool) for command in entry["hooks"]]
     assert covering == ['python3 -I "$CLAUDE_PROJECT_DIR/kit/check/egress.py" check']
 
 

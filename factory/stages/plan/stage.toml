@@ -20,6 +20,11 @@ kubectl = true
 
 # No grafana: a plan reads code and the issue, not what the code does once it runs.
 
+# The run may ask the tool gateway for the web, and for nothing else there (homelab#4576;
+# docs/README.md, "The tool gateway in a run"). It is the run's one MCP server, and the run
+# starts and goes on without it.
+gateway = true
+
 # One normal seat, and no urgent one: a plan is never urgent. The seat's name is a capital
 # city's, unique across the factory (see stages/assess/stage.toml).
 [[seats]]

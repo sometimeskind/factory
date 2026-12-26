@@ -11,9 +11,13 @@ cap_minutes = 180
 # kube-system/factory-agent): its unit checks the kubeconfig before the agent starts.
 kubectl = true
 
-# The run reads Prometheus, alert state and Loki through the Grafana gate, its one MCP
+# The run reads Prometheus, alert state and Loki through the Grafana gate, an MCP
 # server (#3275, docs/README.md "Grafana in a run").
 grafana = true
+
+# The run may ask the tool gateway for the web, and for nothing else there (homelab#4576;
+# docs/README.md, "The tool gateway in a run"). It starts and goes on without a gateway.
+gateway = true
 
 # A run is a background session, `claude --bg`, not `claude -p` (#3242): on this subscription
 # -p used the 5-hour window about 2.4 times as fast for the same cached tokens (the spike of
