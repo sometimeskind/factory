@@ -4,6 +4,7 @@ a path deploys. The alerts, namespaces and manifests are made up, but the last t
 reads the checkout's own."""
 
 import asyncio
+import dataclasses
 from datetime import timedelta
 from pathlib import Path
 
@@ -20,6 +21,7 @@ from helpers_factory import (
     pr,
     pr_item,
 )
+from test_factory_closes_on import OnePr
 from test_factory_tick import FakeGitHub
 
 from factory.orchestrator import selfstop
@@ -28,6 +30,13 @@ from factory.orchestrator.reconciler import apply
 from factory.orchestrator.selfstop import Route
 
 CFG = config()
+CFG = dataclasses.replace(
+    CFG,
+    repos=(
+        dataclasses.replace(CFG.repos[0], hand_applied=(("hetzner/", "hetzner"),), cluster_applied=(("helm/", "talos"), ("talos/", "talos"))),
+        *CFG.repos[1:],
+    ),
+)
 MERGED_AT = NOW - timedelta(hours=4)
 REF = "0123456789abcdef"
 ROUTES = (
@@ -171,6 +180,112 @@ def test_a_satellite_s_merge_and_an_open_pr_do_nothing():
 
 def test_no_page_no_lead():
     assert stops([landed()], [merge_item()]) == []
+
+
+# --- the operator's apply (homelab#4571) ---
+
+# The apply is marked done when `landed`'s merge would be, so `alert()` is half an hour after it
+# and `lead_of()` has its time; the PR itself merged a day before.
+APPLIED_AT = MERGED_AT
+
+
+def applied_pr(files=("talos/cluster.tf",), number=12, **kw):
+    kw.setdefault("merged_at", APPLIED_AT - timedelta(days=1))
+    return merged(number, files=files, **kw)
+
+
+def apply_item(number=12, *, resolution="done", module="talos", repo=HOMELAB, closed_at=APPLIED_AT, item_id="appl0001"):
+    """The operator's terraform-apply item as the board lists it; open when `resolution` is None."""
+    item = {
+        "id": item_id, "assignee": "operator", "kind": "terraform-apply", "subject": f"issue {HOMELAB}#101", "held_by": None,
+        "key": f"apply:{repo.split('/')[-1]}:{number}:{module}", "open": resolution is None,
+        "created_at": (APPLIED_AT - timedelta(days=1)).isoformat(),
+        "fields": {"kind": "terraform-apply", "module": module, "pr": {"repo": repo, "number": number}},
+    }
+    if resolution is not None:
+        item |= {"closed_at": closed_at.isoformat(), "resolution": resolution, "result": None}
+    return item
+
+
+@pytest.mark.parametrize("namespace", ["immich", "kube-system", "paperless"])
+def test_a_talos_change_applied_half_an_hour_before_a_page_is_a_lead_in_any_namespace(namespace):
+    # Merged a day earlier, and by hand: the apply is what counts, and its time is the lead's.
+    (action,) = stops([applied_pr()], [apply_item(), alert(namespace)])
+    assert (action.kind, action.number, action.item_id) == ("lead", 12, "alrt0001")
+    assert action.why == ("paged-after-apply", f"alert:{REF}")
+    assert action.item == lead_of(namespace=namespace)
+    assert stops([applied_pr()], [apply_item(), alert(namespace, leads=[lead_of(namespace=namespace)])]) == []
+
+
+@pytest.mark.parametrize(
+    ("path", "namespace", "leads"),
+    [
+        ("helm/cilium-values.yaml", "kube-system", 1),
+        ("helm/cilium-values.yaml", "argocd", 0),
+        ("helm/cilium-values.yaml", "immich", 0),
+        ("helm/argocd-values.yaml", "argocd", 1),
+        ("helm/argocd-values.yaml", "kube-system", 0),
+        ("helm/README.md", "kube-system", 0),
+        ("talos/README.md", "immich", 0),
+    ],
+)
+def test_a_helm_change_is_a_lead_in_its_charts_namespace_only(path, namespace, leads):
+    assert len(stops([applied_pr((path,))], [apply_item(), alert(namespace)])) == leads
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        apply_item(resolution=None),
+        apply_item(resolution="rejected"),
+        apply_item(resolution="superseded"),
+        apply_item(closed_at=APPLIED_AT - timedelta(hours=1, minutes=30, seconds=1)),
+        apply_item(closed_at=APPLIED_AT + timedelta(minutes=31)),
+        apply_item(module="hetzner"),
+        apply_item(number=13),
+        apply_item(repo=MUSIC),
+    ],
+    ids=["open", "rejected", "superseded", "over-two-hours-before", "after-the-page", "a-hand-applied-module", "another-pr", "another-repo"],
+)
+def test_an_apply_that_did_not_just_go_live_is_no_lead(item):
+    assert stops([applied_pr()], [item, alert()]) == []
+
+
+def test_an_apply_two_hours_before_the_page_still_counts_and_a_page_with_no_namespace_never():
+    assert len(stops([applied_pr()], [apply_item(closed_at=APPLIED_AT - timedelta(hours=1, minutes=30)), alert()])) == 1
+    assert stops([applied_pr()], [apply_item(), alert(None)]) == []
+
+
+def test_a_kubernetes_path_of_an_applied_pr_keeps_its_namespace_timed_from_the_apply():
+    change = applied_pr(("helm/cilium-values.yaml", "kubernetes/immich/deployment.yaml"))
+    assert [action.item for action in stops([change], [apply_item(), alert()])] == [lead_of()]
+    assert stops([change], [apply_item(), alert("paperless")]) == []
+
+
+def test_a_pr_that_matches_by_merge_and_by_apply_is_listed_once_with_the_applys_time():
+    files = ("talos/cluster.tf", "kubernetes/immich/deployment.yaml")
+    change = applied_pr(files, merged_at=APPLIED_AT - timedelta(minutes=20))
+    (action,) = stops([change], [merge_item(), apply_item(), alert()])
+    assert action.item == lead_of()
+    # Before the apply, what the merge synced is a lead as for any factory merge.
+    (action,) = stops([change], [merge_item(), apply_item(resolution=None), alert()])
+    assert action.why[0] == "paged-after-merge" and action.item["merged_at"] == change.merged_at.isoformat()
+
+
+def test_the_tick_asks_for_a_pr_applied_after_it_left_the_reads_window(tmp_path):
+    old = applied_pr(merged_at=APPLIED_AT - timedelta(days=5))
+
+    def leads_of(items, ones):
+        board, github = FakeBoard(pipeline=items), OnePr(ones=ones)
+        assert asyncio.run(tick(CFG, github, board, NOW, tmp_path / "seen.json", checkout=tmp_path / "none")) == 0
+        return github.read_ones, board.leads
+
+    assert leads_of([apply_item(), alert()], [old]) == ([(HOMELAB, 12)], [("alrt0001", lead_of())])
+    # Nothing is asked for a page that lists it, or an apply that no page came soon after.
+    assert leads_of([apply_item(), alert(leads=[lead_of()])], [old]) == ([], [])
+    assert leads_of([apply_item(), alert(after=timedelta(hours=3))], [old]) == ([], [])
+    # GitHub does not answer: no lead in this pass, and the pass does not fail.
+    assert leads_of([apply_item(), alert()], []) == ([(HOMELAB, 12)], [])
 
 
 # --- the write ---

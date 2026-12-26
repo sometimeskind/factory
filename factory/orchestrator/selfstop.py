@@ -29,8 +29,18 @@ the routes from the checkout's manifests in, actions out. The rule:
   PR, its merge time and the namespace to the item, which the run reads under `leads`. Once
   per page and PR: while the item lists a lead on the PR, nothing is written again. A page
   may get more than one lead, one per matching merge.
+- **An apply** (homelab#4571): a PR under one of the issue repo's `cluster_applied` prefixes
+  goes live by the operator's hand, maybe days after its merge. Its `terraform-apply` item
+  (`fields.pr`, `fields.module`), closed as done within `WINDOW` before the page, makes the PR
+  a lead, whoever merged it. An open, rejected or superseded one doesn't, and neither does
+  one of a `hand_applied` module, which deploys into no namespace. A path under `talos/` is a
+  lead on every page with a namespace, one under `helm/` in its chart's (`HELM_NAMESPACES`),
+  one under `kubernetes/` as above; a Markdown file counts for nothing.
 
-The PR's merge time is GitHub's `merged_at`, not a go-live time (the operator, 2026-12-05).
+The lead's time, its `merged_at`, is GitHub's merge time, not a go-live time (the operator,
+2026-12-05), except for a lead by an apply: there it is the item's close. When both rules
+match one page, the PR is listed once, with the apply's time. A page written after the
+apply but before the operator marks the item done gets no lead by it.
 """
 
 import os
@@ -45,8 +55,14 @@ from .config import Config
 from .github import PullRequest
 from .reconciler import Action
 
-# How long after a factory merge a page in its namespace has the merge as a lead.
+# How long after a factory merge, or an apply's Done, a page in its namespace has it as a lead.
 WINDOW = timedelta(hours=2)
+# The machine config: a change to it can reach every namespace.
+TALOS = "talos/"
+# The values talos/ renders into inline manifests, each file with the namespace homelab's
+# talos/locals.tf renders its chart into. A values file that isn't here is no lead: a new
+# chart's is added with it.
+HELM_NAMESPACES = {"helm/argocd-values.yaml": "argocd", "helm/cilium-values.yaml": "kube-system"}
 
 
 def homelab_checkout(environ: Mapping[str, str]) -> Path:
@@ -385,36 +401,88 @@ def _leads(item: dict[str, Any]) -> set[tuple[Any, Any]]:
     return {(lead.get("repo"), lead.get("number")) for lead in leads if isinstance(lead, dict)} if isinstance(leads, list) else set()
 
 
+def _open_pages(pipeline_items: list[dict[str, Any]]) -> list[tuple[datetime, str, dict[str, Any]]]:
+    return [page for page in pages(pipeline_items) if page[2].get("open")]
+
+
+def _applies(pipeline_items: list[dict[str, Any]], cfg: Config) -> dict[tuple[str, int], list[datetime]]:
+    """When each PR of the issue repo was applied: the closes of its `terraform-apply` items
+    that closed as done, for the modules whose change the cluster shows (`cluster_applied`)."""
+    modules = {module for repo in cfg.repos if repo.name == cfg.issue_repo for _, module in repo.cluster_applied}
+    found: dict[tuple[str, int], list[datetime]] = {}
+    for item in pipeline_items:
+        fields = item.get("fields") or {}
+        if item.get("kind") != "terraform-apply" or item.get("open") or item.get("resolution") != "done" or fields.get("module") not in modules:
+            continue
+        named, closed = fields.get("pr"), _time(item.get("closed_at"))
+        if closed is not None and isinstance(named, dict) and named.get("repo") == cfg.issue_repo and type(named.get("number")) is int:
+            found.setdefault((named["repo"], named["number"]), []).append(closed)
+    return found
+
+
+def _live(times: list[datetime], written: datetime) -> datetime | None:
+    """The latest of `times` that a page written at `written` came within `WINDOW` after."""
+    return max((at for at in times if at <= written <= at + WINDOW), default=None)
+
+
+def to_read(prs: list[PullRequest], pipeline_items: list[dict[str, Any]], cfg: Config) -> list[tuple[str, int]]:
+    """The PRs whose apply may be a lead on an open page and that the pass's read lacks, each
+    once: a PR may be applied after it left the read's window (`closed_lookback`). A page that
+    lists the PR already asks for nothing."""
+    have = {(pr.repo, pr.number) for pr in prs}
+    applies = _applies(pipeline_items, cfg)
+    wanted = {
+        ref
+        for written, _, item in _open_pages(pipeline_items)
+        for ref, times in applies.items()
+        if ref not in _leads(item) and _live(times, written) is not None
+    }
+    return sorted(wanted - have)
+
+
 def decide(
     prs: list[PullRequest],
     pipeline_items: list[dict[str, Any]],
     known_routes: tuple[Route, ...],
     cfg: Config,
 ) -> list[Action]:
-    """A `lead` action for each open page and each factory merge that deployed to its
-    namespace within `WINDOW` before it, unless the page lists that PR already."""
-    open_pages = [page for page in pages(pipeline_items) if page[2].get("open")]
+    """A `lead` action for each open page and each PR that went live in its namespace within
+    `WINDOW` before it, by a factory merge or by the operator's apply, unless the page lists
+    that PR already."""
+    open_pages = _open_pages(pipeline_items)
     if not open_pages:
         return []
-    merges = []
+    applies = _applies(pipeline_items, cfg)
+    changes = []
     for pr in sorted(prs, key=lambda p: (p.repo, p.number)):
-        if pr.repo != cfg.issue_repo or not factory_merged(pr, pipeline_items):
+        if pr.repo != cfg.issue_repo or pr.state != "merged":
             continue
-        there = frozenset().union(*(namespaces_of(path, known_routes) for path in pr.files))
-        if there:
-            merges.append((pr, there))
+        merges = [pr.merged_at] if pr.merged_at is not None and factory_merged(pr, pipeline_items) else []
+        applied = applies.get((pr.repo, pr.number), [])
+        if not merges and not applied:
+            continue
+        synced = frozenset().union(*(namespaces_of(path, known_routes) for path in pr.files))
+        charts = {HELM_NAMESPACES[path] for path in pr.files if path in HELM_NAMESPACES}
+        everywhere = any(path.startswith(TALOS) and not path.endswith(".md") for path in pr.files)
+        changes.append((pr, merges, applied, synced, charts, everywhere))
     actions = []
     for written, namespace, alert_item in open_pages:
         known = _leads(alert_item)
         group = alert_item.get("key") or alert_item.get("id") or "-"
-        for pr, there in merges:
-            assert pr.merged_at is not None
-            if namespace not in there or (pr.repo, pr.number) in known:
+        for pr, merges, applied, synced, charts, everywhere in changes:
+            if (pr.repo, pr.number) in known:
                 continue
-            if not pr.merged_at <= written <= pr.merged_at + WINDOW:
+            # The apply first: it is the later of the two, and the PR is listed once.
+            why = "paged-after-apply"
+            live = _live(applied, written) if everywhere or namespace in charts or namespace in synced else None
+            if live is None:
+                why = "paged-after-merge"
+                live = _live(merges, written) if namespace in synced else None
+            if live is None:
                 continue
-            lead = {"repo": pr.repo, "number": pr.number, "merged_at": pr.merged_at.isoformat(), "namespaces": [namespace]}
+            # The board's lead has one time, `merged_at`: an apply's close goes there too.
+            lead = {"repo": pr.repo, "number": pr.number, "merged_at": live.isoformat(), "namespaces": [namespace]}
             actions.append(
-                Action("lead", pr.repo, pr.number, ("paged-after-merge", group), subject="pr", head=pr.head_sha, item_id=alert_item["id"], item=lead)
+                Action("lead", pr.repo, pr.number, (why, group), subject="pr", head=pr.head_sha, item_id=alert_item["id"], item=lead)
             )
     return actions
