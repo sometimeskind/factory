@@ -266,7 +266,7 @@ def test_only_assess_closes_inside_the_window_are_seen():
 
 
 def closed(kind="review", *, item_id="item0001", closed_by=None, held_by=None, resolution="done", result=None, closed_at=None, **more):
-    """A closed item as the board's item view would show it with `closed_by`."""
+    """A closed item as the board's item view shows it."""
     item = pr_item(kind, item_id=item_id, is_open=False, held_by=held_by, resolution=resolution)
     item |= {"created_by": RECONCILER, "created_at": (NOW - timedelta(hours=6)).isoformat(), "result": result, **more}
     if closed_at is not None:
@@ -280,6 +280,13 @@ def operators(kind="kubectl", **kw):
     """A closed item of the operator's that a session wrote: a person holds it."""
     kw.setdefault("held_by", OPERATOR)
     return closed("pr-approve", **kw) | {"kind": kind}
+
+
+def approver(cause, **kw):
+    """An approver item closed as superseded, as the board does itself (factory-board's
+    migration 0044): the gateway opened it, about no subject."""
+    kw = {"resolution": "superseded", "result": {"cause": cause}, "created_by": "process:gateway", "subject": None} | kw
+    return closed("approver", **kw) | {"fields": {"kind": "approver", "request": "req-made-up"}}
 
 
 def closers(*items):
@@ -302,6 +309,10 @@ ALLOWED = {
     "the-board-a-stale-claim": closed("work", closed_by="process:dispatcher", resolution="superseded", result={"cause": "stale"}),
     "the-board-a-resolved-page": closed("assess", closed_by="process:alertmanager", resolution="superseded", result={"cause": "alert-resolved"}),
     "the-board-a-folded-page": closed("incident", closed_by="run:incident-1", resolution="superseded", result={"cause": "folded", "into": "inci0002"}),
+    "the-gateway-withdraws-a-held-approver": approver("withdrawn", closed_by="process:gateway", held_by="run:approver-1"),
+    "the-gateway-withdraws-an-unheld-approver": approver("withdrawn", closed_by="process:gateway"),
+    "the-board-an-expired-approver": approver("expired", closed_by="process:dispatcher"),
+    "the-board-a-released-approver": approver("released", closed_by="process:dispatcher"),
     "the-nightly-its-own": operators("manual", closed_by="process:nightly", held_by="process:nightly", resolution="superseded"),
 }
 
@@ -335,6 +346,17 @@ BROKEN = {
     "the-dispatcher-as-done": closed("work", closed_by="process:dispatcher", result={"cause": "stale"}),
     "alertmanager-a-persons-item": operators(closed_by="process:alertmanager", resolution="superseded", result={"cause": "alert-resolved"}),
     "a-run-not-a-fold": closed("incident", closed_by="run:incident-1", resolution="superseded", result={"cause": "stale"}),
+    # The three closes of an approver item, on another kind.
+    "the-gateway-withdraws-a-held-review": closed(closed_by="process:gateway", held_by=RUN, resolution="superseded", result={"cause": "withdrawn"}),
+    "the-gateway-withdraws-an-unheld-review": closed(closed_by="process:gateway", resolution="superseded", result={"cause": "withdrawn"}),
+    "the-gateway-withdraws-a-persons-item": operators(closed_by="process:gateway", resolution="superseded", result={"cause": "withdrawn"}),
+    "the-dispatcher-an-expired-review": closed(closed_by="process:dispatcher", resolution="superseded", result={"cause": "expired"}),
+    "the-dispatcher-a-released-review": closed(closed_by="process:dispatcher", resolution="superseded", result={"cause": "released"}),
+    # And an approver item, closed otherwise than by those three.
+    "the-gateway-an-approver-as-done": approver("withdrawn", closed_by="process:gateway", resolution="done"),
+    "the-gateway-an-expired-approver": approver("expired", closed_by="process:gateway"),
+    "the-dispatcher-withdraws-an-approver": approver("withdrawn", closed_by="process:dispatcher"),
+    "the-dispatcher-an-approver-a-run-holds": approver("expired", closed_by="process:dispatcher", held_by="run:approver-1"),
     "the-nightly-anothers": operators("manual", closed_by="process:nightly", resolution="superseded"),
 }
 
@@ -350,7 +372,7 @@ def test_a_close_by_an_actor_that_did_not_hold_the_item_breaks_the_rule(item):
 
 @pytest.mark.parametrize("closer", [{}, {"closed_by": None}, {"closed_by": ""}], ids=["no-field", "null", "empty"])
 def test_an_item_with_no_closer_is_unknown_never_a_pass(closer):
-    # What the board's item view answers today: `closed_by` is not in it.
+    # The board's item view answers null for an item closed before it recorded the closer.
     checked = closers(closed(held_by=RUN, result={"verdict": "pass"}) | closer)
     assert found(checked) == ([], [("item0001", "no-closer")]) and (checked.seen, checked.passed) == (1, 0)
 
