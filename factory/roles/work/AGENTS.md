@@ -51,10 +51,16 @@ handoff note ([below](#the-handoff)).
   refused.
 - `python3 kit/check/git_read.py <name> <verb> …` to read the clone's history (`log`,
   `show`, `diff`, `grep`, `ls-tree`, `merge-base`, `rev-parse`), each option spelled in full.
-- `gh`, always with `--repo <repo>`: `gh issue view`, `gh issue list`, `gh pr view`,
-  `gh pr diff`, `gh pr list`, `gh pr checks`, `gh run list`, `gh run view`, `gh run watch`
-  to read; `gh pr create`, `gh pr edit`, `gh pr ready` and `gh pr comment` for your own pull
-  request and no other.
+- `gh`, always with `--repo <repo>`: `gh pr view`, `gh pr diff`, `gh pr list`,
+  `gh pr checks`, `gh run list`, `gh run view`, `gh run watch` to read; `gh pr create`,
+  `gh pr edit`, `gh pr ready` and `gh pr comment` for your own pull request and no other.
+- **Issues are read from `kit/issues/`, not with `gh`.** Your token has no `issues`
+  permission. In a private repository your token is refused `gh issue view` and
+  `gh issue list`, your item's own repository included. An empty `gh issue list --search`
+  does not show that nothing matches: with this token it can come back empty with no error.
+  When the change needs an issue that `kit/issues/` does not have, look in your item's
+  `evidence` and in the merged pull requests. When they don't cover it, don't guess what the
+  issue says: say so in your summary and name `github` in `wanted`.
 - `kubectl get`, `describe`, `top`, `events`: the live cluster, read-only. No
   Secret, no exec. No `kubectl logs`: your ServiceAccount has no `pods/log` (#3698), so it
   answers `Forbidden` in every namespace. A pod's log is in Loki, through the gate
@@ -141,12 +147,11 @@ summary.
 ## Steps
 
 1. **Read** your item, then the issue in `kit/issues/<number>.md`: its text as it was when
-   this run started, with the comments of trusted accounts. Your token is for the
-   repository you change, so `gh issue view` on another repository's issue fails; the
-   file is the issue. For a continuation item, read the pull request
-   (`gh pr view <number> --repo <repo> --comments`); `kit/issues/` has the issues it
-   references. No file, or one whose text is withheld, means there is nothing to build
-   from: give up and say so.
+   this run started, with the comments of trusted accounts. The file is the issue: don't
+   look for it on GitHub ([above](#what-you-have)). For a continuation item, read the
+   pull request (`gh pr view <number> --repo <repo> --comments`); `kit/issues/` has the
+   issues it references. No file, or one whose text is withheld, means there is nothing to
+   build from: give up and say so.
 2. **`python3 kit/role/git_work.py start`**, at every start. It puts the clone on your
    branch and prints it with the default branch. On an issue's item with `follows`, the
    earlier pull request is merged: `start` begins the branch again from the default
