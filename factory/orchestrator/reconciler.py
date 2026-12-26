@@ -81,6 +81,14 @@ request of its own a pass (`wait_facts_to_read`, `read_wait_facts`): an issue cl
 merged before the read's window, an issue of a repo whose issues are not read. A fact on a
 repo the reconciler does not read, or one GitHub did not answer, wakes nothing and fails
 nothing: the item's `not_before` stays the fallback.
+
+The day's items (`decide_daily`, homelab#3975): the board has no clock, so the reconciler
+writes one `health` item a UTC date, keyed `health:<YYYY-MM-DD>`, at or after `health_at`; and
+one `digest` item, keyed `digest:<YYYY-MM-DD>`, once that day's `health` item is closed, or at
+or after `digest_at` whatever became of it, so a failed health run still gets a digest. A key
+the board lists, open or closed, is not written again. Only the date of the pass is looked at,
+so a day with no pass after its hour is skipped, never caught up. The items are about no issue
+and no PR, and no run starts on them while their stage has no stage.toml (dispatcher.py).
 """
 
 import re
@@ -160,6 +168,8 @@ class Action:
     # `item_key`, once a key (homelab#4095).
     # "wake": a dated assess item woken by a fact its wait names (`decide_waits`,
     # homelab#4176); its `item` is the assess item with the facts in `woken_by`.
+    # "health" and "digest": the day's items (`decide_daily`, homelab#3975), each under its
+    # `item_key`, which names the day.
     kind: str
     repo: str
     number: int
@@ -167,7 +177,8 @@ class Action:
     why: tuple[str, ...]
     not_before: datetime | None = None
     item_id: str | None = None
-    # What `number` counts: "issue" or "pr".
+    # What `number` counts: "issue" or "pr". "day" for the day's items, which are about
+    # neither: `repo` is empty, `number` is 0, and `item_key` says which day.
     subject: str = "issue"
     # A PR's head commit when the action was decided, so a new head is a new action.
     head: str | None = None
@@ -194,6 +205,8 @@ class Action:
 
     @property
     def key(self) -> str:
+        if self.subject == "day":
+            return f"{self.item_key} {','.join(self.why)}"
         if self.subject == "issue":
             # Several items on one issue may close on comments, each an action of its own.
             of = f" {self.item_id}" if self.comment else ""
@@ -696,6 +709,27 @@ def decide_waits(
     return actions
 
 
+def decide_daily(pipeline_items: list[dict[str, Any]], cfg: Config, now: datetime) -> list[Action]:
+    """The day's `health` and `digest` items that are due and not on the board yet
+    (homelab#3975; the module's docstring has the rule). `pipeline_items` lists the closed ones
+    of the item lookback too: the board keeps one item open a key, and a closed one does not
+    stop a second write. Without the hours nothing is written."""
+    if cfg.health_at is None or cfg.digest_at is None:
+        return []
+    at = now.astimezone(UTC)
+    health_key, digest_key = (f"{kind}:{at.date().isoformat()}" for kind in ("health", "digest"))
+    health = [item for item in pipeline_items if item.get("key") == health_key]
+    actions = []
+    if not health and at.time() >= cfg.health_at:
+        actions.append(Action("health", "", 0, ("due",), subject="day", item_key=health_key))
+    if not any(item.get("key") == digest_key for item in pipeline_items):
+        closed = bool(health) and not any(item.get("open") for item in health)
+        if closed or at.time() >= cfg.digest_at:
+            why = "health-closed" if closed else "due"
+            actions.append(Action("digest", "", 0, (why,), subject="day", item_key=digest_key))
+    return actions
+
+
 async def apply(actions: list[Action], board: Board, *, write: bool) -> tuple[int, list[str]]:
     """Carry the actions out. Returns how many were written and the errors; one failed write
     does not stop the rest, and the next tick tries it again."""
@@ -728,6 +762,9 @@ async def apply(actions: list[Action], board: Board, *, write: bool) -> tuple[in
             elif action.kind == "wake":
                 # Due at once: the board merges it into the open item, and the earlier date wins.
                 await board.write_stage_item(action.item, None, list(action.why))
+            elif action.kind in ("health", "digest"):
+                # The board takes the kind alone, and the day from the key (factory-board#85).
+                await board.write_stage_item({"kind": action.kind}, None, [], key=action.item_key)
             elif action.kind == "pr-approve":
                 await board.write_operator_item(action.item)
             elif action.kind in ("session", "block-decision", "chain-decision", "pr-decision", "orphan-decision"):
