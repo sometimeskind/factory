@@ -1,6 +1,8 @@
-"""The operator's items that close on a declared fact (closes_on.py, homelab#4104, homelab#4506)."""
+"""The operator's items that close on a declared fact (closes_on.py, homelab#4104, homelab#4506)
+and the tick's report of them (homelab#4586)."""
 
 import asyncio
+import json
 from datetime import timedelta
 
 import pytest
@@ -39,6 +41,7 @@ def session_item(fact, *, ticket=101, **changes):
     fields = {"kind": "session", "ticket": None if ticket is None else {"repo": HOMELAB, "number": ticket}}
     return {
         "id": "sess0001", "assignee": "operator", "kind": "session", "held_by": "human:tom", "open": True,
+        "subject": None if ticket is None else f"issue {HOMELAB}#{ticket}",
         "created_at": WRITTEN.isoformat(), "fields": fields, "closes_on": fact,
     } | changes
 
@@ -166,8 +169,8 @@ class OnePr(FakeGitHub):
         return self.ones[(repo, number)]
 
 
-def passes(github, board, tmp_path, mode="write"):
-    return asyncio.run(tick(config(mode), github, board, NOW, tmp_path / "seen.json"))
+def passes(github, board, tmp_path, mode="write", now=NOW):
+    return asyncio.run(tick(config(mode), github, board, now, tmp_path / "seen.json"))
 
 
 def test_the_tick_closes_a_sessions_approved_item_as_done(tmp_path, capsys):
@@ -400,3 +403,91 @@ def test_the_closes_on_the_other_facts_send_no_link():
     items = [session_item(READY), session_item(MERGED | {"number": 13}, id="sess0002"), approve_item(14)]
     closes, _ = closes_on.decide(found, items, CFG)
     assert [(action.why, action.comment) for action in closes] == [(("ready",), None), (("merged",), None), (("approved",), None)]
+
+
+# --- the report ---
+
+ISSUE = f"issue {HOMELAB}#101"
+UNRELATED = merged(12, head_ref="feat/102-other", issues=(102,))
+
+
+def reported(tmp_path):
+    return json.loads((tmp_path / "closes-on.json").read_text())
+
+
+def test_the_report_has_each_item_closed_on_its_fact_and_not_one_the_board_refused(tmp_path):
+    items = [session_item(MERGED), session_item(SAID, id="sess0002"), session_item(MERGED, id="sess0003")]
+    board = FakeBoard(operator=items, refuse={"sess0003"})
+    github = Talk([merged(12)], {TICKET: [says("Board item sess0002: done")]})
+    assert passes(github, board, tmp_path) == 1
+    assert [close[0] for close in board.closes] == ["sess0001", "sess0002"]
+    assert reported(tmp_path) == {
+        "at": NOW.isoformat(),
+        "closes": [
+            {"item": "sess0001", "subject": ISSUE, "fact": MERGED, "cause": "merged", "at": NOW.isoformat()},
+            {"item": "sess0002", "subject": ISSUE, "fact": SAID, "cause": "commented", "at": NOW.isoformat()},
+        ],
+        "mismatches": [],
+    }
+
+
+def test_a_mismatch_is_in_the_report_on_every_pass_while_it_lasts_and_not_after(tmp_path):
+    board = FakeBoard(operator=[session_item(MERGED)])
+    for minutes in (0, 1, 2):
+        now = NOW + timedelta(minutes=minutes)
+        assert passes(OnePr([UNRELATED]), board, tmp_path, now=now) == 0
+        assert reported(tmp_path) == {
+            "at": now.isoformat(),
+            "closes": [],
+            "mismatches": [{"item": "sess0001", "subject": ISSUE, "fact": MERGED, "guard": "other-issue"}],
+        }
+    # The PR's body names the ticket now: the item closes, and nothing mismatches.
+    assert passes(OnePr([merged(12, issues=(101,))]), board, tmp_path, now=NOW + timedelta(minutes=3)) == 0
+    assert reported(tmp_path)["mismatches"] == [] and [close["item"] for close in reported(tmp_path)["closes"]] == ["sess0001"]
+
+
+def test_two_prs_from_the_branch_that_fail_one_guard_are_one_mismatch(tmp_path):
+    early = {"head_ref": BRANCH, "created_at": WRITTEN - timedelta(minutes=1)}
+    board = FakeBoard(operator=[session_item(READY)])
+    assert passes(OnePr([merged(12, **early), merged(13, **early)]), board, tmp_path) == 0
+    assert [entry["guard"] for entry in reported(tmp_path)["mismatches"]] == ["before-the-item"]
+
+
+def test_a_later_pass_keeps_the_closes_of_seven_days_and_carries_its_own_time(tmp_path):
+    assert passes(OnePr([merged(12)]), FakeBoard(operator=[session_item(MERGED)]), tmp_path) == 0
+    later = NOW + timedelta(days=6)
+    github = Talk(comments={TICKET: [says("Board item sess0002: done")]})
+    assert passes(github, FakeBoard(operator=[session_item(SAID, id="sess0002")]), tmp_path, now=later) == 0
+    found = reported(tmp_path)
+    assert found["at"] == later.isoformat()
+    assert [(close["item"], close["at"]) for close in found["closes"]] == [("sess0001", NOW.isoformat()), ("sess0002", later.isoformat())]
+    last = NOW + timedelta(days=7, minutes=1)
+    assert passes(OnePr(), FakeBoard(), tmp_path, now=last) == 0
+    found = reported(tmp_path)
+    assert found["at"] == last.isoformat() and [close["item"] for close in found["closes"]] == ["sess0002"]
+
+
+@pytest.mark.parametrize("text", ["{", "[]", '{"closes": 1}', '{"closes": [1, {}, {"at": "soon"}]}'])
+def test_a_report_that_can_t_be_read_is_started_again(tmp_path, text):
+    (tmp_path / "closes-on.json").write_text(text)
+    assert passes(OnePr(), FakeBoard(), tmp_path) == 0
+    assert reported(tmp_path) == {"at": NOW.isoformat(), "closes": [], "mismatches": []}
+
+
+def test_a_report_that_can_t_be_written_is_an_error_line_and_the_pass_goes_on(tmp_path, capsys):
+    (tmp_path / "closes-on.tmp").mkdir()
+    board = FakeBoard(operator=[session_item(MERGED)])
+    assert passes(OnePr([merged(12)]), board, tmp_path) == 0
+    assert board.heartbeats == 1 and "closes-on: closes-on.json not written" in capsys.readouterr().out
+
+
+def test_log_only_reports_the_mismatches_and_no_close(tmp_path):
+    board = FakeBoard(operator=[session_item(MERGED), session_item(MERGED, id="sess0002", ticket=102)])
+    assert passes(OnePr([merged(12)]), board, tmp_path, mode="log-only") == 0
+    found = reported(tmp_path)
+    assert found["closes"] == [] and [entry["item"] for entry in found["mismatches"]] == ["sess0002"]
+
+
+def test_a_github_only_pass_leaves_the_report_alone(tmp_path):
+    assert passes(OnePr([merged(12)]), FakeBoard(), tmp_path, mode="github-only") == 0
+    assert not (tmp_path / "closes-on.json").exists()
