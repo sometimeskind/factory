@@ -7,7 +7,9 @@ five things and nothing else, each to the one place the run's own item names.
     python3 kit/role/issue.py revise --file revised.txt
         Add `Intent revised <today, UTC>: <the file's one line>` to the end of the item's
         issue body. For an answer of the operator's that changes what the issue asks. The
-        reconciler takes that line, the App's last edit, as no change (#3843).
+        file holds the change alone, without the prefix: one it starts with all the same is
+        taken off first (homelab#4430). The reconciler takes the line, the App's last edit,
+        as no change (#3843).
     python3 kit/role/issue.py close --file comment.md
         Comment on the item's issue with the file, then close it as completed. Prints
         `comment <id>`: the `comment` of the run's result.
@@ -28,7 +30,9 @@ five things and nothing else, each to the one place the run's own item names.
         the issue's last line also holds the repository's other bumps while it is open
         (#3001): the reconciler reads it, and the label `hold-lifted` lifts it. For an
         alert-born item (a page, #3700) the same, with the alert's name and the page's key
-        as where it came from.
+        as where it came from. For a bug seen in passing (`fields.bug_seen`, homelab#3983)
+        the same, with the closed item that saw it and the entry's `where`, so a later wake
+        on the same pointer finds the open issue.
     python3 kit/role/issue.py file --parent <number> --title-file title.txt --file issue.md
         For an issue's item whose issue is a parent with an Order list (#3481): open a chunk's
         issue in the parent's repository and link it as the parent's sub-issue. `<number>` is
@@ -44,7 +48,7 @@ five things and nothing else, each to the one place the run's own item names.
         on a repo that lacks them gh refuses, and so does the script.
 
 No text is posted that holds one of the unit's credentials (the run's GitHub token, the
-harness's): a run that was talked into reading one can't publish it through this script
+harness's) or the run's renewed GitHub token (`kit/github-token`, homelab#3482): a run that was talked into reading one can't publish it through this script
 as it stands. An encoded copy is not caught: this is a tripwire, not the boundary.
 
 The issue is never an argument: it is `fields.issue` of `kit/item.json`, beside this file's
@@ -63,6 +67,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 ITEM = Path(__file__).resolve().parent.parent / "item.json"
+# A run past its first hour has its GitHub token here, renewed (homelab#3482): beside
+# item.json in the kit, where the wrapper writes it. The unit's credential is its first one.
+RENEWED_TOKEN = ITEM.parent / "github-token"
 # The run's ID is the runner's, in the kit's manifest beside the item.
 MANIFEST = "manifest.json"
 # The board's items about the issue, as the runner read them at the start (`my_issue_items`),
@@ -85,10 +92,14 @@ HOLD_LIFTED = "hold-lifted"
 # a run talked into it can't plant a hold on another repo (#3001).
 SOURCE = "Filed by the factory's assess stage for "
 # The severity scale (#3711): the labels github/labels.tf declares, most severe first. Their
-# meaning is in docs/pilot/README.md ("Severity"). GitHub matches label names without case.
+# meaning is in docs/README.md ("Severity"). GitHub matches label names without case.
 SEVERITIES = ("P0", "P1", "P2", "P3")
 REVISED_MAX = 500
+# The prefix `revise` writes, once or repeated, where a run put it in the file itself (homelab#4430).
+REVISED_PREFIX = re.compile(r"(?:Intent revised [0-9]{4}-[0-9]{2}-[0-9]{2}:\s*)+")
 TITLE_MAX = 200
+# A friction entry's `where`, as the board takes it in a result: one line, a pointer.
+WHERE_MAX = 200
 BODY_MAX = 60_000
 # Controls (newline and tab among them), format characters, surrogates, line and paragraph
 # separators: none belongs in a line that is appended to an issue's body or in a title.
@@ -109,16 +120,22 @@ class Unlinked(Refused):
 
 
 def _credentials() -> list[str]:
-    """What the unit's credential files hold (systemd's LoadCredential=), to keep out of
-    anything posted."""
+    """What the unit's credential files hold (systemd's LoadCredential=) and the run's renewed
+    GitHub token, to keep out of anything posted. The renewed one is looked for in the kit
+    whatever the environment says, and where the launcher names it
+    (FACTORY_GITHUB_TOKEN_FILE). A file that is not there or can't be read is no credential:
+    this script runs as the run's own user, so the run could not have read it either."""
     directory = os.environ.get("CREDENTIALS_DIRECTORY")
+    files = sorted(Path(directory).iterdir()) if directory and Path(directory).is_dir() else []
+    named = os.environ.get("FACTORY_GITHUB_TOKEN_FILE")
+    files += [RENEWED_TOKEN, *([Path(named)] if named else [])]
     found = []
-    for path in sorted(Path(directory).iterdir()) if directory and Path(directory).is_dir() else ():
+    for path in files:
         try:
             value = path.read_text().strip()
         except (OSError, ValueError):
             continue
-        if len(value) >= 16:
+        if len(value) >= 16 and value not in found:
             found.append(value)
     return found
 
@@ -184,6 +201,10 @@ def _open_issue(repo: str, number: int, gh) -> dict:
 def revise(item: dict, path: Path, gh, today: str) -> str:
     repo, number = _subject(item, "issue")
     text = _one_line(path, REVISED_MAX, "the revised intent")
+    if prefix := REVISED_PREFIX.match(text):
+        text = text[prefix.end() :]
+    if not text:
+        raise Refused("the revised intent is empty")
     _no_credential(text, "the revised intent", _credentials())
     _no_source(text, "the revised intent")
     body = _open_issue(repo, number, gh).get("body") or ""
@@ -348,6 +369,24 @@ def _page(item: dict) -> str | None:
     return f"the page {name} ({key})"
 
 
+def _bug_seen(item: dict) -> str | None:
+    """A bug-seen item's wake (homelab#3983), as the issue names it: `the bug the item <id>
+    saw in passing, at <where>`. None for an item with no `fields.bug_seen`."""
+    seen = (item.get("fields") or {}).get("bug_seen")
+    if item.get("kind") != "assess" or not isinstance(seen, dict):
+        return None
+    closed, where = seen.get("item"), seen.get("where")
+    if not isinstance(closed, str) or not re.fullmatch(r"[a-z0-9]{8}", closed):
+        raise Refused("the item's bug_seen names no board item")
+    if not isinstance(where, str) or not where.strip() or len(where) > WHERE_MAX:
+        raise Refused(f"the item's bug_seen where is not a pointer of at most {WHERE_MAX} characters")
+    if any(unicodedata.category(char) in _REFUSED for char in where):
+        raise Refused("the item's bug_seen where is not one line")
+    _no_credential(where, "the item's bug_seen where", _credentials())
+    _no_source(where, "the item's bug_seen where")
+    return f"the bug the item {closed} saw in passing, at {where.strip()}"
+
+
 def _link(repo: str, parent: int, child: int, gh) -> None:
     """Link `child` as a sub-issue of `parent`, both in `repo`: the REST endpoint takes the
     child's ID, not its number."""
@@ -382,16 +421,16 @@ def file_sub_issue(item: dict, parent: int, title_path: Path, path: Path, gh) ->
 
 
 def file(item: dict, title_path: Path, path: Path, gh) -> str:
-    page = _page(item)
-    repo, number = _subject(item, "pr") if page is None else ("", 0)
+    wake = _page(item) or _bug_seen(item)
+    repo, number = _subject(item, "pr") if wake is None else ("", 0)
     title = _one_line(title_path, TITLE_MAX, "the title")
     body = _text(path, BODY_MAX, "the issue's text")
     _no_credential(f"{title}\n{body}", "the issue", _credentials())
     _no_source(f"{title}\n{body}", "the issue")
-    # The pull request or the page is named by the script, so the issue always says where
-    # it came from; a merged bump's also holds its repo's other bumps until it closes.
-    source = f"{SOURCE}{page or f'{repo}#{number}'}"
-    if page is None and _merged_bump(repo, number, gh):
+    # The pull request, the page or the bug seen is named by the script, so the issue always
+    # says where it came from; a merged bump's also holds its repo's other bumps until it closes.
+    source = f"{SOURCE}{wake or f'{repo}#{number}'}"
+    if wake is None and _merged_bump(repo, number, gh):
         source += (
             f", a dependency bump: the factory starts no other bump in {repo} while this issue is open,"
             f" unless it carries the label `{HOLD_LIFTED}`"

@@ -1,6 +1,6 @@
 {
   "board": {
-    "commit": "18ef1b022d10d6909cefe16194ed8abea0b45ae9",
+    "commit": "57a52149cc148c3cfdd49b185383d8c02eee50b0",
     "pydantic": "2.14.4",
     "repo": "sometimeskind/factory-board"
   },
@@ -421,6 +421,56 @@
         "title": "LokiProbe",
         "type": "object"
       },
+      "PlanWhy": {
+        "description": "Why an assess run hands its issue to the plan stage rather than to work: the work\ngate fails on the repository count or the size alone (homelab#4046).",
+        "enum": [
+          "repositories",
+          "size",
+          "more-chunks"
+        ],
+        "title": "PlanWhy",
+        "type": "string"
+      },
+      "Planning": {
+        "additionalProperties": false,
+        "description": "What an assess close hands the plan stage (`AssessResult.plan`): why the issue is\nplanned rather than worked, the repositories the fix reaches, and what to look at.",
+        "properties": {
+          "note": {
+            "anyOf": [
+              {
+                "maxLength": 500,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Note"
+          },
+          "repos": {
+            "items": {
+              "maxLength": 140,
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$",
+              "type": "string"
+            },
+            "maxItems": 10,
+            "minItems": 1,
+            "title": "Repos",
+            "type": "array"
+          },
+          "why": {
+            "$ref": "#/$defs/PlanWhy"
+          }
+        },
+        "required": [
+          "why",
+          "repos"
+        ],
+        "title": "Planning",
+        "type": "object"
+      },
       "PrometheusProbe": {
         "additionalProperties": false,
         "description": "An instant PromQL query.",
@@ -572,7 +622,7 @@
       }
     },
     "additionalProperties": false,
-    "description": "An assess run's close: what it decided for the issue, where each done-when item\nstands, and the rubric. What follows is on the board already (the `work` item, the\noperator's items) or is written by the board from this close (the dated `assess` item\nof a `wait`).",
+    "description": "An assess run's close: what it decided for the issue, where each done-when item\nstands, and the rubric. What follows is on the board already (the `work` item, the\noperator's items) or is written by the board from this close (the dated `assess` item\nof a `wait`, the `plan` item of a `plan` that names `plan`).",
     "properties": {
       "comment": {
         "anyOf": [
@@ -637,6 +687,17 @@
       },
       "outcome": {
         "$ref": "#/$defs/AssessOutcome"
+      },
+      "plan": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/Planning"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
       },
       "rubric": {
         "items": {

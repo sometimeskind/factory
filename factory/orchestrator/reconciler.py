@@ -7,9 +7,8 @@ tick re-reads the state and writes only what is missing.
 
 The rules (docs/how-it-works.md, "The loop"):
 
-- Only an issue opened by a trusted author is assessed. Anyone else's open issue is a
-  `decision` item for the operator that withholds the title; in build step 3 that item is
-  only logged.
+- Only an issue opened by a trusted author is assessed. Anyone else's issue gets nothing:
+  no item and no run, a decision included (homelab#3940).
 - A `parked` issue gets nothing, and its unclaimed assess item is closed as superseded.
 - An open issue is assessed when it was never assessed (`new`), or when its staleness hash
   differs from the one its last assessment ran under (`changed`, or `reopened` when it was
@@ -18,7 +17,7 @@ The rules (docs/how-it-works.md, "The loop"):
   factory's App's (`FACTORY_APP`) and only appended one `Intent revised` line (the assess
   role's `issue.py revise`), the hash the issue had without that line (`revised_from`)
   counts as its current one. Any other edit, or one by anyone else, still differs. The
-  dispatcher takes a `work` item written after the revision the same way.
+  dispatcher takes a `work` or a `plan` item written after the revision the same way.
 - A closed issue gets no item: assess's own rule gives it the outcome `none` (#3750). Only
   issues closed within the lookback window are looked at. An unclaimed assess item on an
   issue closed inside the window is closed as superseded (`closed`), whoever wrote it (the
@@ -30,8 +29,10 @@ The rules (docs/how-it-works.md, "The loop"):
 - An assess item a run holds is left alone: after its close the hash decides.
 - An open issue the operator holds (`operator_holds`: an open operator item that holds it,
   an open PR of a trusted author that references it, an open sub-issue) gets no `new`, `changed` or `reopened`
-  item (#3499). An unclaimed, non-urgent item whose reasons are drawn from those and the
-  board's `operator-items-closed` and `deploy-checks-closed` wakes (`HELD_REASONS`) is
+  item (#3499). One PR is no such hold: a draft on the factory's own branch by its App with
+  no `work` item open on its issue or on the PR, which a run that stopped left
+  (`_left_behind`, homelab#4378): no stage takes it up, so assess decides. An unclaimed,
+  non-urgent item whose reasons are drawn from those and the board's `operator-items-closed` and `deploy-checks-closed` wakes (`HELD_REASONS`) is
   superseded as `held`, whoever wrote it (#3910): the run could only say the issue is
   covered, and a wake the board wrote before the cover appeared is no different. Once
   nothing holds it, its hash still differs from its last assessment, so the next pass
@@ -55,14 +56,37 @@ The rules (docs/how-it-works.md, "The loop"):
 The orphaned sweep (`decide_orphans`) is the backstop for a missed wake: an open issue of a
 trusted author, not parked, assessed under its current hash, with nothing open that could
 move it (no stage item, no item of the operator's that holds it, no open PR of a trusted
-author that references it, no open sub-issue, no action decided in this pass) is assessed again with the reason
+author that references it, a stopped run's draft aside, no open sub-issue, no action decided
+in this pass, no chained merge that references it and waits for its digest PR, #3978) is assessed again with the reason
 `orphaned`, due at once. After `orphan_limit` assessments in a row that only the sweep woke,
-the next one is a `decision` item instead: assess keeps leaving the issue with nothing open.
+the next one is a `decision` item for the operator instead, with the issue as its ticket:
+assess keeps leaving the issue with nothing open. It is written under the key
+`orphaned-limit:<repo>:<issue>`, once while the board lists that key (homelab#4095). The
+operator holds it, and the reconciler takes it back as superseded while it is open
+(`takes_back`, homelab#4432): when the issue is closed (`closed`), or when an assess run
+closes on it after the item was written (`assessed`; `_orphan_decisions_gone`). The
+reconciler reads no answer: its close wakes assess.
+
+A wait's GitHub facts (`decide_waits`, homelab#4176): an assess run that waits names the facts
+it waits for in its `wait.on`, and the board keeps them on the dated assess item as `waits_on`.
+The board wakes `item-closed` and `pr-live` itself; `issue-closed` and `pr-merged` are on GitHub
+and so the reconciler's. Each pass looks at every open assess item no run holds and that this
+pass does not close: each of its `issue-closed` facts whose issue is closed, and each
+`pr-merged` fact whose PR is merged, that its `woken_by` does not name yet, wakes it with the
+reason `waited-fact` and the facts in the item's `woken_by` (the board's `write_stage_item`),
+due at once. The check is on state, so a fact true before the wait was written is caught on
+the next pass, and one the item's `woken_by` names already wakes nothing again. A fact is
+settled from the pass's own read when it has the issue or the PR; otherwise from one GitHub
+request of its own a pass (`wait_facts_to_read`, `read_wait_facts`): an issue closed or a PR
+merged before the read's window, an issue of a repo whose issues are not read. A fact on a
+repo the reconciler does not read, or one GitHub did not answer, wakes nothing and fails
+nothing: the item's `not_before` stays the fallback.
 """
 
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from .board import Board
@@ -91,9 +115,25 @@ RECONCILER = "process:reconciler"
 # The App whose installation tokens the factory's runs hold (tokens.py), spelled as
 # `Issue.editor` spells it: an assess run's `Intent revised` line is its edit (#3843).
 FACTORY_APP = "app/sometimeskind-pilot"
+# The branch a work run pushes: `fix/loop-<the issue's number>`, and nothing after it.
+FACTORY_BRANCH = re.compile(r"fix/loop-(\d+)")
 # The line `issue.py revise` appends to the body as it was: a blank line, the dated line, a
 # newline. Its text is one line with no control character, which the script checks.
 _REVISED = re.compile(r"(?:\r?\n){2}Intent revised [0-9]{4}-[0-9]{2}-[0-9]{2}: [^\r\n]*(?:\r?\n)?\Z")
+# The orphaned sweep's decision at its limit (homelab#4095), under its key
+# `orphaned-limit:<repo>:<issue>` (the board's keys take no `#` or `/`), and why it is
+# superseded once an assess run closed on the issue after it was written.
+ORPHANED_LIMIT = "orphaned-limit"
+ORPHAN_KEY = re.compile(r"orphaned-limit:([^:/#]+):(\d+)")
+ASSESSED = "assessed"
+# Why a dated assess item is woken before its date: a fact its wait names came true
+# (homelab#4176). The board takes it only with the facts in the item's `woken_by`.
+WAITED_FACT = "waited-fact"
+# The facts a wait may name that GitHub shows, and so the reconciler wakes. The board wakes
+# the other two (`item-closed`, `pr-live`) and refuses them from the reconciler.
+GITHUB_FACTS = frozenset({"issue-closed", "pr-merged"})
+# A wait's fact as the reconciler keys it: (fact, repo, number).
+Fact = tuple[str, str, int]
 
 
 @dataclass(frozen=True)
@@ -101,7 +141,9 @@ class Action:
     # A write: "assess", "review", "work" (a continuation), "merge", "deploy-check",
     # "pr-approve", "session" (a dependency bump an interactive session merges, under its
     # `item_key`), "block-decision" (the operator's `decision` on a dependency PR's blocked
-    # head, under its `item_key`, #3458), "assess-pr" (an assess item on a dependency PR red
+    # head, under its `item_key`, #3458), "chain-decision" (the operator's `decision` on a
+    # chained merge whose build failed or that no digest PR carries in time, under its
+    # `item_key`, #3978), "assess-pr" (an assess item on a dependency PR red
     # for a day, or answered Fix first on its block) or
     # "hold-nudge" (an urgent item: a repo's bumps held for a week, under its `item_key`). A close: "supersede" (the fact went away) or "done" (it came about: a
     # pr-approve, pr-merge or merge item).
@@ -112,7 +154,12 @@ class Action:
     # "tripwire": a verdict nothing on the board accounts for: the pause and an urgent decision.
     # "lead": a page soon after a factory merge in its namespace (selfstop.py): the merge is
     # recorded on the page's item (`item_id`) as a lead (`item`); nothing is paused (#3697).
-    # "decision": an item for the operator, logged only in build step 3.
+    # "pr-decision": the operator's `decision` on a PR (the continuation or fixable limit, a
+    # PR closed unmerged, a reverted version; pull_requests.py), and "orphan-decision": the
+    # operator's `decision` on an issue at the orphaned sweep's limit; each under its
+    # `item_key`, once a key (homelab#4095).
+    # "wake": a dated assess item woken by a fact its wait names (`decide_waits`,
+    # homelab#4176); its `item` is the assess item with the facts in `woken_by`.
     kind: str
     repo: str
     number: int
@@ -128,6 +175,9 @@ class Action:
     item: dict[str, Any] | None = field(default=None, compare=False)
     # A deploy-check that needs no session is written closed, with this outcome.
     closed_as: str | None = None
+    # A chained merge's deploy-check written closed with a deploy outcome (`healthy`,
+    # `unhealthy`, `stuck`): the ID of the digest PR's deploy-check it was copied from (#3978).
+    carried_by: str | None = None
     # The board key of an item that is about no issue (the tripwire's).
     item_key: str | None = None
     # A deploy-check's operator items, as (key, item): written first, and the deploy-check
@@ -139,11 +189,15 @@ class Action:
     # A PR's review, merge or deploy-check item written urgent: the PR references an issue
     # with an open urgent item, or came from an urgent `work` item (#3460).
     urgent: bool = False
+    # The link of the comment a `done` closes on, for the cause `commented` only (homelab#4506).
+    comment: str | None = None
 
     @property
     def key(self) -> str:
         if self.subject == "issue":
-            return f"{self.kind} {self.repo}#{self.number} {','.join(self.why)}"
+            # Several items on one issue may close on comments, each an action of its own.
+            of = f" {self.item_id}" if self.comment else ""
+            return f"{self.kind} {self.repo}#{self.number} {','.join(self.why)}{of}"
         return f"{self.kind} pr {self.repo}#{self.number} {','.join(self.why)} {(self.head or '')[:12]}"
 
 
@@ -203,12 +257,15 @@ def _reason(issue: Issue, last: dict[str, Any] | None, parked_label: str) -> str
     assessed = last is not None and last.get("input_hash") is not None
     if not assessed:
         return "new"
+    # A reopen after the last assessment comes before the hash: an issue closed elsewhere (no
+    # assessment since #3750) and reopened unedited has that assessment's hash again (homelab#4082).
+    closed_item = _time(last.get("closed_at"))
+    if issue.reopened_at is not None and closed_item is not None and issue.reopened_at > closed_item:
+        return "reopened"
     # The run's own `Intent revised` line is no change (#3843).
     if assessed_as(issue, last["input_hash"], parked_label):
         return None
-    closed_item = _time(last.get("closed_at"))
-    reopened = issue.reopened_at is not None and closed_item is not None and issue.reopened_at > closed_item
-    return "reopened" if reopened else "changed"
+    return "changed"
 
 
 def _assessed_from(last: dict[str, Any] | None) -> datetime | None:
@@ -228,21 +285,47 @@ def _sub_issue_closed(issue: Issue, last: dict[str, Any] | None) -> bool:
     return issue.is_open and since is not None and any(at > since for _, at in issue.closed_sub_issues)
 
 
+def _left_behind(pr: PullRequest, pipeline_items: list[dict[str, Any]], cfg: Config) -> bool:
+    """The PR is a draft a stopped work run left (homelab#4378): the factory's own
+    (`FACTORY_BRANCH`, by `FACTORY_APP`), with no `work` item open on the branch's issue or, as
+    a continuation, on the PR. Nothing on the PR side moves a draft, so nothing moves it."""
+    branch = FACTORY_BRANCH.fullmatch(pr.head_ref)
+    if not pr.is_draft or pr.author != FACTORY_APP or branch is None:
+        return False
+    for item in pipeline_items:
+        if item.get("kind") != "work" or not item.get("open"):
+            continue
+        fields = item.get("fields") or {}
+        ticket = fields.get("issue") or {}
+        if (ticket.get("repo"), ticket.get("number")) == (cfg.issue_repo, int(branch.group(1))):
+            return False
+        if (fields.get("repo"), fields.get("number")) == (pr.repo, pr.number):
+            return False
+    return True
+
+
 def operator_holds(
-    issues: list[Issue], prs: list[PullRequest], operator_items: list[dict[str, Any]], cfg: Config
+    issues: list[Issue],
+    prs: list[PullRequest],
+    operator_items: list[dict[str, Any]],
+    pipeline_items: list[dict[str, Any]],
+    cfg: Config,
 ) -> set[tuple[str, int]]:
     """The issues the operator holds: named by an open operator item that holds (an item
     written with `holds: false` doesn't), referenced by an open PR of a trusted author and
     not from a fork, or with an open sub-issue. Stage items are not counted: the reconciler
-    writes some of them itself. A PR by anyone else holds nothing: two of the factory's repos
-    are public, and a stranger's `Refs #<n>` must not keep an issue from being assessed."""
+    writes some of them itself. They only say whether a run is still on the factory's own
+    draft: one a stopped run left holds nothing (`_left_behind`). A PR by anyone else holds
+    nothing: two of the factory's repos are public, and a stranger's `Refs #<n>` must not keep
+    an issue from being assessed."""
     pr_issues = {(pr.repo, pr.number): {(cfg.issue_repo, number) for number in pr.issues} for pr in prs}
     found: set[tuple[str, int]] = set()
     for item in operator_items:
         if item.get("open", True) and item.get("holds", True):
             found |= _tickets(item, {})
     for pr in prs:
-        if pr.state == "open" and pr.author in cfg.trusted_authors and not pr.from_fork:
+        trusted = pr.author in cfg.trusted_authors and not pr.from_fork
+        if pr.state == "open" and trusted and not _left_behind(pr, pipeline_items, cfg):
             found |= pr_issues[(pr.repo, pr.number)]
     open_refs = {f"{issue.repo}#{issue.number}" for issue in issues if issue.is_open}
     for issue in issues:
@@ -264,9 +347,10 @@ def decide(
 ) -> list[Action]:
     """`cut` names the repos whose read of closed issues left the oldest out (over 100 in
     the window): an issue missing from such a read may still be inside the window. `prs`
-    and `operator_items` say which issues the operator holds (`operator_holds`)."""
+    and `operator_items` say which issues the operator holds (`operator_holds`), the open
+    `work` items among `pipeline_items` whether a run is still on a factory draft."""
     actions = []
-    holding = operator_holds(issues, list(prs), list(operator_items), cfg)
+    holding = operator_holds(issues, list(prs), list(operator_items), pipeline_items, cfg)
     repos = {issue.repo for issue in issues}
     open_items = {repo: _by_issue(pipeline_items, repo, want_open=True) for repo in repos}
     last_closed = {repo: _by_issue(assessments, repo, want_open=False) for repo in repos}
@@ -278,8 +362,7 @@ def decide(
                 actions.append(Action("supersede", issue.repo, issue.number, ("parked",), item_id=item["id"]))
             continue
         if issue.author not in cfg.trusted_authors:
-            if issue.is_open:
-                actions.append(Action("decision", issue.repo, issue.number, ("untrusted-author",)))
+            # Nothing for a stranger's issue, a decision included (homelab#3940).
             continue
         if held:
             continue
@@ -316,7 +399,72 @@ def decide(
         for number, item in sorted(_by_issue(pipeline_items, repo, want_open=True).items()):
             if number not in read and item.get("held_by") is None:
                 actions.append(Action("supersede", repo, number, (PAST_LOOKBACK,), item_id=item["id"]))
+    return actions + _orphan_decisions_gone(issues, pipeline_items, assessments, cfg, cut)
+
+
+def _aware(text: Any) -> datetime | None:
+    """A board time, with UTC when it names no zone; None when it can't be read."""
+    try:
+        at = datetime.fromisoformat(str(text))
+    except ValueError:
+        return None
+    return at if at.tzinfo is not None else at.replace(tzinfo=UTC)
+
+
+def takes_back(item: dict[str, Any]) -> bool:
+    """The item is an open decision the reconciler wrote and a person holds, as the board gives
+    each one it writes to the operator (homelab#4432): what the reconciler may supersede once
+    the fact it asked about goes away. The board accepts that for the keys and causes of its
+    `SUPERSEDE_CAUSES` (factory-board's kinds.py) and refuses any other, so a new key or cause
+    goes there first. One a run holds, one someone else wrote and one the operator answered are
+    left alone."""
+    return (
+        item.get("kind") == "decision"
+        and bool(item.get("open"))
+        and item.get("created_by") == RECONCILER
+        and str(item.get("held_by") or "").startswith("human:")
+    )
+
+
+def _orphan_decisions_gone(
+    issues: list[Issue], pipeline_items: list[dict[str, Any]], assessments: list[dict[str, Any]], cfg: Config, cut: frozenset[str] | set[str]
+) -> list[Action]:
+    """Supersede each orphaned-limit decision (`takes_back`) whose fact went away
+    (homelab#4095): its issue is closed (`closed`: closed in the read, or missing from a read
+    of its repo that was not cut, which reads every open issue), or an assess run closed on it
+    after the decision was written (`ASSESSED`: an assess item with a hash, from the pipeline's
+    items or the last assessments). One whose creation can't be read waits for the issue."""
+    repos = {repo.name.split("/")[-1]: repo.name for repo in cfg.repos if repo.issues}
+    read = {(issue.repo, issue.number): issue for issue in issues}
+    runs = [
+        item for item in [*pipeline_items, *assessments]
+        if item.get("kind") == "assess" and not item.get("open") and item.get("input_hash") is not None
+    ]
+    actions = []
+    for item in pipeline_items:
+        keyed = ORPHAN_KEY.fullmatch(item.get("key") or "")
+        if keyed is None or not takes_back(item):
+            continue
+        repo, number = repos.get(keyed.group(1)), int(keyed.group(2))
+        if repo is None:
+            continue
+        issue = read.get((repo, number))
+        written = _aware(item.get("created_at"))
+        if (issue is None and repo not in cut) or (issue is not None and not issue.is_open):
+            gone = CLOSED
+        elif written is not None and any(_ran_on(run, repo, number, written) for run in runs):
+            gone = ASSESSED
+        else:
+            continue
+        actions.append(Action("supersede", repo, number, (gone,), item_id=item["id"]))
     return actions
+
+
+def _ran_on(run: dict[str, Any], repo: str, number: int, since: datetime) -> bool:
+    """The closed assess run is on this issue and closed after `since`."""
+    ticket = (run.get("fields") or {}).get("issue") or {}
+    closed = _aware(run.get("closed_at"))
+    return ticket.get("repo") == repo and ticket.get("number") == number and closed is not None and closed > since
 
 
 def _past_lookback(issue: Issue, cfg: Config, now: datetime) -> bool:
@@ -344,9 +492,16 @@ def decide_orphans(
     operator_items: list[dict[str, Any]],
     decided: list[Action],
     cfg: Config,
+    *,
+    chained: Sequence[PullRequest] = (),
 ) -> list[Action]:
+    """`chained`: the chained merges whose deploy check waits for a digest PR (`chain.waiting`,
+    #3978). The issues they reference are covered: their deploy check wakes assess once the
+    image is live, so the sweep must not wake it before."""
     pr_issues = {(pr.repo, pr.number): {(cfg.issue_repo, number) for number in pr.issues} for pr in prs}
-    covered = operator_holds(issues, prs, operator_items, cfg)
+    covered = operator_holds(issues, prs, operator_items, pipeline_items, cfg)
+    for pr in chained:
+        covered |= pr_issues.get((pr.repo, pr.number), set())
     for item in pipeline_items:
         if item.get("open"):
             covered |= _tickets(item, pr_issues)
@@ -355,6 +510,7 @@ def decide_orphans(
             covered.add((action.repo, action.number))
         else:
             covered |= pr_issues.get((action.repo, action.number), set())
+    known = frozenset(item["key"] for item in pipeline_items if item.get("key"))
     actions = []
     for issue in sorted(issues, key=lambda i: (i.repo, i.number)):
         if not issue.is_open or (issue.repo, issue.number) in covered:
@@ -381,9 +537,162 @@ def decide_orphans(
                 break
             streak += 1
         if streak >= cfg.orphan_limit:
-            actions.append(Action("decision", issue.repo, issue.number, ("orphaned-limit",)))
+            # Once a key: while the board lists it (open, or closed within the lookback),
+            # the operator has been asked; one that aged out is asked again.
+            key = orphan_key(issue.repo, issue.number)
+            if key not in known:
+                item = _orphan_question(issue, streak, cfg)
+                actions.append(Action("orphan-decision", issue.repo, issue.number, (ORPHANED_LIMIT,), item=item, item_key=key))
         else:
             actions.append(Action("assess", issue.repo, issue.number, ("orphaned",)))
+    return actions
+
+
+def orphan_key(repo: str, number: int) -> str:
+    return f"{ORPHANED_LIMIT}:{repo.split('/')[-1]}:{number}"
+
+
+def _orphan_question(issue: Issue, streak: int, cfg: Config) -> dict[str, Any]:
+    """The orphaned limit's `decision` (homelab#4095): the issue is its ticket, so its close
+    wakes assess. No option raises the limit."""
+    name = f"{issue.repo.split('/')[-1]}#{issue.number}"
+    summary = (
+        f"{name} was assessed {streak} times in a row woken only by the orphaned sweep, and each run left nothing "
+        "open on it: no stage item, no PR and no operator item. The sweep stops waking it while this item is open."
+    )
+    return {
+        "kind": "decision",
+        "ticket": {"repo": issue.repo, "number": issue.number},
+        "summary": summary[:500],
+        "options": [
+            (
+                "Look at it by hand: read the issue and its last assessments, then change the issue or do the work. "
+                "Closing this item wakes assess on it."
+            ),
+            f"Park it: add the label {cfg.parked_label} to the issue. The factory leaves it alone until the label is removed.",
+        ],
+    }
+
+
+def _fact(raw: Any) -> Fact | None:
+    """A wait's fact the reconciler wakes, as (fact, repo, number); None for the board's own
+    facts and for anything not in the board's shape."""
+    if not isinstance(raw, dict) or raw.get("fact") not in GITHUB_FACTS:
+        return None
+    repo, number = raw.get("repo"), raw.get("number")
+    if not isinstance(repo, str) or type(number) is not int:
+        return None
+    return (raw["fact"], repo, number)
+
+
+def _pending_facts(item: dict[str, Any]) -> list[Fact]:
+    """The GitHub facts the item's `waits_on` names and its `woken_by` does not, each once,
+    in the wait's order: those already woken it for wake nothing again."""
+    fields = item.get("fields") or {}
+    waits, woken = fields.get("waits_on"), fields.get("woken_by")
+    if not isinstance(waits, list):
+        return []
+    had = {_fact(raw) for raw in woken} if isinstance(woken, list) else set()
+    found: list[Fact] = []
+    for raw in waits:
+        fact = _fact(raw)
+        if fact is not None and fact not in had and fact not in found:
+            found.append(fact)
+    return found
+
+
+def _waiting(pipeline_items: list[dict[str, Any]], decided: Sequence[Action]) -> list[tuple[dict[str, Any], list[Fact]]]:
+    """The open assess items no run holds, with the GitHub facts they still wait for, leaving
+    out an item this pass closes (`decided`'s supersede and done: a parked or closed issue's)."""
+    closing = {action.item_id for action in decided if action.kind in ("supersede", "done")}
+    found = []
+    for item in pipeline_items:
+        if item.get("kind") != "assess" or not item.get("open") or item.get("held_by") is not None:
+            continue
+        fields = item.get("fields") or {}
+        if item.get("id") in closing or not (fields.get("issue") or fields.get("pr")):
+            continue
+        pending = _pending_facts(item)
+        if pending:
+            found.append((item, pending))
+    return found
+
+
+def _settled(fact: Fact, issues: dict[tuple[str, int], Issue], prs: dict[tuple[str, int], PullRequest]) -> bool | None:
+    """Whether the fact is true by the pass's own read, or None when the read does not have
+    its issue or PR: closed or merged before the window, or of a repo whose issues it skips."""
+    kind, repo, number = fact
+    if kind == "issue-closed":
+        found = issues.get((repo, number))
+        return None if found is None else not found.is_open
+    pr = prs.get((repo, number))
+    return None if pr is None else pr.state == "merged"
+
+
+def wait_facts_to_read(
+    issues: list[Issue], prs: Sequence[PullRequest], pipeline_items: list[dict[str, Any]], decided: Sequence[Action], cfg: Config
+) -> list[Fact]:
+    """The GitHub facts waiting items name that the pass's read does not settle, on a repo the
+    reconciler reads (`cfg.repos`), each once and in order: `read_wait_facts` asks GitHub."""
+    read_repos = {repo.name for repo in cfg.repos}
+    by_issue = {(issue.repo, issue.number): issue for issue in issues}
+    by_pr = {(pr.repo, pr.number): pr for pr in prs}
+    found: set[Fact] = set()
+    for _, pending in _waiting(pipeline_items, decided):
+        found |= {fact for fact in pending if fact[1] in read_repos and _settled(fact, by_issue, by_pr) is None}
+    return sorted(found)
+
+
+def read_wait_facts(github: Any, facts: Sequence[Fact]) -> dict[Fact, bool | None]:
+    """Each fact as GitHub says it is now (`GitHub.fact_true`, one request a fact): None when
+    GitHub did not answer, which wakes nothing and fails nothing."""
+    found: dict[Fact, bool | None] = {}
+    for fact in facts:
+        try:
+            found[fact] = github.fact_true(*fact)
+        except Exception:  # noqa: BLE001 - an unread fact waits for the next pass or the date
+            found[fact] = None
+    return found
+
+
+def decide_waits(
+    issues: list[Issue],
+    prs: Sequence[PullRequest],
+    pipeline_items: list[dict[str, Any]],
+    decided: Sequence[Action],
+    cfg: Config,
+    read: dict[Fact, bool | None] | None = None,
+) -> list[Action]:
+    """Wake each waiting assess item whose GitHub facts came true (homelab#4176): one `wake`
+    action an item, with every fact of it true now and not in its `woken_by` yet. A fact is
+    settled from the pass's read, else from `read` (`read_wait_facts`); one on a repo the
+    reconciler does not read, or that neither settles, wakes nothing."""
+    read = read or {}
+    read_repos = {repo.name for repo in cfg.repos}
+    by_issue = {(issue.repo, issue.number): issue for issue in issues}
+    by_pr = {(pr.repo, pr.number): pr for pr in prs}
+    actions = []
+    for item, pending in _waiting(pipeline_items, decided):
+        fired = []
+        for fact in pending:
+            if fact[1] not in read_repos:
+                continue
+            true = _settled(fact, by_issue, by_pr)
+            if true is None:
+                true = read.get(fact)
+            if true:
+                fired.append(fact)
+        if not fired:
+            continue
+        fields = item.get("fields") or {}
+        subject = "issue" if fields.get("issue") else "pr"
+        ticket = fields[subject]
+        woken = {
+            "kind": "assess",
+            subject: {"repo": ticket["repo"], "number": ticket["number"]},
+            "woken_by": [{"fact": kind, "repo": repo, "number": number} for kind, repo, number in fired],
+        }
+        actions.append(Action("wake", ticket["repo"], ticket["number"], (WAITED_FACT,), subject=subject, item=woken))
     return actions
 
 
@@ -414,10 +723,14 @@ async def apply(actions: list[Action], board: Board, *, write: bool) -> tuple[in
                     closed_as=action.closed_as,
                     after=after or None,
                     urgent=action.urgent,
+                    carried_by=action.carried_by,
                 )
+            elif action.kind == "wake":
+                # Due at once: the board merges it into the open item, and the earlier date wins.
+                await board.write_stage_item(action.item, None, list(action.why))
             elif action.kind == "pr-approve":
                 await board.write_operator_item(action.item)
-            elif action.kind in ("session", "block-decision"):
+            elif action.kind in ("session", "block-decision", "chain-decision", "pr-decision", "orphan-decision"):
                 await board.write_operator_item(action.item, key=action.item_key)
             elif action.kind == "hold-nudge":
                 # Urgent, and holding nothing: the issue's fix stays the agents' to make.
@@ -436,10 +749,10 @@ async def apply(actions: list[Action], board: Board, *, write: bool) -> tuple[in
                 # changes nothing, and the next pass decides nothing for it.
                 await board.record_lead(action.item_id, action.item)
             elif action.kind in ("supersede", "done"):
-                await board.close_for_fact(action.item_id, action.why[0], superseded=action.kind == "supersede")
+                await board.close_for_fact(action.item_id, action.why[0], superseded=action.kind == "supersede", comment=action.comment)
             else:
-                # A decision is only logged, a verdict is verdicts.py's to write, and a
-                # bot-rebase is pull_requests.ask_rebases'.
+                # A verdict is verdicts.py's to write, a bot-rebase pull_requests.ask_rebases'
+                # and a rerun pull_requests.rerun's.
                 continue
             written += 1
         except Exception as exc:  # noqa: BLE001 - the board's refusal is the message

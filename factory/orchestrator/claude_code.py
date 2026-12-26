@@ -19,7 +19,11 @@ phase 0 tested (homelab#3001; docs/README.md, "The runner"):
   reach and nothing outside is.
 - `--strict-mcp-config`: no MCP server but the run's own `--mcp-config`, so never the board.
   A stage with `grafana = true` gets `kit/mcp.json`, the Grafana gate's socket (#3275,
-  docs/pilot/README.md, "Grafana in a run"); a stage without starts with no server at all.
+  docs/README.md, "Grafana in a run"); a stage without starts with no server at all.
+- `--tools` and `--exclude-dynamic-system-prompt-sections`, for a stage whose `stage.toml` has
+  `tools` or `static_system_prompt` (homelab#3890): only the built-in tools the role uses, on
+  top of the role's denies. Without `ToolSearch` among them the MCP tools are loaded at the
+  start, not searched for (seen with 2.1.358 on 2026-12-24).
 - `--session-id`: the runner picks it, so the run's record names the trace
   (`claude/projects/…/<session id>.jsonl` in the run's directory, kept as
   `~/transcripts/<run>/projects/…` in factory's home when the run is removed), and the
@@ -29,12 +33,15 @@ phase 0 tested (homelab#3001; docs/README.md, "The runner"):
 The login is not this module's: the launcher sets `CLAUDE_CODE_OAUTH_TOKEN` and
 `CLAUDE_CONFIG_DIR` (the run's own `claude/`) for the session.
 - `--output-format stream-json --verbose`: the launcher writes it to `harness.out`; its last
-  `result` event is what `ending` reads.
+  `result` event is what `ending` reads. `tools_in` counts the tool calls of the whole of it,
+  which the runner reads once the run is over: a tail would judge a long run by its last calls.
 """
 
 import json
 from dataclasses import dataclass
 from datetime import UTC, datetime
+
+from .bg_end import tool_counts
 
 NAME = "claude"
 ROLE_SETTINGS = "settings.json"
@@ -58,6 +65,12 @@ class AgentJob:
     model: str | None = None
     # The run's MCP config (`kit/mcp.json`: the Grafana gate, #3275), or None for no server.
     mcp_config: str | None = None
+    # The built-in tools the session has at all (`--tools`, homelab#3890). Empty: Claude Code's
+    # default set. MCP tools are not built-ins: they come with `mcp_config` either way.
+    tools: tuple[str, ...] = ()
+    # `--exclude-dynamic-system-prompt-sections`: the per-machine sections (directory,
+    # environment, git status) go into the first message, out of the system prompt.
+    static_system_prompt: bool = False
 
 
 @dataclass(frozen=True)
@@ -77,6 +90,9 @@ class AgentEnd:
     tokens_out: int | None = None
     cache_read: int | None = None
     cache_write: int | None = None
+    # The session's answered tool calls by tool, `[calls, failed]` (homelab#3483), when the end
+    # itself says (claude_bg.py). None: it did not, and `tools_in` counts them from the stream.
+    tools: dict[str, list[int]] | None = None
 
 
 # The AgentEnd field each count is kept in, and the `usage` key Claude Code names it by (seen
@@ -107,6 +123,9 @@ def argv(job: AgentJob) -> list[str]:
         *(("--model", job.model) if job.model else ()),
         "--append-system-prompt-file", job.system_prompt_file,
         "--permission-mode", "dontAsk",
+        # Variadic, as --mcp-config is: one value, and a flag always follows it.
+        *(("--tools", ",".join(job.tools)) if job.tools else ()),
+        *(("--exclude-dynamic-system-prompt-sections",) if job.static_system_prompt else ()),
         # Variadic: a flag must follow it, or the prompt would be read as a second config.
         *(("--mcp-config", job.mcp_config) if job.mcp_config else ()),
         "--strict-mcp-config",
@@ -116,7 +135,7 @@ def argv(job: AgentJob) -> list[str]:
 
 
 # How Claude Code says the subscription's limit was reached. Read from 2.1.332's binary,
-# never seen live: the spike in docs/pilot/README.md ("The runner") is to see one.
+# never seen live: the spike in docs/README.md ("The runner") is to see one.
 _USAGE_WORDS = ("usage limit reached", "hit your limit", "limit reached")
 
 
@@ -157,6 +176,11 @@ def _tokens(result: dict) -> dict[str, int]:
         if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
             counts[name] = value
     return counts
+
+
+def tools_in(stream: bytes) -> dict[str, list[int]]:
+    """The answered tool calls of the session's whole stream, by tool: `[calls, failed]`."""
+    return tool_counts(_events(stream))
 
 
 def ending(tail: bytes) -> AgentEnd:

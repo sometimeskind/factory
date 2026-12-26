@@ -3,15 +3,20 @@ check before a write, and the runner's check of a result. The hooks run as the r
 with a hook event on stdin, as Claude Code runs them."""
 
 import json
+import re
 import subprocess
 import sys
+import time
+from fnmatch import fnmatchcase
 from pathlib import Path
 
 import pytest
 
-from factory.orchestrator import egress
+from factory.orchestrator import config, egress
 
 SCRIPT = Path(egress.__file__)
+# silhouette's read-only kubeconfig, as the deploy-check role names it (homelab#4375).
+SILHOUETTE = "--kubeconfig=/var/home/factory/.kube/silhouette.yaml"
 LINE = "2026-11-30T08:00:01Z level=error consumer failed to read the uploaded scan from the inbox folder"
 COPY = "The consumer failed to read the uploaded scan from the inbox folder, since 08:00."
 OWN_WORDS = "The consumer has logged read errors since 08:00 (kubectl logs -n paperless deploy/consumer)."
@@ -100,10 +105,77 @@ def test_shapes(text, kinds):
         # Inside a quoted word, or maybe the value of the flag before it: can't tell.
         ('echo "run kubectl logs"', {""}),
         ("kubectl logs -c -n music pod/x", {"", "music"}),
+        # Another cluster's kubeconfig, before or after the namespace, hides none of it.
+        (f"kubectl get pods -n ci-runner {SILHOUETTE} -o json", {"ci-runner"}),
+        (f"kubectl get pods {SILHOUETTE} -n ci-runner", {"ci-runner"}),
     ],
 )
 def test_kubectl_namespaces(command, namespaces):
     assert egress.kubectl_namespaces(command) == namespaces
+
+
+# --- A deploy check on silhouette (homelab#4375) ----------------------------------------------
+
+
+@pytest.fixture
+def deploy_check(run_dir):
+    """A run directory with the committed deploy-check settings, which the hook reads too."""
+    settings = config.DEFAULT_PATH.parent / "roles" / "deploy-check" / "settings.json"
+    (run_dir / "kit" / "role" / "settings.json").write_bytes(settings.read_bytes())
+    return run_dir
+
+
+def permitted(run_dir, command):
+    """Whether the role's rules let the line run, as Claude Code reads them under `dontAsk`:
+    each command on it needs an allow rule that matches from its first word, and no deny."""
+    rules = json.loads((run_dir / "kit" / "role" / "settings.json").read_text())["permissions"]
+
+    def matched(words, kind):
+        patterns = [rule[5:-1] for rule in rules[kind] if rule.startswith("Bash(")]
+        return any(fnmatchcase(" ".join(words), pattern) for pattern in patterns)
+
+    pieces = egress._pieces(command)
+    return bool(pieces) and all(matched(words, "allow") and not matched(words, "deny") for words in pieces)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        f"kubectl get application silhouette -n argocd {SILHOUETTE} -o json",
+        f"kubectl get application silhouette -n argocd {SILHOUETTE} -o json | jq .status.sync",
+        f"kubectl get pods -A {SILHOUETTE}",
+        f"kubectl describe pod runner-0 -n ci-runner {SILHOUETTE}",
+        f"kubectl events -n ci-runner {SILHOUETTE} --types=Warning",
+    ],
+)
+def test_a_deploy_check_may_read_silhouette(deploy_check, command):
+    assert permitted(deploy_check, command)
+    done = bash(deploy_check, command)
+    assert done.returncode == 0, done.stderr
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        f"kubectl delete pod runner-0 -n ci-runner {SILHOUETTE}",
+        f"kubectl apply -f result.json {SILHOUETTE}",
+        f"kubectl patch application silhouette -n argocd {SILHOUETTE} --type=merge -p x",
+        f"kubectl annotate application silhouette -n argocd {SILHOUETTE} x=y",
+        f"kubectl rollout restart statefulset/runner -n ci-runner {SILHOUETTE}",
+        f"kubectl exec runner-0 -n ci-runner {SILHOUETTE} -- true",
+        f"kubectl create token factory-agent -n kube-system {SILHOUETTE}",
+        # The flag before the verb matches no rule, a read's included: the role says where it goes.
+        f"kubectl {SILHOUETTE} delete pod runner-0 -n ci-runner",
+        f"kubectl {SILHOUETTE} get pods -A",
+        # Nor does a write behind a read on the same line.
+        f"kubectl get pods -A {SILHOUETTE} && kubectl delete pod runner-0 -n ci-runner {SILHOUETTE}",
+        f"kubectl get pod runner-0 -n ci-runner {SILHOUETTE} -o json | kubectl replace {SILHOUETTE} -f -",
+    ],
+)
+def test_a_deploy_check_may_not_write_to_silhouette(deploy_check, command):
+    """The role's rules. The account behind the kubeconfig has no write and no Secret either:
+    test_factory_silhouette_rbac.py."""
+    assert not permitted(deploy_check, command)
 
 
 # --- The hooks --------------------------------------------------------------------------------
@@ -186,6 +258,64 @@ def test_the_record_stops_at_its_size(run_dir, monkeypatch):
     assert (run_dir / "egress" / "full").exists()
 
 
+# --- A request to the tool gateway (homelab#4526) ---------------------------------------------
+
+
+def request(run_dir, **change):
+    call = {
+        "capability": "rollout-restart",
+        "target": "music/deployment/navidrome",
+        "justification": "The changed ConfigMap is live and the pod still runs with the one from before the merge.",
+        "time_limit_minutes": 15,
+    }
+    return hook(run_dir, "check", {"hook_event_name": "PreToolUse", "tool_name": egress.REQUEST_TOOL, "tool_input": call | change})
+
+
+@pytest.mark.parametrize("namespace", ["music", "paperless"])
+@pytest.mark.parametrize("field", ["justification", "target"])
+def test_a_request_that_copies_a_line_the_run_read_is_stopped(deploy_check, namespace, field):
+    # A request is prose: a copy from any namespace is refused.
+    read_logs(deploy_check, f"kubectl describe pod -n {namespace} consumer")
+    refused = request(deploy_check, **{field: COPY})
+    assert refused.returncode == 2
+    assert "this request can't be sent: it copies a log line" in refused.stderr
+    assert "inbox folder" not in refused.stderr
+
+
+@pytest.mark.parametrize("field", ["justification", "target"])
+@pytest.mark.parametrize(
+    "text, kind",
+    [
+        ("mail for someone@prins.id waits", "an email address"),
+        ("the payee NL91ABNA0417164300 waits", "an IBAN"),
+        ("https://share.prins.id/share/AbCdEfGhIjKlMnOpQrStUv", "a share key"),
+    ],
+)
+def test_a_request_that_holds_a_personal_shape_is_stopped(deploy_check, field, text, kind):
+    refused = request(deploy_check, **{field: text})
+    assert refused.returncode == 2 and kind in refused.stderr
+
+
+def test_a_plain_request_passes(deploy_check):
+    read_logs(deploy_check, "kubectl logs -n paperless deploy/consumer")
+    done = request(deploy_check)
+    assert done.returncode == 0, done.stderr
+    assert request(deploy_check, justification=OWN_WORDS).returncode == 0
+
+
+def test_a_request_that_cant_be_read_is_refused(deploy_check):
+    event = {"hook_event_name": "PreToolUse", "tool_name": egress.REQUEST_TOOL, "tool_input": "x"}
+    assert hook(deploy_check, "check", event).returncode == 2
+
+
+def test_the_deploy_check_role_s_hook_covers_a_request(deploy_check):
+    hooks = json.loads((deploy_check / "kit" / "role" / "settings.json").read_text())["hooks"]["PreToolUse"]
+    covering = [
+        command["command"] for entry in hooks if re.fullmatch(entry["matcher"], egress.REQUEST_TOOL) for command in entry["hooks"]
+    ]
+    assert covering == ['python3 -I "$CLAUDE_PROJECT_DIR/kit/check/egress.py" check']
+
+
 # --- The runner's check -----------------------------------------------------------------------
 
 
@@ -196,6 +326,95 @@ def test_check_result(run_dir):
     assert "copies a log line" in egress.check_result(copied, record)
     assert egress.check_result(json.dumps({"close": {"summary": OWN_WORDS}}).encode(), record) is None
     assert "an IBAN" in egress.check_result(json.dumps({"close": {"summary": "to NL91ABNA0417164300"}}).encode(), {})
+
+
+# --- An image reference with a digest is one word (homelab#4523) --------------------------------
+
+DIGEST = "sha256:" + "0123456789abcdef" * 4
+IMAGE = f"ghcr.io/sometimeskind/some-app:v1.2.3-rc.1@{DIGEST}"
+PULL_LINE = f'Warning Failed kubelet Failed to pull image "{IMAGE}": the registry refused this request after three slow attempts'
+
+
+def record_files(run_dir):
+    return {path.name: path.read_bytes() for path in (run_dir / "egress").iterdir()}
+
+
+@pytest.mark.parametrize("namespace", ["music", "paperless"])
+@pytest.mark.parametrize(
+    "output",
+    [
+        json.dumps({"spec": {"containers": [{"name": "some-app", "image": IMAGE}]}}, indent=2),
+        f"    Image:          {IMAGE}\n    Image ID:       docker-pullable://{IMAGE}\n",
+        IMAGE,
+    ],
+)
+def test_a_result_may_name_the_image_a_read_showed(run_dir, namespace, output):
+    read_logs(run_dir, f"kubectl get pods -n {namespace} -o json", output)
+    result = json.dumps({"close": {"outcome": "healthy", "live": {"by": "image", "value": IMAGE}}})
+    done = write(run_dir, "result.json", result)
+    assert done.returncode == 0, done.stderr
+    # Nothing recorded at all is a pass for the runner too.
+    record = record_files(run_dir) if (run_dir / "egress").exists() else {}
+    assert egress.check_result(result.encode(), record) is None
+
+
+@pytest.mark.parametrize(
+    "copy",
+    [
+        # After the reference, up to it, and across it.
+        "The registry refused this request after three slow attempts.",
+        f"warning failed kubelet failed to pull image {IMAGE}",
+        f"It failed to pull image {IMAGE}: the registry refused this.",
+        # The reference beside a copy hides nothing.
+        f"{IMAGE}: the registry refused this request after three slow attempts",
+    ],
+)
+def test_a_copied_line_that_holds_an_image_is_still_refused(run_dir, copy):
+    read_logs(run_dir, "kubectl describe pod -n music some-app", PULL_LINE)
+    result = json.dumps({"close": {"summary": copy}})
+    refused = write(run_dir, "result.json", result)
+    assert refused.returncode == 2 and "copies a log line" in refused.stderr
+    assert "copies a log line" in egress.check_result(result.encode(), record_files(run_dir))
+
+
+@pytest.mark.parametrize(
+    "reference",
+    [
+        IMAGE,
+        f"ghcr.io/sometimeskind/some-app@{DIGEST}",
+        f"localhost:5000/team/some_app:Latest@{DIGEST}",
+        f"postgres:17@{DIGEST}",
+    ],
+)
+def test_an_image_with_a_digest_is_one_word(reference):
+    assert egress._words(f'pulled "{reference}", then') == ["pulled", reference.lower(), "then"]
+    assert egress._words(f"--image={reference}") == ["image", reference.lower()]
+    assert egress._words(f"docker-pullable://{reference}") == ["docker", "pullable", reference.lower()]
+
+
+@pytest.mark.parametrize(
+    "text, words",
+    [
+        ("ghcr.io/sometimeskind/some-app:v1.2", 7),  # a tag, no digest
+        (DIGEST, 2),
+        (f"some-app@{DIGEST[:-1]}", 4),  # one digit short
+        (f"some-app@{DIGEST}0", 4),  # one digit over
+        (f"read failed {IMAGE}", 3),
+        # Words that only touch a reference are not part of it.
+        (f"a:b:c:d:some-app:v1@{DIGEST}", 5),
+    ],
+)
+def test_everything_else_is_counted_by_its_words(text, words):
+    assert len(egress._words(text)) == words
+
+
+@pytest.mark.parametrize("piece", ["a", "a.", "a/", "a:", "a//", "a--", "a__", "a:1/"])
+def test_a_long_word_that_is_no_image_is_read_in_linear_time(piece):
+    # What a run reads may hold anything, and a hook that stalls on it records nothing.
+    # Linear takes milliseconds here, quadratic minutes.
+    start = time.process_time()
+    assert egress._words(piece * 50_000)
+    assert time.process_time() - start < 5
 
 
 def test_the_check_fails_closed(run_dir):
@@ -389,6 +608,80 @@ def test_the_shapes_the_roles_use_pass(run_dir):
         "kubectl get pods -n music && gh run list --limit 3",
     ):
         assert bash(run_dir, command).returncode == 0, command
+
+
+GIT_READ = "python3 kit/check/git_read.py factory"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        f'{GIT_READ} grep -n -e "gh" HEAD -- factory/orchestrator/tests/test_factory_egress.py',
+        f'{GIT_READ} grep -n -e "run gh pr comment" HEAD',
+        f"{GIT_READ} grep -n -E -e 'gh (pr|issue) [a-z]+|git_work\\.py' HEAD",
+        f"{GIT_READ} show HEAD:factory/roles/work/git_work.py",
+        # Literal to bash inside single quotes: an anchor, and a substitution searched for.
+        f"{GIT_READ} grep -n -e 'gh$' HEAD",
+        f"{GIT_READ} grep -n -e '`gh`' -e '$(gh pr view' HEAD",
+    ],
+)
+def test_a_single_git_read_line_is_no_write_whatever_it_searches_for(run_dir, command):
+    done = bash(run_dir, command)
+    assert done.returncode == 0, done.stderr
+
+
+@pytest.mark.parametrize(
+    "beside",
+    [
+        " && gh pr comment 12 --body-file comment.md",
+        "; gh pr comment 12 --body-file comment.md",
+        "\ngh pr comment 12 --body-file comment.md",
+        " & gh pr comment 12 --body-file comment.md",
+        " | gh pr comment 12 --body-file -",
+        " | head -5",
+        # Into a file named as a word a command may start with, so it reaches this check.
+        " > head",
+        " <(gh pr comment 12 --body-file comment.md)",
+        " $(gh pr comment 12 --body-file comment.md)",
+        ' "$(gh pr comment 12 --body-file comment.md)"',
+        " `gh pr comment 12 --body-file comment.md`",
+        ' "`gh pr comment 12 --body-file comment.md`"',
+        # Single quotes inside double ones, or inside `$[…]`, quote nothing to bash.
+        " \"'$(gh pr comment 12 --body-file comment.md)'\"",
+        " $['$(gh pr comment 12 --body-file comment.md)']",
+        # Bash 5.3 runs a command in `${ …; }` too.
+        ' "${ gh pr comment 12 --body-file comment.md; }"',
+        # Where shlex and bash part on what is quoted.
+        " $'\\'' $(gh pr comment 12 --body-file comment.md) \\'",
+    ],
+)
+def test_gh_beside_a_git_read_command_is_still_refused(run_dir, beside):
+    (run_dir / "comment.md").write_text(OWN_WORDS)
+    refused = bash(run_dir, f'{GIT_READ} grep -n -e "gh" HEAD{beside}')
+    assert refused.returncode == 2 and "one shape" in refused.stderr
+
+
+def test_a_git_read_line_that_names_gh_is_still_checked_for_copies_and_shapes(run_dir):
+    read_logs(run_dir, "kubectl logs -n paperless deploy/consumer")
+    copied = bash(run_dir, f'{GIT_READ} grep -e "gh" -e "{COPY}" HEAD')
+    assert copied.returncode == 2 and "copies a log line" in copied.stderr
+    shaped = bash(run_dir, f'{GIT_READ} grep -e "gh" -e "someone@prins.id" HEAD')
+    assert shaped.returncode == 2 and "an email address" in shaped.stderr
+
+
+@pytest.mark.parametrize(
+    "command, word",
+    [
+        ('kubectl get pods -n music | head "gh"', "gh"),
+        ("true && gh pr comment 12 --body-file comment.md", "gh"),
+        ("true && python3 kit/role/git_work.py push", "git_work.py"),
+        # The read beside it is not what made the line count.
+        ("gh pr view 12 && python3 kit/role/git_work.py push", "git_work.py"),
+    ],
+)
+def test_the_shape_refusal_names_the_word_that_made_the_line_count(run_dir, command, word):
+    refused = bash(run_dir, command)
+    assert refused.returncode == 2 and f"counts as writing out because it names {word}," in refused.stderr
 
 
 @pytest.mark.parametrize(

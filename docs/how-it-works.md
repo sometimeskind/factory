@@ -21,7 +21,7 @@ page carries what of it is still true (homelab#3899).
 | The orchestrator | The deterministic part: the reconciler, the dispatcher and the merge script, run once a minute in the tick (`factory/orchestrator/`) |
 | Reconciler | Reads GitHub and writes the items that follow from it. It keeps nothing between ticks: every tick reads again and writes only what is missing, so a lost, repeated or late tick changes nothing (`reconciler.py`) |
 | Dispatcher | Claims the next claimable stage item for a free seat and starts its run (`dispatcher.py`). No run starts on a schedule, only because an item is claimable |
-| Stage | `assess`, `work`, `review` or `deploy-check`: a queue of items, its seats, its time cap, its run's GitHub token and the role its runs start with (`factory/stages/<stage>/stage.toml`). The `retro`, `health` and `digest` stages are planned (homelab#3001 build step 7) and have no `stage.toml` |
+| Stage | `assess`, `work`, `review`, `deploy-check`, `plan` or `incident`: a queue of items, its seats, its time cap, its run's GitHub token and the role its runs start with (`factory/stages/<stage>/stage.toml`). The `retro`, `health` and `digest` stages are planned (homelab#3001 build step 7) and have no `stage.toml` |
 | Role | What a stage's run is: `AGENTS.md`, `settings.json` and its scripts (`factory/roles/<stage>/`) |
 | Seat | A place at a stage, a capital city's name and a type, `normal` or `urgent`; it shows only on a claim |
 | Claim | A run's hold on one item, until a time. It carries the run's token, which dies when the item closes |
@@ -52,6 +52,11 @@ item on one is superseded unless it is urgent (`reconciler.py`, homelab#3750).
 and a reopened one. The board writes one itself when the operator's last holding item on the
 issue closes, when the last open deploy check that names it closes, on a `wait`'s date, and
 for a paging alert (factory-board's README, "What the board does by itself").
+
+**Incident** works a page in assess's place when the board's `FACTORY_BOARD_ALERT_STAGE` says
+so (homelab#4070). It finds the cause, sets the severity, folds in pages with the same cause
+and closes `resolved`, `handed-off` (the operator's items) or `none`. A fix is an issue and
+usually a `work` item on it, so it joins the loop above. A page never pauses the factory.
 
 **The staleness hash** (`input_hash`, `hashing.py`) covers the issue's title, body, open state,
 the `parked` label, its sub-issues and the blob SHAs of its work docs on the default branch.
@@ -91,16 +96,53 @@ observation is a dated `assess` item, not a PR state.
 - **Why the verdict is required.** A `work` run's token has `contents: write`, which is all
   GitHub needs to merge; without the required check a run could merge its own PR outside the
   code-owned paths.
+- **Bot PRs run in two lanes** (#4038). Review has no lane: every bump that may start gets its
+  `review` item at once, whatever the repo's other bumps are doing and in a held repo too,
+  and waits in the board's queue with every other review; its `pr-approve` item or block
+  `decision` is written as soon as its review closed. Merge is one at a time a repo: a
+  `merge` item is written for the oldest bump ready to merge, only while no other bump of
+  the repo has an open `merge` or `pr-merge` item or is merged with its deploy check open,
+  and never in a held repo, so a deploy check blames the right bump
+  (`pull_requests._merge_lanes`).
 - **A bot PR closed unmerged** gets no item, and its open `pr-approve`, `pr-merge` or block
   decision is superseded: closing the PR is how the operator declines a version
   (`pull_requests.py`).
-- **A satellite merge's deploy check** is written closed as `deploys-through-homelab`, and
-  that record wakes assess on the issues it references before the image is live. The chain
-  through Renovate's digest PR has its reads (`chain.py`) and no decisions yet (homelab#3477).
-- **The reconciler logs the decisions it can't write yet.** A PR closed unmerged, an untrusted
-  author's issue, and the continuation, fixable and orphan limits come out as `would-write`
-  lines only (`__main__.py`); the block decision on a bot PR, the tripwire's, `pr-approve`,
-  `pr-merge`, `terraform-apply` and the ticket cap are written.
+- **A satellite merge's deploy check** waits for the Renovate digest PR that carries its
+  image, and takes that PR's outcome ("The satellite chain", below). Only a satellite whose
+  merge builds no image of the chain (agent-matrix, installed through homelab's `ucore/`)
+  has its check written closed as `deploys-through-homelab` at the merge. factory-board is
+  in the chain since homelab#3864: its image goes live through Renovate's digest PR of its
+  own, so a board change needs no hand bump in homelab.
+- **The reconciler writes every decision it takes as a keyed item** (homelab#4095). A trusted
+  author's PR closed unmerged (`closed-unmerged:<repo>:<pr>`), the continuation and fixable
+  limits (`continuation-limit:<repo>:<pr>`, `fixable-limit:<repo>:<pr>`), a bump that puts
+  back a reverted version (`reverted-version:<repo>:<pr>:<revert>`) and the orphaned sweep's
+  limit (`orphaned-limit:<repo>:<issue>`) are `decision` items for the operator, once a key,
+  with the PR's first referenced issue (or the issue) as their ticket, beside the block
+  decision on a bot PR, the chain's decisions, the tripwire's, `pr-approve`, `pr-merge`,
+  `terraform-apply` and the ticket cap. The reconciler reads no answer: the item's close wakes
+  assess on its ticket. A key that aged out of `item_lookback` while its fact holds is
+  written again. A stranger's or a fork's issue or PR gets no item and no run, a decision
+  included (homelab#3940).
+- **The reconciler takes back its own decisions** (homelab#4432). The board gives each of
+  them to the operator. Once the fact one asked about goes away, the next pass supersedes it,
+  with one of the causes below. It is never closed as done, on the operator's approval of a
+  blocked head either: the reconciler answers nothing for them. Only an open decision the
+  reconciler wrote and a person holds is taken back (`reconciler.takes_back`): one a run
+  holds or someone else wrote is left alone, and one the operator answered first keeps its
+  answer. The board accepts these pairs of key and cause and refuses any other
+  (`SUPERSEDE_CAUSES` in factory-board's `kinds.py`), so a new one goes there first:
+
+  | Key | Superseded when | Cause |
+  |---|---|---|
+  | `dependency-block:<repo>:<pr>:<head>` | The PR's head moved, the operator approved the head, the PR merged or closed | `head-moved`, `approved`, `merged`, `closed` |
+  | `continuation-limit:<repo>:<pr>`, `fixable-limit:<repo>:<pr>` | The PR merged or closed | `merged`, `closed` |
+  | `closed-unmerged:<repo>:<pr>` | The PR was reopened, or merged | `reopened`, `merged` |
+  | `reverted-version:<repo>:<pr>:<revert>` | The operator approved the PR's head, the PR merged or closed | `approved`, `merged`, `closed` |
+  | `unverified-image:<repo>:<pr>:<head>` | The head moved, the operator approved it, the digest verified, the PR merged or closed | `head-moved`, `approved`, `verified`, `merged`, `closed` |
+  | `chain-build:<repo>:<pr>`, `chain-digest:<repo>:<pr>` | A digest PR carries the merge, or the merge's deploy check is written | `carried` |
+  | `orphaned-limit:<repo>:<issue>` | The issue closed, or an assess run closed on it after the decision was written | `closed`, `assessed` |
+
 - **No run starts a subagent** or writes into another session: every role's settings deny
   `Agent`, `Task`, `ListAgents`, `SendMessage` and `herdr`.
 - **A run's GitHub token lasts an hour** and isn't renewed, while a `work` run may take 180
@@ -115,3 +157,53 @@ observation is a dated `assess` item, not a PR state.
   claim runs out, which then counts as an expiry (`runner.py`).
 - **Every tick line and run record carry the program's short SHA** (`sha=`, from
   `FACTORY_SHA`, which the tick wrapper sets).
+
+## The satellite chain
+
+A merge in a satellite deploys nothing by itself: its workflow builds an image and pushes it
+to ghcr.io, and the image goes live when Renovate's digest PR in homelab, which pins the new
+digest, merges and syncs. So the satellite's deploy check is the digest PR's, and the issues
+the satellite PR references are woken only once that check has closed (homelab#3477,
+homelab#3978).
+
+- **What is chained.** `[chain]` in `factory/factory.toml` lists each image of ours the
+  cluster pins (`[[chain.images]]`: its repo and the workflow that builds it) or leaves it
+  `outside`. A merge is chained when it builds one (`chain.images`): every merge of a
+  satellite in the table, and a homelab PR under an image's `path` there, which is chained as a
+  whole, its manifests' change included. No image has a `path` since homelab's own moved to
+  homelab-images (homelab#3152). A merge that builds only an image outside the chain keeps the
+  deploy check it had before.
+- **The link** (`chain.read`, in the tick). A digest PR is a dependency bot's PR in homelab,
+  open or merged. Its pins are the `ghcr.io/sometimeskind/<image>@sha256:` the lines of its
+  diff add (`chain.pins`), and each pinned image's config carries the commit its build ran on
+  (the `org.opencontainers.image.revision` label, read from ghcr with its anonymous pull
+  token, `chain.revision`). The digest PR carries a merge when that commit is the merge or a
+  later one of the image's repo (`GitHub.includes`), so one digest PR may carry several
+  merges. Nothing is read while no chained merge waits, and what can't change (a head's pins,
+  a digest's revision, an inclusion, a build that succeeded) is kept in `chain.json` beside
+  the tick's other state.
+- **The wait.** A chained merge gets no deploy check at its merge, so nothing wakes assess on
+  its issues then, and the orphaned sweep leaves those issues alone while it waits. Once the
+  first merged digest PR that carries it has its own deploy check closed by a run with
+  `healthy`, `unhealthy` or `stuck`, the reconciler writes the merge's deploy check closed
+  with that outcome and `carried_by` naming that check (factory-board#55). The board's
+  trigger then wakes assess on the issues it references, urgently when unhealthy, as for any
+  closed deploy check.
+- **Was an image built.** While no digest PR carries the merge, its build is read
+  (`GitHub.build`, the workflow's push runs on the merge commit). None ran, fifteen minutes
+  after the merge (`BUILD_GRACE`): the check is written closed as `nothing-to-deploy` for a
+  satellite (a merge in homelab-images that changes no image is one), and as before the chain
+  for a homelab PR. The build failed: a `decision` for the operator, keyed `chain-build:<repo>:<pr>`. It built and no open or merged digest PR carries
+  the merge `digest_wait_hours` (3) after it: a `decision`, keyed `chain-digest:<repo>:<pr>`
+  (Renovate opened no digest PR for the image). Each is written once, and the check still waits for
+  a digest PR: a later build carries an earlier merge too. Once an open or merged digest PR
+  carries the merge, or the merge's check is written, the reconciler supersedes the decision
+  (`carried`), so it no longer waits on the operator and its close wakes assess on its ticket
+  (homelab#4140).
+- **Dependency bumps.** A merged bump in a satellite stays in flight until its carried check
+  closes, so it holds its repo's next merge as before. A homelab bump that changes a chained
+  image's `docker/<image>/` does not hold homelab's merges while it waits: the digest PR that
+  carries it is a homelab bump too, and its check judges both.
+- **What is left.** A merge is read only while it is in the read's window of 48 hours
+  (`closed_lookback_hours`): one no digest PR carried by then gets no deploy check, and its
+  issues are left to the orphaned sweep.

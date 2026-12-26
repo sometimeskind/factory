@@ -18,11 +18,16 @@ and the run's record keeps the one it started with, which its end is read by.
    agent's environment), and the file is deleted once the start returns. Not
    `--setenv`/`Environment=` or `SetCredential=`: unit properties are world-readable
    (`systemctl show`, D-Bus).
-3. Write the run's record, `~/.local/state/factory/runs/<run>.json`: the manifest (run, item,
-   stage, seat, start, cap, session).
+3. Read the stage's result schema from the running board, with the dispatcher's token
+   (`result_schemas`, homelab#4166): what the run's result may hold. A board that can't be
+   reached or refuses the call fails the start, as a failed claim does: the run doesn't start.
+   Write the run's record, `~/.local/state/factory/runs/<run>.json`: the manifest (run, item,
+   stage, seat, start, cap, session) and that schema (`result_schema`), which the check before
+   the submit reads, so the run is checked against the copy it was given and nothing is
+   fetched again.
 4. Pack the kit (the manifest, the item, the harness's command line, the role, the system
-   prompt, the result check and its schema, for a review run the text of the issues its
-   PR references, read here with `core`'s `gh`, and for a deploy check why its release is
+   prompt, the result check and the schema of step 3, for a review run the text of the issues its
+   PR references with their trusted comments, read here with `core`'s `gh`, and for a deploy check why its release is
    refused, from the merged PR as `gh` reads it, #3657; for an assess run the probes of its
    issue's latest closed `work` item with its PR's merge time, #3680) and hand it on stdin to
    `sudo -n /usr/local/libexec/factory/factory-run start <run> <cap> <yes|no>`, the one
@@ -42,6 +47,23 @@ that could still be starting it) and younger than its stage's cap, is released a
 hit its cap is left to expire and count: its claim is past the cap in every tick after the one
 that collected it, and that one skips the runs its own `finish` removed.
 
+**The token's renewal** (`renew_tokens`, in every tick, before anything else of the
+dispatcher's and whatever the board says; homelab#3482): an installation token lasts an hour
+and a run may last longer. The run's record keeps what its token is, never the token
+(`github_token`: when it ends, and the repos and permissions GitHub granted). For each record
+whose token ends within `RENEW_WITHIN` and whose unit is running, a new token is minted for
+those repos and permissions (`tokens.renew`) and handed on stdin to
+`sudo -n factory-run token <run>`, which writes it as `factory` to `kit/github-token` of the
+run's directory, whole or not at all; the run's `gh` and git read that file on every call,
+before the unit's own credential (homelab's `ucore/factory/factory-gh.sh`). The wrapper
+refuses a run whose unit is not running, so a finished, stopped or unknown run gets none, and
+it finds the directory from the unit, so a token can reach no other run's. One
+`event=token run=… outcome=renewed expires=…` line per renewal. One that fails (the token
+call, a wrapper from before the verb, a unit that ended meanwhile) is one
+`event=token … outcome=failed` line, changes nothing for the run, and is tried again
+`RENEW_RETRY` later: not in the very next tick, since each try signs with the App's key, a
+1Password read. A record from before the field (a run an older tick started) is left alone.
+
 **The end** (`finish`, in every tick, as `core`): the unit is started with
 `RemainAfterExit=yes`, so a finished run stays `active (exited)` or `failed` with its result
 until the runner collects it, and nothing has to watch it in between: a tick is a oneshot,
@@ -59,6 +81,7 @@ harness's output, and then:
 | A result file that checks | Creates its items, then closes or releases with the run's token |
 | A result file that does not check, or that the board refuses | Releases as `result-refused`, which the board counts like an expiry, and logs why |
 | A deploy check's release the role forbids (`release_refused`, #3657) | Releases as `result-refused` without submitting it, logged as `outcome=release-refused` |
+| Every call of one tool failed, DEAD_TOOL_CALLS or more of them (a hollow run, homelab#3483) | Submits nothing, whatever result it left, and releases as `result-refused`, logged as `outcome=hollow` with the tools in `dead_tools` |
 | No result file | Releases as `result-refused`: it counts the same, and the seat is free in this tick, not when the claim runs out |
 | The run's board token is gone (a reboot empties `/run/user`) | Releases as `stopped` |
 
@@ -76,6 +99,14 @@ Then `factory-run remove` deletes the run's directory and unit, and the runner i
 token files. The record says what was done before the cleanup, so a cleanup that fails is
 tried again without submitting twice. Every line names the run, the item and the session,
 never a token or the item's text.
+
+**The record** (homelab#3979): each run collected, and each lost start the board released,
+is reported to the board with the dispatcher's token (`report_run`): the values its
+`event=run` line shows, by the board's names (`run_record`), names and counts only. A refused
+or failed call is an `event=error` line and changes nothing else: the run is closed or
+released and its line written all the same. The record is kept in the run's record until the
+board takes it, so a tick that collects the run again (a cleanup that failed) sends the same
+one, which the board answers `already-recorded`.
 """
 
 import asyncio
@@ -88,7 +119,7 @@ import subprocess
 import tarfile
 import tomllib
 import uuid
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -100,9 +131,11 @@ from . import (
     claude_code,
     egress,
     git_read,
+    incidents,
     result_check,
     ticket_caps,
     tickets,
+    tokens,
 )
 from . import usage as usage_module
 from .board import DispatcherBoard, RunBoard
@@ -110,10 +143,10 @@ from .config import Config, Repo, Seat
 from .dispatcher import USAGE_LIMIT_FLAG
 from .github import DEPENDENCY_AUTHORS, Merge
 from .secret import Secret
-from .tokens import GitHubToken
+from .tokens import GitHubToken, Mint
 
 # The run ID as new_run_id makes it; the wrapper checks the same shape.
-RUN_ID = re.compile(r"(assess|work|review|deploy-check|retro|health|digest)-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6}")
+RUN_ID = re.compile(r"(assess|work|review|deploy-check|plan|incident|retro|health|digest)-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6}")
 WRAPPER = Path("/usr/local/libexec/factory/factory-run")
 # Where a run's directory is, as the unit sees it (the wrapper's RUNS).
 FACTORY_RUNS = "/var/home/factory/runs"
@@ -135,6 +168,9 @@ REFUSED = "result-refused"
 # until the claim ran out, and the decision said the run "ran out of time".
 USAGE_LIMIT_REPEAT_REASON = "usage-limit-repeat"
 SUDO_TIMEOUT_SECONDS = 60
+# A seat's counts for the board's status (`progress`, homelab#4121): a view the tick never
+# waits on for long, so a wrapper that hangs costs a tick this much a seat, not a minute.
+PROGRESS_TIMEOUT_SECONDS = 10
 # A start waits for the unit's setup, which its TimeoutStartSec (4 minutes) bounds.
 START_TIMEOUT_SECONDS = 300
 # The wrapper's exit when the run left a collected name it won't hand back (its REFUSED).
@@ -151,6 +187,10 @@ GRAFANA_COUNTS = Path("/run/factory-grafana")
 GRAFANA_SOCKET = "/run/factory-grafana-mcp.sock"
 GRAFANA_MCP = {"mcpServers": {"grafana": {"type": "stdio", "command": "/usr/bin/socat",
                                           "args": ["STDIO", f"UNIX-CONNECT:{GRAFANA_SOCKET}"]}}}
+# A stage with `gateway = true` gets the tool gateway beside it (homelab#3991): a stdio
+# bridge the bootstrap installs root-owned, which reads the run's gateway token from the
+# unit's credentials and knows the endpoint itself. Neither is in the kit.
+GATEWAY_MCP = {"gateway": {"type": "stdio", "command": "/usr/local/libexec/factory/bin/gateway-mcp", "args": []}}
 # The critical namespaces, for the egress hooks in the kit: the gate's installed policy
 # (homelab's ucore/factory/, installed by its bootstrap), the one the gate itself reads, so the
 # two can't diverge and the program needs no homelab checkout beside it (#3254).
@@ -172,16 +212,33 @@ MODEL_BACKOFF_FILE = "model-backoff.json"
 MODEL_BACKOFF = timedelta(hours=6)
 MODEL_BACKOFF_MAX = timedelta(days=8)
 ROLE_FILES = ("AGENTS.md", claude_code.ROLE_SETTINGS)
-# The stages whose kit has `issue-items.json` (the board's `my_issue_items`, an assess run's tool).
-READS_ISSUE_ITEMS = frozenset({"assess"})
+# The stages whose kit has `issue-items.json` (the board's `my_issue_items`): assess, and plan,
+# which reads what was done about its issue before it writes the issue's Order list (homelab#4078).
+READS_ISSUE_ITEMS = frozenset({"assess", "plan"})
 # An assess run's probes (#3680): what the kit carries for the launcher's probe step, which
-# factory-run.sh looks for by this name.
+# factory-run.sh looks for by this name. The stages whose kit may carry it: the one whose role
+# has the probe step's script (`role/probes.py`).
 PROBES_FILE = "probes.json"
+PROBED = frozenset({"assess"})
+# A ticket's handoff note in the kit of its next run that starts a new session (homelab#3693).
+HANDOFF_FILE = "handoff.md"
+# A tool is dead in a run when every call of it failed, and there were at least this many
+# (homelab#3483, the operator's rule): one or two failed calls are a session's ordinary course.
+DEAD_TOOL_CALLS = 3
 # How much of the board's refusal of a result the log keeps (_refusal).
 REFUSAL_CHARS = 1000
 # A deploy check is never released this long after its merge: the role's step 4 closes it,
 # as stuck when it is not live (#3657).
 RELEASE_UNTIL = timedelta(hours=24)
+
+
+# A live run's GitHub token is renewed once it ends within this (homelab#3482), and a failed
+# renewal is tried again this much later: three tries before the token ends, each a 1Password
+# read and a token call.
+RENEW_WITHIN = timedelta(minutes=15)
+RENEW_RETRY = timedelta(minutes=5)
+# How long an installation token lasts, for a record whose `expires_at` can't be read.
+TOKEN_LIFETIME = timedelta(hours=1)
 
 
 class RunnerError(RuntimeError):
@@ -216,6 +273,13 @@ class Run:
     # For a review after the operator answered the decision its head's escalate block wrote:
     # that decision (`pull_requests.answered_decision`, #3746), as `item.json`'s `decision`.
     decision: dict[str, Any] | None = None
+    # The token the setup clones a repo the run only reads with (`tokens.mint_read`,
+    # homelab#4306), or None: the run has no such repo.
+    read_token: GitHubToken | None = None
+    # The run's token for the tool gateway, answered once by `claim` beside the board's
+    # (homelab#3991). None from a board that mints none: the run then starts without the
+    # gateway, whatever its stage says.
+    gateway_token: Secret | None = None
 
 
 class Runner(Protocol):
@@ -231,6 +295,11 @@ class Runner(Protocol):
 
     def has_runs(self) -> bool:
         """Whether a run was started and not cleaned up yet."""
+        ...
+
+    async def renew_tokens(self, mint: Mint, now: datetime) -> None:
+        """Renew the GitHub token of every live run whose token is about to end. Never
+        raises: a renewal that fails is logged and tried again."""
         ...
 
     async def release_lost(self, board: DispatcherBoard, running: list[dict[str, Any]], now: datetime) -> list[dict[str, Any]]:
@@ -264,6 +333,12 @@ class UnitState:
 Sudo = Callable[[list[str], bytes | None], bytes]
 Show = Callable[[str], UnitState]
 OpenRunBoard = Callable[[Secret], RunBoard]
+# A stage's result schema as the running board serves it (the dispatcher's `result_schemas`,
+# homelab#4166). The tick's own connection: called only while it is open, at a start.
+ResultSchemas = Callable[[str], Awaitable[dict[str, Any]]]
+# The board's pipeline items, open and closed since a time, over the same connection: the other
+# pages an incident run is shown (incidents.py, homelab#4070).
+PipelineItems = Callable[[str], Awaitable[list[dict[str, Any]]]]
 # The issue files for an item's kit (a review item's PR), or None for a stage that gets none.
 IssueFiles = Callable[[dict[str, Any]], dict[str, bytes] | None]
 # Whether an issue is closed, read as `core`: True, False, or None when GitHub did not say.
@@ -283,6 +358,11 @@ OnReview = Callable[[dict[str, Any], dict[str, Any]], None]
 TICKET_CHECK = timedelta(hours=1)
 
 
+def _run_time(run_id: str) -> datetime:
+    """The time in a run ID (RUN_ID): the tick that claimed it. Raises ValueError for none."""
+    return datetime.strptime(run_id.rsplit("-", 2)[1], "%Y%m%dT%H%M%SZ").replace(tzinfo=UTC)
+
+
 def unit_name(run_id: str) -> str:
     return f"factory-run-{run_id}.service"
 
@@ -294,7 +374,7 @@ def sudo_wrapper(args: list[str], stdin: bytes | None) -> bytes:
         ["sudo", "-n", str(WRAPPER), *args],
         input=stdin or b"",
         capture_output=True,
-        timeout=START_TIMEOUT_SECONDS if args[0] == "start" else SUDO_TIMEOUT_SECONDS,
+        timeout={"start": START_TIMEOUT_SECONDS, "progress": PROGRESS_TIMEOUT_SECONDS}.get(args[0], SUDO_TIMEOUT_SECONDS),
         check=False,
     )
     if done.returncode != 0:
@@ -363,18 +443,29 @@ def latest_probes(issue_items: Any) -> tuple[list[dict[str, Any]], dict[str, Any
 
 
 def page_key(item: dict[str, Any]) -> str | None:
-    """The page's key on an alert-born item (#3700): the alert group's `alert:<hash>`, which
-    the Alertmanager hook wrote; None on any other item."""
+    """The key a run on an item with no issue keys its operator items from. On an alert-born
+    item (#3700), the page's: the alert group's `alert:<hash>`, which the Alertmanager hook
+    wrote. On a bug-seen item (`fields.bug_seen`, homelab#3983), the item's own key, or
+    `bug-seen:<the closed item's ID>` when it has none, so a later wake on the same entry
+    gets the open operator item back. None on any other item."""
     key = item.get("key")
-    alert = (item.get("fields") or {}).get("alert")
-    return key if isinstance(alert, dict) and isinstance(key, str) else None
+    fields = item.get("fields") or {}
+    if isinstance(fields.get("alert"), dict):
+        return key if isinstance(key, str) else None
+    seen = fields.get("bug_seen")
+    if not isinstance(seen, dict):
+        return None
+    if isinstance(key, str):
+        return key
+    closed = seen.get("item")
+    return f"bug-seen:{closed}" if isinstance(closed, str) and re.fullmatch(r"[a-z0-9]{8}", closed) else None
 
 
 def keyed_on_page(creates: list[dict[str, Any]], page: str | None) -> list[dict[str, Any]]:
-    """The result's creates with a key on each operator item an alert-born run wrote with
-    neither ticket nor key (#3700). The board needs one or the other, and the item has no
-    issue. The page's own key won't do: the board keeps one open item per key, and the item
-    the run holds is open under it, so the create would answer with that item. So the n-th
+    """The result's creates with a key on each operator item an alert-born (#3700) or a
+    bug-seen (homelab#3983) run wrote with neither ticket nor key. The board needs one or the
+    other, and the item has no issue. The page's own key won't do: the board keeps one open
+    item per key, and the item the run holds is open under it, so the create would answer with that item. So the n-th
     such item is `<page>:operator` (then `-2`, …): a later run on the same page that writes
     it again gets the open one back."""
     if page is None:
@@ -447,6 +538,12 @@ def _wanted(data: dict[str, Any]) -> str:
     return ",".join(f"{want['capability']}:{want['effect']}" for want in wants)
 
 
+def dead_tools(tools: dict[str, list[int]] | None) -> list[str]:
+    """The tools of which every call failed, DEAD_TOOL_CALLS or more: what makes a run hollow.
+    None (the calls could not be counted) names none."""
+    return sorted(name for name, (calls, failed) in (tools or {}).items() if calls >= DEAD_TOOL_CALLS and failed >= calls)
+
+
 def _friction(data: dict[str, Any]) -> str:
     """What a run's close says cost it (`friction`, on every stage's result, homelab#3907),
     for its `event=run` line: `<kind>:<cost>` each, like `_wanted`. Both are words off the
@@ -455,6 +552,111 @@ def _friction(data: dict[str, Any]) -> str:
     close = data.get("close")
     costs = close.get("friction", []) if isinstance(close, dict) else []
     return ",".join(f"{cost['kind']}:{cost['cost']}" for cost in costs)
+
+
+# The board's patterns and bounds for a run's record (factory-board's `RunRecord` in kinds.py,
+# migrations 0025 and 0026): a value outside them is left out of the record (homelab#3979).
+RECORD_STATE = re.compile(r"[a-z][a-z0-9-]{0,39}")
+RECORD_HARNESS_END = re.compile(r"[a-z][a-z0-9_-]{0,39}")
+RECORD_MODEL = re.compile(r"[a-z0-9][a-z0-9.-]{0,79}(\[[a-z0-9]{1,8}\])?")
+RECORD_MAX_POINTS = 1000
+RECORD_MAX_MINUTES = 2880
+RECORD_MAX_COST_USD = 1000
+RECORD_MAX_COUNT = 1_000_000
+RECORD_MAX_WANTS = 5
+RECORD_MAX_WHY = 300
+# The run line's window fields, sent as they are.
+RECORD_WINDOWS = ("w5_start", "w5_end", "w7_start", "w7_end")
+# The Grafana gate's counts in the order the run line shows them (`_grafana_line`).
+RECORD_GRAFANA = ("calls", "gated", "refused")
+
+
+def _record_state(value: Any, pattern: re.Pattern[str]) -> str | None:
+    """A state name off the run line in the board's spelling: a `:` (`released:<reason>`,
+    `error:<detail>`) becomes `-`. None when it still does not fit the board's pattern."""
+    if not isinstance(value, str):
+        return None
+    value = value.replace(":", "-")
+    return value if pattern.fullmatch(value) else None
+
+
+def _record_number(value: Any, limit: int, whole: bool) -> int | float | None:
+    """A number off the run line within the board's bound, or None."""
+    if isinstance(value, bool):
+        return None
+    try:
+        number = int(value) if whole else float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    # A NaN is neither above 0 nor below the limit.
+    return number if 0 <= number <= limit else None
+
+
+def _record_grafana(value: Any) -> dict[str, int] | None:
+    """The run line's `calls/gated/refused` as counts by name; None for `-` (no call)."""
+    parts = value.split("/") if isinstance(value, str) else []
+    counts = [_record_number(part, RECORD_MAX_COUNT, whole=True) for part in parts]
+    if len(counts) != len(RECORD_GRAFANA) or any(count is None for count in counts):
+        return None
+    return dict(zip(RECORD_GRAFANA, counts, strict=True))
+
+
+def _record_wanted(wants: Any) -> list[dict[str, str]] | None:
+    """The close's `wanted` as the board's record takes it: each want's capability, effect and
+    why, the three fields the board's `Want` requires. The result passed its schema and was
+    closed with them; a list that is not that shape any more is left out whole."""
+    if not isinstance(wants, list) or not 0 < len(wants) <= RECORD_MAX_WANTS:
+        return None
+    out = []
+    for want in wants:
+        fields = [want.get(name) for name in ("capability", "effect", "why")] if isinstance(want, dict) else []
+        if len(fields) != 3 or not all(isinstance(field, str) and field for field in fields):
+            return None
+        if len(fields[2]) > RECORD_MAX_WHY:
+            return None
+        out.append({"capability": fields[0], "effect": fields[1], "why": fields[2]})
+    return out if len({want["capability"] for want in out}) == len(out) else None
+
+
+def run_record(run_id: str, fields: dict[str, Any], wanted: Any = None) -> dict[str, Any] | None:
+    """The record of a collected run for the board's `report_run` (homelab#3979): the values
+    its `event=run` line shows (`fields`), by the board's names: `outcome`, `minutes`,
+    `cost_usd`, the four window points, `model`, `harness_end` (the line's `harness`),
+    `grafana` (its `calls/gated/refused` as counts), `egress` (`ok` or `full` as a count of
+    `full`) and `wanted` (the close's own list, `wanted`, when the line names it). Nothing
+    else of the line or the result: no text from the run's stream, no error text.
+
+    A field the line lacks, or whose value is outside the board's patterns and bounds, is
+    left out and the rest is sent. Without an outcome and minutes, which the board requires,
+    there is no record (None)."""
+    outcome = _record_state(fields.get("outcome"), RECORD_STATE)
+    minutes = _record_number(fields.get("minutes"), RECORD_MAX_MINUTES, whole=True)
+    if outcome is None or minutes is None:
+        return None
+    record: dict[str, Any] = {"run": run_id, "outcome": outcome, "minutes": minutes}
+    cost = _record_number(fields.get("cost_usd"), RECORD_MAX_COST_USD, whole=False)
+    if cost is not None:
+        record["cost_usd"] = cost
+    for name in RECORD_WINDOWS:
+        points = _record_number(fields.get(name), RECORD_MAX_POINTS, whole=True)
+        if points is not None:
+            record[name] = points
+    model = fields.get("model")
+    if isinstance(model, str) and RECORD_MODEL.fullmatch(model):
+        record["model"] = model
+    harness = _record_state(fields.get("harness"), RECORD_HARNESS_END)
+    if harness is not None:
+        record["harness_end"] = harness
+    grafana = _record_grafana(fields.get("grafana"))
+    if grafana is not None:
+        record["grafana"] = grafana
+    egress = fields.get("egress")
+    if egress in ("ok", "full"):
+        record["egress"] = {"full": int(egress == "full")}
+    wants = _record_wanted(wanted) if fields.get("wanted") else None
+    if wants is not None:
+        record["wanted"] = wants
+    return record
 
 
 def release_refused(fields: dict[str, Any], merge: Merge | None, repo: Repo | None, now: datetime) -> list[str]:
@@ -509,11 +711,20 @@ def prompt(manifest: dict[str, Any]) -> str:
             else ""
         )
         + (
-            # A ticket whose last run named no session (#3242: a `--bg` run that hit its cap).
+            # A ticket whose last run named no session (#3242: a `--bg` run that hit its cap),
+            # or one in the `handoff` arm (homelab#3693).
             f" An earlier run of this ticket, {manifest['resumes']}, worked in this same directory:"
             " its clones and branches are as it left them, but its conversation is not yours. This"
             " is a new run with a new item; read kit/item.json first."
             if manifest.get("resumes") and not manifest.get("resume", True)
+            else ""
+        )
+        + (
+            # The ticket's handoff note (homelab#3693), in the kit when the session is new.
+            f" The ticket's earlier run {manifest['handoff_run']} left a handoff note for you in"
+            " kit/handoff.md: read it after kit/item.json. It says what was so when that run"
+            " ended; the branch, the pull request and your item say what is so now."
+            if manifest.get("handoff_run")
             else ""
         )
         + (
@@ -605,26 +816,33 @@ def kit(
     item: dict[str, Any],
     agent: dict[str, Any],
     role: Path,
-    schema: Path,
+    schema: dict[str, Any],
     issues: dict[str, bytes] | None = None,
     issue_items: dict[str, Any] | None = None,
     mcp: dict[str, Any] | None = None,
     critical_namespaces: list[str] | None = None,
     refused: list[str] | None = None,
     probes: dict[str, Any] | None = None,
+    handoff: str | None = None,
+    pages: dict[str, Any] | None = None,
 ) -> bytes:
     """The files a run starts from, as a tar for the wrapper's stdin. They are unpacked into
     the run's `kit/`, which the unit mounts read-only, so the agent can't change its own
-    role, settings or check. `issues` is for a stage that reads the issue's text (review):
+    role, settings or check. `schema` is the stage's result schema as the board served it, as
+    `check/result.schema.json`. `issues` is for a stage that reads the issue's text (review):
     its `issues/` directory is there even when it is empty, so "no issue" is not a guess.
-    `issue_items` is for an assess run: the board's `my_issue_items` as `issue-items.json`.
+    `issue_items` is for an assess or a plan run: the board's `my_issue_items` as
+    `issue-items.json`.
     `mcp` is the run's `--mcp-config`, as `mcp.json` (a stage with Grafana). `refused` is for
     a deploy check: why its release is refused (`release_refused`), as `check/release.json`,
     which its result check reads. `probes` is for an assess run whose issue's latest closed
     `work` item carries probes (#3680): as `probes.json`, which the launcher's probe step
     (`role/probes.py`) runs before the model starts, writing `probe-results.json` beside it.
-    Every kit has the egress hooks' script and the critical namespaces they read (none:
-    every read counts as critical)."""
+    `handoff` is for a `work` run of a ticket that does not resume the session before it
+    (homelab#3693): the ticket's latest handoff note, as `handoff.md`. `pages` is for an incident run:
+    the other pages, as `incidents.json` (incidents.py). Every kit has the
+    egress hooks' script and the critical namespaces they read (none: every read counts as
+    critical)."""
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w") as archive:
         _add(archive, "manifest.json", json.dumps(manifest, indent=1).encode())
@@ -646,7 +864,7 @@ def kit(
         _add(archive, "check/result_check.py", Path(result_check.__file__).read_bytes())
         # A run's only way to git: the roles allow this script and deny `git` (#3229).
         _add(archive, "check/git_read.py", Path(git_read.__file__).read_bytes())
-        _add(archive, "check/result.schema.json", schema.read_bytes())
+        _add(archive, "check/result.schema.json", (json.dumps(schema, indent=2, sort_keys=True) + "\n").encode())
         if refused is not None:
             _add(archive, f"check/{result_check.RELEASE_FILE}", json.dumps({"refused": refused}, indent=1).encode())
         # The role's hooks: what the run read, and what it may write out (#3275).
@@ -661,6 +879,10 @@ def kit(
             _add(archive, "issue-items.json", json.dumps(issue_items, indent=1).encode())
         if probes is not None:
             _add(archive, PROBES_FILE, json.dumps(probes, indent=1).encode())
+        if handoff is not None:
+            _add(archive, HANDOFF_FILE, handoff.encode())
+        if pages is not None:
+            _add(archive, incidents.KIT_FILE, json.dumps(pages, indent=1).encode())
         if issues is not None:
             _add_dir(archive, "issues")
             for name in sorted(issues):
@@ -731,7 +953,14 @@ class SystemdRunner:
         on_review: OnReview | None = None,
         grafana_counts: Path = GRAFANA_COUNTS,
         grafana_policy: Path = GRAFANA_POLICY,
+        result_schemas: ResultSchemas | None = None,
+        pipeline_items: PipelineItems | None = None,
     ) -> None:
+        # The other pages for an incident run's kit (homelab#4070). None shows it none.
+        self._pipeline_items = pipeline_items
+        # The stage's result schema from the running board, at a start (homelab#4166). None
+        # starts nothing: no run is given a schema the board did not serve.
+        self._result_schemas = result_schemas
         self._grafana_counts = grafana_counts
         self._grafana_policy = grafana_policy
         # Told of every review the board took the close of (shadow.py, #3410).
@@ -803,27 +1032,50 @@ class SystemdRunner:
         if problem:
             raise RunnerError(f"the {stage} role can't run on {harness.NAME}: {problem}")
 
-    def _paths(self, stage: str) -> tuple[Path, Path]:
+    def _role(self, stage: str) -> Path:
         """The stage's role directory (factory/roles/<stage>: one role per stage until
-        stage.toml names one) and its result schema."""
+        stage.toml names one)."""
         role = self._definition / "roles" / stage
-        schema = self._definition / "results" / f"{stage}.json"
         needed = ("AGENTS.md", self._stage_harness(stage).ROLE_SETTINGS)
-        missing = [str(path) for path in [*(role / name for name in needed), schema] if not path.is_file()]
+        missing = [str(path) for path in (role / name for name in needed) if not path.is_file()]
         if missing:
             raise RunnerError(f"the {stage} stage has no {', '.join(missing)}")
-        return role, schema
+        return role
+
+    async def _result_schema(self, stage: str) -> dict[str, Any]:
+        """The stage's result schema as the running board serves it now (homelab#4166),
+        checked as the run's own check reads it. Raises when there is no board to ask, the
+        board refuses or can't be reached, or its answer is not the stage's schema: the run
+        is then not started. An incident run's has its `work` from the assess stage's
+        (incidents.schema)."""
+        if self._result_schemas is None:
+            raise RunnerError(f"no board to read the {stage} stage's result schema from")
+        served = result_check.parse_schema(await self._result_schemas(stage), "the board's result_schemas", stage)
+        if stage != incidents.STAGE:
+            return served
+        assess = result_check.parse_schema(await self._result_schemas("assess"), "the board's result_schemas", "assess")
+        return result_check.parse_schema(incidents.schema(served, assess), "the incident stage's schema", stage)
+
+    async def _pages(self, item: dict[str, Any]) -> dict[str, Any] | None:
+        """The other pages for an incident run's kit, from the board as it is now."""
+        if self._pipeline_items is None:
+            return None
+        since = (datetime.now(UTC) - self._cfg.item_lookback).isoformat()
+        return incidents.others(await self._pipeline_items(since), item)
 
     async def start(self, run: Run) -> None:
         stage = run.item["kind"]
         if not RUN_ID.fullmatch(run.run_id) or not run.run_id.startswith(f"{stage}-"):
             raise RunnerError(f"{run.run_id} is not a run ID of the {stage} stage")
-        role, schema = self._paths(stage)
+        role = self._role(stage)
         self._role_problem(stage, role)
         async with self._open_board(run.run_token) as board:
             item = await board.my_item()
-            # An assess run reads what was done about its issue, and never sees the board.
-            issue_items = await board.my_issue_items() if stage in READS_ISSUE_ITEMS else None
+            # An assess or a plan run reads what was done about its issue, and never sees the board.
+            # An item with no subject (a bug seen in passing) has nothing to read: the board
+            # refuses my_issue_items for it, and its kit has no `issue-items.json` (homelab#4143).
+            reads = stage in READS_ISSUE_ITEMS and run.item.get("subject") is not None
+            issue_items = await board.my_issue_items() if reads else None
         if item.get("id") != run.item["id"]:
             raise RunnerError(f"my_item answered {item.get('id')}, not {run.item['id']}")
         ticket = tickets.of(self._tickets, run.item)
@@ -831,8 +1083,12 @@ class SystemdRunner:
             # The reconciler supersedes the ticket's items and asks the operator; one listed
             # before it did is released, as a failed start, and goes no further.
             raise RunnerError(f"the ticket on {ticket['issue']['repo']}#{ticket['issue']['number']} is at its cap")
+        # What the run's result may hold, from the running board (homelab#4166): in the kit,
+        # and in the record for the check before the submit.
+        schema = await self._result_schema(stage)
         # A ticket with a parked directory starts there: with its session, or with a new one
-        # when its last run named none (#3242).
+        # when its last run named none (#3242) or the ticket is in the `handoff` arm
+        # (homelab#3693).
         if ticket is not None and ticket.get("home"):
             try:
                 await self._start_in(run, item, issue_items, role, schema, ticket)
@@ -845,13 +1101,18 @@ class SystemdRunner:
                 tickets.keep(self._tickets, ticket)
         await self._start_in(run, item, issue_items, role, schema, None if ticket is None else ticket)
 
-    async def _start_in(self, run: Run, item: dict[str, Any], issue_items: Any, role: Path, schema: Path, ticket: dict[str, Any] | None) -> None:
-        """Start the run: in its ticket's parked directory with the ticket's session when
-        the ticket has one, else in a directory of its own with a new session."""
+    async def _start_in(
+        self, run: Run, item: dict[str, Any], issue_items: Any, role: Path, schema: dict[str, Any], ticket: dict[str, Any] | None
+    ) -> None:
+        """Start the run: in its ticket's parked directory when the ticket has one, with the
+        ticket's session when it has one and the ticket's arm is `resume` (homelab#3693), else
+        with a new one; or in a directory of its own with a new session."""
         stage = run.item["kind"]
         harness = self._stage_harness(stage)
         home = ticket.get("home") if ticket else None
-        resume = bool(home and ticket and ticket.get("session_id"))
+        # A continuation's arm, for the run line: the config's, or by the issue under `split`.
+        arm = tickets.arm(self._cfg.continuation, ticket) if home and ticket else None
+        resume = bool(home and ticket and ticket.get("session_id")) and arm == "resume"
         if resume:
             session_id = ticket["session_id"]
         elif getattr(harness, "SESSION_FROM_END", False):
@@ -892,10 +1153,26 @@ class SystemdRunner:
             # line and the usage-limit end read it.
             "model": model,
         }
+        if run.read_token is not None:
+            # The repo the run only reads (homelab#4306): the setup clones it whole, with the
+            # read token. Not in a manifest without one, which is as it was.
+            manifest["clone_read"] = list(run.read_token.repositories)
         if home:
             manifest["resumes"] = home
             # Whether the session goes on, or a new one starts in the parked directory.
             manifest["resume"] = resume
+            # The arm the ticket is in (homelab#3693): the run line says which ran.
+            manifest["continuation"] = arm
+        # The ticket's latest handoff note (homelab#3693), for a run of the ticket that does not
+        # go on in the session that wrote it: in the kit as `handoff.md`, and the prompt names
+        # the run that wrote it. A resumed run has the conversation itself.
+        handoff = ticket.get("handoff") if ticket is not None and not resume else None
+        if isinstance(handoff, str):
+            # Under a key of its own: the manifest is the run's record, whose `handoff` is only
+            # ever the run's own note (homelab#4082).
+            manifest["handoff_run"] = str(ticket.get("handoff_run") or "-")
+        else:
+            handoff = None
         if ticket is not None:
             # The ticket's cap and what its runs used toward it, for the run's limits (#3859):
             # the ticket's own count, so a resumed run is told its earlier runs' points.
@@ -903,6 +1180,11 @@ class SystemdRunner:
             manifest["ticket_points_used"] = ticket_caps.used(ticket)
         grafana = self._cfg.stages[stage].grafana
         manifest["grafana"] = grafana
+        # The tool gateway, for a stage that has it and a claim that came with its token.
+        gateway = self._cfg.stages[stage].gateway and run.gateway_token is not None
+        manifest["gateway"] = gateway
+        servers = (GRAFANA_MCP["mcpServers"] if grafana else {}) | (GATEWAY_MCP if gateway else {})
+        mcp = {"mcpServers": servers} if servers else None
         job = claude_code.AgentJob(
             run_dir=run_dir,
             role_dir=f"{run_dir}/kit/role",
@@ -911,14 +1193,17 @@ class SystemdRunner:
             session_id=session_id or "",
             resume=resume,
             model=None if model == role_model else model,
-            mcp_config=f"{run_dir}/kit/mcp.json" if grafana else None,
+            mcp_config=f"{run_dir}/kit/mcp.json" if mcp else None,
+            tools=self._cfg.stages[stage].tools,
+            static_system_prompt=self._cfg.stages[stage].static_system_prompt,
         )
         try:
             agent = {"harness": harness.NAME, "argv": harness.argv(job)}
         except ValueError as exc:
             # A ticket's session that is not one (claude_bg.SESSION_ID): the start begins again.
             raise RunnerError(str(exc)) from None
-        # Read as `core`, with the App's token: the run's own token can't read issues. From the
+        # Read as `core`, with the App's token: a run's own token reads no issues, but for the
+        # review's, in its PR's repo and homelab (a done-when fact, homelab#3952). From the
         # item as the dispatcher listed it, not the board's fresh answer: the same fields.
         issues = await asyncio.to_thread(self._issue_files, run.item)
         if stage == "deploy-check" and run.alongside:
@@ -932,18 +1217,32 @@ class SystemdRunner:
         # A deploy check's releases the role forbids, read as `core` (#3657): in the kit for
         # the run's own check, and in the record for the check before the submit.
         refused = await asyncio.to_thread(self._release_refused, item) if stage == "deploy-check" else None
-        # The probes of the issue's latest closed work item, run before the model (#3680).
-        probes = await asyncio.to_thread(self._probes, issue_items) if issue_items is not None else None
+        # The probes of the issue's latest closed work item, run before the model (#3680): an
+        # assess run's only, whose role has the probe step's script. A plan run reads the same
+        # items and runs no probe (homelab#4078).
+        probes = await asyncio.to_thread(self._probes, issue_items) if issue_items is not None and stage in PROBED else None
+        # The other pages, for a run that works one (homelab#4070).
+        pages = await self._pages(item) if stage == incidents.STAGE else None
         packed = kit(
             manifest, item, agent, role, schema, issues, issue_items,
-            GRAFANA_MCP if grafana else None, self.critical_namespaces(), refused, probes,
+            mcp, self.critical_namespaces(), refused, probes, handoff, pages,
         )
         secrets = self._secrets / run.run_id
         github = secrets / "github-token"
+        github_read = secrets / "github-read-token"
+        gateway_file = secrets / "gateway-token"
         try:
             _write_private(secrets / "board-token", run.run_token.reveal())
             if run.github_token is not None:
                 _write_private(github, run.github_token.token.reveal())
+            if run.read_token is not None:
+                if run.github_token is None:
+                    raise RunnerError("a read token goes with a run's own token, and this run has none")
+                _write_private(github_read, run.read_token.token.reveal())
+            if gateway and run.gateway_token is not None:
+                # For the unit's LoadCredential=, as the GitHub token: the wrapper loads it
+                # when the file is there, and only the gateway's bridge reads it.
+                _write_private(gateway_file, run.gateway_token.reveal())
             # The record only: the kit's manifest is what the launcher and the run read.
             start = {} if run.usage is None else {"usage_start": usage_module.as_json(run.usage)}
             # The ticket's issue, so the run's end knows whose it is.
@@ -952,10 +1251,21 @@ class SystemdRunner:
             # review is closed, and the board item is closed by then.
             reviewed = {"item": item} if self._cfg.stages[stage].shadows else {}
             release = {} if refused is None else {"release_refused": refused}
-            # An alert-born item's key, for the keys of the operator items it writes (#3700).
+            # An alert-born or a bug-seen item's key, for the keys of the operator items it
+            # writes (#3700, homelab#3983).
             page = {} if page_key(item) is None else {"page_key": page_key(item)}
-            _write_whole(self._records / f"{run.run_id}.json", manifest | start | whose | reviewed | release | page)
+            # The schema the kit has, for the check before the submit (homelab#4166).
+            checked = {"result_schema": schema}
+            # What the run's GitHub token is, never the token, for its renewal (homelab#3482).
+            github_held = {} if run.github_token is None else {"github_token": tokens.held(run.github_token)}
+            _write_whole(
+                self._records / f"{run.run_id}.json",
+                manifest | start | whose | reviewed | release | page | checked | github_held,
+            )
             has_token = "yes" if run.github_token is not None else "no"
+            if run.read_token is not None:
+                # A wrapper from before the flag refuses it, and the start fails (homelab#4306).
+                has_token = "yes+read"
             parked = [home] if home else []
             await asyncio.to_thread(self._sudo, ["start", run.run_id, str(run.cap_minutes), has_token, *parked], packed)
         except Exception:
@@ -963,8 +1273,65 @@ class SystemdRunner:
             self._forget(run.run_id)
             raise
         finally:
-            # PID 1 has read it by the time the start returns (Type=exec).
+            # PID 1 has read them by the time the start returns (Type=exec).
             github.unlink(missing_ok=True)
+            github_read.unlink(missing_ok=True)
+            gateway_file.unlink(missing_ok=True)
+
+    def _renewal_due(self, record: dict[str, Any], now: datetime) -> bool:
+        """Whether the record's token ends within RENEW_WITHIN (or has ended: the run may
+        still be going) and no try was made in the last RENEW_RETRY."""
+        held = record.get("github_token")
+        if not isinstance(held, dict) or "handled" in record:
+            return False
+        try:
+            expires = datetime.fromisoformat(str(held.get("expires_at")))
+            if expires.tzinfo is None:
+                raise ValueError
+        except ValueError:
+            # GitHub's answer had no time the record could keep: an hour from the start.
+            try:
+                expires = datetime.fromisoformat(str(record.get("started_at"))) + TOKEN_LIFETIME
+            except (ValueError, TypeError):
+                return False
+        try:
+            tried = datetime.fromisoformat(str(held.get("tried_at")))
+        except ValueError:
+            tried = None
+        try:
+            return expires - now <= RENEW_WITHIN and (tried is None or now - tried >= RENEW_RETRY)
+        except TypeError:
+            return False
+
+    async def renew_tokens(self, mint: Mint, now: datetime) -> None:
+        """Renew the GitHub token of every live run whose token ends within RENEW_WITHIN
+        (homelab#3482, the module's "The token's renewal"). The new token goes from the token
+        call to the wrapper's stdin and nowhere else: no file of `core`'s, no argument, no
+        log line."""
+        for record in self.records():
+            if not self._renewal_due(record, now):
+                continue
+            run_id = record["run_id"]
+            held = record["github_token"]
+            new: GitHubToken | None = None
+            try:
+                state = await asyncio.to_thread(self._show, run_id)
+                if not (state.active == "active" and state.sub == "running"):
+                    # Not started yet, or over: `finish` has it from here.
+                    continue
+                # Kept before the try, so a tick killed in it is not tried again at once.
+                held["tried_at"] = now.isoformat(timespec="seconds")
+                _write_whole(self._records / f"{run_id}.json", record)
+                new = await asyncio.to_thread(tokens.renew, held.get("repositories"), held.get("permissions"), mint)
+                await asyncio.to_thread(self._sudo, ["token", run_id], new.token.reveal().encode())
+                record["github_token"] = tokens.held(new)
+                _write_whole(self._records / f"{run_id}.json", record)
+                _line(event="token", run=run_id, outcome="renewed", expires=_word(new.expires_at))
+            except Exception as exc:  # noqa: BLE001 - logged and tried again; the run goes on
+                said = f"{type(exc).__name__}: {exc}"
+                if new is not None:
+                    said = said.replace(new.token.reveal(), "***")
+                _line(event="token", run=run_id, outcome="failed", error=json.dumps(said[:200]))
 
     def _release_refused(self, item: dict[str, Any]) -> list[str]:
         """Why this deploy check's run may not release (`release_refused`), from the PR as
@@ -1032,11 +1399,11 @@ class SystemdRunner:
         starts past it."""
         if not RUN_ID.fullmatch(run_id) or run_id in self._removed:
             return None
-        stage, stamp, _ = run_id.rsplit("-", 2)
+        stage = run_id.rsplit("-", 2)[0]
         if stage not in self._cfg.stages or (self._records / f"{run_id}.json").exists():
             return None
         try:
-            age = now - datetime.strptime(stamp, "%Y%m%dT%H%M%SZ").replace(tzinfo=UTC)
+            age = now - _run_time(run_id)
         except ValueError:
             return None
         return stage if START_LOST_AFTER < age < timedelta(minutes=self._cfg.stages[stage].cap_minutes) else None
@@ -1062,15 +1429,18 @@ class SystemdRunner:
             released = await self._release(board, str(claim.get("item")), START_FAILED)
             if released == "no":
                 held.append(claim)
-            _line(
-                event="run",
-                run=run_id,
-                item=claim.get("item"),
-                stage=stage,
-                seat=claim.get("seat") or "-",
-                outcome="start-lost" if released == "no" else "released",
-                released="no" if released == "no" else "start-lost",
-            )
+            fields = {
+                "outcome": "start-lost" if released == "no" else "released",
+                "released": "no" if released == "no" else "start-lost",
+                # How long the claim held its seat, from the claim's tick (its run ID's time).
+                "minutes": str(max(round((now - _run_time(run_id)).total_seconds() / 60), 0)),
+            }
+            _line(event="run", run=run_id, item=claim.get("item"), stage=stage, seat=claim.get("seat") or "-", **fields)
+            # A claim the board did not release is looked at again next tick: it is recorded
+            # once it is released, so a later tick's minutes can't make a second record.
+            report = run_record(run_id, fields) if released != "no" else None
+            if report is not None:
+                await self._send_report(board, report)
         return held
 
     def records(self) -> list[dict[str, Any]]:
@@ -1090,7 +1460,8 @@ class SystemdRunner:
         once (`usage.once`): two runs collected in one tick have the same end, and a start
         in this tick the same reading. The operator's sessions move the windows too: the
         difference is the run's only when nothing else ran. With both readings the run's
-        points go to the factory's own ledger (#3753, `usage.spend`), which `own-share` reads."""
+        points go to the factory's own ledger (#3753, `usage.spend`), which `own-share` reads;
+        the end's alone still lowers a ledger above it (homelab#4281, `usage.capped`)."""
         said: dict[str, str] = {}
         start: usage_module.Reading | None = None
         try:
@@ -1109,19 +1480,21 @@ class SystemdRunner:
                 # The result is submitted already: a reading that can't be kept never leaves
                 # the run unhandled, to be submitted again.
                 _line(event="error", error=json.dumps(f"runner: usage.json not written: {str(exc)[:120]}"))
-            if start is not None:
-                said |= self._spent(start, end)
+            said |= self._spent(start, end)
         return said
 
-    def _spent(self, start: usage_module.Reading, end: usage_module.Reading) -> dict[str, str]:
+    def _spent(self, start: usage_module.Reading | None, end: usage_module.Reading) -> dict[str, str]:
         """Add a run's points to the factory's own ledger, and say on the run line where the
-        ledger stands after it. A ledger that can't be read is not written over, since that
-        would lift the gate; that one, and one that can't be written, is an `event=error`
-        line and never leaves the run unhandled."""
+        ledger stands after it. Without a reading before the start no points are known, and
+        the ledger is only lowered to the end's (homelab#4281). A ledger that can't be read is
+        not written over, since that would lift the gate; that one, and one that can't be
+        written, is an `event=error` line and never leaves the run unhandled."""
         path = self._state_dir / usage_module.OWN_FILE
         try:
-            own = usage_module.spend(usage_module.load_own(path), start, end)
-            usage_module.store_own(path, own)
+            before = usage_module.load_own(path)
+            own = usage_module.capped(before, end) if start is None else usage_module.spend(before, start, end)
+            if own != before:
+                usage_module.store_own(path, own)
         except (OSError, usage_module.Unreadable) as exc:
             said = "can't be read" if isinstance(exc, usage_module.Unreadable) else str(exc)[:120]
             _line(event="error", error=json.dumps(f"runner: {usage_module.OWN_FILE} not written: {said}"))
@@ -1178,6 +1551,9 @@ class SystemdRunner:
                     continue
                 if "handled" not in record:
                     fields = await self._handle(record, state, board)
+                    # The close's own `wanted`, for the board's record: `_ticket_after` takes
+                    # `closed_with` off the record.
+                    closed = record.get("closed_with")
                     if self._on_review is not None and record["stage"] == "review" and fields.get("outcome") == "closed":
                         try:
                             self._on_review(record, fields)
@@ -1192,13 +1568,26 @@ class SystemdRunner:
                     except (KeyError, ValueError, TypeError):
                         pass
                     record["handled"] = fields["outcome"]
+                    # Kept with the record, so a tick that collects the run again after a
+                    # failed call sends the same one (homelab#3979).
+                    report = run_record(run_id, fields, closed.get("wanted") if isinstance(closed, dict) else None)
+                    if report is not None:
+                        record["report"] = report
+                    else:
+                        _line(event="error", error=json.dumps(f"report_run {run_id}: no record sent: the run line has no outcome or minutes the board takes"))
                     _write_whole(self._records / f"{run_id}.json", record)
                     _line(event="run", run=run_id, item=record["item_id"], stage=record["stage"], seat=record["seat"], **fields)
+                if "report" in record:
+                    await self._report(board, record)
                 # A ticket's run is parked for the ticket's next run; any other is removed.
-                # A unit that is gone took nothing a later tick could park.
+                # A unit that is gone (a stop, a reboot) left its directory kitted: it is parked
+                # by its home, the run the directory is named after, since the launcher finds a
+                # gone unit's directory by that name (homelab#4118).
                 if record.get("ticket") is None:
                     await asyncio.to_thread(self._sudo, ["remove", run_id], None)
-                elif not state.gone:
+                elif state.gone:
+                    await asyncio.to_thread(self._sudo, ["park", record.get("resumes") or run_id], None)
+                else:
                     await asyncio.to_thread(self._sudo, ["park", run_id], None)
                 self._forget(run_id)
                 self._removed.add(run_id)
@@ -1245,9 +1634,15 @@ class SystemdRunner:
             tickets.window_points(fields),
             cost,
             counts,
+            # Off the record once the ticket has it: the ticket file is where it is kept.
+            (record["run_id"], record.pop("handoff")) if isinstance(record.get("handoff"), str) else None,
         )
         tickets.keep(self._tickets, after)
+        # A run that started in the ticket's parked directory says which arm it ran in
+        # (homelab#3693); a ticket's first run, and one started fresh, has none.
+        arm = record.get("continuation")
         return {
+            **({"continuation": arm} if arm in ("resume", "handoff") else {}),
             "ticket": f"{issue['repo']}#{issue['number']}",
             "ticket_runs": str(after["runs"]),
             "ticket_points": str(after["points"]),
@@ -1264,6 +1659,25 @@ class SystemdRunner:
     def _scrub(self, text: str, run_id: str) -> str:
         token = self._token(run_id)
         return text if token is None else text.replace(token.reveal(), "***")
+
+    async def _report(self, board: DispatcherBoard, record: dict[str, Any]) -> None:
+        """Send the run's record to the board (`report_run`, homelab#3979), as it was kept
+        when the run was collected. A refused or failed call never fails the collect: it is
+        an `event=error` line, and the record stays for a tick that collects the run again
+        (a cleanup that failed), which sends the same one. `already-recorded` is no error."""
+        sent = await self._send_report(board, record["report"])
+        if sent:
+            record.pop("report")
+            _write_whole(self._records / f"{record['run_id']}.json", record)
+
+    async def _send_report(self, board: DispatcherBoard, report: dict[str, Any]) -> bool:
+        """The dispatcher's `report_run`. Whether the board took it."""
+        try:
+            await board.report_run(report)
+            return True
+        except Exception as exc:  # noqa: BLE001 - the board's message is the record
+            _line(event="error", error=json.dumps(f"report_run {report['run']}: {type(exc).__name__}: {str(exc)[:200]}"))
+            return False
 
     async def _release(self, board: DispatcherBoard, item_id: str, reason: str) -> str:
         """The dispatcher's release. One the board refuses (the claim ran out, the item was
@@ -1340,6 +1754,20 @@ class SystemdRunner:
         if session:
             record["session_id"] = fields["session"] = session
 
+    async def _tools(self, run_id: str, harness: Any, end: claude_code.AgentEnd) -> dict[str, list[int]] | None:
+        """The run's answered tool calls by tool, `[calls, failed]`: from its end, or for a
+        harness whose end does not say (`tools_in`) from its whole stream, which the wrapper's
+        `out` hands back (its last 16 MiB). None when neither tells: the run is then judged
+        without them, as every run was before."""
+        tools_in = getattr(harness, "tools_in", None)
+        if end.tools is not None or tools_in is None:
+            return end.tools
+        try:
+            return tools_in(await asyncio.to_thread(self._sudo, ["out", run_id, "harness.out"], None))
+        except Exception as exc:  # noqa: BLE001 - a run whose calls can't be counted is still collected
+            _line(event="error", error=json.dumps(f"run {run_id}: its tool calls not counted: {type(exc).__name__}: {str(exc)[:200]}"))
+            return None
+
     async def _handle(self, record: dict[str, Any], state: UnitState, board: DispatcherBoard) -> dict[str, Any]:
         run_id, item_id = record["run_id"], record["item_id"]
         harness = self._record_harness(record)
@@ -1378,9 +1806,24 @@ class SystemdRunner:
         if self._cfg.stages[record["stage"]].grafana:
             # calls/gated/refused through the Grafana gate, or `-` when the run made none.
             fields["grafana"] = self._grafana_line(run_id)
+        tools = await self._tools(run_id, harness, end)
+        # `-` when they could not be counted (homelab#3483).
+        fields["tool_calls"] = "-" if tools is None else str(sum(calls for calls, _ in tools.values()))
+        fields["tool_errors"] = "-" if tools is None else str(sum(failed for _, failed in tools.values()))
         believed = end.outcome == "usage-limit" and self._usage_limit(
             item_id, record.get("model") or "", self._cfg.stages[record["stage"]].fallback_model, end.resets_at
         )
+        dead = dead_tools(tools)
+        if dead and ("result.json" in files or end.outcome != "usage-limit"):
+            # A run that worked blind: its result is not to be trusted, however it reads, so the
+            # item is run again. Counted by the board as a refused result, which
+            # FactoryRunsFailing and the item's decision item see. A run the usage limit ended
+            # with no result is that, below.
+            _line(event="error", error=json.dumps(f"run {run_id}: result not submitted: every call failed of {', '.join(dead)}"[:300]))
+            fields["outcome"] = "hollow"
+            fields["dead_tools"] = ",".join(dead)
+            fields["released"] = await self._release(board, item_id, REFUSED)
+            return fields
         if "result.json" not in files:
             if believed:
                 fields["outcome"] = "usage-limit"
@@ -1398,7 +1841,9 @@ class SystemdRunner:
                 fields["released"] = await self._release(board, item_id, REFUSED)
             return fields
         data = _json(files["result.json"])
-        schema = result_check.load_schema(self._paths(record["stage"])[1])
+        # The schema the run's kit was given, from its record, never the board's answer now
+        # (homelab#4166): a record without one is a bad record, and raises.
+        schema = result_check.parse_schema(record.get("result_schema"), f"the result schema of {run_id}", record["stage"])
         problems = ["result.json: not JSON"] if data is None else result_check.check(data, schema)
         if problems:
             _line(event="error", error=json.dumps(f"run {run_id}: result refused here: {'; '.join(problems)[:300]}"))
@@ -1422,6 +1867,10 @@ class SystemdRunner:
             fields["outcome"] = "egress"
             fields["released"] = await self._release(board, item_id, REFUSED)
             return fields
+        if isinstance(data, dict) and isinstance(data.get("handoff"), str):
+            # The run's note for the ticket's next run (homelab#3693), checked with the rest
+            # of the result: `_ticket_after` hands it to the ticket. It never goes to the board.
+            record["handoff"] = data["handoff"]
         close = data.get("close") if isinstance(data, dict) else None
         alerts = close.get("alerts") if isinstance(close, dict) else None
         if record["stage"] == "deploy-check" and isinstance(close, dict) and close.get("outcome") != "stuck":
@@ -1460,23 +1909,41 @@ class SystemdRunner:
         """Write the result's work item, create its items, then close or release, with the
         run's token. A close that names a created item (a stuck deploy-check's decision, an
         assess close's `items`) gets its ID, and a close with a `work` item gets that one's.
-        The work item takes the close's done-when rows (`work_rows`). On an alert-born item
-        (`page`, its key), an item with no ticket gets a key from the page's (`keyed_on_page`)."""
+        The work item takes the close's done-when rows (`work_rows`). On an alert-born or a
+        bug-seen item (`page`, its `page_key`), an item with no ticket gets a key from it
+        (`keyed_on_page`). An incident run's timeline entries and folds go first
+        (homelab#4070): they are the page's record, kept whatever the board says to the rest."""
         token = self._token(run_id)
         if token is None:
             raise RunnerError("the run's board token is gone (a reboot empties /run/user)")
         close = dict(data["close"]) if "close" in data else None
         lists = result_check.list_fields(schema)
+        # A close with no `work` field (an incident's) takes no ID, and a work item another run
+        # left open on the issue is no contradiction of it.
+        names_work = "work" in ((schema.get("close") or {}).get("properties") or {})
         async with self._open_board(token) as board:
+            for entry in data.get("timeline", []):
+                await board.add_timeline_entry(entry["text"], entry["kind"])
+            for page_key in data.get("folds", []):
+                try:
+                    await board.fold_page(page_key)
+                except Exception as exc:  # noqa: BLE001 - the page may have closed since the run read it
+                    # Not the end of the run: the page keeps its own item, or needs none.
+                    _line(event="error", error=json.dumps(f"run {run_id}: {page_key} not folded: {self._scrub(str(exc), run_id)[:200]}"))
+                    await board.add_timeline_entry(f"The board did not fold {page_key} into this incident.", "note")
             if "work" in data and close is not None:
                 # First: when the board refuses it (a fourth fix forward), or another run's
                 # work item is open already, nothing was written for the operator yet.
                 answer = await board.write_work_item({**data["work"], "done_when": work_rows(close)})
                 made = str((answer.get("item") or {}).get("id"))
-                if answer.get("note"):
+                if answer.get("note") and names_work:
                     raise RunnerError(f"work item {made} is open for the issue already, and is not this run's")
-                created.append(made)
-                close["work"] = made
+                if answer.get("note"):
+                    await board.add_timeline_entry(f"Work item {made} was open for the issue already: no new one was written.", "note")
+                else:
+                    created.append(made)
+                if names_work:
+                    close["work"] = made
             for entry in keyed_on_page(data.get("create", []), page):
                 answer = await board.create_item(entry["item"], entry.get("key"))
                 made = str((answer.get("item") or {}).get("id"))

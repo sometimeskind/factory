@@ -8,12 +8,26 @@
 cap_minutes = 30
 
 # The run reads the cluster with factory's read-only kubeconfig (ServiceAccount
-# kube-system/factory-agent): its unit checks the kubeconfig before the agent starts.
+# kube-system/factory-agent): its unit checks the kubeconfig before the agent starts. For a
+# merge of this repo it reads silhouette with the kubeconfig beside it, silhouette.yaml
+# (homelab#4375), which nothing checks at the start: the role says what to do when it fails.
 kubectl = true
 
 # The run reads Prometheus, alert state and Loki through the Grafana gate, its one MCP
-# server (#3275, docs/pilot/README.md "Grafana in a run").
+# server (#3275, docs/README.md "Grafana in a run").
 grafana = true
+
+# The run can call the tool gateway as itself (homelab#3991): its claim comes with a gateway
+# token, which its unit holds as a credential. The role allows whoami, request_action and the
+# three action tools, which work only under a grant (homelab#4526); the gateway's own policy
+# table says what this stage may be granted.
+gateway = true
+
+# A lean fixed prompt, on trial here alone (homelab#3890, step 1): only the built-in tools the
+# role uses, and the per-machine sections in the first message. The role's rules still decide
+# what each tool may do. To undo it, take both keys out.
+tools = ["Bash", "Read", "Write", "Edit"]
+static_system_prompt = true
 
 # Where a run sits while it holds its claim (see stages/assess/stage.toml).
 [[seats]]

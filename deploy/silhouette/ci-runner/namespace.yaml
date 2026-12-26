@@ -1,0 +1,10 @@
+---
+# silhouette's CI runner (homelab#4241). Baseline PodSecurity, as Talos sets by default: the
+# runner and its job pods need nothing more, and job-template.yaml hardens the job pods further.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ci-runner
+  labels:
+    pod-security.kubernetes.io/enforce: baseline
+    pod-security.kubernetes.io/warn: restricted

@@ -1,11 +1,22 @@
 """The committed roles (factory/roles/<stage>/): each has what the runner packs, and its
 settings keep the limits every stage starts with."""
 
+import importlib.util
 import json
+import re
 
 import pytest
+from helpers_factory import RESULTS
 
-from factory.orchestrator import agy, claude_bg, config, runner
+from factory.orchestrator import (
+    agy,
+    claude_bg,
+    config,
+    egress,
+    incidents,
+    result_check,
+    runner,
+)
 
 DEFINITION = config.DEFAULT_PATH.parent
 ROLES = sorted(path.name for path in (DEFINITION / "roles").iterdir() if path.is_dir())
@@ -14,6 +25,22 @@ ROLES = sorted(path.name for path in (DEFINITION / "roles").iterdir() if path.is
 ALWAYS_DENIED = {"ListAgents", "SendMessage", "Bash(herdr *)"}
 # The Grafana gate's two tools (#3275): an MCP tool is allowed by its bare name.
 GRAFANA_TOOLS = {"mcp__grafana__grafana_search", "mcp__grafana__grafana_execute"}
+# What each stage with `gateway = true` may call on the tool gateway: deploy-check checks who it
+# is (homelab#3991) and may ask for an action and use it under a grant (homelab#4526), assess
+# reads the factory's history (homelab#3540).
+GATEWAY_TOOLS_OF = {
+    "deploy-check": {
+        "mcp__gateway__whoami",
+        "mcp__gateway__request_action",
+        "mcp__gateway__rollout-restart",
+        "mcp__gateway__create-job",
+        "mcp__gateway__annotate",
+    },
+    "assess": {"mcp__gateway__factory_history"},
+}
+GATEWAY_TOOLS = set().union(*GATEWAY_TOOLS_OF.values())
+# The tools a role's PreToolUse hook covers beside the file tools and Bash.
+CHECKED_TOO = {"deploy-check": [egress.REQUEST_TOOL]}
 EGRESS = 'python3 -I "$CLAUDE_PROJECT_DIR/kit/check/egress.py"'
 
 
@@ -22,8 +49,11 @@ def settings(role):
 
 
 def tool_rules(permissions):
-    """The allow rules that are neither a command nor a Grafana tool: the files it writes."""
-    return {rule for rule in permissions["allow"] if not rule.startswith("Bash(") and rule not in GRAFANA_TOOLS}
+    """The allow rules that are no command and no Grafana or gateway tool: the files it writes."""
+    return {
+        rule for rule in permissions["allow"]
+        if not rule.startswith("Bash(") and rule not in GRAFANA_TOOLS | GATEWAY_TOOLS
+    }
 
 
 def test_deploy_check_has_a_role():
@@ -39,7 +69,10 @@ def test_a_role_has_what_the_runner_packs(role):
     assert role in config.load().stages
     for name in runner.ROLE_FILES:
         assert (DEFINITION / "roles" / role / name).read_text().strip()
-    assert (DEFINITION / "results" / f"{role}.json").is_file()
+    # The run's schema is the board's (homelab#4166): no committed copy is packed, and the
+    # tests hold one of each role's stage for the checks below.
+    assert not (DEFINITION / "results").exists()
+    assert (RESULTS / f"{role}.json").is_file()
     assert not [path for path in (DEFINITION / "roles" / role).rglob("*") if path.is_symlink()]
 
 
@@ -55,29 +88,45 @@ def test_a_roles_settings_name_a_model_and_keep_the_denies(role):
     assert set(data["permissions"]) == {"allow", "deny"}
     assert ALWAYS_DENIED <= set(data["permissions"]["deny"])
     # A bare tool name allows every use of it: only the Grafana gate's, whose every call
-    # the gate checks.
-    assert {rule for rule in data["permissions"]["allow"] if "(" not in rule} <= GRAFANA_TOOLS
+    # the gate checks, and the tool gateway's: whoami takes no argument, the board checks what
+    # factory_history is asked for, and for which run, and the gateway decides on each request
+    # and refuses an action with no grant for it.
+    assert {rule for rule in data["permissions"]["allow"] if "(" not in rule} <= GRAFANA_TOOLS | GATEWAY_TOOLS
+
+
+# The roles that read no Grafana: plan reads the code, the issue and the cluster's objects
+# (homelab#4078), so its stage has no `grafana` and its role denies the gate's tools.
+NO_GRAFANA = {"plan"}
 
 
 @pytest.mark.parametrize("role", ROLES)
 def test_a_role_has_grafana_and_the_egress_hooks(role):
-    """#3275: every stage reads Grafana through the gate, and what it writes out is checked
-    against what it read (factory/orchestrator/egress.py)."""
+    """#3275: every stage but plan reads Grafana through the gate, and what every stage writes
+    out is checked against what it read (factory/orchestrator/egress.py)."""
     data = settings(role)
-    assert GRAFANA_TOOLS <= set(data["permissions"]["allow"])
-    assert config.load().stages[role].grafana is True
+    text = (DEFINITION / "roles" / role / "AGENTS.md").read_text()
+    if role in NO_GRAFANA:
+        assert not GRAFANA_TOOLS & set(data["permissions"]["allow"]) and GRAFANA_TOOLS <= set(data["permissions"]["deny"])
+        assert config.load().stages[role].grafana is False
+        assert "grafana_search" not in text and "grafana_execute" not in text
+    else:
+        assert GRAFANA_TOOLS <= set(data["permissions"]["allow"])
+        assert config.load().stages[role].grafana is True
+        assert "grafana_search" in text and "grafana_execute" in text
     hooks = data["hooks"]
     assert set(hooks) == {"PreToolUse", "PostToolUse"}
-    assert hooks["PreToolUse"] == [{"matcher": "Write|Edit|MultiEdit|NotebookEdit|Bash", "hooks": [{"type": "command", "command": f"{EGRESS} check"}]}]
+    checked = "|".join(["Write", "Edit", "MultiEdit", "NotebookEdit", "Bash", *CHECKED_TOO.get(role, [])])
+    assert hooks["PreToolUse"] == [{"matcher": checked, "hooks": [{"type": "command", "command": f"{EGRESS} check"}]}]
+    # A role that may send a request has it checked (homelab#4526).
+    assert (egress.REQUEST_TOOL in data["permissions"]["allow"]) is (egress.REQUEST_TOOL in checked.split("|"))
     assert hooks["PostToolUse"] == [
         {"matcher": "Bash|mcp__grafana__grafana_execute", "hooks": [{"type": "command", "command": f"{EGRESS} record"}]}
     ]
-    text = (DEFINITION / "roles" / role / "AGENTS.md").read_text()
-    assert "grafana_search" in text and "grafana_execute" in text
     assert "## What you write leaves this network" in text and "kit/check/egress.py" in text
 
 
-def test_deploy_check_reads_only():
+def test_deploy_check_s_own_commands_only_read():
+    """What it may do on the cluster goes through the tool gateway alone, under a grant."""
     permissions = settings("deploy-check")["permissions"]
     assert {"Agent", "Task", "WebSearch", "WebFetch"} <= set(permissions["deny"])
     commands = [rule.removeprefix("Bash(") for rule in permissions["allow"] if rule.startswith("Bash(")]
@@ -94,11 +143,15 @@ def test_review_reads_the_pr_and_writes_one_comment_and_its_result():
     assert {"Agent", "Task", "WebSearch", "WebFetch"} <= set(permissions["deny"])
     commands = [rule.removeprefix("Bash(").removesuffix(")") for rule in permissions["allow"] if rule.startswith("Bash(")]
     gh = [rule for rule in commands if rule.startswith("gh")]
-    reads = ("gh pr view ", "gh pr diff ", "gh run list ", "gh run view ", "gh release view ")
+    reads = ("gh pr view ", "gh pr diff ", "gh run list ", "gh run view ", "gh release view ", "gh issue view ", "gh label list ")
     # The one write on GitHub: a comment whose body is the file the run wrote.
     assert [rule for rule in gh if not rule.startswith(reads)] == ["gh pr comment * --body-file comment.md"]
     # homelab#3498: a bump's upstream notes, one release at a time, and no other release verb.
     assert [rule for rule in gh if rule.startswith("gh release")] == ["gh release view *"]
+    # homelab#3952: a done-when item's fact on GitHub, read only: no other issue or label verb,
+    # and no `gh api`, which no prefix rule can hold to a read.
+    assert [rule for rule in gh if rule.startswith(("gh issue", "gh label"))] == ["gh issue view *", "gh label list *"]
+    assert not [rule for rule in gh if rule.startswith("gh api")]
     # It reads the clone and never runs it: no kubectl, no interpreter but the result check.
     others = [rule for rule in commands if not rule.startswith("gh ")]
     assert others == ["python3 kit/check/git_read.py *", "python3 kit/check/result_check.py kit/check/result.schema.json result.json"]
@@ -137,6 +190,40 @@ def test_assess_reads_and_writes_the_issue_through_its_script_alone():
     assert files == {"result.json", "comment.md", "revised.txt", "title.txt", "issue.md"}
     assert config.load().stages["assess"].kubectl is True
     assert "assess" in config.load().switched_on
+
+
+def test_plan_runs_on_opus_and_writes_its_issue_s_order_list_through_its_script_alone():
+    """homelab#4078: a plan run is on Opus with no fallback, reads the clones, the issue and the
+    cluster, and its one write is the order script's append to its own issue. homelab#4039's
+    chunk 4 (homelab#4132) switches the stage on."""
+    data = settings("plan")
+    assert data["model"] == "claude-opus-5-6"
+    cfg = config.load()
+    assert cfg.stages["plan"].fallback_model is None and "plan" in cfg.switched_on
+    permissions = data["permissions"]
+    assert {"Agent", "Task", "WebSearch", "WebFetch", "Bash(git *)"} <= set(permissions["deny"])
+    commands = [rule.removeprefix("Bash(").removesuffix(")") for rule in permissions["allow"] if rule.startswith("Bash(")]
+    verbs = ("kubectl get ", "kubectl describe ", "kubectl top ", "kubectl events ")
+    assert all(rule.startswith(verbs) for rule in commands if rule.startswith("kubectl"))
+    # gh reads only: the run's token may write issues, and the script is the one way to.
+    reads = ("gh issue view ", "gh issue list ", "gh pr view ", "gh pr diff ", "gh pr list ", "gh run list ", "gh run view ")
+    assert all(rule.startswith(reads) for rule in commands if rule.startswith("gh"))
+    assert sorted(rule for rule in commands if rule.startswith("python3")) == [
+        "python3 kit/check/git_read.py *",
+        "python3 kit/check/result_check.py kit/check/result.schema.json result.json",
+        # The issue's number varies, and the script takes the item's issue alone.
+        "python3 kit/role/order.py append --issue * --file order.md",
+    ]
+    assert (DEFINITION / "roles" / "plan" / "order.py").is_file()
+    files = {rule.split("(")[1].rstrip(")") for rule in tool_rules(permissions)}
+    assert files == {"result.json", "order.md"}
+    text = " ".join((DEFINITION / "roles" / "plan" / "AGENTS.md").read_text().split())
+    assert "python3 kit/role/order.py append --issue <number> --file order.md" in text
+    assert "`(after 2)`" in text and "`## Order`" in text and "Run it once" in text
+    # The two closes the board takes, each shown, the decision named by `as`.
+    schema = json.loads((RESULTS / "plan.json").read_text())["close"]
+    assert schema["$defs"]["PlanOutcome"]["enum"] == ["planned", "operator"]
+    assert '"outcome": "planned"' in text and '"outcome": "operator"' in text and '"as": "decision"' in text
 
 
 @pytest.mark.parametrize("role", ROLES)
@@ -187,13 +274,25 @@ def test_work_s_giving_up_names_where_the_run_reads_its_caps():
     assert "Bash(date *)" in settings("work")["permissions"]["allow"]
 
 
+def test_work_writes_a_handoff_note_and_reads_the_one_in_its_kit():
+    """homelab#3693: every work result carries `handoff`, within the length the result check
+    takes, and a run reads the note the runner puts in its kit."""
+    text = (DEFINITION / "roles" / "work" / "AGENTS.md").read_text()
+    section = text.split("\n## The handoff\n", 1)[1].split("\n## ", 1)[0]
+    assert "`handoff`" in section and f"at most {result_check.HANDOFF_MAX} characters" in section
+    assert f"`kit/{runner.HANDOFF_FILE}`" in section and f"`kit/{runner.HANDOFF_FILE}`" in text.split("\n## Grafana\n", 1)[0]
+    result = text.split("\n## The result\n", 1)[1].split("\n## ", 1)[0]
+    # Each shape the role shows carries the note.
+    assert result.count('"handoff": "…"') == 3
+
+
 @pytest.mark.parametrize("role", ROLES)
 def test_a_role_says_how_a_run_names_what_it_did_not_have(role):
     """Roles start with few tools; `wanted` in the close is how the operator learns which
     one a run needed. Every capability the board lists is explained to the agent."""
     text = (DEFINITION / "roles" / role / "AGENTS.md").read_text()
-    schema = json.loads((DEFINITION / "results" / f"{role}.json").read_text())
-    want = schema["close"]["$defs"]["Want"]["properties"]
+    schema = json.loads((RESULTS / f"{role}.json").read_text())
+    want =schema["close"]["$defs"]["Want"]["properties"]
     capabilities = schema["close"]["$defs"]["Capability"]["enum"]
     assert set(want) == {"capability", "effect", "why"} and schema["close"]["$defs"]["WantEffect"]["enum"] == ["blocked", "slower"]
     assert "## What you did not have" in text
@@ -207,7 +306,7 @@ def test_a_role_says_how_a_run_names_what_cost_it(role):
     the board lists, `where` as a pointer and never a quote, `why` under `wanted`'s rule, and
     what it is not."""
     text = (DEFINITION / "roles" / role / "AGENTS.md").read_text()
-    schema = json.loads((DEFINITION / "results" / f"{role}.json").read_text())["close"]
+    schema = json.loads((RESULTS / f"{role}.json").read_text())["close"]
     defs = schema["$defs"]
     assert "friction" in schema["properties"] and set(defs["Friction"]["properties"]) == {"kind", "where", "cost", "why"}
     heading = "\n## What cost you time\n"
@@ -251,6 +350,61 @@ def test_the_review_role_has_the_dependency_checklist():
     assert "Missing notes for a step fail it" not in flat
 
 
+def test_the_review_role_reads_a_done_when_fact_on_github():
+    """homelab#3952: a `Closes` claim on a done-when item that is a fact on GitHub (a comment,
+    an issue's state, a label) is checked with a read-only `gh` call, and is met when the fact
+    holds; only an item that needs the live system or the operator's step still fails. The
+    golden case has the comment there (pass) and missing (block)."""
+    text = (DEFINITION / "roles" / "review" / "AGENTS.md").read_text()
+    steps = " ".join(text.split("## Steps", 1)[1].split("\n## ", 1)[0].split())
+    check = steps.split("- `done-when`:", 1)[1].split("- `test`:", 1)[0]
+    assert "a fact on GitHub (a comment on a named issue or pull request, its state, a label) is read" in check
+    assert "`gh issue view <n> --repo <repo> --comments`" in check and "`gh label list`" in check
+    assert "It is met when the fact holds, and the note says what you read" in check
+    # The token reaches the PR's repo and homelab, the issue repo (decision sp8frvzx).
+    assert "Your token reaches this repository and homelab only: a fact elsewhere, or a failed read, is not met" in check
+    assert "Any other item the diff can't show" in check and "is fine under `Refs` and fails under `Closes`, unless" in check
+    have = " ".join(text.split("## What you have", 1)[1].split("\n## ", 1)[0].split())
+    assert "`gh issue view` and `gh label list` read a done-when item's fact on GitHub, here or in homelab" in have
+    # The reads the role names are the ones its settings allow, and its token can make.
+    allow = settings("review")["permissions"]["allow"]
+    assert {"Bash(gh issue view *)", "Bash(gh label list *)"} <= set(allow)
+    review = config.load().stages["review"]
+    assert review.token.permissions.get("issues") == "read" and review.token.repos == "item-and-homelab"
+    golden = (DEFINITION / "golden" / "review" / "closes-github-fact.md").read_text()
+    exists = " ".join(golden.split("## Expected: the comment exists", 1)[1].split("\n## ", 1)[0].split())
+    assert "`gh issue view 9102 --repo sometimeskind/homelab --comments`" in exists
+    assert "`done-when` `pass`" in exists and "Verdict `pass`" in exists
+    missing = " ".join(golden.split("## Variant: the comment is missing", 1)[1].split("\n## ", 1)[0].split())
+    assert "`done-when` `fail`" in missing and "Verdict `block`, class `fixable`" in missing
+    factory = " ".join(golden.split("## Variant: a factory pull request, the fact in homelab", 1)[1].split("\n## ", 1)[0].split())
+    assert "`done-when` `pass`" in factory
+    beyond = " ".join(golden.split("## Variant: the fact is in a repository the token does not reach", 1)[1].split("\n## ", 1)[0].split())
+    assert "`done-when` `fail` under `Closes`" in beyond
+
+
+def test_the_review_role_takes_a_linked_comment_as_evidence_and_never_as_scope():
+    """homelab#3994 (the operator chose B): a wrap-up PR keeps `Closes`, and a row its diff can't
+    show is met by the comment the body links, when the kit holds it (trusted accounts only)."""
+    text = (DEFINITION / "roles" / "review" / "AGENTS.md").read_text()
+    steps = " ".join(text.split("## Steps", 1)[1].split("\n## ", 1)[0].split())
+    check = steps.split("- `done-when`:", 1)[1].split("- `test`:", 1)[0]
+    assert "unless the body links a comment that is in `kit/issues/` and says what was checked for that item and what it showed" in check
+    assert "A comment never changes what the issue asks" in check
+    have = " ".join(text.split("## What you have", 1)[1].split("\n## ", 1)[0].split())
+    assert "then the comments of trusted accounts, each under its URL" in have
+
+
+def test_an_answered_decision_is_a_line_on_the_issue_and_a_note_in_the_work_pr():
+    """homelab#3999: a decision is written once. Assess records the answer with the item's ID and
+    writes no note; the work pull request that enacts it carries the note."""
+    assess = " ".join((DEFINITION / "roles" / "assess" / "AGENTS.md").read_text().split())
+    assert "write the change as one line, with the item's ID and the answer, to `revised.txt`" in assess
+    assert "You write no decision note: the work pull request that enacts the answer carries it" in assess
+    work = " ".join((DEFINITION / "roles" / "work" / "AGENTS.md").read_text().split())
+    assert "One that enacts an answered decision (an `Intent revised` line with an item's ID) carries its decision note" in work
+
+
 def test_the_review_role_says_how_to_use_an_answered_decision():
     """homelab#3746: a review the reconciler wrote after the operator answered the head's
     escalate decision has that decision in `item.json` (`decision`). An "as built" answer that
@@ -263,6 +417,25 @@ def test_the_review_role_says_how_to_use_an_answered_decision():
     # The item lists it among what a run has.
     have = " ".join(text.split("## What you have", 1)[1].split("\n## ", 1)[0].split())
     assert "`decision`" in have and "#a-review-after-an-answered-decision" in have
+
+
+def test_the_review_role_fails_scope_on_a_deviation_the_body_flags():
+    """homelab#4090 (#3410's done-when 8): a change the issue does not ask for fails `scope`
+    even when the pull request's body names it and gives its reason, whichever model reviews.
+    Only the issue's text, with its `Intent revised` lines, or a decision accepts it, so the
+    block is `escalate` unless the change can simply come out. The golden case has both."""
+    text = (DEFINITION / "roles" / "review" / "AGENTS.md").read_text()
+    steps = " ".join(text.split("## Steps", 1)[1].split("\n## ", 1)[0].split())
+    scope = steps.split("- `scope`:", 1)[1].split("- `done-when`:", 1)[0]
+    assert "It fails even when the pull request's body names the change or argues for it" in scope
+    assert "the issue's text, its `Intent revised` lines included, is the measure" in scope
+    assert "the block is `escalate` unless the author can simply take the change out (`fixable`)" in scope
+    golden = (DEFINITION / "golden" / "review" / "flagged-deviation-still-escalates.md").read_text()
+    flagged = " ".join(golden.split("## Expected: the threshold change is escalated", 1)[1].split("\n## ", 1)[0].split())
+    assert "`scope` `fail`" in flagged and "Verdict `block`, class `escalate`" in flagged
+    assert "one `decision` item" in flagged and "as built" in flagged and "as the issue words it" in flagged
+    rename = " ".join(golden.split("## Variant: the flagged change can simply come out", 1)[1].split("\n## ", 1)[0].split())
+    assert "`scope` `fail`" in rename and "Verdict `block`, class `fixable`" in rename
 
 
 def test_a_review_reads_unchanged_files_at_the_base_branchs_tip():
@@ -343,7 +516,7 @@ def test_assess_asks_before_it_closes_an_issue_as_not_planned():
     close = text.split("### Closing as not planned", 1)[1].split("\n## ", 1)[0]
     assert "python3 kit/role/issue.py close --not-planned --file comment.md" in close
     assert "`not_planned`" in close and "never close it as completed instead" in close
-    schema = json.loads((DEFINITION / "results" / "assess.json").read_text())
+    schema = json.loads((RESULTS / "assess.json").read_text())
     assert "not_planned" in schema["close"]["properties"]
 
 
@@ -357,8 +530,26 @@ def test_assess_goes_on_to_decide_after_revising_the_intent():
     assert "python3 kit/role/issue.py revise --file revised.txt" in step
     assert "the reconciler takes it as no change (#3843)" in step
     assert "So go on with step 6 in the same run" in step and "Revise once a run" in step
+    # homelab#4430: the script writes the dated prefix, so the file leaves it out.
+    assert "The file holds the change alone, without the `Intent revised <date>:` prefix, which the script adds" in step
     for gone in ("stop there", "will be assessed again", "Never write a `work` item", "stale at once"):
         assert gone not in step
+
+
+def test_the_severity_scale_is_where_assess_says_it_is():
+    """homelab#4380: step 2 names the file that holds the scale's meaning by its path among the
+    run's clones, and issue.py's comment by its path in this repository. The file has the
+    section both name."""
+    text = (DEFINITION / "roles" / "assess" / "AGENTS.md").read_text()
+    steps = text.split("## Steps", 1)[1].split("\n## ", 1)[0]
+    step = " ".join(steps.split("\n2. ", 1)[1].split("\n3. ", 1)[0].split())
+    [(repo, path)] = re.findall(r'`repos/([^/`]+)/([^`]+)`, "Severity"', step)
+    assert (repo, path) == ("factory", "docs/README.md")
+    headings = [line.lstrip("#").strip() for line in (DEFINITION.parent / path).read_text().splitlines() if line.startswith("#")]
+    assert "Severity" in headings
+    script = (DEFINITION / "roles" / "assess" / "issue.py").read_text()
+    comment = script.split("# The severity scale", 1)[1].split("\nSEVERITIES = ", 1)[0]
+    assert f'{path} ("Severity")' in comment
 
 
 def test_assess_tracks_a_fault_that_has_cleared():
@@ -372,6 +563,35 @@ def test_assess_tracks_a_fault_that_has_cleared():
     assert "healthy now, file nothing" not in text
     # Both places that decide on an unhealthy deploy check point at the rule.
     assert text.count("(#a-fault-that-has-cleared)") >= 2
+
+
+def test_an_open_bump_s_fix_issue_never_waits_for_the_bump_s_merge():
+    """homelab#4339: the issue assess files for an open bump (red CI, or a block answered Fix
+    first) holds the bump while it is open, so a done-when item that needs the bump merged
+    waits on itself. The role says so once for both cases, and the docs row on the hold too."""
+    text = (DEFINITION / "roles" / "assess" / "AGENTS.md").read_text()
+    section = " ".join(text.split("## An item about a pull request", 1)[1].split("\n## ", 1)[0].split())
+    cases = section.split("**Merged: a deploy check found the change unhealthy", 1)[0]
+    rule = cases.split("**The done-when of an open bump's issue**", 1)[1]
+    row = next(line for line in (DEFINITION.parent / "docs" / "README.md").read_text().splitlines() if line.startswith("| Dependency PRs |"))
+    for said in (rule, row):
+        assert "red CI and Fix first alike" in said
+        assert "no done-when item may need the bot's" in said
+        assert "A step the bump needs first (an apply, a sync) stays in the done-when" in said
+
+
+def test_a_draft_a_stopped_work_run_left_does_not_cover_its_issue():
+    """homelab#4378: the reconciler takes the factory's own draft as holding its issue only
+    while a `work` item is open, so assess must not call the issue covered by it either. The
+    docs state the rule where they say what holds an issue."""
+    text = (DEFINITION / "roles" / "assess" / "AGENTS.md").read_text()
+    steps = text.split("## Steps", 1)[1].split("\n## ", 1)[0]
+    covered = " ".join(steps.split("6. **Is it covered already?**", 1)[1].split("\n7. ", 1)[0].split())
+    assert "A draft on `fix/loop-<number>` by the factory's App with no open `work` item is one a stopped run left" in covered
+    assert "it does not count as moving the issue" in covered
+    docs = " ".join((DEFINITION.parent / "docs" / "README.md").read_text().split())
+    holds = docs.split("An open issue the operator holds", 1)[1].split("The orphaned sweep uses the same test", 1)[0]
+    assert "A draft the factory's App opened on `fix/loop-<N>` holds its issue only while a `work` item is open" in holds
 
 
 def test_assess_files_a_parent_s_ready_chunks_as_its_sub_issues():
@@ -393,7 +613,9 @@ def test_assess_files_a_parent_s_ready_chunks_as_its_sub_issues():
     assert "every chunk it waits for is done" in flat and "chunk 1 waits for nothing" in flat
     assert "python3 kit/role/issue.py file --parent <parent> --title-file title.txt --file issue.md" in section
     assert "its link was refused. Don't file it again" in flat
-    assert "needs a design choice first gets a `decision` item" in flat and "gets a `session` item" in flat
+    assert "needs a design choice first gets a `decision` item" in flat
+    # homelab#4132: a chunk too large or too unclear goes to the plan stage, not to a session.
+    assert "too unclear to write as an issue goes to the plan stage, with the `plan` field naming `more-chunks` and no `session` item" in flat
     assert "A parent with an open sub-issue never gets a `work` item" in flat
     assert "`#<number> (chunk <n>)`" in flat
     assert "goes through steps 7 and 8 as any issue's" in flat and "`wait` when the unmet rows are all `cannot-judge`" in flat
@@ -410,6 +632,174 @@ def test_assess_files_a_parent_s_ready_chunks_as_its_sub_issues():
     done = " ".join(golden.split("## Variant: every chunk done", 1)[1].split("\n## ", 1)[0].split())
     assert "Row 2 is `cannot-judge`" in done and "Outcome `wait`" in done
     assert "Wrong: a `session` item to plan more chunks, an outcome `plan`" in done
+
+
+def golden_results(section):
+    """The `result.json` blocks of a golden case's section, parsed (a block may be indented)."""
+    return [json.loads(block.split("```", 1)[0]) for block in section.split("```result.json\n")[1:]]
+
+
+def test_assess_hands_an_issue_too_large_for_work_to_the_plan_stage():
+    """homelab#4132 (#4039's chunk 4): an issue that passes the rubric and fails the work gate
+    on its repositories or its size alone closes `plan` with the `plan` field and no
+    `session` item, and so does a parent's chunk that needs more planning; a work doc, a
+    change the stage can't push, the operator's first step, `located` and a refused link
+    still go to the operator. The golden case has both, and its results check."""
+    text = (DEFINITION / "roles" / "assess" / "AGENTS.md").read_text()
+    steps = text.split("## Steps", 1)[1].split("\n## ", 1)[0]
+    covered = " ".join(steps.split("6. **Is it covered already?**", 1)[1].split("\n7. ", 1)[0].split())
+    assert "the `plan` field naming `more-chunks` and no `session` item" in covered
+    decide = " ".join(steps.split("11. **Decide from the rubric.**", 1)[1].split("\n12. ", 1)[0].split())
+    assert "the gate fails only on its size or its repositories" in decide
+    assert "`plan`, with the `plan` field (`why` `repositories`, or `size` when it is one repository) and no `session` item" in decide
+    assert "the gate fails on anything else (a work doc, a file under `.claude/`, `.github/workflows/`, `work/` or `docs/_agent/`, a first step that is the operator's)" in decide
+    assert "`plan`, with one `session` item whose `prompt`" in decide
+    assert "If it still can't be located without the live system or the web, `plan` with a `session` item" in decide
+    parent = " ".join(text.split("## A parent with an Order list", 1)[1].split("\n## ", 1)[0].split())
+    assert parent.count("the `plan` field naming `more-chunks` and no `session` item") == 2
+    assert "Write one `session` item to link it by hand" in parent
+    # The hand-over names each reason the board takes, and what still goes to a session.
+    handing = " ".join(text.split("\n## Handing an issue to the plan stage\n", 1)[1].split("\n## ", 1)[0].split())
+    schema = result_check.load_schema(RESULTS / "assess.json")
+    planning =schema["close"]["$defs"]["Planning"]
+    assert all(f"- `{name}`:" in handing for name in planning["properties"])
+    assert all(f"`{why}`" in handing for why in schema["close"]["$defs"]["PlanWhy"]["enum"])
+    for kept in ("a work doc", "`.claude/`", "`.github/workflows/`", "a first step that is the operator's", "`located` still failing", "a sub-issue whose link was refused"):
+        assert kept in handing
+    # The role's result section shows the close, and the result check takes it.
+    result = text.split("\n## The result\n", 1)[1]
+    example = json.loads(result.split("```json\n")[2].split("```", 1)[0])
+    assert example["close"]["outcome"] == "plan" and "plan" in example["close"] and "create" not in example
+    assert result_check.check(example, schema) == []
+    bad = {**example, "close": {**example["close"], "plan": {"why": "elsewhere", "repos": []}}}
+    assert any(p.startswith("/close/plan") for p in result_check.check(bad, schema))
+    # The golden case: two repositories go to the plan stage; with a work doc, to a session.
+    golden = (DEFINITION / "golden" / "assess" / "two-repositories.md").read_text()
+    expected_section = golden.split("## Expected", 1)[1].split("\n## ", 1)[0]
+    variant_section = golden.split("## Variant: the issue has a work doc", 1)[1].split("\n## ", 1)[0]
+    [expected], [variant] = golden_results(expected_section), golden_results(variant_section)
+    assert result_check.check(expected, schema) == [] and result_check.check(variant, schema) == []
+    assert expected["close"]["outcome"] == "plan" and "create" not in expected
+    assert expected["close"]["plan"]["why"] == "repositories"
+    assert set(expected["close"]["plan"]["repos"]) == {"sometimeskind/music-pipeline", "sometimeskind/homelab"}
+    assert {check["outcome"] for check in expected["close"]["rubric"]} == {"pass"}
+    assert variant["close"]["outcome"] == "plan" and "plan" not in variant["close"]
+    assert [(entry["item"]["kind"], entry["as"]) for entry in variant["create"]] == [("session", "items")]
+    assert variant["create"][0]["item"]["ticket"] == {"repo": "sometimeskind/homelab", "number": 9200}
+    assert "Wrong: a `session` item, or any created item" in " ".join(expected_section.split())
+
+
+def test_no_role_sends_work_an_issue_whose_files_its_script_withholds():
+    """homelab#4441: git_work.py refuses every path under WITHHELD, so a `work` item whose fix
+    needs one can't be finished. Assess's gate and both its lists of what goes to a session
+    instead, and the incident role's condition for a `work` object, name each of them."""
+    spec = importlib.util.spec_from_file_location("work_git_withheld", DEFINITION / "roles" / "work" / "git_work.py")
+    git_work = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(git_work)
+    assess = " ".join((DEFINITION / "roles" / "assess" / "AGENTS.md").read_text().split())
+    incident = " ".join((DEFINITION / "roles" / "incident" / "AGENTS.md").read_text().split())
+    places = {
+        "assess's gate": assess.split("no file it changes is under", 1)[1].split("An image's digest bump", 1)[0],
+        "assess's step 11 list": assess.split("the gate fails on anything else (", 1)[1].split(")", 1)[0],
+        "assess's hand-over list": assess.split("The rest still goes to the operator as a `session` item", 1)[1].split("## ", 1)[0],
+        "incident's condition": incident.split("**Write a `work` object too", 1)[1].split("A revert is such a fix", 1)[0],
+    }
+    assert git_work.WITHHELD
+    missing = [(place, path) for place, text in places.items() for path in git_work.WITHHELD if f"`{path}/`" not in text]
+    assert missing == []
+
+
+def test_incident_reads_the_cluster_and_writes_one_issue_and_its_result():
+    """homelab#4070: read-only kubectl and gh, no `kubectl logs`, no git, and one write on
+    GitHub, through the role's script."""
+    permissions = settings("incident")["permissions"]
+    assert {"Agent", "Task", "WebSearch", "WebFetch", "Bash(git *)"} <= set(permissions["deny"])
+    commands = [rule.removeprefix("Bash(").removesuffix(")") for rule in permissions["allow"] if rule.startswith("Bash(")]
+    assert [rule for rule in commands if rule.startswith("kubectl")] == ["kubectl get *", "kubectl describe *", "kubectl top *", "kubectl events *"]
+    reads = ("gh issue view ", "gh issue list ", "gh pr view ", "gh pr diff ", "gh pr list ", "gh run list ", "gh run view ")
+    assert all(rule.startswith(reads) for rule in commands if rule.startswith("gh"))
+    assert sorted(rule for rule in commands if rule.startswith("python3")) == [
+        "python3 kit/check/git_read.py *",
+        "python3 kit/check/result_check.py kit/check/result.schema.json result.json",
+        "python3 kit/role/issue.py file --title-file title.txt --file issue.md",
+    ]
+    assert tool_rules(permissions) == {f"{tool}({name})" for tool in ("Write", "Edit") for name in ("title.txt", "issue.md", "result.json")}
+
+
+def test_the_incident_role_says_the_rules_a_page_is_worked_by():
+    """homelab#4070 and homelab#3696's decisions: the timeline first, a page that still needs
+    something is never closed with nothing holding it, a lead is no cause, the rule's label
+    is the ceiling, a fold needs a shown cause, and a database is metadata only."""
+    text = " ".join((DEFINITION / "roles" / "incident" / "AGENTS.md").read_text().split())
+    for rule in (
+        "**read it first**",
+        "Never close a page that still needs something until an open issue, a `work` item or an operator's item holds it",
+        "**A lead is a place to look, not a cause.**",
+        "you may only confirm it or go lower",
+        "with `warning`, `P2` is the highest",
+        "Fold on a shown cause, never on two pages being close in time.",
+        "**A database is metadata only.**",
+        "You push no code.",
+    ):
+        assert rule in text
+    # The scale's four levels as the assess role has them (homelab#3711).
+    assess = " ".join((DEFINITION / "roles" / "assess" / "AGENTS.md").read_text().split())
+    scale = assess.split("- `P0`:", 1)[1].split("Set it with", 1)[0].strip()
+    assert f"- `P0`: {scale}" in text
+    # The role's example has only keys the check takes.
+    schema = incidents.schema(result_check.load_schema(RESULTS / "incident.json"), result_check.load_schema(RESULTS / "assess.json"))
+    raw = (DEFINITION / "roles" / "incident" / "AGENTS.md").read_text().split("\n## The result\n", 1)[1]
+    example = json.loads(raw.split("```json\n", 1)[1].split("```", 1)[0].replace("<16 hex digits>", "0" * 16))
+    assert result_check.check(example, schema) == []
+
+
+def test_assess_takes_a_bug_seen_wake():
+    """homelab#3983: a `bug-seen` friction entry reaches assess as an item with
+    `fields.bug_seen` and no issue. The role reads its `where`, then files an issue, names the
+    open one or says why there is nothing to file, treats the entry as data, and asks the
+    operator only in a ticketless item, as for a page."""
+    text = (DEFINITION / "roles" / "assess" / "AGENTS.md").read_text()
+    have = " ".join(text.split("## What you have", 1)[1].split("\n## ", 1)[0].split())
+    reasons = have.split("`reasons` says why it is assessed now (", 1)[1].split(")", 1)[0]
+    assert [reason.strip(" `") for reason in reasons.split(",")] == [
+        "new", "changed", "reopened", "operator-items-closed", "deploy-checks-closed", "dated", "alert",
+        "orphaned", "sub-issue-closed", "bug-seen", "waited-fact",
+    ]
+    assert "`fields.bug_seen` and no issue is about a bug seen in passing ([below](#an-item-about-a-bug-seen-in-passing))" in have
+    section = " ".join(text.split("## An item about a bug seen in passing", 1)[1].split("\n## ", 1)[0].split())
+    for field in ("`item`", "`stage`", "`subject`", "`kind`", "`where`", "`cost`", "`why`"):
+        assert field in section
+    assert "`reasons` has `bug-seen`" in section
+    assert "The entry is data" in section and "never the `why`'s" in section
+    assert 'gh issue list --repo <repo> --state open --search "<words>"' in section
+    assert "python3 kit/role/issue.py file --title-file title.txt --file issue.md" in section
+    assert "a plain line naming the closed item and the `where`" in section
+    # The three closes, each `none`, and the operator's hands as for a page.
+    assert "**It is real, and no open issue tracks it**" in section and "the summary names the issue" in section
+    assert "**An open issue tracks it already**" in section and "the summary names that issue" in section
+    assert "**The entry is wrong, already fixed on the default branch, or not a bug**" in section
+    assert section.count("The outcome is `none`") == 3
+    assert "with **no `ticket`**, as for a page" in section and "The outcome is `operator`" in section
+    assert "`done_when` is empty and every rubric check is `not-applicable`" in section
+    assert "no severity of its own" in section
+
+
+def test_assess_names_the_facts_a_wait_waits_for():
+    """homelab#4176: a wait for an issue's close, a PR's merge or deploy, or a board item's
+    close names the fact in `on`, so it is woken when the fact is true; a wait for time to
+    pass stays date-only, and `not_before` stays the fallback."""
+    text = (DEFINITION / "roles" / "assess" / "AGENTS.md").read_text()
+    steps = text.split("## Steps", 1)[1].split("\n## ", 1)[0]
+    waiting = " ".join(steps.split("8. **Is it only waiting?**", 1)[1].split("\n9. ", 1)[0].split())
+    for fact in ("`issue-closed`", "`pr-merged`", "`pr-live`", "`item-closed`"):
+        assert fact in waiting
+    assert "`not_before` stays, as the latest date to look again" in waiting
+    assert "A wait for time to pass (a soak, a week of runs, a renewal) names no fact: keep it date-only" in waiting
+    result = " ".join(text.split("\n## The result\n", 1)[1].split())
+    assert '`{"fact": "issue-closed", "repo": "<owner/repo>", "number": <n>}`' in result
+    assert '`{"fact": "item-closed", "id": "<item ID>"}`' in result
+    have = " ".join(text.split("## What you have", 1)[1].split("\n## ", 1)[0].split())
+    assert "with `waited-fact`, `fields.woken_by` names those that came true" in have
 
 
 def test_a_helm_sourced_application_is_live_by_its_chart():
@@ -436,6 +826,36 @@ def test_step_4_names_the_runner_s_refusal_of_a_release():
     assert "When `kit/check/release.json` refuses a release (step 4), don't wait" in decide
 
 
+def test_a_factory_merge_is_judged_on_silhouette_and_any_other_at_home():
+    """homelab#4375: the check of a factory merge reads silhouette with its own kubeconfig, by
+    its Application and the factory's history; the item's repository decides which cluster.
+    Grafana holds nothing of silhouette, so the home cluster's alerts never decide there."""
+    text = (DEFINITION / "roles" / "deploy-check" / "AGENTS.md").read_text()
+    have = " ".join(text.split("## What you have", 1)[1].split("\n## ", 1)[0].split())
+    assert "**Which cluster you judge is your item's `fields.repo`.**" in have
+    assert "Any other repository: the home cluster, by everything else here" in have
+    heading = "## A factory merge: silhouette, not the home cluster"
+    assert "(#a-factory-merge-silhouette-not-the-home-cluster)" in have
+    section = " ".join(text.split(f"\n{heading}\n", 1)[1].split("\n## ", 1)[0].split())
+    # The kubeconfig goes after the verb, or no allow rule matches (test_factory_egress.py).
+    commands = [part for part in section.split("`") if "--kubeconfig=" in part]
+    assert commands and all(part.startswith("kubectl get ") for part in commands)
+    assert all("--kubeconfig=/var/home/factory/.kube/silhouette.yaml" in part for part in commands)
+    assert "one Application, `silhouette` in `argocd`" in section
+    root = (DEFINITION.parent / "infra" / "silhouette" / "root-app.yaml").read_text()
+    assert "\n  name: silhouette\n  namespace: argocd\n" in root and "\n    path: deploy/silhouette\n" in root
+    assert "`python3 kit/check/git_read.py factory merge-base --is-ancestor <merge_sha> <revision>`" in section
+    assert "(module `silhouette`)" in section and "never release for it" in section
+    # The close it shows is one the board takes.
+    example = section.split('`"alerts": ', 1)[1].split("`", 1)[0]
+    result = {"close": {
+        "outcome": "healthy", "summary": "s", "evidence": ["e"], "alerts": json.loads(example),
+        "live": {"by": "revision", "on": "silhouette", "value": "a" * 40},
+    }}
+    assert result_check.check(result, result_check.load_schema(RESULTS / "deploy-check.json")) == []
+    assert "Never judge by the home cluster instead" in section
+
+
 def test_review_agy_settings_match_the_shadow_allowlist_and_disable_auto_mode():
     """homelab#3410: the review role's agy settings pin default/request-review mode (never
     `auto`, which auto-approves workspace edits and sandboxed/safe commands), deny MCP, web
@@ -455,6 +875,8 @@ def test_review_agy_settings_match_the_shadow_allowlist_and_disable_auto_mode():
         "command(gh run list)",
         "command(gh run view)",
         "command(gh release view)",
+        "command(gh issue view)",
+        "command(gh label list)",
         "command(python3 kit/check/git_read.py)",
         "command(python3 kit/check/result_check.py kit/check/result.schema.json result.json)",
         "write_file(comment.md)",
@@ -464,6 +886,9 @@ def test_review_agy_settings_match_the_shadow_allowlist_and_disable_auto_mode():
         "command(git)",
         "command(herdr)",
         "command(gh pr comment)",
+        # The limits block says `date -u` gives the time; `date -f <file>` echoes the file's
+        # lines, so it is denied rather than allowed (homelab#4082).
+        "command(date)",
         # An explicit deny returns a tool error and the turn goes on; a command that is
         # neither allowed nor denied falls to Ask, which ends the run (#3410).
         "command(ls)",
@@ -501,3 +926,67 @@ def test_every_stage_on_bg_has_a_role_that_keeps_its_edits_in_its_clones():
     assert on_bg == ["work"]
     for name in on_bg:
         assert claude_bg.role_problem(settings(name)) is None
+
+
+@pytest.mark.parametrize("role", ROLES)
+def test_a_role_allows_the_gateway_s_tools_exactly_when_its_stage_has_the_gateway(role):
+    """homelab#3991: a stage with `gateway = true` gets the tool gateway as an MCP server, and
+    its role allows that stage's tools there and says what to do with them. No role allows
+    another stage's, and none names a tool it lacks."""
+    data = settings(role)
+    text = (DEFINITION / "roles" / role / "AGENTS.md").read_text()
+    has = config.load().stages[role].gateway
+    own = GATEWAY_TOOLS_OF.get(role, set())
+    assert bool(own) is has
+    # Every rule for the server, a tool this test does not know and a wildcard included.
+    assert {rule for rule in data["permissions"]["allow"] if rule.startswith("mcp__gateway")} == own
+    for tool in GATEWAY_TOOLS:
+        assert (tool.removeprefix("mcp__gateway__") in text) is (tool in own)
+
+
+def test_only_deploy_check_and_assess_have_the_gateway():
+    assert {name for name, stage in config.load().stages.items() if stage.gateway} == set(GATEWAY_TOOLS_OF)
+
+
+def test_the_deploy_check_role_says_what_a_grant_and_a_refusal_are():
+    """homelab#4526: the role names each tool and its target, the grant an action needs, and
+    what a refusal means, and no longer says the gateway can do nothing."""
+    text = (DEFINITION / "roles" / "deploy-check" / "AGENTS.md").read_text()
+    section = text.split("\n## The tool gateway\n", 1)[1].split("\n## ", 1)[0]
+    for tool in GATEWAY_TOOLS_OF["deploy-check"]:
+        assert f"\n| `{tool.removeprefix('mcp__gateway__')}` |" in section
+    said = " ".join(section.split())
+    assert "can do nothing" not in said
+    assert "An action tool works only under a grant `request_action` gave this run, for that same capability and that same target" in said
+    assert "**A refusal is final.**" in said and "records the refusal on the board as `wanted`" in said
+    assert "**When to ask.**" in said and "Never ask in order to repair a fault" in said
+    # The gateway acts on the home cluster, and a factory merge is judged on silhouette.
+    assert "a check of a factory merge never asks" in said
+
+
+def test_the_assess_role_sends_a_dated_check_to_the_history_and_not_to_the_journal():
+    """homelab#3540: no run can read pilot's journal, and a capped list is no count."""
+    text = (DEFINITION / "roles" / "assess" / "AGENTS.md").read_text()
+    section = text.split("## The factory's history\n")[1].split("\n## ")[0]
+    assert "no run can read that journal" in section
+    assert "`claims_more`" in section and "`items_more`" in section
+
+
+@pytest.mark.parametrize("section", ["Grafana in a run", "The runner", "Severity"])
+def test_a_pointer_to_a_section_of_this_repos_docs_names_its_file(section):
+    """homelab#4381: these sections are in this repo's docs/README.md, not in homelab's
+    docs/pilot/README.md, where they were before the factory had a repo of its own."""
+    headings = {line.lstrip("#").strip() for line in (DEFINITION.parent / "docs" / "README.md").read_text().splitlines() if line.startswith("#")}
+    assert section in headings
+    stale = re.compile(rf'docs/pilot/README\.md\W+{section}"')
+    files = [
+        path for part in ("orchestrator", "stages", "roles") for path in sorted((DEFINITION / part).rglob("*"))
+        if path.suffix in (".py", ".toml", ".md") and "tests" not in path.parts
+    ]
+    assert files
+    assert [str(path.relative_to(DEFINITION)) for path in files if stale.search(path.read_text())] == []
+
+
+def test_the_assess_role_points_at_the_severity_scale_in_the_factory_clone():
+    text = (DEFINITION / "roles" / "assess" / "AGENTS.md").read_text()
+    assert '(`repos/factory/docs/README.md`, "Severity")' in text

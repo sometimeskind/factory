@@ -10,15 +10,20 @@ cap_minutes = 40
 # The role runs on Sonnet as a trial (#3842: an Opus assessment used about twice a Sonnet
 # deploy check's points). Opus, its model before, is the one to go on with: Fable used about
 # six times Opus's points an assessment (#3454).
-fallback_model = "claude-opus-5-5"
+fallback_model = "claude-opus-5-6"
 
 # The run reads the cluster with factory's read-only kubeconfig (ServiceAccount
 # kube-system/factory-agent): its unit checks the kubeconfig before the agent starts.
 kubectl = true
 
-# The run reads Prometheus, alert state and Loki through the Grafana gate, its one MCP
-# server (#3275, docs/pilot/README.md "Grafana in a run").
+# The run reads Prometheus, alert state and Loki through the Grafana gate, an MCP
+# server (#3275, docs/README.md "Grafana in a run").
 grafana = true
+
+# The run reads the factory's own history from the tool gateway (homelab#3540), signed in as
+# itself with the gateway token its claim came with (homelab#3991). The role allows that one
+# tool: an action the gateway gains later is not assess's by this line.
+gateway = true
 
 # Where a run sits while it holds its claim: a capital city's name, unique across the
 # factory, and a type. A normal seat takes any item, an urgent seat an urgent item only, and
@@ -32,7 +37,8 @@ name = "vienna"
 type = "urgent"
 
 # The run's GitHub token, minted per run and narrowed to these. Issues only, never code: the
-# token is the boundary, the issue script the guard.
+# token is the boundary, the issue script the guard. Checks and statuses read are what
+# `gh pr view --json statusCheckRollup` needs, the role's read of a pull request (homelab#4379).
 [token]
 repos = "all"
 
@@ -41,4 +47,5 @@ issues = "write"
 contents = "read"
 pull_requests = "read"
 actions = "read"
+checks = "read"
 statuses = "read"

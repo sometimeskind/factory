@@ -9,6 +9,7 @@
             "number": 101, "title": "a made-up issue", "body": "Intent.\r\n\r\nDone when: x", "state": "OPEN", "closedAt": null,
             "author": {"__typename": "User", "login": "sometimeskind"},
             "labels": {"nodes": [{"name": "bug"}]},
+            "parent": null,
             "subIssues": {"nodes": [
               {"number": 105, "state": "OPEN", "closedAt": null, "repository": {"nameWithOwner": "sometimeskind/homelab"}},
               {"number": 106, "state": "CLOSED", "closedAt": "2026-11-23T11:00:00Z", "repository": {"nameWithOwner": "sometimeskind/homelab"}}
@@ -19,6 +20,7 @@
             "number": 102, "title": "from the App, reopened", "body": null, "state": "OPEN", "closedAt": null,
             "author": {"__typename": "Bot", "login": "sometimeskind-pilot"},
             "labels": {"nodes": [{"name": "parked"}]},
+            "parent": {"number": 90, "repository": {"nameWithOwner": "sometimeskind/homelab"}},
             "subIssues": {"nodes": []},
             "timelineItems": {"nodes": [{"createdAt": "2026-11-20T10:00:00Z"}]}
           },

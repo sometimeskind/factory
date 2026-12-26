@@ -111,7 +111,35 @@ def test_the_summary_keeps_the_last_message_and_whether_it_is_an_api_error():
     lines = [assistant("m1", text="x" * 1000, isApiErrorMessage=True, error="rate_limit")]
     last = bg_end.summary(lines, 0)["last"]
     assert last["api_error"] is True and last["error"] == "rate_limit" and len(last["text"]) == bg_end.TEXT_MAX
-    assert bg_end.summary([], 0) == {"usage": None, "cost_usd": None, "last": None, "requests": 0}
+    assert bg_end.summary([], 0) == {"usage": None, "cost_usd": None, "last": None, "requests": 0, "tools": {}}
+
+
+def tool_call(number, tool, failed=False):
+    asked = {"type": "tool_use", "id": f"t{number}", "name": tool, "input": {}}
+    answer = {"type": "tool_result", "tool_use_id": f"t{number}", "content": "made up", "is_error": failed}
+    return [
+        json.dumps({"type": "assistant", "message": {"id": f"m{number}", "content": [asked]}}),
+        json.dumps({"type": "user", "message": {"role": "user", "content": [answer]}}),
+    ]
+
+
+def test_the_summary_counts_the_runs_own_tool_calls_by_tool():
+    earlier = tool_call(0, "Bash")
+    own = [*tool_call(1, "Bash", True), *tool_call(2, "Bash", True), *tool_call(3, "mcp__grafana__grafana_search")]
+    # Asked and never answered; answered but asked in the earlier run; a name no tool has.
+    own += [tool_call(4, "Read")[0], tool_call(0, "Bash", True)[1], *tool_call(5, "not a tool", True)]
+    assert bg_end.summary(earlier + own, len(earlier))["tools"] == {"Bash": [2, 2], "mcp__grafana__grafana_search": [1, 0]}
+
+
+def test_the_summary_tells_a_bounded_number_of_tools_apart():
+    lines = [line for number in range(bg_end.TOOLS_MAX + 5) for line in tool_call(number, f"T{number}")]
+    assert len(bg_end.summary(lines, 0)["tools"]) == bg_end.TOOLS_MAX
+
+
+@pytest.mark.parametrize("tools", [None, [], {"Bash": 3}, {"Bash": [3]}, {"Bash": [3, "3"]}, {"Bash": [3, True]}, {"Bash": [3, -1]}, {"a b=c": [3, 3]}])
+def test_counts_that_are_not_the_summary_s_shape_are_none(tools):
+    assert claude_bg.ending(tail(end_line(tools=tools))).tools is None
+    assert claude_bg.ending(tail(end_line(tools={"Bash": [3, 2]}))).tools == {"Bash": [3, 2]}
 
 
 def test_the_script_prints_one_bg_end_line_from_a_transcript_file(tmp_path):
@@ -124,7 +152,7 @@ def test_the_script_prints_one_bg_end_line_from_a_transcript_file(tmp_path):
     assert (end["type"], end["state"], end["session_id"], end["cost_usd"]) == ("bg-end", "done", SESSION, 0.25)
     # No transcript (a start that failed): still one line.
     done = subprocess.run([sys.executable, "-I", str(script), "not-started", "", "", "0"], capture_output=True, text=True, check=True)
-    assert json.loads(done.stdout) == {"type": "bg-end", "state": "not-started", "session_id": None, "usage": None, "cost_usd": None, "last": None, "requests": 0}
+    assert json.loads(done.stdout) == {"type": "bg-end", "state": "not-started", "session_id": None, "usage": None, "cost_usd": None, "last": None, "requests": 0, "tools": {}}
 
 
 def end_line(state="done", session=SESSION, **summary):

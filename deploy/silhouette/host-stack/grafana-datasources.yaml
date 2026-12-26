@@ -1,0 +1,16 @@
+# Grafana's datasources, which kustomization.yaml makes a ConfigMap of. A change rolls Grafana.
+apiVersion: 1
+datasources:
+- name: VictoriaMetrics
+  uid: victoriametrics
+  type: prometheus
+  access: proxy
+  url: http://victoria-metrics:8428
+  isDefault: true
+  editable: false
+- name: VictoriaLogs
+  uid: victorialogs
+  type: victoriametrics-logs-datasource
+  access: proxy
+  url: http://victoria-logs:9428
+  editable: false

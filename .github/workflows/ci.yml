@@ -36,3 +36,100 @@ jobs:
 
       - name: Pytest
         run: pytest factory
+
+  # deploy/silhouette, what silhouette's ArgoCD syncs (homelab#4239): every kustomization
+  # renders and passes the homelab's kube-linter rules.
+  manifests:
+    name: Manifests
+    runs-on: ubuntu-latest
+    env:
+      KUBE_LINTER_VERSION: "v0.8.3"
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install kube-linter
+        run: |
+          curl -fsSL --retry 5 --retry-delay 20 --retry-all-errors -o "$RUNNER_TEMP/kube-linter.tar.gz" \
+            "https://github.com/stackrox/kube-linter/releases/download/${KUBE_LINTER_VERSION}/kube-linter-linux.tar.gz"
+          tar xzf "$RUNNER_TEMP/kube-linter.tar.gz" -C "$RUNNER_TEMP" kube-linter
+          "$RUNNER_TEMP/kube-linter" version
+
+      - name: Render and lint
+        run: |
+          set -euo pipefail
+          kubectl kustomize deploy/silhouette >/dev/null
+          for dir in deploy/silhouette/*/; do
+            if [[ -f "${dir}kustomization.yaml" ]]; then
+              echo "Linting ${dir}"
+              kubectl kustomize "${dir}" | "$RUNNER_TEMP/kube-linter" lint --config .kube-linter.yaml -
+            fi
+          done
+
+  # infra/silhouette, the factory host's Talos layer (homelab#4224): format, validate and the
+  # offline tests (the machine config rendered with the real generator). No backend, no apply.
+  terraform:
+    name: Terraform
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: "~1.17.0"
+          terraform_wrapper: false
+
+      - name: Format
+        run: terraform fmt -check -recursive infra
+
+      - name: Image module
+        run: |
+          terraform -chdir=infra/silhouette/image init -backend=false -input=false
+          terraform -chdir=infra/silhouette/image test
+
+      - name: silhouette
+        run: |
+          terraform -chdir=infra/silhouette init -backend=false -input=false
+          terraform -chdir=infra/silhouette validate
+          terraform -chdir=infra/silhouette test
+
+  # A known, fixable vulnerability in what this repo installs turns this red
+  # (sometimeskind/homelab#3153). Threshold in trivy.yaml, accepted findings in .trivyignore.yaml.
+  # The requirements files name only the direct packages, so it installs them and scans the result.
+  # A job of its own, with a read-only token and no secrets.
+  vuln-scan:
+    name: Vulnerability scan
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      TRIVY_VERSION: "0.77.0"
+      TRIVY_SHA256: c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.15"
+
+      - name: Install Trivy (pinned release, checked by SHA-256)
+        run: |
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/trivy.tgz" \
+            "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          echo "${TRIVY_SHA256}  $RUNNER_TEMP/trivy.tgz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/bin" && tar -xzf "$RUNNER_TEMP/trivy.tgz" -C "$RUNNER_TEMP/bin" trivy
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Scan dependency files
+        run: trivy fs .
+
+      - name: Install the packages for the scan
+        run: |
+          python -m venv "$RUNNER_TEMP/deps"
+          "$RUNNER_TEMP/deps/bin/pip" install -r requirements-dev.txt -r factory/orchestrator/requirements.txt
+
+      - name: Scan the installed packages
+        run: trivy rootfs "$RUNNER_TEMP/deps"

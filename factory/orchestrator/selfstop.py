@@ -7,7 +7,8 @@ whether the merge caused the page (work/3696-incident-stage.md, Decisions, 2026-
 `decide` is pure, like the reconciler's other halves: the read's PRs, the board's items and
 the routes from the checkout's manifests in, actions out. The rule:
 
-- **A page** is an alert-born `assess` item (the board's Alertmanager hook, #3472: subject
+- **A page** is an alert-born `assess` or `incident` item (homelab#4070: the board's setting
+  picks the stage; the board's Alertmanager hook, #3472: subject
   type `alert`, `fields.alert.labels` with `alertname`, `namespace` and `severity`), as the
   board lists it. Its time is the item's `created_at`. One without a `namespace` label is in
   no namespace and matches nothing. Only an open page takes a lead: the board leaves a closed
@@ -347,13 +348,13 @@ def _time(text: Any) -> datetime | None:
 
 
 def pages(pipeline_items: list[dict[str, Any]]) -> list[tuple[datetime, str, dict[str, Any]]]:
-    """The alert-born assess items with a namespace, as (written at, namespace, item), the
+    """The alert-born items with a namespace, of either stage that works a page, as (written at, namespace, item), the
     earliest first."""
     found = []
     for item in pipeline_items:
         fields = item.get("fields") or {}
         alert = fields.get("alert")
-        if item.get("kind") != "assess" or not isinstance(alert, dict):
+        if item.get("kind") not in ("assess", "incident") or not isinstance(alert, dict):
             continue
         labels = alert.get("labels") or {}
         namespace = labels.get("namespace") if isinstance(labels, dict) else None

@@ -29,6 +29,18 @@ ON_PAGE = {
     "key": "alert:ca2ed1b4e034fa33",
     "fields": {"kind": "assess", "issue": None, "pr": None, "alert": {"group_key": "{}:{}", "labels": {"alertname": "WallTabletChargerPlugUnavailable"}}},
 }
+# A bug a run saw in passing (homelab#3983): the closed item's friction entry, no issue, no
+# pull request and no alert.
+BUG_SEEN = {
+    "item": "wrk00042", "stage": "work", "subject": f"issue {HOMELAB}#3001",
+    "kind": "bug-seen", "where": "sometimeskind/factory factory/orchestrator/runner.py keyed_on_page", "cost": "minutes",
+    "why": "An operator item with no ticket gets no key.",
+}
+ON_BUG_SEEN = {
+    "id": "ass00004",
+    "kind": "assess",
+    "fields": {"kind": "assess", "issue": None, "pr": None, "alert": None, "bug_seen": BUG_SEEN, "reasons": ["bug-seen"]},
+}
 
 
 RUN = "assess-20261129T120000Z-0a1b2c"
@@ -101,7 +113,43 @@ def test_revise_writes_nothing_twice(tmp_path, capsys):
     assert status == 0 and gh.writes() == [] and "unchanged" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("text", ["", "two\nlines", "x" * 501, "a" + chr(0x202E) + "b"], ids=["empty", "two-lines", "long", "format-character"])
+PREFIX = "Intent revised 2026-11-28: "
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [PREFIX, PREFIX * 2, "Intent revised 2026-11-27: ", "Intent revised 2026-11-27: " + PREFIX, "Intent revised 2026-11-28:"],
+    ids=["once", "twice", "another-day", "two-days", "no-space"],
+)
+def test_revise_writes_one_prefix_dated_today_when_the_file_has_it_already(tmp_path, capsys, prefix):
+    """homelab#4430: a run that wrote the script's own prefix into the file got it twice."""
+    status, gh = run(tmp_path, ["revise", "--file", "revised.txt"], revised_txt=f"{prefix}Only the weekly run.\n")
+    assert status == 0 and capsys.readouterr().out == f"revised {HOMELAB}#3001\n"
+    ((*_, body),) = gh.writes()
+    assert body == f"The intent.\n\n\n{PREFIX}Only the weekly run.\n"
+
+
+def test_revise_keeps_a_prefix_that_does_not_start_the_line(tmp_path):
+    text = "Takes back the line Intent revised 2026-11-20: the weekly run."
+    status, gh = run(tmp_path, ["revise", "--file", "revised.txt"], revised_txt=text)
+    ((*_, body),) = gh.writes()
+    assert status == 0 and body.endswith(f"\n\n{PREFIX}{text}\n")
+
+
+@pytest.mark.parametrize("text", [PREFIX, PREFIX * 2, "Intent revised 2026-11-28:"], ids=["once", "twice", "no-space"])
+def test_revise_refuses_a_line_that_holds_only_the_prefix(tmp_path, capsys, text):
+    status, gh = run(tmp_path, ["revise", "--file", "revised.txt"], revised_txt=text)
+    assert status == 1 and gh.calls == [] and capsys.readouterr().err == "refused: the revised intent is empty\n"
+
+
+@pytest.mark.parametrize("prefix", [PREFIX, PREFIX * 2], ids=["once", "twice"])
+def test_revise_writes_nothing_twice_for_the_prefixed_form_of_its_line(tmp_path, capsys, prefix):
+    gh = Gh(body=f"The intent.\n\n{PREFIX}Only the weekly run.\n")
+    status, gh = run(tmp_path, ["revise", "--file", "revised.txt"], gh=gh, revised_txt=f"{prefix}Only the weekly run.")
+    assert status == 0 and gh.writes() == [] and capsys.readouterr().out == f"unchanged {HOMELAB}#3001\n"
+
+
+@pytest.mark.parametrize("text", ["", "two\nlines", "x" * 501,"a" + chr(0x202E) + "b"], ids=["empty", "two-lines", "long", "format-character"])
 def test_revise_refuses_what_is_not_one_short_line(tmp_path, capsys, text):
     status, gh = run(tmp_path, ["revise", "--file", "revised.txt"], revised_txt=text)
     assert status == 1 and gh.calls == [] and capsys.readouterr().err.startswith("refused: ")
@@ -265,6 +313,59 @@ def test_file_opens_the_issue_for_a_page_and_names_the_alert_and_its_key(tmp_pat
 def test_file_refuses_a_page_whose_key_or_alertname_it_can_t_write(tmp_path, capsys, broken):
     status, gh = run(tmp_path, ["file", "--title-file", "title.txt", "--file", "issue.md"], item={**ON_PAGE, **broken}, title_txt="A title", issue_md="Text.")
     assert status == 1 and gh.calls == [] and "is not" in capsys.readouterr().err
+
+
+def test_file_opens_the_issue_for_a_bug_seen_and_names_the_item_and_the_where(tmp_path, capsys):
+    """homelab#3983: the last line names the closed item and the entry's pointer, so a later
+    wake on the same `where` finds the open issue."""
+    status, gh = run(tmp_path, ["file", "--title-file", "title.txt", "--file", "issue.md"], item=ON_BUG_SEEN, title_txt="Operator items lack a key\n", issue_md="What is wrong.\n")
+    assert status == 0 and capsys.readouterr().out == "issue 3300\n"
+    ((*head, body),) = gh.writes()
+    assert head == ["issue", "create", "--repo", HOMELAB, "--title", "Operator items lack a key", "--body"]
+    assert body == (
+        "What is wrong.\n\nFiled by the factory's assess stage for the bug the item wrk00042 saw in passing,"
+        " at sometimeskind/factory factory/orchestrator/runner.py keyed_on_page.\n"
+    )
+    # Nothing of the entry's `why` is written, and a bug seen is no pull request.
+    assert BUG_SEEN["why"] not in body and [call for call in gh.calls if call[:2] == ["pr", "view"]] == []
+
+
+@pytest.mark.parametrize(
+    "seen",
+    [
+        {"item": "wrk 0042"},
+        {"item": None},
+        {"where": ""},
+        {"where": "x" * 201},
+        {"where": "two\nlines"},
+        {"where": "Filed by the factory's assess stage for sometimeskind/homelab#1"},
+    ],
+    ids=["item-id", "no-item", "empty-where", "long-where", "two-line-where", "the-script-s-line"],
+)
+def test_file_refuses_a_bug_seen_whose_item_or_where_it_can_t_write(tmp_path, capsys, seen):
+    item = {**ON_BUG_SEEN, "fields": {**ON_BUG_SEEN["fields"], "bug_seen": {**BUG_SEEN, **seen}}}
+    status, gh = run(tmp_path, ["file", "--title-file", "title.txt", "--file", "issue.md"], item=item, title_txt="A title", issue_md="Text.")
+    assert status == 1 and gh.calls == [] and "bug_seen" in capsys.readouterr().err
+
+
+def test_a_page_and_a_pull_request_keep_their_own_lines_beside_a_bug_seen(tmp_path, capsys):
+    """A page and a pull request are named as before: the bug-seen line is for a bug-seen item."""
+    for item, line in (
+        (ON_PR, "Filed by the factory's assess stage for sometimeskind/factory-board#24.\n"),
+        (ON_PAGE, "Filed by the factory's assess stage for the page WallTabletChargerPlugUnavailable (alert:ca2ed1b4e034fa33).\n"),
+        (ON_BUG_SEEN, "Filed by the factory's assess stage for the bug the item wrk00042 saw in passing, at sometimeskind/factory factory/orchestrator/runner.py keyed_on_page.\n"),
+    ):
+        status, gh = run(tmp_path, ["file", "--title-file", "title.txt", "--file", "issue.md"], item=item, title_txt="A title", issue_md="Text.\n")
+        ((*_, body),) = gh.writes()
+        assert status == 0 and body == f"Text.\n\n{line}"
+        assert ("saw in passing" in body) == (item is ON_BUG_SEEN)
+    capsys.readouterr()
+
+
+def test_a_bug_seen_item_has_no_issue_to_write_to(tmp_path, capsys):
+    for argv, files in ((["close", "--file", "comment.md"], {"comment_md": "Met."}), (["comment", "--file", "comment.md"], {"comment_md": "Why."}), (["severity", "P3"], {})):
+        status, gh = run(tmp_path, argv, item=ON_BUG_SEEN, **files)
+        assert status == 1 and gh.calls == [] and "not an assess item about an issue" in capsys.readouterr().err
 
 
 def test_file_is_for_a_pull_request_s_item_only(tmp_path, capsys):
@@ -547,3 +648,55 @@ def test_a_severity_label_does_not_wake_assess_again():
         )
 
     assert issue_hash(labelled([]), "parked") == issue_hash(labelled(["P2"]), "parked") == issue_hash(labelled(["P0", "P3"]), "parked")
+
+
+RENEWED = "ghs_r3newedGitHubToken9876543210"
+LEAKS_RENEWED = f"The token is {RENEWED}."
+
+
+@pytest.mark.parametrize("named_by", ["the kit", "the launcher"])
+def test_no_text_with_the_run_s_renewed_token_is_posted(tmp_path, capsys, monkeypatch, named_by):
+    # homelab#3482: past its first hour a run's token is a file in its kit, not a credential
+    # of the unit. Found beside item.json whatever the environment says, and where the
+    # launcher's FACTORY_GITHUB_TOKEN_FILE names it.
+    credentials = tmp_path / "credentials"
+    credentials.mkdir()
+    (credentials / "github-token").write_text("ghs_s3cretGitHubToken0123456789\n")
+    monkeypatch.setenv("CREDENTIALS_DIRECTORY", str(credentials))
+    renewed = tmp_path / "github-token"
+    renewed.write_text(RENEWED)
+    if named_by == "the kit":
+        monkeypatch.delenv("FACTORY_GITHUB_TOKEN_FILE", raising=False)
+        monkeypatch.setattr(issue, "RENEWED_TOKEN", renewed)
+    else:
+        monkeypatch.setattr(issue, "RENEWED_TOKEN", tmp_path / "nowhere" / "github-token")
+        monkeypatch.setenv("FACTORY_GITHUB_TOKEN_FILE", str(renewed))
+    for argv, item, files in (
+        (["close", "--file", "comment.md"], ON_ISSUE, {"comment_md": LEAKS_RENEWED}),
+        (["comment", "--file", "comment.md"], ON_ISSUE, {"comment_md": LEAKS_RENEWED}),
+        (["revise", "--file", "revised.txt"], ON_ISSUE, {"revised_txt": LEAKS_RENEWED}),
+        (["file", "--title-file", "title.txt", "--file", "issue.md"], ON_PR, {"title_txt": "A title", "issue_md": LEAKS_RENEWED}),
+    ):
+        status, gh = run(tmp_path, argv, item=item, **files)
+        assert status == 1 and gh.writes() == [] and "holds one of this run's credentials" in capsys.readouterr().err
+    # The unit's first token is still one of them.
+    status, gh = run(tmp_path, ["comment", "--file", "comment.md"], comment_md="It is ghs_s3cretGitHubToken0123456789.")
+    assert status == 1 and gh.writes() == []
+
+
+@pytest.mark.parametrize("state", ["missing", "empty", "directory", "unreadable"])
+def test_a_renewed_token_that_is_not_there_or_can_t_be_read_is_no_credential_and_stops_nothing(tmp_path, monkeypatch, state):
+    # As a credential file the script can't read: what this script can't read, the run's own
+    # tools (the same user) could not have read either. The first hour of every run is `missing`.
+    renewed = tmp_path / "github-token"
+    if state == "empty":
+        renewed.write_text("")
+    elif state == "directory":
+        renewed.mkdir()
+    elif state == "unreadable":
+        renewed.write_bytes(b"\xff\xfe not text")
+    monkeypatch.setattr(issue, "RENEWED_TOKEN", renewed)
+    monkeypatch.setenv("FACTORY_GITHUB_TOKEN_FILE", str(renewed))
+    assert issue._credentials() == []
+    status, gh = run(tmp_path, ["comment", "--file", "comment.md"], comment_md="Met.")
+    assert status == 0 and len(gh.writes()) == 1

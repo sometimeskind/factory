@@ -20,6 +20,8 @@ and `claude_bg.ending` reads from the run's `harness.tail`:
   one when a session stops; its `totalCostUSD` is the session's whole life, resumes included,
   so the run's is the last one after `lines before` minus the last one before. Null when
   there is none after, or when a resumed session had none before.
+- `tools`: the run's answered tool calls by tool, each `[calls, failed]` (`tool_counts`,
+  which `claude_code.py` uses on `-p`'s stream too): names and counts only.
 - `last`: the run's last assistant message, as far as `claude_bg.ending` needs it: whether it
   is an API error, its `error`, the start of its text, and its `timestamp` (`at`), against
   which a usage limit's "resets 7:10pm (UTC)" is read.
@@ -30,11 +32,16 @@ it believes `-p`'s stream.
 """
 
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any
 
 TEXT_MAX = 300
+# A tool's name as Claude Code writes it, an MCP server's included; anything else is not counted.
+TOOL_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,99}")
+# At most this many tools are told apart, so the line stays well inside harness.tail.
+TOOLS_MAX = 50
 COUNTS = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
 
 
@@ -71,8 +78,39 @@ def _text(message: dict[str, Any]) -> str:
     return ""
 
 
+def tool_counts(records: list[dict[str, Any]]) -> dict[str, list[int]]:
+    """The tool calls that got an answer, by tool: `[calls, failed]`. A session's transcript and
+    `-p`'s stream hold them alike: an assistant message's `tool_use` block, and a user message's
+    `tool_result` that names it, with `is_error` true for a command that exited non-zero, a
+    call that was denied and a tool that did not work. A result whose call is not in `records`
+    counts for nothing, nor does a call that was never answered."""
+    asked: dict[str, str] = {}
+    counts: dict[str, list[int]] = {}
+    for record in records:
+        message = record.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if not isinstance(part, dict):
+                continue
+            if record.get("type") == "assistant" and part.get("type") == "tool_use":
+                name, call = part.get("name"), part.get("id")
+                if isinstance(name, str) and TOOL_NAME.fullmatch(name) and isinstance(call, str):
+                    asked[call] = name
+            elif record.get("type") == "user" and part.get("type") == "tool_result":
+                call = part.get("tool_use_id")
+                name = asked.pop(call, None) if isinstance(call, str) else None
+                if name is None or (name not in counts and len(counts) >= TOOLS_MAX):
+                    continue
+                one = counts.setdefault(name, [0, 0])
+                one[0] += 1
+                one[1] += part.get("is_error") is True
+    return counts
+
+
 def summary(lines: list[str], before: int) -> dict[str, Any]:
-    """The run's tokens, cost and last message from a transcript's lines, of which the first
+    """The run's tokens, cost, tool calls and last message from a transcript's lines, of which the first
     `before` were there when the run started."""
     earlier, own = _records(lines[:before]), _records(lines[before:])
     usage: dict[str, dict[str, Any]] = {}
@@ -99,7 +137,7 @@ def summary(lines: list[str], before: int) -> dict[str, Any]:
             cost = _cost(cost_after)
         elif _cost(cost_before) is not None:
             cost = max(_cost(cost_after) - _cost(cost_before), 0.0)
-    return {"usage": tokens, "cost_usd": cost, "last": last, "requests": len(usage)}
+    return {"usage": tokens, "cost_usd": cost, "last": last, "requests": len(usage), "tools": tool_counts(own)}
 
 
 def main(argv: list[str]) -> int:

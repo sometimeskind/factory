@@ -28,6 +28,12 @@ each window (`run_points`) to the window they fell in, keyed by that window's re
 the end reading (`spend`). A window that has started again starts at zero. A run's points
 include whatever an operator session or another run spent at the same time: that overcounts,
 which stops the factory early rather than late. The dispatcher's `own-share` gate reads it.
+
+A usage reset can come before the window ends, and the window's end time then need not move
+(homelab#4281). So every fresh reading, a start's or a collected run's, lowers an entry that
+is above it to the reading (`capped`), and the next runs add to that. While `own-share` holds
+every start there is soon no run to collect either, so the tick takes a reading for it, one
+per `usage_reading_minutes`. A probe with no answer changes nothing.
 """
 
 import json
@@ -264,13 +270,31 @@ def _add(spent: Spent, points: int, resets: datetime | None, at: datetime) -> Sp
     return Spent(current + points, resets)
 
 
-def spend(own: Own, start: Reading, end: Reading) -> Own:
-    """The ledger after one more collected run."""
-    five_hour, seven_day = run_points(start, end)
+def capped(own: Own, reading: Reading) -> Own:
+    """The ledger with no entry above the account's reading of its window (homelab#4281): the
+    factory's share can't be more than the whole. An entry is above it after a usage reset
+    given before the window's end, which its end time need not show. A lowered entry takes the
+    reading's end time when it says one. An entry whose window has ended counts zero already
+    and is left alone, and so is one at or under the reading."""
+
+    def cap(spent: Spent, share: float, resets: datetime | None) -> Spent:
+        used = round(share * 100)
+        return Spent(used, resets or spent.resets) if spent.at(reading.at) > used else spent
+
     return Own(
+        cap(own.five_hour, reading.five_hour, reading.five_hour_resets),
+        cap(own.seven_day, reading.seven_day, reading.seven_day_resets),
+    )
+
+
+def spend(own: Own, start: Reading, end: Reading) -> Own:
+    """The ledger after one more collected run, never above the run's end reading."""
+    five_hour, seven_day = run_points(start, end)
+    added = Own(
         _add(own.five_hour, five_hour, end.five_hour_resets, end.at),
         _add(own.seven_day, seven_day, end.seven_day_resets, end.at),
     )
+    return capped(added, end)
 
 
 def _spent_json(spent: Spent) -> dict[str, Any]:

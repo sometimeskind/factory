@@ -3,6 +3,7 @@ a session's last output is read. The events are made up in the shape of `claude 
 --output-format stream-json`."""
 
 import json
+from dataclasses import replace
 
 from factory.orchestrator import claude_code
 from factory.orchestrator.claude_code import AgentEnd, AgentJob
@@ -36,6 +37,18 @@ def test_the_session_gets_no_mcp_server_so_no_board():
     argv = claude_code.argv(JOB)
     assert "--strict-mcp-config" in argv and "--mcp-config" not in argv
     assert "--bg" not in argv and "--dangerously-skip-permissions" not in argv
+
+
+def test_a_lean_job_names_its_tools_and_moves_the_dynamic_sections():
+    argv = claude_code.argv(replace(JOB, tools=("Bash", "Read"), static_system_prompt=True, mcp_config="/kit/mcp.json"))
+    assert flag(argv, "--tools") == "Bash,Read" and "--exclude-dynamic-system-prompt-sections" in argv
+    # --tools is variadic: with no flag after its value it reads the prompt as a tool.
+    assert argv[argv.index("--tools") + 2].startswith("--") and argv[-1] == JOB.prompt
+
+
+def test_a_job_that_asks_for_neither_gets_claude_codes_defaults():
+    argv = claude_code.argv(JOB)
+    assert "--tools" not in argv and "--exclude-dynamic-system-prompt-sections" not in argv
 
 
 def tail(*events, cut=b""):

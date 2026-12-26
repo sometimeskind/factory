@@ -1,0 +1,22 @@
+checks:
+  addAllBuiltIn: false
+  exclude:
+    # false positives: services for Helm-managed pods not in kustomize render
+    - dangling-service
+    # single-node cluster — anti-affinity and PDB rules are not applicable
+    - no-anti-affinity
+    - pdb-max-unavailable
+    - pdb-min-available
+    - pdb-unhealthy-pod-eviction-policy
+    # system/CNI pods legitimately need host network and host path mounts
+    - host-network
+    - sensitive-host-mounts
+    # many apps legitimately need a writable root filesystem
+    - no-read-only-root-fs
+    # too noisy for homelab; common capability with many legitimate uses
+    - drop-net-raw-capability
+    # false positives for service accounts managed by Helm/operators
+    - non-existent-service-account
+    # not applicable to our workloads
+    - ssh-port
+    - job-ttl-seconds-after-finished

@@ -1,0 +1,78 @@
+---
+# The node's CPU, memory, pressure, disk and temperature figures (homelab#4162, chunk 8), with no
+# access to the host: a container's own /proc and /sys show the node's for all of these. What they
+# don't show is left out: the node's network counters, and any filesystem but the one under
+# /ephemeral, an emptyDir, which is EPHEMERAL (/var). The local-path volume's free space is
+# VictoriaMetrics' own vm_free_disk_space_bytes. One node, so a Deployment.
+apiVersion: v1
+kind: Service
+metadata:
+  name: node-exporter
+spec:
+  selector:
+    app: node-exporter
+  ports:
+  - name: http
+    port: 9100
+    targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: node-exporter
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: node-exporter
+  template:
+    metadata:
+      labels:
+        app: node-exporter
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: node-exporter
+        image: quay.io/prometheus/node-exporter:v1.13.1@sha256:011e2d12c5bff759b90804bda642664775d7b4b127bf5148539bb82d3f590bb7
+        args:
+        - --collector.disable-defaults
+        - --collector.cpu
+        - --collector.diskstats
+        - --collector.filesystem
+        - --collector.filesystem.mount-points-include=^/ephemeral$
+        - --collector.hwmon
+        - --collector.loadavg
+        - --collector.meminfo
+        - --collector.pressure
+        - --collector.vmstat
+        ports:
+        - name: http
+          containerPort: 9100
+        readinessProbe:
+          httpGet:
+            path: /
+            port: http
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: ["ALL"]
+        resources:
+          requests:
+            cpu: 10m
+            memory: 32Mi
+          limits:
+            memory: 128Mi
+        volumeMounts:
+        - name: ephemeral
+          mountPath: /ephemeral
+          readOnly: true
+      volumes:
+      - name: ephemeral
+        emptyDir: {}

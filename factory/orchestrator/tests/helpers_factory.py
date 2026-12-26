@@ -2,6 +2,8 @@
 Issue and PR numbers and texts are made up."""
 
 import dataclasses
+import json
+import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -89,11 +91,11 @@ def merging(mode="write", **changes):
 
 
 def issue(number=101, *, is_open=True, author="sometimeskind", labels=(), body="body", closed_at=None, reopened_at=None, work_docs=(), sub_issues=(),
-          created_at=None, closed_sub_issues=(), editor=""):
+          created_at=None, closed_sub_issues=(), editor="", title=None, parent=""):
     return Issue(
-        repo=HOMELAB, number=number, title=f"issue {number}", body=body, is_open=is_open, author=author,
+        repo=HOMELAB, number=number, title=f"issue {number}" if title is None else title, body=body, is_open=is_open, author=author,
         labels=frozenset(labels), sub_issues=tuple(sub_issues), work_docs=tuple(work_docs), closed_at=closed_at, reopened_at=reopened_at,
-        created_at=created_at, closed_sub_issues=tuple(closed_sub_issues), editor=editor,
+        created_at=created_at, closed_sub_issues=tuple(closed_sub_issues), editor=editor, parent=parent,
     )
 
 
@@ -101,7 +103,7 @@ def pr(number=12, *, repo=HOMELAB, state="open", is_draft=False, author="sometim
        head_sha=HEAD, conflicting=False, checks="green", approved_by=(), files=("docs/a-note.md",), files_complete=True, issues=(),
        merged_at=None, closed_at=None, merge_sha=None, verdict=None, conflict_unknown=False, files_moved=False,
        verdict_description=None, digest_only=False, title="", labels=(), failed_since=None, reverted_by=None, approval_withdrawn_by=(), head_unsettled=False,
-       patch_ids=(), patch_ids_unread=False, base_ref="trunk", patch_bases=None, base_sha=None, base_moved=False):
+       patch_ids=(), patch_ids_unread=False, base_ref="trunk", patch_bases=None, base_sha=None, base_moved=False, created_at=None):
     """An open, ready PR with green checks that touches nothing special, unless told otherwise.
     Every patch ID was read against `base_ref` unless `patch_bases` says otherwise (#3541)."""
     patch_bases = {sha: base_ref for sha in dict(patch_ids)} if patch_bases is None else patch_bases
@@ -114,6 +116,7 @@ def pr(number=12, *, repo=HOMELAB, state="open", is_draft=False, author="sometim
         approval_withdrawn_by=frozenset(approval_withdrawn_by),
         head_unsettled=head_unsettled, patch_ids=tuple(dict(patch_ids).items()), patch_ids_unread=patch_ids_unread,
         base_ref=base_ref, patch_bases=tuple(dict(patch_bases).items()), base_sha=base_sha, base_moved=base_moved,
+        created_at=created_at,
     )
 
 
@@ -188,8 +191,53 @@ def work_item(issue_number=101, *, item_id="wrk00001", repo=HOMELAB, urgent=Fals
     return item
 
 
+# The board's table of the decisions the reconciler may take back from the operator, by key, and
+# the causes it accepts for each: a copy of `SUPERSEDE_CAUSES` in factory-board's
+# `factory_board/kinds.py` at c45bc96 (factory-board#90), which the tests can't import. The
+# board refuses any other pair.
+SUPERSEDE_CAUSES = (
+    (re.compile(r"dependency-block:[^:/#]+:[0-9]+:[0-9a-f]{12}"), ("head-moved", "approved", "merged", "closed")),
+    (re.compile(r"continuation-limit:[^:/#]+:[0-9]+"), ("merged", "closed")),
+    (re.compile(r"fixable-limit:[^:/#]+:[0-9]+"), ("merged", "closed")),
+    (re.compile(r"closed-unmerged:[^:/#]+:[0-9]+"), ("reopened", "merged")),
+    (re.compile(r"reverted-version:[^:/#]+:[0-9]+:[0-9]+"), ("approved", "merged", "closed")),
+    (re.compile(r"unverified-image:[^:/#]+:[0-9]+:[0-9a-f]{12}"), ("head-moved", "approved", "verified", "merged", "closed")),
+    (re.compile(r"chain-build:[^:/#]+:[0-9]+"), ("carried",)),
+    (re.compile(r"chain-digest:[^:/#]+:[0-9]+"), ("carried",)),
+    (re.compile(r"orphaned-limit:[^:/#]+:[0-9]+"), ("closed", "assessed")),
+)
+
+
+# Each stage's result schema as the board serves it (its `result_schemas`, homelab#4166): copies
+# of factory-board's export at the commit each file names, for the stages the tests check.
+RESULTS = Path(__file__).resolve().parent / "results"
+
+
+def result_schema(stage):
+    """A stage's result schema, as the board answers `result_schemas` for it."""
+    return json.loads((RESULTS / f"{stage}.json").read_text())
+
+
+class FakeSchemas:
+    """The dispatcher's `result_schemas` as the board answers it, from the fixtures in
+    RESULTS. `refuse` is the board's error for every call; `served` overrides a stage's
+    answer. `asked` keeps each stage asked for."""
+
+    def __init__(self, refuse=None, served=None):
+        self.refuse, self.served, self.asked = refuse, dict(served or {}), []
+
+    async def __call__(self, stage):
+        self.asked.append(stage)
+        if self.refuse is not None:
+            raise RuntimeError(self.refuse)
+        return self.served[stage] if stage in self.served else result_schema(stage)
+
+
 class FakeBoard:
-    def __init__(self, pipeline=(), assessments=(), operator=(), refuse=(), refuse_heartbeat=False, items=None):
+    def __init__(self, pipeline=(), assessments=(), operator=(), refuse=(), refuse_heartbeat=False, items=None, refuse_report=None):
+        # The issue reports asked for, as (repos, issues) (homelab#4338); `refuse_report` is
+        # the board's message when it refuses each.
+        self.issue_reports, self.refuse_report = [], refuse_report
         self.pipeline, self.assessments, self.operator = list(pipeline), list(assessments), list(operator)
         self.refuse, self.refuse_heartbeat = set(refuse), refuse_heartbeat
         self.writes, self.operator_writes, self.closes, self.pauses, self.calls = [], [], [], [], []
@@ -200,6 +248,8 @@ class FakeBoard:
         self.afters = []
         # The items of the stage writes that were urgent (#3460).
         self.urgent_writes = []
+        # The stage writes that named a carrying check, as (item, its ID) (#3978).
+        self.carried = []
         # The items `get_item` answers, by ID, and the IDs it was asked for (#3746). An ID in
         # `refuse` is refused.
         self.items, self.item_reads = dict(items or {}), []
@@ -225,11 +275,13 @@ class FakeBoard:
         if (item.get("issue") or item).get("number", item.get("kind")) in self.refuse:
             raise RuntimeError("the board refused it")
 
-    async def write_stage_item(self, item, not_before, reasons, *, closed_as=None, after=None, urgent=False):
+    async def write_stage_item(self, item, not_before, reasons, *, closed_as=None, after=None, urgent=False, carried_by=None):
         self._refuse(item)
         self.writes.append((item, not_before, reasons, closed_as))
         if after:
             self.afters.append(list(after))
+        if carried_by is not None:
+            self.carried.append((item, carried_by))
         if urgent:
             self.urgent_writes.append(item)
         return {"status": "created"}
@@ -257,9 +309,16 @@ class FakeBoard:
         self.leads.append((item_id, lead))
         return {"status": "recorded"}
 
-    async def close_for_fact(self, item_id, cause, *, superseded=True):
-        self.closes.append((item_id, cause, superseded))
+    async def close_for_fact(self, item_id, cause, *, superseded=True, comment=None):
+        # A close that sends a comment's link has it as a fourth value (homelab#4506).
+        self.closes.append((item_id, cause, superseded) if comment is None else (item_id, cause, superseded, comment))
         return {"status": "superseded" if superseded else "done"}
+
+    async def report_issues(self, repos, issues):
+        self.issue_reports.append((repos, issues))
+        if self.refuse_report is not None:
+            raise RuntimeError(self.refuse_report)
+        return {"status": "stored", "received_at": NOW.isoformat()}
 
     async def heartbeat(self):
         if self.refuse_heartbeat:

@@ -1,5 +1,5 @@
 """The board as the orchestrator uses it: the reconciler's tools of factory-board#11 and #13,
-the dispatcher's of #12 and #16, and nothing else.
+the dispatcher's of #12 and #16 (and `result_schemas`, #68), and nothing else.
 
 `McpBoard` is the reconciler's (an MCP client over the private route, with the static
 process:reconciler token) and `McpDispatcherBoard` the dispatcher's, with its own token: the
@@ -39,23 +39,30 @@ class Board(Protocol):
         closed_as: str | None = None,
         after: list[str] | None = None,
         urgent: bool = False,
+        carried_by: str | None = None,
     ) -> dict[str, Any]: ...
     async def write_operator_item(
         self, item: dict[str, Any], *, key: str | None = None, urgent: bool = False, holds: bool = True
     ) -> dict[str, Any]: ...
-    async def close_for_fact(self, item_id: str, cause: str, *, superseded: bool = True) -> dict[str, Any]: ...
+    async def close_for_fact(
+        self, item_id: str, cause: str, *, superseded: bool = True, comment: str | None = None
+    ) -> dict[str, Any]: ...
     async def heartbeat(self) -> dict[str, Any]: ...
     async def pause(self, reason: str) -> dict[str, Any]: ...
     async def record_lead(self, item_id: str, lead: dict[str, Any]) -> dict[str, Any]: ...
+    async def report_issues(self, repos: list[str], issues: list[dict[str, Any]]) -> dict[str, Any]: ...
 
 
 @dataclass(frozen=True)
 class Claimed:
     """The board's yes: the run holds the item as run:<run_id>, and `token` is the run's
-    token, which the board answers once and keeps only the hash of."""
+    token, which the board answers once and keeps only the hash of. `gateway_token` is the
+    run's token for the tool gateway (homelab#3991), minted with it and good there only;
+    None from a board that mints none."""
 
     run_id: str
     token: Secret
+    gateway_token: Secret | None = None
 
 
 @dataclass(frozen=True)
@@ -95,6 +102,9 @@ class DispatcherBoard(Protocol):
         self, item_id: str, run_id: str, cap_minutes: int, seat: str, seat_type: str, input_hash: str | None
     ) -> Claimed | NotClaimed: ...
     async def release(self, item_id: str, reason: str) -> dict[str, Any]: ...
+    async def report_run(self, record: dict[str, Any]) -> dict[str, Any]: ...
+    async def report_status(self, status: dict[str, Any]) -> dict[str, Any]: ...
+    async def result_schemas(self, stage: str) -> dict[str, Any]: ...
 
 
 class NoBoard:
@@ -118,13 +128,13 @@ class NoBoard:
     async def get_item(self, item_id: str) -> dict[str, Any]:
         raise RuntimeError(f"github-only mode has no board to read item {item_id} from")
 
-    async def write_stage_item(self, item, not_before, reasons, *, closed_as=None, after=None, urgent=False):
+    async def write_stage_item(self, item, not_before, reasons, *, closed_as=None, after=None, urgent=False, carried_by=None):
         raise RuntimeError("github-only mode has no board to write to")
 
     async def write_operator_item(self, item, *, key=None, urgent=False, holds=True):
         raise RuntimeError("github-only mode has no board to write to")
 
-    async def close_for_fact(self, item_id, cause, *, superseded=True):
+    async def close_for_fact(self, item_id, cause, *, superseded=True, comment=None):
         raise RuntimeError("github-only mode has no board to write to")
 
     async def heartbeat(self):
@@ -134,6 +144,9 @@ class NoBoard:
         raise RuntimeError("github-only mode has no board to write to")
 
     async def record_lead(self, item_id, lead):
+        raise RuntimeError("github-only mode has no board to write to")
+
+    async def report_issues(self, repos, issues):
         raise RuntimeError("github-only mode has no board to write to")
 
 
@@ -226,7 +239,9 @@ class McpDispatcherBoard(_McpClient):
         self, item_id: str, run_id: str, cap_minutes: int, seat: str, seat_type: str, input_hash: str | None
     ) -> Claimed | NotClaimed:
         """Claim the item for the run `run_id`, from `seat`. `input_hash` is the issue's
-        current hash, for an assess item on an issue and a work item that carries one."""
+        current hash, for an assess or a plan item on an issue and a work item that carries
+        one; for a plan or a work item it may be the one from before an assess run's own
+        revision (`dispatcher._claimable`)."""
         arguments: dict[str, Any] = {
             "item_id": item_id,
             "run_id": run_id,
@@ -247,14 +262,35 @@ class McpDispatcherBoard(_McpClient):
             return NotClaimed("stale")
         if answer.get("status") != "claimed" or not answer.get("token"):
             raise RuntimeError(f"claim answered {answer.get('status')!r} with no token")
-        # The answer's token goes into the Secret and nowhere else: the answer is not kept.
-        return Claimed(run_id, Secret(answer["token"]))
+        # The answer's tokens go into Secrets and nowhere else: the answer is not kept.
+        gateway = answer.get("gateway_token")
+        return Claimed(run_id, Secret(answer["token"]), Secret(gateway) if isinstance(gateway, str) and gateway else None)
 
     async def release(self, item_id: str, reason: str) -> dict[str, Any]:
         """Give the claim on `item_id` back: the item returns to the queue at once, and the
         release does not count as an expiry. `reason` is one of the board's: the
         dispatcher's is `start-failed`."""
         return await self._call("release", {"item_id": item_id, "reason": reason})
+
+    async def report_run(self, record: dict[str, Any]) -> dict[str, Any]:
+        """Write a collected run's record onto its claim (factory-board's `report_run`,
+        homelab#3979): `runner.run_record` builds it. The board answers `recorded`, or
+        `already-recorded` for the same record sent again; a different record, or a run never
+        claimed, is refused and raises."""
+        return await self._call("report_run", {"record": record})
+
+    async def report_status(self, status: dict[str, Any]) -> dict[str, Any]:
+        """Send the tick's status on this pass (factory-board's `report_status`, its
+        `TickStatus`, homelab#4121): `__main__.tick_status` builds it. The board keeps the
+        latest only and answers `stored`; a status outside its model is refused and raises."""
+        return await self._call("report_status", {"status": status})
+
+    async def result_schemas(self, stage: str) -> dict[str, Any]:
+        """What a `stage` run's result may hold, as JSON Schema built from the running board's
+        models (factory-board's `result_schemas`, homelab#4117): `stage`, `close`, `creates`,
+        `work`, `releases`, `format` and `board`. The runner reads it when it builds a run's
+        kit (homelab#4166). A stage the board has no result for is refused and raises."""
+        return await self._call("result_schemas", {"stage": stage})
 
 
 class _RunToken:
@@ -278,6 +314,8 @@ class RunBoard(Protocol):
     async def create_item(self, item: dict[str, Any], key: str | None) -> dict[str, Any]: ...
     async def my_issue_items(self) -> dict[str, Any]: ...
     async def write_work_item(self, work: dict[str, Any]) -> dict[str, Any]: ...
+    async def add_timeline_entry(self, text: str, kind: str) -> dict[str, Any]: ...
+    async def fold_page(self, key: str) -> dict[str, Any]: ...
     async def close_my_item(self, result: dict[str, Any]) -> dict[str, Any]: ...
     async def release_my_item(self, reason: str, not_before: str | None) -> dict[str, Any]: ...
 
@@ -306,9 +344,19 @@ class McpRunBoard(_McpClient):
         return await self._call("my_issue_items", {})
 
     async def write_work_item(self, work: dict[str, Any]) -> dict[str, Any]:
-        """For an assess run: the `work` item for its issue (`repo`, `files`, `evidence`). An
-        open one comes back in its place, with a `note`."""
+        """For an assess run: the `work` item for its issue (`repo`, `files`, `evidence`); an
+        incident run names the issue too (`issue`). An open one comes back in its place, with
+        a `note`."""
         return await self._call("write_work_item", work)
+
+    async def add_timeline_entry(self, text: str, kind: str) -> dict[str, Any]:
+        """For an incident run: a `note`, an `action` or a `severity` on its page's timeline."""
+        return await self._call("add_timeline_entry", {"text": text, "kind": kind})
+
+    async def fold_page(self, key: str) -> dict[str, Any]:
+        """For an incident run: fold the page under `key` (`alert:<ref>`) into its own. The
+        board refuses a page whose item is closed or is not an incident's."""
+        return await self._call("fold_page", {"group_key_ref": key})
 
     async def _last_call(self, tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
         """A call that kills the run's token. The MCP client checks a tool's answer against
@@ -350,13 +398,17 @@ class McpBoard(_McpClient):
         found = answer.get("item")
         return found if isinstance(found, dict) else answer
 
-    async def write_stage_item(self, item, not_before, reasons, *, closed_as=None, after=None, urgent=False):
+    async def write_stage_item(self, item, not_before, reasons, *, closed_as=None, after=None, urgent=False, carried_by=None):
         """`after` (factory-board#32) is sent only when set: a hand-applied change's check.
         `urgent` (the tool's since factory-board#11) only when true: a PR's item for an urgent
-        fix (#3460). An item that is already open keeps its own urgency."""
+        fix (#3460). An item that is already open keeps its own urgency. `carried_by`
+        (factory-board#55) only when set: a chained merge's deploy-check closed with the
+        outcome of the digest PR's check it names (#3978)."""
         arguments = {"item": item, "not_before": not_before, "reasons": reasons}
         if closed_as is not None:
             arguments["closed_as"] = closed_as
+        if carried_by is not None:
+            arguments["carried_by"] = carried_by
         if after:
             arguments["after"] = after
         if urgent:
@@ -375,8 +427,13 @@ class McpBoard(_McpClient):
             arguments["holds"] = False
         return await self._call("write_operator_item", arguments)
 
-    async def close_for_fact(self, item_id, cause, *, superseded=True):
-        return await self._call("close_for_fact", {"item_id": item_id, "cause": cause, "superseded": superseded})
+    async def close_for_fact(self, item_id, cause, *, superseded=True, comment=None):
+        """`comment`, the link of an issue comment, is sent only when set: the board needs it
+        for the cause `commented` and refuses it for every other (homelab#4506)."""
+        arguments = {"item_id": item_id, "cause": cause, "superseded": superseded}
+        if comment is not None:
+            arguments["comment"] = comment
+        return await self._call("close_for_fact", arguments)
 
     async def heartbeat(self):
         return await self._call("heartbeat", {})
@@ -390,3 +447,10 @@ class McpBoard(_McpClient):
         """Record a factory merge on an open page's assess item as a lead (#3697): once per
         PR; a closed item is left as it is."""
         return await self._call("record_lead", {"item_id": item_id, "lead": lead})
+
+    async def report_issues(self, repos, issues):
+        """Replace the board's snapshot of `repos` with `issues`, every open issue there with
+        its state (factory-board's `report_issues`, homelab#4122): `issue_state.report` builds
+        them. The board keeps the latest only and answers `stored`; one entry outside its
+        `ReportedIssue` has the whole report refused, which raises."""
+        return await self._call("report_issues", {"repos": repos, "issues": issues})

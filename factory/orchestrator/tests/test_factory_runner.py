@@ -3,6 +3,7 @@ and its end (collect, check, create, close or release, clean up), against fakes 
 wrapper, the unit's state and the board. Nothing here calls sudo, systemd or the board."""
 
 import asyncio
+import copy
 import dataclasses
 import io
 import json
@@ -12,14 +13,13 @@ import stat
 import subprocess
 import tarfile
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 
 import pytest
-from helpers_factory import HOMELAB, STAGES, config
+from helpers_factory import HOMELAB, STAGES, FakeSchemas, config, result_schema
 
-from factory.orchestrator import agy, dispatcher, github, usage
+from factory.orchestrator import agy, dispatcher, github, result_check, usage
 from factory.orchestrator import runner as runner_module
-from factory.orchestrator.config import Seat
+from factory.orchestrator.config import Seat, Stage
 from factory.orchestrator.runner import (
     CollectRefused,
     Run,
@@ -30,7 +30,6 @@ from factory.orchestrator.runner import (
 from factory.orchestrator.secret import Secret
 from factory.orchestrator.tokens import GitHubToken
 
-RESULTS = Path(__file__).resolve().parents[2] / "results"
 RUN_ID = "deploy-check-20261126T120000Z-abc123"
 RUN_TOKEN = "run-token-s3cret-0123456789"
 GH_TOKEN = "ghs_s3cretGitHubToken0123456789"
@@ -91,12 +90,25 @@ def harness_tail(**fields):
     return (json.dumps({"type": "assistant"}) + "\n" + json.dumps(end) + "\n").encode()
 
 
+def tool_stream(*calls):
+    """The whole stream of a `-p` run, in Claude Code's shape: each call a (tool, failed) pair,
+    asked in an assistant message and answered in a user one."""
+    lines = [{"type": "system", "subtype": "init"}]
+    for number, (tool, failed) in enumerate(calls):
+        lines.append({"type": "assistant", "message": {"id": f"m{number}", "content": [{"type": "tool_use", "id": f"t{number}", "name": tool, "input": {}}]}})
+        answer = {"type": "tool_result", "tool_use_id": f"t{number}", "content": "made up", **({"is_error": True} if failed else {})}
+        lines.append({"type": "user", "message": {"content": [answer]}})
+    return "".join(json.dumps(line) + "\n" for line in lines).encode() + harness_tail()
+
+
 class FakeSudo:
     """factory-run as the wrapper answers: `collect` sends `collected` (a dict of files, or
-    the bytes themselves), or refuses what the run left when `refuse_collect` is set."""
+    the bytes themselves), or refuses what the run left when `refuse_collect` is set; `out`
+    sends `stream`, the run's whole harness.out."""
 
-    def __init__(self, collected=None, fail=(), refuse_collect=False):
+    def __init__(self, collected=None, fail=(), refuse_collect=False, stream=b""):
         self.calls, self.collected, self.fail, self.refuse_collect = [], collected or {}, set(fail), refuse_collect
+        self.stream = stream
 
     def __call__(self, args, stdin):
         self.calls.append((args, stdin))
@@ -106,6 +118,9 @@ class FakeSudo:
             raise CollectRefused("factory-run collect failed (3): left result.json that is not a regular file")
         if args[0] == "collect":
             return self.collected if isinstance(self.collected, bytes) else tar(self.collected)
+        if args[0] == "out":
+            assert args[2:] == ["harness.out"]
+            return self.stream
         return b""
 
     def commands(self):
@@ -149,6 +164,10 @@ class FakeRunBoard:
 
     async def my_issue_items(self):
         self._call("my_issue_items")
+        # factory-board's rule (`server.py`, `my_issue_items`): an item with no subject, such
+        # as one about a bug seen in passing, has no issue to read (homelab#4143).
+        if self.item.get("subject") is None:
+            raise RuntimeError(f"Error calling tool 'my_issue_items': item {self.item['id']} has no subject")
         return ISSUE_ITEMS if self.issue_items is None else self.issue_items
 
     async def write_work_item(self, work):
@@ -181,14 +200,34 @@ DECISION = {"kind": "decision", "ticket": {"repo": HOMELAB, "number": 3001}, "su
 
 
 class FakeDispatcher:
-    def __init__(self, fail=False):
+    """The dispatcher's tools as the board answers them. `report_run` keeps one record a run,
+    as factory-board's store does (homelab#3979): the same one again is `already-recorded`, a
+    different one is refused; `report_fails` raises for every call."""
+
+    def __init__(self, fail=False, report_fails=False):
         self.releases, self.fail = [], fail
+        self.reports, self.recorded, self.report_fails = [], {}, report_fails
+        # The stages `result_schemas` was asked for (homelab#4166).
+        self.schemas_asked = []
+
+    async def result_schemas(self, stage):
+        self.schemas_asked.append(stage)
+        return result_schema(stage)
 
     async def release(self, item_id, reason):
         if self.fail:
             raise RuntimeError("Error calling tool 'release': the claim on dck00001 has run out")
         self.releases.append((item_id, reason))
         return {"status": "released"}
+
+    async def report_run(self, record):
+        self.reports.append(record)
+        if self.report_fails:
+            raise RuntimeError("Error calling tool 'report_run': Server returned an error response")
+        held = self.recorded.setdefault(record["run"], record)
+        if held != record:
+            raise RuntimeError(f"Error calling tool 'report_run': run {record['run']} has a record already, and it differs from this one")
+        return {"status": "recorded" if held is record else "already-recorded", "run": record["run"]}
 
 
 @pytest.fixture
@@ -200,12 +239,10 @@ def definition(tmp_path):
     (role / "AGENTS.md").write_text("You check that a merged change is live and healthy.\n")
     (role / "settings.json").write_text(json.dumps({"model": "sonnet", "permissions": {"deny": ["WebFetch"]}}))
     (role / "skills" / "look" / "SKILL.md").write_text("---\nname: look\n---\nLook.\n")
-    (root / "results").mkdir()
-    shutil.copy(RESULTS / "deploy-check.json", root / "results" / "deploy-check.json")
     return root
 
 
-def make(tmp_path, definition, *, sudo=None, state=EXITED, show=None, board_log=None, refuse=None, item=ITEM, issue_files=None, usage_probe=None, pr_merge=None, **changes):
+def make(tmp_path, definition, *, sudo=None, state=EXITED, show=None, board_log=None, refuse=None, item=ITEM, issue_files=None, usage_probe=None, pr_merge=None, schemas=None, **changes):
     log = [] if board_log is None else board_log
     cfg = config(stages={**STAGES, "deploy-check": dataclasses.replace(STAGES["deploy-check"], kubectl=True)}, **changes)
     runner = SystemdRunner(
@@ -218,6 +255,7 @@ def make(tmp_path, definition, *, sudo=None, state=EXITED, show=None, board_log=
         show=show or (lambda run_id: state),
         sha="abc1234",
         usage_probe=usage_probe,
+        result_schemas=FakeSchemas() if schemas is None else schemas,
         **({} if issue_files is None else {"issue_files": issue_files}),
         **({} if pr_merge is None else {"pr_merge": pr_merge}),
     )
@@ -237,6 +275,57 @@ def started(tmp_path, definition, **kwargs):
 
 
 # --- the start ---
+
+READ_TOKEN = "ghs_madeUpReadOnlyToken0123456789"
+
+
+def a_reading_run():
+    """A run whose issue is in another repo than its item's (homelab#4306)."""
+    own = GitHubToken(Secret(GH_TOKEN), "2026-11-26T13:00:00Z", ("sometimeskind/factory",), {"contents": "write"})
+    read = GitHubToken(Secret(READ_TOKEN), "2026-11-26T13:00:00Z", (HOMELAB,), {"contents": "read"})
+    return Run(ITEM, RUN_ID, Secret(RUN_TOKEN), Seat("nairobi", "normal"), own, 30, read_token=read)
+
+
+def test_a_run_that_reads_another_repo_asks_the_wrapper_for_the_read_credential(tmp_path, definition):
+    seen = {}
+
+    class Looking(FakeSudo):
+        def __call__(self, args, stdin):
+            # The files as PID 1 reads them, while the wrapper runs.
+            secrets = tmp_path / "runtime" / "runs" / RUN_ID
+            seen.update({path.name: (path.read_text(), path.stat().st_mode & 0o777) for path in secrets.iterdir()} if secrets.is_dir() else {})
+            return super().__call__(args, stdin)
+
+    sudo = Looking()
+    runner, _ = make(tmp_path, definition, sudo=sudo)
+    asyncio.run(runner.start(a_reading_run()))
+    ((args, stdin),) = sudo.calls
+    assert args == ["start", RUN_ID, "30", "yes+read"]
+    manifest = json.loads(untar(stdin)["manifest.json"])
+    # Each repo under the token that clones it: the run's own never names the read one.
+    assert manifest["clone"] == ["sometimeskind/factory"] and manifest["clone_read"] == [HOMELAB]
+    assert seen["github-token"] == (GH_TOKEN, 0o600) and seen["github-read-token"] == (READ_TOKEN, 0o600)
+    # Gone once the start returned, and in nothing that is kept or handed over.
+    secrets = tmp_path / "runtime" / "runs" / RUN_ID
+    assert sorted(path.name for path in secrets.iterdir()) == ["board-token"]
+    record = (tmp_path / "state" / "runs" / f"{RUN_ID}.json").read_text()
+    assert READ_TOKEN not in record and READ_TOKEN.encode() not in stdin and READ_TOKEN not in " ".join(args)
+    # The renewal is of the run's own token alone: the read token is used once, at the setup.
+    assert json.loads(record)["github_token"]["repositories"] == ["sometimeskind/factory"]
+
+
+def test_a_run_without_a_read_token_starts_as_it_did(tmp_path, definition):
+    _, sudo, _ = started(tmp_path, definition)
+    ((args, stdin),) = sudo.calls
+    assert args[3] == "yes" and "clone_read" not in json.loads(untar(stdin)["manifest.json"])
+
+
+def test_a_start_the_wrapper_refuses_leaves_no_read_token_behind(tmp_path, definition):
+    runner, _ = make(tmp_path, definition, sudo=FakeSudo(fail={"start"}))
+    with pytest.raises(RunnerError):
+        asyncio.run(runner.start(a_reading_run()))
+    secrets = tmp_path / "runtime" / "runs" / RUN_ID
+    assert not (secrets / "github-read-token").exists() and not (secrets / "github-token").exists()
 
 
 def test_a_start_hands_the_wrapper_the_run_the_cap_and_the_kit_on_stdin(tmp_path, definition):
@@ -414,6 +503,118 @@ def test_a_run_id_of_another_stage_is_refused(tmp_path, definition):
         asyncio.run(runner.start(dataclasses.replace(a_run(), run_id="assess-20261126T120000Z-abc123")))
 
 
+# --- the result schema, from the board at the start (homelab#4166) ---
+
+
+def served_schema(**board):
+    """The deploy-check schema as a board at another commit serves it."""
+    schema = copy.deepcopy(result_schema("deploy-check"))
+    schema["board"] |= board
+    return schema
+
+
+def test_the_kit_s_schema_is_the_one_the_board_served_for_the_run_s_stage_and_the_record_keeps_it(tmp_path, definition):
+    served = served_schema(commit="d" * 40)
+    schemas = FakeSchemas(served={"deploy-check": served})
+    _, sudo, _ = started(tmp_path, definition, schemas=schemas)
+    assert schemas.asked == ["deploy-check"]
+    kit = untar(sudo.calls[0][1])
+    assert json.loads(kit["check/result.schema.json"]) == served
+    # The run's own check reads it as it reads any schema file.
+    (tmp_path / "result.schema.json").write_bytes(kit["check/result.schema.json"])
+    assert result_check.check(HEALTHY, result_check.load_schema(tmp_path / "result.schema.json")) == []
+    record = json.loads((tmp_path / "state" / "runs" / f"{RUN_ID}.json").read_text())
+    assert record["result_schema"] == served
+    # The run reads the kit's copy, not the record: the manifest has no schema.
+    assert "result_schema" not in json.loads(kit["manifest.json"])
+
+
+def test_a_board_that_refuses_the_schema_stops_the_start_before_anything_is_kept(tmp_path, definition):
+    sudo = FakeSudo()
+    schemas = FakeSchemas(refuse="Error calling tool 'result_schemas': Server returned an error response")
+    runner, _ = make(tmp_path, definition, sudo=sudo, schemas=schemas)
+    with pytest.raises(RuntimeError, match="result_schemas"):
+        asyncio.run(runner.start(a_run()))
+    # The dispatcher releases the claim as start-failed, as for any failed start.
+    assert schemas.asked == ["deploy-check"] and sudo.calls == [] and not runner.has_runs()
+    assert not (tmp_path / "runtime" / "runs" / RUN_ID).exists()
+
+
+@pytest.mark.parametrize(
+    ("served", "said"),
+    [
+        (result_schema("review"), "the review stage's schema, not the deploy-check stage's"),
+        ({"close": None}, "not a stage's schema"),
+        ([], "not a stage's schema"),
+    ],
+    ids=["another-stage", "no-stage", "not-an-object"],
+)
+def test_an_answer_that_is_not_the_stage_s_schema_stops_the_start(tmp_path, definition, served, said):
+    sudo = FakeSudo()
+    runner, _ = make(tmp_path, definition, sudo=sudo, schemas=FakeSchemas(served={"deploy-check": served}))
+    with pytest.raises(result_check.SchemaError, match=said):
+        asyncio.run(runner.start(a_run()))
+    assert sudo.calls == [] and not runner.has_runs()
+
+
+def test_a_schema_with_a_keyword_the_check_does_not_know_stops_the_start(tmp_path, definition):
+    served = served_schema()
+    served["close"]["properties"]["summary"]["if"] = {}
+    sudo = FakeSudo()
+    runner, _ = make(tmp_path, definition, sudo=sudo, schemas=FakeSchemas(served={"deploy-check": served}))
+    with pytest.raises(result_check.SchemaError, match="if"):
+        asyncio.run(runner.start(a_run()))
+    assert sudo.calls == []
+
+
+def test_a_runner_with_no_board_for_the_schema_starts_nothing(tmp_path, definition):
+    sudo = FakeSudo()
+    runner = SystemdRunner(
+        config(), state_dir=tmp_path / "state", runtime_dir=tmp_path / "runtime", definition_dir=definition,
+        open_board=lambda token: FakeRunBoard([], ITEM), sudo=sudo, show=lambda run_id: RUNNING,
+    )
+    with pytest.raises(RunnerError, match="no board to read the deploy-check stage's result schema"):
+        asyncio.run(runner.start(a_run()))
+    assert sudo.calls == []
+
+
+def test_the_check_before_the_submit_uses_the_recorded_schema_and_fetches_none(tmp_path, definition, capsys):
+    # The schema the run was given allows no summary over five characters; the board's now
+    # (the fixture) would take HEALTHY. The run is held to the copy in its kit.
+    tight = served_schema()
+    tight["close"]["properties"]["summary"]["maxLength"] = 5
+    schemas = FakeSchemas(served={"deploy-check": tight})
+    sudo = FakeSudo({"result.json": HEALTHY, "harness.tail": harness_tail()})
+    runner, log = make(tmp_path, definition, sudo=sudo, schemas=schemas)
+    asyncio.run(runner.start(a_run()))
+    queue = FakeDispatcher()
+    assert asyncio.run(runner.finish(queue)) == 0
+    out = capsys.readouterr().out
+    assert run_line(out)["outcome"] == "invalid" and "/close/summary: at most 5 characters" in out
+    assert log == [("my_item",)] and queue.releases == [("dck00001", "result-refused")]
+    # Asked once, at the start: neither the runner nor the dispatcher's board was asked again.
+    assert schemas.asked == ["deploy-check"] and queue.schemas_asked == []
+
+
+def test_a_record_with_no_schema_fails_its_check_and_the_board_is_not_asked(tmp_path, definition, capsys):
+    # As any bad record: the check raises before the submit, and the record is kept.
+    sudo = FakeSudo({"result.json": HEALTHY, "harness.tail": harness_tail()})
+    schemas = FakeSchemas()
+    runner, log = make(tmp_path, definition, sudo=sudo, schemas=schemas)
+    asyncio.run(runner.start(a_run()))
+    path = tmp_path / "state" / "runs" / f"{RUN_ID}.json"
+    record = json.loads(path.read_text())
+    del record["result_schema"]
+    path.write_text(json.dumps(record))
+    queue = FakeDispatcher()
+    assert asyncio.run(runner.finish(queue)) == 1
+    out = capsys.readouterr().out
+    assert f"SchemaError: the result schema of {RUN_ID}: not a stage's schema" in out and "event=run " not in out
+    assert log == [("my_item",)] and queue.releases == [] and len(runner.records()) == 1
+    # Asked once, at the start: neither the runner nor the dispatcher's board was asked again.
+    assert schemas.asked == ["deploy-check"] and queue.schemas_asked == []
+
+
 # --- the end ---
 
 
@@ -477,7 +678,7 @@ def test_a_close_is_submitted_with_the_run_s_token_then_cleaned_up(tmp_path, def
     tail = harness_tail()
     status, runner, sudo, log, queue = finished(tmp_path, definition, {"result.json": HEALTHY, "harness.tail": tail})
     assert status == 0 and log[1:] == [("close_my_item", HEALTHY["close"])] and queue.releases == []
-    assert sudo.commands() == ["start", "collect", "remove"]
+    assert sudo.commands() == ["start", "collect", "out", "remove"]
     assert runner.records() == [] and not runner.has_runs() and not (tmp_path / "runtime" / "runs" / RUN_ID).exists()
     fields = run_line(capsys.readouterr().out)
     assert (fields["outcome"], fields["item"], fields["seat"], fields["harness"], fields["cost_usd"]) == ("closed", "dck00001", "nairobi", "finished", "0.31")
@@ -554,6 +755,26 @@ def test_a_ledger_that_can_t_be_read_is_not_written_over_and_the_run_is_handled(
     out = capsys.readouterr().out
     assert path.read_text() == "{" and "own-usage.json not written" in out and runner.records() == []
     assert run_line(out)["w5_end"] == "36" and "own_w5" not in run_line(out)
+
+
+@pytest.mark.parametrize(
+    ("end", "five_hour", "seven_day"),
+    [((0.02, 0.13), 2, 13), ((0.36, 0.80), 10, 75), (None, 10, 75)],
+    ids=["below-the-ledger", "above-the-ledger", "no-reading"],
+)
+def test_the_reading_at_a_run_s_end_lowers_a_ledger_above_it(tmp_path, definition, end, five_hour, seven_day):
+    # homelab#4281: after an early usage reset, also for a run with no reading before its start.
+    path = tmp_path / "state" / "own-usage.json"
+    usage.store_own(path, usage.Own(usage.Spent(10, FIVE_HOUR_RESETS), usage.Spent(75, WEEK_RESETS)))
+
+    def probe(now):
+        return None if end is None else usage.Reading(end[0], end[1], FIVE_HOUR_RESETS, now, WEEK_RESETS)
+
+    sudo = FakeSudo({"result.json": HEALTHY, "harness.tail": harness_tail()})
+    runner, _ = make(tmp_path, definition, sudo=sudo, usage_probe=probe)
+    asyncio.run(runner.start(a_run()))
+    assert asyncio.run(runner.finish(FakeDispatcher())) == 0
+    assert usage.load_own(path) == usage.Own(usage.Spent(five_hour, FIVE_HOUR_RESETS), usage.Spent(seven_day, WEEK_RESETS))
 
 
 def test_a_reading_that_can_t_be_stored_never_leaves_the_run_unhandled(tmp_path, definition, capsys, monkeypatch):
@@ -759,7 +980,6 @@ def review_role(definition):
     role.mkdir()
     (role / "AGENTS.md").write_text("You review a pull request.\n")
     (role / "settings.json").write_text(json.dumps({"model": "sonnet", "permissions": {"deny": ["WebFetch"]}}))
-    shutil.copy(RESULTS / "review.json", definition / "results" / "review.json")
 
 
 ANSWERED = {"id": "dec00001", "summary": "Which of two readings?", "options": ["As built", "As the issue words it"],
@@ -773,6 +993,7 @@ def test_a_review_after_an_answered_decision_gets_the_decision_in_its_item(tmp_p
     runner = SystemdRunner(
         config(), state_dir=tmp_path / "state", runtime_dir=tmp_path / "runtime", definition_dir=definition,
         open_board=lambda token: FakeRunBoard([], REVIEW_ITEM), sudo=sudo, show=lambda run_id: RUNNING, sha="abc1234",
+        result_schemas=FakeSchemas(),
     )
     run = Run(REVIEW_ITEM, REVIEW_RUN, Secret(RUN_TOKEN), Seat("dublin", "normal"), None, 40, decision=ANSWERED)
     asyncio.run(runner.start(run))
@@ -785,6 +1006,7 @@ def test_any_other_review_s_item_is_as_the_board_answered(tmp_path, definition):
     runner = SystemdRunner(
         config(), state_dir=tmp_path / "state", runtime_dir=tmp_path / "runtime", definition_dir=definition,
         open_board=lambda token: FakeRunBoard([], REVIEW_ITEM), sudo=sudo, show=lambda run_id: RUNNING, sha="abc1234",
+        result_schemas=FakeSchemas(),
     )
     asyncio.run(runner.start(Run(REVIEW_ITEM, REVIEW_RUN, Secret(RUN_TOKEN), Seat("dublin", "normal"), None, 40)))
     assert json.loads(untar(sudo.calls[0][1])["item.json"]) == REVIEW_ITEM
@@ -802,6 +1024,7 @@ def test_a_refused_review_close_logs_the_review_result_s_errors(tmp_path, defini
         sudo=FakeSudo({"result.json": {"close": REVIEW_CLOSE}, "harness.tail": harness_tail()}),
         show=lambda run_id: EXITED,
         sha="abc1234",
+        result_schemas=FakeSchemas(),
     )
     asyncio.run(runner.start(Run(REVIEW_ITEM, REVIEW_RUN, Secret(RUN_TOKEN), Seat("dublin", "normal"), None, 40)))
     queue = FakeDispatcher()
@@ -857,6 +1080,84 @@ def test_a_run_with_no_result_is_released_at_once_and_counts(tmp_path, definitio
     # Nothing was submitted with the run's token.
     assert [call[0] for call in log] == ["my_item"]
     assert finished_cleanly(tmp_path, status)
+
+
+DEAD_BASH = [("Bash", True)] * 3
+
+
+def hollow_run(tmp_path, definition, stream, collected=None, fail=()):
+    """A `-p` run whose whole stream is `stream`, through one tick's finish."""
+    files = {"result.json": HEALTHY, "harness.tail": harness_tail()} if collected is None else collected
+    sudo = FakeSudo(files, fail=fail, stream=stream)
+    runner, _, log = started(tmp_path, definition, sudo=sudo)
+    queue = FakeDispatcher()
+    assert finished_cleanly(tmp_path, asyncio.run(runner.finish(queue)))
+    return log, queue
+
+
+@pytest.mark.parametrize("collected", [None, {"harness.tail": harness_tail()}], ids=["a-result", "no-result"])
+def test_a_run_whose_every_tool_call_failed_is_hollow_and_nothing_is_submitted(tmp_path, definition, capsys, collected):
+    # homelab#3483: a run with a dead Bash (2026-11-27) ended `success` and closed its item.
+    log, queue = hollow_run(tmp_path, definition, tool_stream(*DEAD_BASH), collected)
+    out = capsys.readouterr().out
+    fields = run_line(out)
+    assert (fields["outcome"], fields["released"], fields["dead_tools"]) == ("hollow", "result-refused", "Bash")
+    assert (fields["tool_calls"], fields["tool_errors"]) == ("3", "3")
+    assert log == [("my_item",)] and queue.releases == [("dck00001", "result-refused")]
+    # The board's record says it too, and nothing of the stream's text is logged.
+    assert queue.reports[0]["outcome"] == "hollow" and "made up" not in out
+
+
+def test_one_dead_tool_makes_a_run_hollow_when_the_others_worked(tmp_path, definition, capsys):
+    # The 2026-11-27 shape: Bash dead, and the result written with a Write that worked.
+    log, queue = hollow_run(tmp_path, definition, tool_stream(("Read", False), *DEAD_BASH, ("Write", False)))
+    fields = run_line(capsys.readouterr().out)
+    assert (fields["outcome"], fields["dead_tools"]) == ("hollow", "Bash")
+    assert (fields["tool_calls"], fields["tool_errors"]) == ("5", "3")
+    assert log == [("my_item",)] and queue.releases == [("dck00001", "result-refused")]
+
+
+@pytest.mark.parametrize(
+    ("calls", "errors"),
+    [
+        # A single success among many failures: the tool works.
+        ([("Bash", True)] * 9 + [("Bash", False)], "9"),
+        # Two failures are a session's ordinary course, also when they are all there was.
+        ([("Bash", True)] * 2, "2"),
+        ([("Bash", False)] * 4 + [("Read", True)] * 2, "2"),
+        # No tool failed three times, though three calls did.
+        ([("Bash", True)] * 2 + [("Read", True), ("Write", False)], "3"),
+    ],
+)
+def test_a_run_that_failed_some_calls_is_submitted(tmp_path, definition, capsys, calls, errors):
+    log, queue = hollow_run(tmp_path, definition, tool_stream(*calls))
+    fields = run_line(capsys.readouterr().out)
+    assert (fields["outcome"], fields["tool_errors"], fields["tool_calls"]) == ("closed", errors, str(len(calls)))
+    assert "dead_tools" not in fields and queue.releases == [] and log[1:] == [("close_my_item", HEALTHY["close"])]
+
+
+def test_the_calls_are_counted_over_the_whole_stream_not_its_tail(tmp_path, definition, capsys):
+    # The last calls all failed, and an early one did not: only the whole stream shows it.
+    stream = tool_stream(("Bash", False), *[("Bash", True)] * 400)
+    assert len(stream) > 64 * 1024
+    tail = {"result.json": HEALTHY, "harness.tail": stream[-64 * 1024:]}
+    hollow_run(tmp_path, definition, stream, tail)
+    fields = run_line(capsys.readouterr().out)
+    assert (fields["outcome"], fields["tool_calls"], fields["tool_errors"]) == ("closed", "401", "400")
+
+
+def test_a_run_whose_stream_can_t_be_read_is_submitted_without_the_counts(tmp_path, definition, capsys):
+    log, queue = hollow_run(tmp_path, definition, b"", fail={"out"})
+    out = capsys.readouterr().out
+    fields = run_line(out)
+    assert (fields["outcome"], fields["tool_calls"], fields["tool_errors"]) == ("closed", "-", "-")
+    assert "its tool calls not counted" in out and queue.releases == [] and log[1:] == [("close_my_item", HEALTHY["close"])]
+
+
+def test_a_usage_limit_end_with_no_result_is_that_and_not_hollow(tmp_path, definition, capsys):
+    tail = harness_tail(is_error=True, result="Claude AI usage limit reached")
+    _, queue = hollow_run(tmp_path, definition, tool_stream(*DEAD_BASH), {"harness.tail": tail})
+    assert run_line(capsys.readouterr().out)["outcome"] == "usage-limit" and queue.releases == [("dck00001", "usage-limit")]
 
 
 def test_a_setup_marker_the_run_wrote_is_not_believed(tmp_path, definition, capsys):
@@ -1043,7 +1344,6 @@ def assess(tmp_path, definition, collected=None, *, work_note=None, refuse=None,
     role.mkdir()
     (role / "AGENTS.md").write_text("You assess one issue.\n")
     (role / "settings.json").write_text(json.dumps({"model": "sonnet", "permissions": {"deny": ["WebFetch"]}}))
-    shutil.copy(RESULTS / "assess.json", definition / "results" / "assess.json")
     log, sudo = [], FakeSudo(collected or {})
     runner = SystemdRunner(
         config(),
@@ -1054,6 +1354,7 @@ def assess(tmp_path, definition, collected=None, *, work_note=None, refuse=None,
         sudo=sudo,
         show=lambda run_id: EXITED,
         sha="abc1234",
+        result_schemas=FakeSchemas(),
         **({} if pr_merge is None else {"pr_merge": pr_merge}),
     )
     asyncio.run(runner.start(Run(item, ASSESS_RUN, Secret(RUN_TOKEN), Seat("lisbon", "normal"), None, 40)))
@@ -1141,6 +1442,60 @@ def test_a_merge_time_github_does_not_give_is_none_and_the_probes_still_go(tmp_p
     assert probes == {"pr": pr, "merged_at": None, "probes": [{"item": "2", "probe": PROBE}]}
 
 
+# --- a plan run (homelab#4078): the items about its issue, and no probe ---
+
+PLAN_RUN = "plan-20261218T120000Z-abc123"
+PLAN_ITEM = {
+    "id": "pln00001",
+    "kind": "plan",
+    "urgent": False,
+    "subject": f"issue {HOMELAB}#3001",
+    "input_hash": "a" * 64,
+    "fields": {"kind": "plan", "issue": {"repo": HOMELAB, "number": 3001}},
+}
+
+
+def plan(tmp_path, definition, *, issue_items=None):
+    """Start a plan run on a fixture role, so these tests don't depend on the committed one."""
+    role = definition / "roles" / "plan"
+    role.mkdir()
+    (role / "AGENTS.md").write_text("You plan one issue.\n")
+    (role / "settings.json").write_text(json.dumps({"model": "claude-opus-5-5", "permissions": {"deny": ["WebFetch"]}}))
+    log, sudo = [], FakeSudo()
+    stage = Stage("plan", 60, (Seat("bern", "normal"),), kubectl=True)
+    runner = SystemdRunner(
+        config(stages={**STAGES, "plan": stage}),
+        state_dir=tmp_path / "state",
+        runtime_dir=tmp_path / "runtime",
+        definition_dir=definition,
+        open_board=lambda token: FakeRunBoard(log, PLAN_ITEM, issue_items=issue_items),
+        sudo=sudo,
+        show=lambda run_id: EXITED,
+        sha="abc1234",
+        pr_merge=lambda repo, number: pytest.fail("a plan run reads no merge: it runs no probe"),
+        result_schemas=FakeSchemas(),
+    )
+    asyncio.run(runner.start(Run(PLAN_ITEM, PLAN_RUN, Secret(RUN_TOKEN), Seat("bern", "normal"), None, 60)))
+    return sudo, log
+
+
+def test_a_plan_run_s_kit_has_the_items_about_its_issue(tmp_path, definition):
+    assert runner_module.RUN_ID.fullmatch(PLAN_RUN)
+    sudo, log = plan(tmp_path, definition)
+    assert log == [("my_item",), ("my_issue_items",)]
+    kit = untar(sudo.calls[0][1])
+    assert json.loads(kit["issue-items.json"]) == ISSUE_ITEMS
+    assert json.loads(kit["manifest.json"])["stage"] == "plan"
+    assert sudo.calls[0][0] == ["start", PLAN_RUN, "60", "no"]
+
+
+def test_a_plan_run_gets_no_probes_whatever_its_issue_s_work_items_carry(tmp_path, definition):
+    latest = work_item("wrk00002", "2026-12-08T10:00:00+00:00", [{"item": "2", "kind": "probe", "probe": PROBE}], {"repo": HOMELAB, "number": 71})
+    sudo, _ = plan(tmp_path, definition, issue_items=issue_items(latest))
+    kit = untar(sudo.calls[0][1])
+    assert "probes.json" not in kit and json.loads(kit["issue-items.json"])["items"][-1]["id"] == "wrk00002"
+
+
 def test_the_work_item_is_written_first_and_the_close_names_it(tmp_path, definition, capsys):
     result = {"close": {**ASSESS_CLOSE, "outcome": "work"}, "work": WORK}
     _, log, queue = assess(tmp_path, definition, {"result.json": result})
@@ -1216,6 +1571,57 @@ def test_an_issue_s_run_gets_no_key_from_a_page(tmp_path, definition):
     result = {"close": {**ASSESS_CLOSE, "outcome": "operator"}, "create": [{"item": DECISION, "as": "items"}]}
     _, log, _ = assess(tmp_path, definition, {"result.json": result}, item=keyed)
     assert log[2] == ("create_item", "decision", None)
+
+
+# A bug a run saw in passing (homelab#3983): the closed item's friction entry, no issue, no
+# pull request and no alert. Chunk 5 of homelab#3579 writes it; nothing does yet.
+BUG_SEEN_ITEM = {
+    "id": "ass00002",
+    "kind": "assess",
+    "urgent": False,
+    # As the board shows it: an item about a bug seen has no subject, its key names it.
+    "subject": None,
+    "key": "bug-seen:wrk00042:1",
+    "fields": {
+        "kind": "assess", "issue": None, "pr": None, "alert": None, "note": None, "reasons": ["bug-seen"],
+        "bug_seen": {
+            "item": "wrk00042", "stage": "work", "subject": f"issue {HOMELAB}#3001",
+            "kind": "bug-seen", "where": "factory/orchestrator/runner.py", "cost": "minutes", "why": "A pointer and a why.",
+        },
+    },
+}
+NOT_APPLICABLE = [{"check": check["check"], "outcome": "not-applicable"} for check in RUBRIC]
+
+
+def test_a_bug_seen_item_reaches_the_role_s_kit_and_its_none_close_checks(tmp_path, definition, capsys):
+    """homelab#3983: the item goes into `item.json` as the board gave it, and the close the
+    role's section asks for (`none`, no done-when, every rubric check `not-applicable`) passes
+    the kit's own result check and is closed on the board."""
+    result = {"close": {"outcome": "none", "summary": "Filed #3300 for the bug wrk00042 saw.", "done_when": [], "rubric": NOT_APPLICABLE}}
+    sudo, log, queue = assess(tmp_path, definition, {"result.json": result}, item=BUG_SEEN_ITEM)
+    kit = untar(sudo.calls[0][1])
+    assert json.loads(kit["item.json"]) == BUG_SEEN_ITEM and "issues" not in kit
+    # The board refuses my_issue_items on an item with no subject (homelab#4143): not asked.
+    assert "issue-items.json" not in kit
+    (tmp_path / "result.schema.json").write_bytes(kit["check/result.schema.json"])
+    assert result_check.check(result, result_check.load_schema(tmp_path / "result.schema.json")) == []
+    assert log[:1] == [("my_item",)]
+    assert log[1:] == [("close_my_item", result["close"])] and queue.releases == []
+    assert run_line(capsys.readouterr().out)["outcome"] == "closed"
+
+
+def test_a_bug_seen_run_s_operator_items_get_a_key_from_the_entry_s_item(tmp_path, definition):
+    # No ticket and no key is refused by the board, as on a page: the closed item names it.
+    creates = [{"item": PAGE_DECISION, "as": "items"}, {"item": PAGE_DECISION, "as": "items"}]
+    result = {"close": {**ASSESS_CLOSE, "done_when": [], "rubric": NOT_APPLICABLE, "outcome": "operator"}, "create": creates}
+    _, log, _ = assess(tmp_path, definition, {"result.json": result}, item=BUG_SEEN_ITEM)
+    assert log[1:3] == [("create_item", "decision", "bug-seen:wrk00042:1:operator"), ("create_item", "decision", "bug-seen:wrk00042:1:operator-2")]
+    # With no key from the board, the closed item names it.
+    assert runner_module.page_key({**BUG_SEEN_ITEM, "key": None}) == "bug-seen:wrk00042"
+    # A key the board gave the item is the one used.
+    assert runner_module.page_key({**BUG_SEEN_ITEM, "key": "bug-seen:abc"}) == "bug-seen:abc"
+    assert runner_module.page_key({**BUG_SEEN_ITEM, "key": None, "fields": {**BUG_SEEN_ITEM["fields"], "bug_seen": {"item": "not an id"}}}) is None
+    assert runner_module.page_key(ASSESS_ITEM) is None and runner_module.page_key(ALERT_ITEM) == PAGE
 
 
 def test_another_run_s_open_work_item_ends_the_run_before_anything_is_created(tmp_path, definition, capsys):
@@ -1333,10 +1739,11 @@ def test_an_agy_runner_requires_the_roles_agy_settings_and_kit_packs_it(tmp_path
         harness=agy,
     )
     with pytest.raises(RunnerError, match="agy-settings.json"):
-        runner._paths("deploy-check")
+        runner._role("deploy-check")
     raw = json.dumps({"permissions": {"allow": [], "deny": ["mcp(*)"]}}).encode()
     (role / agy.ROLE_SETTINGS).write_bytes(raw)
-    got_role, schema = runner._paths("deploy-check")
+    got_role = runner._role("deploy-check")
     assert got_role == role
+    schema = result_schema("deploy-check")
     packed = runner_module.kit({"run_id": RUN_ID}, ITEM, {"harness": "agy", "argv": ["agy", "-p", "hi"]}, got_role, schema)
     assert untar(packed)[f"role/{agy.ROLE_SETTINGS}"] == raw

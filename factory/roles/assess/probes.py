@@ -62,7 +62,7 @@ OPS: dict[str, Callable[[float, float], bool]] = {
     ">": lambda a, b: a > b,
     ">=": lambda a, b: a >= b,
 }
-# The fields of a kubectl probe, as the board's schema has them (factory/results/assess.json):
+# The fields of a kubectl probe, as the board's assess schema has them (`result_schemas`):
 # none of them can be read by kubectl as a flag.
 DNS_NAME = re.compile(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*")
 NAMESPACE = re.compile(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?")

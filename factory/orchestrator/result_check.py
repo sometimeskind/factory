@@ -16,11 +16,25 @@ them first, in order, then closes or releases.
 `work` item, `{"repo": ..., "files": [...], "evidence": [...]}`. The runner writes it before
 anything else (the board's `write_work_item`) and puts its ID into the close's `work`.
 
+`timeline` and `folds` are for an `incident` run (INCIDENT_STAGE, homelab#4070): what it found
+and did, `[{"kind": "note" | "action" | "severity", "text": ...}]`, at least one, and the keys
+of the open pages with the same cause (`alert:<16 hex digits>`). The runner puts them on the
+page's item first. Its `work` names the issue it is for, and its close has no field for the ID.
+
+`handoff` is for a `work` run (HANDOFF_STAGES, homelab#3693): its note for the ticket's next
+run, Markdown of at most HANDOFF_MAX characters. It never reaches the board: the runner keeps
+it with the ticket and puts it in a fresh continuation's kit as `handoff.md`. It rides in
+result.json because `factory-run collect` hands back a fixed set of files, and so it gets the
+same egress check as the rest of the result.
+
 What a stage may close with, create and release with is the board's (`STAGE_RESULTS`,
 `RUN_CREATES`, `RUN_RELEASES` in factory-board's `kinds.py`). The board's Pydantic models
-export JSON Schema; `factory/results/<stage>.json` holds that export, refreshed with
-`factory/results/refresh.py` (see its docstring), so nothing here imports the board.
-JSON Schema carries the shape only: the models' cross-field rules (a `stuck` close needs
+export JSON Schema, and the running board serves it (its dispatcher tool `result_schemas`,
+homelab#4166): the runner reads the run's stage's when it builds the kit, puts it there as
+`check/result.schema.json` and keeps the same copy in the run's record for its own check
+before the submit. Nothing here imports the board or reads it: this file checks a schema it
+is handed (`parse_schema`) or reads one file (`load_schema`). JSON Schema carries the shape
+only: the models' cross-field rules (a `stuck` close needs
 `decision`, a revision is a full SHA, options differ) are checked by the board alone, and a
 result it refuses ends the run. Two are checked here too, as their refusals cost runs: a
 done-when row of kind `probe` carries its `probe`, whatever the outcome (`done_when_rules`,
@@ -58,6 +72,21 @@ MAX_CREATES = 5
 # A placeholder for an ID the runner fills in after the create, so the close can be checked
 # before the item exists. It has the shape of the board's ItemRef.
 PLACEHOLDER_ID = "00000000"
+# The stages whose result may carry a `handoff` note for the ticket's next run (homelab#3693),
+# and its length: a few hundred words.
+HANDOFF_STAGES = frozenset({"work"})
+HANDOFF_MAX = 3000
+# In a handoff note a line break and a tab are text, not controls.
+_HANDOFF_WHITESPACE = frozenset("\n\t")
+
+# The stage whose result carries a `timeline` and may carry `folds` (homelab#4070); the entries'
+# kinds and length and a page's key are the board's (`TimelineKind`, `Prose`, `fold_page`).
+INCIDENT_STAGE = "incident"
+TIMELINE_KINDS = ("note", "action", "severity")
+TIMELINE_MAX = 10
+TIMELINE_TEXT_MAX = 500
+FOLDS_MAX = 5
+PAGE_KEY = re.compile(r"alert:[0-9a-f]{16}")
 
 # The JSON Schema keywords the board's export uses, and the ones that only describe.
 _CHECKED = {
@@ -72,7 +101,8 @@ _REFUSED_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 
 
 class SchemaError(ValueError):
-    """The schema file uses something this checker does not know: refresh this file too."""
+    """The schema is not a stage's, or uses something this checker does not know: the
+    board's models changed in a way this file has to learn."""
 
 
 def _keywords(schema: Any, where: str) -> None:
@@ -197,11 +227,13 @@ def validate(value: Any, schema: Any, root: dict[str, Any], where: str = "") -> 
     return problems
 
 
-def load_schema(path: Path) -> dict[str, Any]:
-    """A stage's schema file, checked for keywords this checker does not know."""
-    data = json.loads(path.read_text())
+def parse_schema(data: Any, where: str, stage: str | None = None) -> dict[str, Any]:
+    """A stage's schema as the board serves it, checked for keywords this checker does not
+    know; with `stage`, also that it is that stage's. `where` names it in the error."""
     if not isinstance(data, dict) or not isinstance(data.get("stage"), str):
-        raise SchemaError(f"{path}: not a stage's schema file")
+        raise SchemaError(f"{where}: not a stage's schema")
+    if stage is not None and data["stage"] != stage:
+        raise SchemaError(f"{where}: the {data['stage']} stage's schema, not the {stage} stage's")
     if data.get("close") is not None:
         _keywords(data["close"], "close")
     for kind, schema in (data.get("creates") or {}).items():
@@ -209,6 +241,12 @@ def load_schema(path: Path) -> dict[str, Any]:
     if data.get("work") is not None:
         _keywords(data["work"], "work")
     return data
+
+
+def load_schema(path: Path) -> dict[str, Any]:
+    """A stage's schema file (the kit's `check/result.schema.json`), checked as `parse_schema`
+    checks the board's answer."""
+    return parse_schema(json.loads(path.read_text()), str(path))
 
 
 def list_fields(schema: dict[str, Any]) -> set[str]:
@@ -253,13 +291,65 @@ def work_close_rules(close: Any) -> list[str]:
     return [f"/close/{name}: for the outcome ready only; leave it out" for name in READY_ONLY if name in close]
 
 
+def handoff_rules(handoff: Any) -> list[str]:
+    """The problems with a `handoff` note (homelab#3693): text of 1 to HANDOFF_MAX characters,
+    with line breaks and tabs but no other control or format character."""
+    if not isinstance(handoff, str):
+        return ["/handoff: must be string"]
+    problems = []
+    if not handoff.strip():
+        problems.append("/handoff: at least 1 character")
+    if len(handoff) > HANDOFF_MAX:
+        problems.append(f"/handoff: at most {HANDOFF_MAX} characters")
+    for char in handoff:
+        if char not in _HANDOFF_WHITESPACE and unicodedata.category(char) in _REFUSED_CATEGORIES:
+            problems.append(f"/handoff: control or format character U+{ord(char):04X} is not allowed")
+            break
+    return problems
+
+
+def timeline_rules(timeline: Any) -> list[str]:
+    """The problems with an incident run's `timeline`: 1 to TIMELINE_MAX entries, each a kind
+    and one line of text."""
+    if not isinstance(timeline, list) or not 1 <= len(timeline) <= TIMELINE_MAX:
+        return [f"/timeline: 1 to {TIMELINE_MAX} entries: what this run found and did"]
+    entry = {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["kind", "text"],
+        "properties": {"kind": {"enum": list(TIMELINE_KINDS)}, "text": {"type": "string", "minLength": 1, "maxLength": TIMELINE_TEXT_MAX}},
+    }
+    return validate(timeline, {"items": entry}, entry, "/timeline")
+
+
+def fold_rules(folds: Any) -> list[str]:
+    """The problems with an incident run's `folds`: at most FOLDS_MAX pages' keys, each once."""
+    if not isinstance(folds, list) or len(folds) > FOLDS_MAX:
+        return [f"/folds: at most {FOLDS_MAX} pages' keys"]
+    problems = [
+        f"/folds/{index}: a page's key, alert:<16 hex digits>"
+        for index, key in enumerate(folds) if not isinstance(key, str) or not PAGE_KEY.fullmatch(key)
+    ]
+    if not problems and len(set(folds)) != len(folds):
+        problems.append("/folds: each page once")
+    return problems
+
+
 def check(data: Any, schema: dict[str, Any]) -> list[str]:
     """The problems with a result file's content under a stage's schema file: empty when
     the runner may submit it."""
     stage = schema["stage"]
     if not isinstance(data, dict):
         return ["/: the result is an object"]
-    problems = [f"/{name}: unknown field" for name in sorted(set(data) - {"close", "release", "create", "work"})]
+    known = {"close", "release", "create", "work"} | ({"handoff"} if stage in HANDOFF_STAGES else set())
+    if stage == INCIDENT_STAGE:
+        known |= {"timeline", "folds"}
+    problems = [f"/{name}: unknown field" for name in sorted(set(data) - known)]
+    if "handoff" in data and stage in HANDOFF_STAGES:
+        problems += handoff_rules(data["handoff"])
+    if stage == INCIDENT_STAGE:
+        problems += timeline_rules(data.get("timeline"))
+        problems += fold_rules(data.get("folds", []))
     if ("close" in data) == ("release" in data):
         return [*problems, "/: one of close or release, not both and not neither"]
     creates = data.get("create", [])
@@ -273,7 +363,8 @@ def check(data: Any, schema: dict[str, Any]) -> list[str]:
             problems.append("/work: only a close names a work item")
         else:
             problems += validate(data["work"], schema["work"], schema["work"], "/work")
-            filled["work"] = PLACEHOLDER_ID
+            if "work" in ((schema.get("close") or {}).get("properties") or {}):
+                filled["work"] = PLACEHOLDER_ID
     if not isinstance(creates, list):
         problems.append("/create: must be array")
         creates = []

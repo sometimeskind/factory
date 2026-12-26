@@ -20,9 +20,15 @@ DISPATCHER_MODES = ("off", "dry-run", RUN_MODE)
 # nothing merged; or `run`: it merges. It runs after the dispatcher's read of the pause, so it
 # needs a dispatcher that is not off.
 MERGE_MODES = ("off", "dry-run", RUN_MODE)
+# How a `work` ticket's next run goes on in its parked directory (homelab#3693): `resume` the
+# ticket's session; `handoff`, a new session, with what the earlier run left for it; or
+# `split` by the ticket's issue number, so the two arms run side by side (tickets.arm).
+CONTINUATIONS = ("resume", "handoff", "split")
 # The stages a stage.toml may define: the board's stage kinds but `merge`, which is a script
-# in the tick and takes no seat. A misspelt directory must not leave a stage unread.
-STAGE_NAMES = ("assess", "work", "review", "deploy-check", "retro", "health", "digest")
+# in the tick and takes no seat. A misspelt directory must not leave a stage unread. `plan`
+# (homelab#4078, the board's since factory-board#63) writes an issue's `## Order` list.
+# `incident` (homelab#4070) works a page.
+STAGE_NAMES = ("assess", "work", "review", "deploy-check", "plan", "incident", "retro", "health", "digest")
 SEAT_TYPES = ("normal", "urgent")
 # The board's rule for a seat's name (factory-board, kinds.py `Seat`).
 SEAT_NAME = re.compile(r"[a-z]+(-[a-z]+)*")
@@ -32,6 +38,9 @@ CAP_MAX_MINUTES = 1440
 # Which repos a stage's GitHub token reaches: the item's own; the item's and homelab (the
 # repo with issues = true, which every repo deploys through); every repo in [[github.repos]].
 TOKEN_REPOS = ("item", "item-and-homelab", "all")
+# A repo a run reads beside those, with a second token that is `contents: read` on it alone
+# (homelab#4306): the repo of the item's issue, when the item's token does not reach it.
+TOKEN_READS = ("issue-repo",)
 # The repository permissions GitHub accepts on an installation token, with their levels (the
 # `app-permissions` schema of GitHub's REST API description, read 2026-11-26). Organization
 # and account permissions are refused too: no stage needs one.
@@ -84,19 +93,21 @@ class Repo:
     # rest on a file in that repo (homelab#3254).
     approve_every_pr: bool = False
     # Path prefixes, each with its Terraform root module, whose change only the operator
-    # applies and the cluster then shows (talos/, helm/). A merged PR that touches one gets a
+    # applies and the cluster then shows (talos/ and what it reads). A merged PR that touches one gets a
     # terraform-apply item per module, as `hand_applied` does, and its deploy-check waits on
     # them, but does not name them: the run still looks for the change (#3857).
     cluster_applied: tuple[tuple[str, str], ...] = ()
 
 
-# The Terraform root modules the board's terraform-apply item takes.
-TERRAFORM_MODULES = frozenset({"talos", "backblaze", "desec", "cloudflare", "tailscale", "hetzner", "uptimerobot"})
+# The Terraform root modules the board's terraform-apply item takes: homelab's, and silhouette,
+# this repo's infra/silhouette/ (homelab#4355).
+TERRAFORM_MODULES = frozenset({"talos", "backblaze", "desec", "cloudflare", "tailscale", "hetzner", "uptimerobot", "silhouette"})
 
 # The satellite chain's registry: ghcr.io and the owner the images are under. The revision
 # label is read with ghcr's anonymous pull token (chain.py), so no other registry is taken.
 CHAIN_REGISTRY = re.compile(r"ghcr\.io/[a-z0-9][a-z0-9-]{0,38}")
 # An image's name under the registry's owner, as a repository name in it may be.
+WORKFLOW_FILE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.ya?ml")
 IMAGE_NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,127}")
 # How long the chain may wait for a digest PR, at most: a day, as a deploy check's release.
 DIGEST_WAIT_MAX_HOURS = 24
@@ -109,13 +120,16 @@ class ChainImage:
     # Its name under the registry: `<registry>/<name>`.
     name: str
     # The repo whose merge builds it: a satellite, or a repo with deploy_paths (homelab,
-    # for an image built from its own `docker/`).
+    # for an image it builds itself).
     repo: str
     # The Actions workflow, by its name, whose run on the merge commit builds and pushes it.
     workflow: str
     # In a repo with deploy_paths only: the path prefix whose change builds the image. A
-    # satellite's every merge runs its workflow.
+    # satellite's every merge is chained: one that ran no workflow built nothing.
     path: str | None = None
+    # That workflow's file under .github/workflows/, whose attestation a digest needs
+    # (attestations.py, homelab#3152). None only for an image in `unattested`.
+    workflow_file: str | None = None
 
 
 @dataclass(frozen=True)
@@ -129,6 +143,8 @@ class Chain:
     # Images of ours the chain leaves out: a merge that builds only one of them keeps the
     # deploy check it had before the chain.
     outside: tuple[str, ...] = ()
+    # Images of ours whose digest PRs merge without a verified attestation (homelab#3152).
+    unattested: frozenset[str] = frozenset()
     # A merge whose image built and that no digest PR carries after this long gets a
     # `decision` item: the build pushed nothing, or Renovate has not run.
     digest_wait: timedelta = timedelta(hours=3)
@@ -153,6 +169,8 @@ class TokenSpec:
     # One of TOKEN_REPOS.
     repos: str
     permissions: Mapping[str, str]
+    # One of TOKEN_READS, or None: the run reads no repo but its token's.
+    reads: str | None = None
 
 
 @dataclass(frozen=True)
@@ -169,7 +187,7 @@ class Stage:
     # the stage has no fallback, and a usage limit stops every stage, as before.
     fallback_model: str | None = None
     # The run gets the Grafana gate as its one MCP server (#3275): Prometheus, alert state
-    # and Loki, through /run/factory-grafana-mcp.sock (docs/pilot/README.md, "Grafana in a run").
+    # and Loki, through /run/factory-grafana-mcp.sock (docs/README.md, "Grafana in a run").
     grafana: bool = False
     # The review stage only (#3411): the model a review of a Renovate or Dependabot PR starts
     # on, in place of the role's own. None: every review starts on the role's model.
@@ -186,6 +204,17 @@ class Stage:
     # How the stage's Claude runs start (#3242): "claude" is `claude -p` (claude_code.py),
     # "claude-bg" a background session, `claude --bg` (claude_bg.py). A harness module's NAME.
     harness: str = "claude"
+    # The run gets the tool gateway as an MCP server (homelab#3991): it signs in there with
+    # the gateway token its claim came with, which the unit holds as a credential
+    # (docs/pilot/README.md in homelab, "Run identity at the tool gateway"). A shadow arm
+    # has no claim and so never gets it.
+    gateway: bool = False
+    # The built-in tools the stage's runs have at all, by name (homelab#3890: a leaner fixed
+    # prompt). Empty: Claude Code's default set. The role's allow and deny rules still hold.
+    tools: tuple[str, ...] = ()
+    # The per-machine sections of Claude Code's system prompt go into the first message
+    # (homelab#3890), so the system prompt is the same in every run of the stage.
+    static_system_prompt: bool = False
 
 
 @dataclass(frozen=True)
@@ -266,6 +295,9 @@ class Config:
     own_seven_day_share: float | None = None
     # The satellite chain's table (#3477). Empty: every merge's deploy check is as before.
     chain: Chain = Chain()
+    # One of CONTINUATIONS: `[runner] continuation`. "resume" is how a ticket went on before
+    # homelab#3693.
+    continuation: str = "resume"
 
     @property
     def issue_repo(self) -> str:
@@ -289,9 +321,11 @@ def _take(table: dict, name: str, keys: dict[str, type], optional: frozenset[str
 
 
 def _token(where: str, table: dict) -> TokenSpec:
-    _take(table, f"{where} token", {"repos": str, "permissions": dict})
+    _take(table, f"{where} token", {"repos": str, "permissions": dict, "reads": str}, optional=frozenset({"reads"}))
     if table["repos"] not in TOKEN_REPOS:
         raise ConfigError(f"[{where} token] repos must be one of: {', '.join(TOKEN_REPOS)}")
+    if "reads" in table and table["reads"] not in TOKEN_READS:
+        raise ConfigError(f"[{where} token] reads must be one of: {', '.join(TOKEN_READS)}")
     # GitHub reads a token call without permissions as "all the App has": never that.
     if not table["permissions"]:
         raise ConfigError(f"[{where} token.permissions] names no permission")
@@ -301,7 +335,7 @@ def _token(where: str, table: dict) -> TokenSpec:
         if level not in TOKEN_PERMISSIONS[permission]:
             allowed = ", ".join(TOKEN_PERMISSIONS[permission])
             raise ConfigError(f"[{where} token.permissions] {permission} is {allowed}, not {level!r}")
-    return TokenSpec(table["repos"], MappingProxyType(dict(table["permissions"])))
+    return TokenSpec(table["repos"], MappingProxyType(dict(table["permissions"])), table.get("reads"))
 
 
 # A model ID as the harness takes it on its command line: never an option.
@@ -310,6 +344,8 @@ MODEL = re.compile(r"claude-[a-z0-9]+(?:-[a-z0-9]+){0,6}")
 # and agy's, which carry the effort in the name (gemini-4-neon-high).
 # A stage's harness (#3242), by the NAME of its module.
 RUN_HARNESSES = ("claude", "claude-bg")
+# A built-in tool's name, for a stage's `tools`: never a rule (`Bash(git *)`) or `default`.
+TOOL = re.compile(r"[A-Z][A-Za-z]+")
 SHADOW_HARNESSES = {"claude": MODEL, "agy": re.compile(r"gemini-[a-z0-9]+(?:-[a-z0-9]+){0,6}")}
 SHADOW_NAME = re.compile(r"[a-z]{1,20}")
 
@@ -348,14 +384,23 @@ def _stage(name: str, table: dict) -> Stage:
         {
             "cap_minutes": int, "seats": list, "token": dict, "kubectl": bool, "fallback_model": str, "grafana": bool,
             "dependency_model": str, "small_model": str, "small_lines": int, "shadows": list, "harness": str,
+            "gateway": bool, "tools": list, "static_system_prompt": bool,
         },
         optional=frozenset({
             "token", "kubectl", "fallback_model", "grafana", "dependency_model", "small_model", "small_lines", "shadows",
-            "harness",
+            "harness", "gateway", "tools", "static_system_prompt",
         }),
     )
     if table.get("harness", "claude") not in RUN_HARNESSES:
         raise ConfigError(f"[{where}] harness is one of {', '.join(RUN_HARNESSES)}, not {table['harness']!r}")
+    if "tools" in table and not table["tools"]:
+        raise ConfigError(f"[{where}] tools names no tool: leave it out for Claude Code's default set")
+    for tool in table.get("tools", []):
+        if type(tool) is not str or not TOOL.fullmatch(tool):
+            raise ConfigError(f"[{where}] tools: {tool!r} is not a built-in tool's name, like Bash")
+    for key in ("tools", "static_system_prompt"):
+        if key in table and table.get("harness", "claude") != "claude":
+            raise ConfigError(f"[{where}] {key}: only the claude harness passes it on (claude_code.py)")
     if "shadows" in table and name != "review":
         raise ConfigError(f"[{where}] shadows are the review stage's: no other stage's run is shadowed")
     if "shadows" in table and "token" not in table:
@@ -394,15 +439,16 @@ def _stage(name: str, table: dict) -> Stage:
         name, table["cap_minutes"], tuple(seats), token, table.get("kubectl", False), table.get("fallback_model"),
         table.get("grafana", False), table.get("dependency_model"), table.get("small_model"),
         table.get("small_lines"), _shadows(where, table["shadows"]) if "shadows" in table else (),
-        table.get("harness", "claude"),
+        table.get("harness", "claude"), table.get("gateway", False),
+        tuple(table.get("tools", ())), table.get("static_system_prompt", False),
     )
 
 
 def _chain(table: dict, repos: list[Repo]) -> Chain:
     """[chain] and its [[chain.images]]: each image named once, in the table or outside it,
     built by a listed repo that deploys through another (a satellite) or by one with
-    deploy_paths under a path prefix none of those cover (homelab's `docker/<image>/`)."""
-    _take(table, "chain", {"registry": str, "digest_wait_hours": int, "outside": list, "images": list})
+    deploy_paths under a path prefix none of those cover (an image homelab builds itself)."""
+    _take(table, "chain", {"registry": str, "digest_wait_hours": int, "outside": list, "unattested": list, "images": list})
     if not CHAIN_REGISTRY.fullmatch(table["registry"]):
         raise ConfigError("[chain] registry is ghcr.io/<owner>: the revision label is read with ghcr's anonymous token")
     if not 1 <= table["digest_wait_hours"] <= DIGEST_WAIT_MAX_HOURS:
@@ -423,7 +469,8 @@ def _chain(table: dict, repos: list[Repo]) -> Chain:
     for entry in table["images"]:
         if type(entry) is not dict:
             raise ConfigError("[[chain.images]] must be tables")
-        _take(entry, "chain.images", {"name": str, "repo": str, "workflow": str, "path": str}, optional=frozenset({"path"}))
+        keys = {"name": str, "repo": str, "workflow": str, "path": str, "workflow_file": str}
+        _take(entry, "chain.images", keys, optional=frozenset({"path", "workflow_file"}))
         image = name(entry["name"], "chain.images")
         repo = by_name.get(entry["repo"])
         if repo is None:
@@ -439,13 +486,23 @@ def _chain(table: dict, repos: list[Repo]) -> Chain:
         elif path is None or not path.endswith("/") or path.startswith(repo.deploy_paths):
             # Under a deploy path a merge deploys itself: it needs no chain.
             raise ConfigError(f"[[chain.images]] {image} needs a path: a prefix ending in /, under none of {repo.name}'s deploy_paths")
-        images.append(ChainImage(image, repo.name, entry["workflow"], path))
-    return Chain(table["registry"], tuple(images), outside, timedelta(hours=table["digest_wait_hours"]))
+        workflow_file = entry.get("workflow_file")
+        if workflow_file is not None and not WORKFLOW_FILE.fullmatch(workflow_file):
+            raise ConfigError(f"[[chain.images]] {image}: {workflow_file!r} is not a workflow's file name")
+        images.append(ChainImage(image, repo.name, entry["workflow"], path, workflow_file))
+    unattested = frozenset(value for value in table["unattested"] if isinstance(value, str))
+    if len(unattested) != len(table["unattested"]) or not unattested <= seen:
+        raise ConfigError("[chain] unattested names images of [[chain.images]] or outside, each once")
+    # An image that is neither exempt nor verifiable would hold its digest PRs for good.
+    lost = seen - unattested - {image.name for image in images if image.workflow_file is not None}
+    if lost:
+        raise ConfigError(f"[chain] {', '.join(sorted(lost))}: neither in unattested nor with a workflow_file to verify against")
+    return Chain(table["registry"], tuple(images), outside, unattested, timedelta(hours=table["digest_wait_hours"]))
 
 
 def parse(data: dict, stages: dict[str, dict]) -> Config:
     """`data` is factory.toml, `stages` each stage.toml by its directory's name."""
-    unknown = sorted(set(data) - {"board", "github", "reconciler", "dispatcher", "merge", "chain"})
+    unknown = sorted(set(data) - {"board", "github", "reconciler", "dispatcher", "merge", "chain", "runner"})
     if unknown:
         raise ConfigError(f"unknown section(s): {', '.join(unknown)}")
     board = _take(data.get("board", {}), "board", {"url": str, "reconciler_token": str, "dispatcher_token": str})
@@ -504,6 +561,9 @@ def parse(data: dict, stages: dict[str, dict]) -> Config:
         raise ConfigError(f"[merge] mode must be one of: {', '.join(MERGE_MODES)}")
     if merge["mode"] != "off" and disp["mode"] == "off":
         raise ConfigError("[merge] needs a dispatcher that is not off: only its read shows the pause")
+    runner = _take(data.get("runner", {}), "runner", {"continuation": str}, optional=frozenset({"continuation"}))
+    if runner.get("continuation", "resume") not in CONTINUATIONS:
+        raise ConfigError(f"[runner] continuation must be one of: {', '.join(CONTINUATIONS)}")
 
     defined = {name: _stage(name, table) for name, table in sorted(stages.items())}
     seen: dict[str, str] = {}
@@ -625,6 +685,7 @@ def parse(data: dict, stages: dict[str, dict]) -> Config:
         own_five_hour_share=disp.get("own_five_hour_share"),
         own_seven_day_share=disp.get("own_seven_day_share"),
         chain=_chain(data.get("chain", {}), repos),
+        continuation=runner.get("continuation", "resume"),
     )
 
 

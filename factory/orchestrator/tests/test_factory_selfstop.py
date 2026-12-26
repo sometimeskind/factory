@@ -87,6 +87,13 @@ def test_a_page_half_an_hour_after_a_factory_merge_in_its_namespace_records_it_a
     assert stops([landed()], [merge_item(), alert(leads=[lead_of()])]) == []
 
 
+def test_a_page_the_incident_stage_works_gets_the_lead_too():
+    # homelab#4070: the board's setting picks the stage; the page is the same.
+    page = {**alert(), "assignee": "incident", "kind": "incident"}
+    (action,) = stops([landed()], [merge_item(), page])
+    assert (action.kind, action.item_id, action.item) == ("lead", "alrt0001", lead_of())
+
+
 def test_two_pages_on_one_merge_get_a_lead_each():
     actions = stops([landed()], [merge_item(), alert(after=timedelta(minutes=50), item_id="alrt0002", ref="f" * 16), alert()])
     assert sorted(action.item_id for action in actions) == ["alrt0001", "alrt0002"]

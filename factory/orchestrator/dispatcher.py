@@ -17,10 +17,13 @@ The rules (docs/how-it-works.md, "The loop"; docs/README.md, "The factory's tick
     `Intent revised` line (`revised`, reconciler.revised_from, #3843) is still its own: the
     board stamps the item with the hash its assessment was claimed under, from before the
     line, and the claim carries that hash, which the board compares with the item's.
-  - `no-hash`: an `assess` item on an issue, or a `work` item that carries a hash, whose
-    issue the reconciler did not read in this pass, so there is no current hash to claim
-    it with. An `assess` item on a PR (factory-board#18: `pr` set, `issue` null) carries no
-    hash and is claimed without one.
+  - `no-hash`: an `assess` or a `plan` item on an issue, or a `work` item that carries a
+    hash, whose issue the reconciler did not read in this pass, so there is no current hash
+    to claim it with. An `assess` item on a PR (factory-board#18: `pr` set, `issue` null)
+    carries no hash and is claimed without one. A `plan` item (homelab#4078) is claimed with
+    its issue's current hash, as an assess item is, unless it carries the one from before the
+    assess run's own line: then with that one, as a `work` item is (homelab#4461). One with
+    any other old hash is not skipped as `stale`: the claim closes it as superseded.
   - `no-stage`: a stage with no `factory/stages/<stage>/stage.toml`, so no seat and no cap.
 - The pause: while the operator's pause stands on the board (`paused` in the answer of
   `list_claimable`), only a `health` or a `digest` item is considered. With none of those
@@ -40,6 +43,15 @@ The rules (docs/how-it-works.md, "The loop"; docs/README.md, "The factory's tick
   decided on (#3414). So a deploy check at its limit at the head of the queue holds neither
   assess nor work, and a review at the shared limit holds no deploy check. With every item
   held, the first is decided on and the gate stops it.
+- Its start back-off (homelab#4154): an item whose start failed three times in a row
+  (`start-failed`, released by the tick's own start) is skipped as `start-backoff` for an
+  hour after the third failure, two after the fourth, then four and so on, at most a day, and
+  the first item behind it is decided on, before the start limits are. Its count is kept with
+  the hash its claims carried: a claim under another hash, or a start that succeeds, starts
+  it again. With every item in its back-off the first is decided on and `start-backoff`
+  stops it. The counts are in `start-failures.json` beside `starts.json`: a missing file
+  backs nothing off, and so does one that can't be read or parsed. The back-off is a guard,
+  not a gate, so a broken file must not stop every start.
 - Alternation: after two `assess` claims in a row, an ordinary `assess` item gives way to
   the oldest ordinary `work` item, if one waits.
 - The gates, in the order they are reported. The first that stops the start is logged:
@@ -71,7 +83,10 @@ The rules (docs/how-it-works.md, "The loop"; docs/README.md, "The factory's tick
     week at or above `own_seven_day_share`, whatever the operator's sessions spent. An
     urgent item is not held by the 5-hour share, only by the weekly one; a `health` or a
     `digest` item by neither, as under `usage-share`. Without a key that half is off. The
-    tick reads the ledger again after it collects the ended runs (`__main__.py`).
+    tick reads the ledger again after it collects the ended runs (`__main__.py`). While it
+    holds a start and no stored reading is fresh, the tick takes one: a reading lower than
+    the ledger (a usage reset given early) lowers it, and the tick decides again
+    (homelab#4281).
   - `seat`: no seat is free for the item. A seat is free when no running claim sits in it
     (`running` in the answer of `list_claimable`) and pilot's limit on occupied seats of
     its type (`[dispatcher.pilot_seats]`) is not reached. A normal seat takes any item, an
@@ -90,14 +105,18 @@ The rules (docs/how-it-works.md, "The loop"; docs/README.md, "The factory's tick
 
 A start in `run` mode appends its time to `starts.json` once the claim succeeds
 (`record_start`), so a claim whose run then fails to start still counts against the hour. A
-deploy check's start goes to `deploy-check-starts.json` instead.
+deploy check's start goes to `deploy-check-starts.json` instead. A start that fails after
+its claim adds one to the item's count in `start-failures.json` (`record_start_failure`),
+and one that succeeds clears it (`clear_start_failures`).
 The runner writes `usage-limit` (the item's ID) when a run's harness ended on the usage
 limit, at most once a day for one item (runner.py), and the gate is closed for
 `usage_backoff_minutes` from the file's time.
 """
 
+import dataclasses
 import json
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -112,11 +131,26 @@ STARTS_FILE = "starts.json"
 # The stage with a start limit of its own, and the file its starts are counted in (#3414).
 DEPLOY_CHECK = "deploy-check"
 DEPLOY_CHECK_STARTS_FILE = "deploy-check-starts.json"
+# The start back-off (homelab#4154): each item's failed starts in a row, beside starts.json.
+START_FAILURES_FILE = "start-failures.json"
+# The failed starts in a row after which an item backs off, the first back-off (doubled at each
+# failure after it), the longest, and how long a count is kept after its last failure.
+BACKOFF_AFTER_FAILURES = 3
+FIRST_START_BACKOFF = timedelta(hours=1)
+LONGEST_START_BACKOFF = timedelta(hours=24)
+FORGET_START_FAILURES = timedelta(days=7)
 MEMINFO = Path("/proc/meminfo")
 # The stages that still start while the factory is paused, and whatever the usage windows
 # read (`usage-share`) or the factory's own points are (`own-share`).
 STARTS_WHEN_PAUSED = frozenset({"health", "digest"})
 USAGE_SHARES = frozenset({"usage-share", "own-share"})
+# The stages whose item on an issue is claimed with the issue's current hash, whatever the item
+# carries (homelab#4078 for `plan`), but for the exception below.
+CLAIMED_WITH_THE_HASH = frozenset({"assess", "plan"})
+# The stages whose item an assessment writes, stamped by the board with the hash that assessment
+# was claimed under: claimed with it while it is the issue's current one or the one from before
+# the assess run's own revision (#3843, homelab#4461 for `plan`).
+WRITTEN_BY_AN_ASSESSMENT = frozenset({"work", "plan"})
 
 
 @dataclass(frozen=True)
@@ -140,6 +174,9 @@ class Gates:
     # The factory's own points in the current 5-hour and weekly window (#3753, usage.py's
     # ledger), as they stood when the gates were read.
     own_points: tuple[int, int] = (0, 0)
+    # The items in their start back-off now (homelab#4154), each with the hash its failed
+    # starts were claimed with (None: claimed without one).
+    start_backoff: Mapping[str, str | None] = dataclasses.field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -153,12 +190,13 @@ class Decision:
     queue: int
     # The board's running claims: the seats that are taken.
     running: int
-    # The hash a claim would carry (assess on an issue, and work on an issue).
+    # The hash a claim would carry (assess, plan and work on an issue).
     input_hash: str | None = None
     cap_minutes: int | None = None
     # The seat the run would take, on a start.
     seat: Seat | None = None
-    # (item ID, reason) for each item passed over: stale, no-hash, no-stage.
+    # (item ID, reason) for each item passed over: stale, no-hash, no-stage, a start limit,
+    # start-backoff.
     skipped: tuple[tuple[str, str], ...] = ()
     alternated: bool = False
     # The gates that are closed because their file could not be read.
@@ -215,6 +253,98 @@ def record_start(path: Path, now: datetime) -> None:
     os.replace(partial, path)
 
 
+@dataclass(frozen=True)
+class StartFailures:
+    """An item's failed starts in a row, the hash their claims carried, and when the last was."""
+
+    failures: int
+    input_hash: str | None
+    last: datetime
+
+    def backoff(self) -> timedelta | None:
+        """How long after the last failure the item is passed over, or None while it has
+        failed fewer than BACKOFF_AFTER_FAILURES times in a row."""
+        if self.failures < BACKOFF_AFTER_FAILURES:
+            return None
+        # Capped before it is raised: the longest back-off is reached long before 2**5.
+        doublings = min(self.failures - BACKOFF_AFTER_FAILURES, 5)
+        return min(FIRST_START_BACKOFF * 2**doublings, LONGEST_START_BACKOFF)
+
+
+def _start_failures(path: Path) -> dict[str, StartFailures]:
+    """start-failures.json: {item ID: {"failures", "hash", "last"}}. Missing is none."""
+    try:
+        kept = json.loads(path.read_text())
+        out = {}
+        for item_id, entry in kept.items():
+            failures, input_hash = entry["failures"], entry["hash"]
+            if type(failures) is not int or not (input_hash is None or isinstance(input_hash, str)):
+                raise ValueError(f"start-failures.json: a malformed entry for {item_id!r}")
+            last = datetime.fromisoformat(entry["last"])
+            if last.tzinfo is None:
+                raise ValueError(f"start-failures.json: a time without a zone for {item_id!r}")
+            out[item_id] = StartFailures(failures, input_hash, last)
+        return out
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        raise Unreadable from exc
+
+
+def _write_start_failures(path: Path, failures: dict[str, StartFailures]) -> None:
+    """Written whole and renamed, as starts.json is."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial = path.with_suffix(".tmp")
+    partial.write_text(
+        json.dumps(
+            {item_id: {"failures": f.failures, "hash": f.input_hash, "last": f.last.isoformat()} for item_id, f in failures.items()}
+        )
+    )
+    os.replace(partial, path)
+
+
+def record_start_failure(path: Path, item_id: str, input_hash: str | None, now: datetime) -> StartFailures:
+    """Count a start of the item that failed after its claim. A count kept under another hash
+    starts again. A file that can't be read is started again too: the back-off is a guard,
+    and losing its counts only lets an item be tried sooner. Counts whose last failure is older
+    than FORGET_START_FAILURES are dropped. Raises OSError when the file can't be written."""
+    try:
+        failures = _start_failures(path)
+    except Unreadable:
+        failures = {}
+    before = failures.get(item_id)
+    in_a_row = before.failures + 1 if before is not None and before.input_hash == input_hash else 1
+    failures[item_id] = StartFailures(in_a_row, input_hash, now)
+    _write_start_failures(path, {key: f for key, f in failures.items() if now - f.last < FORGET_START_FAILURES})
+    return failures[item_id]
+
+
+def clear_start_failures(path: Path, item_id: str) -> None:
+    """A start of the item succeeded: its count is dropped. Nothing is written when it has
+    none, or the file can't be read. Raises OSError when the file can't be written."""
+    try:
+        failures = _start_failures(path)
+    except Unreadable:
+        return
+    if failures.pop(item_id, None) is not None:
+        _write_start_failures(path, failures)
+
+
+def start_backoff(path: Path, now: datetime) -> dict[str, str | None]:
+    """The items in their start back-off at `now`, each with the hash its failed starts were
+    claimed with. A file that is missing, or can't be read or parsed, backs nothing off."""
+    try:
+        failures = _start_failures(path)
+    except Unreadable:
+        return {}
+    held = {}
+    for item_id, counted in failures.items():
+        backoff = counted.backoff()
+        if backoff is not None and now - counted.last < backoff:
+            held[item_id] = counted.input_hash
+    return held
+
+
 def backing_off(path: Path, now: datetime, backoff: timedelta) -> bool:
     try:
         ended = datetime.fromtimestamp(path.stat().st_mtime, tz=now.tzinfo)
@@ -265,7 +395,12 @@ def read_gates(cfg: Config, state_dir: Path, runtime_dir: Path, now: datetime, m
             values[field] = read()
         except Unreadable:
             unreadable.append(gate)
-    return Gates(infra_window=(runtime_dir / INFRA_WINDOW).is_dir(), unreadable=tuple(unreadable), **values)
+    return Gates(
+        infra_window=(runtime_dir / INFRA_WINDOW).is_dir(),
+        unreadable=tuple(unreadable),
+        start_backoff=start_backoff(state_dir / START_FAILURES_FILE, now),
+        **values,
+    )
 
 
 def _issue(item: dict[str, Any]) -> tuple[str, int] | None:
@@ -287,20 +422,21 @@ def _claimable(
     revised = revised or {}
     kept, skipped = [], []
     for item in queue:
-        kind, issue = item["kind"], _issue(item)
+        kind, issue, own = item["kind"], _issue(item), item.get("input_hash")
         current = hashes.get(issue) if issue else None
-        # The board stamps an assess item on an issue with the hash and checks a work item's;
-        # an assess item on a PR has no issue, so no hash, and is claimed without one.
-        carries = (kind == "assess" and issue is not None) or (kind == "work" and item.get("input_hash") is not None)
+        # An assess or a plan item on an issue is claimed with the hash, and so is a work item
+        # that has one; an assess item on a PR has no issue, so no hash, and is claimed without one.
+        carries = (kind in CLAIMED_WITH_THE_HASH and issue is not None) or (kind == "work" and own is not None)
+        # Its own hash still holds: the current one, or the one before the run's own revision.
+        holds = kind in WRITTEN_BY_AN_ASSESSMENT and own is not None and own in (current, revised.get(issue))
         if kind not in cfg.stages:
             skipped.append((item["id"], "no-stage"))
         elif carries and current is None:
             skipped.append((item["id"], "no-hash"))
-        elif kind == "work" and carries and item["input_hash"] not in (current, revised.get(issue)):
+        elif kind == "work" and carries and not holds:
             skipped.append((item["id"], "stale"))
-        elif kind == "work" and carries:
-            # Its own hash: the current one, or the one before the run's own revision.
-            kept.append((item, item["input_hash"]))
+        elif holds:
+            kept.append((item, own))
         else:
             kept.append((item, current if carries else None))
     return kept, skipped
@@ -381,6 +517,17 @@ def decide(
     all_off = not switched_on
     if not all_off:
         candidates = switched_on
+
+    # An item whose start kept failing is passed over while its back-off lasts, if the claim
+    # would carry the hash its failures were counted under (homelab#4154): one item released
+    # `start-failed` over and over took most of the hour's starts. With every candidate in its
+    # back-off the first is stopped.
+    backing = [i["id"] for i, h in candidates if i["id"] in gates.start_backoff and gates.start_backoff[i["id"]] == h]
+    if backing:
+        if len(backing) == len(candidates):
+            return Decision("none", "start-backoff", candidates[0][0], **counts, skipped=tuple(skipped), off=off)
+        skipped += [(item_id, "start-backoff") for item_id in backing]
+        candidates = [(i, h) for i, h in candidates if i["id"] not in backing]
 
     # An item its own stage's start limit holds gives way to the first one behind it that its
     # own limit does not hold (#3414): a deploy check at its limit at the head of the queue

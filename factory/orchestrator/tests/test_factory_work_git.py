@@ -102,6 +102,70 @@ def test_the_issue_s_next_pull_request_begins_the_branch_again_once(run_dir, cap
     assert call(run_dir, ["start"], item=after) == 0 and git(clone, "rev-parse", "HEAD") == kept
 
 
+def commit_on_the_branch(run_dir, text):
+    """A change to a.txt committed on the run's branch, as the run makes it."""
+    (run_dir / "repos" / "widgets" / "a.txt").write_text(text)
+    (run_dir / "message.txt").write_text("fix\n")
+    assert call(run_dir, ["add", "a.txt"]) == 0
+    assert call(run_dir, ["commit", "--file", str(run_dir / "message.txt")]) == 0
+    return git(run_dir / "repos" / "widgets", "rev-parse", "HEAD")
+
+
+def pushed_from_elsewhere(run_dir):
+    """A commit pushed to the remote branch by someone else (another run, a review), which
+    this directory's clone has not fetched."""
+    remote, other = run_dir.parent / "remote.git", run_dir.parent / "elsewhere"
+    git(run_dir.parent, "clone", "-q", "--branch", "fix/loop-41", str(remote), str(other))
+    (other / "b.txt").write_text("elsewhere\n")
+    git(other, "add", "b.txt")
+    git(other, "commit", "-q", "-m", "elsewhere")
+    git(other, "push", "-q", "origin", "fix/loop-41")
+    return git(remote, "rev-parse", "fix/loop-41")
+
+
+def test_start_fast_forwards_a_local_branch_that_is_behind_the_remote(run_dir, capsys):
+    clone, remote = run_dir / "repos" / "widgets", run_dir.parent / "remote.git"
+    assert call(run_dir, ["start"]) == 0
+    commit_on_the_branch(run_dir, "first\n")
+    assert call(run_dir, ["push"]) == 0
+    theirs = pushed_from_elsewhere(run_dir)
+    capsys.readouterr()
+    assert call(run_dir, ["start"]) == 0
+    assert "fast-forwarded to origin/fix/loop-41" in capsys.readouterr().out
+    assert git(clone, "rev-parse", "HEAD") == theirs
+    # The run can push what it commits next.
+    ours = commit_on_the_branch(run_dir, "second\n")
+    assert call(run_dir, ["push"]) == 0, capsys.readouterr().err
+    assert git(remote, "rev-parse", "fix/loop-41") == ours
+
+
+def test_start_keeps_a_local_branch_that_is_ahead_of_the_remote(run_dir, capsys):
+    clone, remote = run_dir / "repos" / "widgets", run_dir.parent / "remote.git"
+    assert call(run_dir, ["start"]) == 0
+    pushed = commit_on_the_branch(run_dir, "first\n")
+    assert call(run_dir, ["push"]) == 0
+    kept = commit_on_the_branch(run_dir, "second\n")
+    capsys.readouterr()
+    assert call(run_dir, ["start"]) == 0
+    assert "as this directory had it" in capsys.readouterr().out
+    assert git(clone, "rev-parse", "HEAD") == kept
+    assert git(remote, "rev-parse", "fix/loop-41") == pushed
+
+
+def test_start_keeps_a_local_branch_that_has_diverged_and_says_so(run_dir, capsys):
+    clone = run_dir / "repos" / "widgets"
+    assert call(run_dir, ["start"]) == 0
+    commit_on_the_branch(run_dir, "first\n")
+    assert call(run_dir, ["push"]) == 0
+    theirs = pushed_from_elsewhere(run_dir)
+    kept = commit_on_the_branch(run_dir, "second\n")
+    capsys.readouterr()
+    assert call(run_dir, ["start"]) == 0
+    assert "diverged from origin/fix/loop-41" in capsys.readouterr().out
+    assert git(clone, "rev-parse", "HEAD") == kept
+    assert git(clone, "rev-parse", "origin/fix/loop-41") == theirs
+
+
 def test_a_continuation_item_s_branch_is_the_pull_request_s(run_dir, capsys):
     remote = run_dir.parent / "remote.git"
     git(remote, "branch", "fix/loop-41", "trunk")
@@ -129,7 +193,7 @@ def test_a_pull_request_that_is_not_the_factory_s_open_one_is_refused(run_dir, c
 
 def test_nothing_is_committed_or_pushed_off_the_run_s_branch(run_dir, capsys):
     (run_dir / "message.txt").write_text("x\n")
-    for argv in (["add", "a.txt"], ["commit", "--file", str(run_dir / "message.txt")], ["push"], ["sync"], ["restore", "a.txt"]):
+    for argv in (["add", "a.txt"], ["commit", "--file", str(run_dir / "message.txt")], ["push"], ["sync"], ["restore", "a.txt"], ["rm", "a.txt"]):
         assert call(run_dir, argv) == 2 and "run `start` first" in capsys.readouterr().err
 
 
@@ -138,6 +202,47 @@ def test_a_path_the_run_may_not_change_is_refused(run_dir, capsys, path):
     assert call(run_dir, ["start"]) == 0
     capsys.readouterr()
     assert call(run_dir, ["add", path]) == 2 and capsys.readouterr().err.startswith("refused: ")
+
+
+def test_rm_deletes_a_tracked_file_and_stages_the_deletion(run_dir, capsys):
+    clone, remote = run_dir / "repos" / "widgets", run_dir.parent / "remote.git"
+    assert call(run_dir, ["start"]) == 0
+    capsys.readouterr()
+    assert call(run_dir, ["rm", "a.txt"]) == 0 and capsys.readouterr().out == "removed 1 path(s)\n"
+    assert not (clone / "a.txt").exists()
+    assert git(clone, "diff", "--staged", "--name-status") == "D\ta.txt"
+    (run_dir / "message.txt").write_text("chore: drop a.txt\n")
+    assert call(run_dir, ["commit", "--file", str(run_dir / "message.txt")]) == 0 and call(run_dir, ["push"]) == 0
+    assert "a.txt" not in git(remote, "ls-tree", "--name-only", "fix/loop-41").split()
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["rm", "../seed/a.txt"],
+        ["rm", "/etc/passwd"],
+        ["rm", ".git/config"],
+        ["rm", "work/plan.md"],
+        ["rm", "work"],
+        ["rm", ".github/workflows/ci.yml"],
+        ["rm", "--cached"],
+        ["rm", "new.txt"],
+        ["rm", "a.txt", "new.txt"],
+        ["rm", "."],
+        ["rm"],
+    ],
+    ids=["outside", "absolute", "git-s-own", "withheld", "withheld-dir", "workflow", "option", "untracked", "one-untracked", "a-directory", "no-path"],
+)
+def test_rm_refuses_a_path_the_run_may_not_delete_and_changes_nothing(run_dir, capsys, argv):
+    clone, seed = run_dir / "repos" / "widgets", run_dir.parent / "seed"
+    assert call(run_dir, ["start"]) == 0
+    (clone / "new.txt").write_text("untracked\n")
+    before = git(clone, "status", "--porcelain", "--untracked-files=all")
+    capsys.readouterr()
+    assert call(run_dir, argv) == 2 and capsys.readouterr().err.startswith("refused: ")
+    assert git(clone, "status", "--porcelain", "--untracked-files=all") == before == "?? new.txt"
+    for path in (clone / "a.txt", clone / "new.txt", clone / "work" / "plan.md", clone / ".github" / "workflows" / "ci.yml", clone / ".git" / "config", seed / "a.txt"):
+        assert path.is_file()
 
 
 def test_a_directory_s_add_never_stages_a_withheld_path(run_dir, capsys):

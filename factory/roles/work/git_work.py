@@ -8,11 +8,14 @@ script, which changes the one clone the run's item names and pushes one branch:
     python3 kit/role/git_work.py start
         Fetch, and put the clone on the run's branch: the pull request's branch for a
         continuation item, `fix/loop-<issue>` for an issue's item (from the remote branch
-        when it is there, else from the default branch). Prints the branch and its base.
+        when it is there, else from the default branch). A local branch the directory
+        already has is kept, fast-forwarded when it is only behind the remote branch.
+        Prints the branch and its base, and when the two branches have diverged.
     python3 kit/role/git_work.py status
     python3 kit/role/git_work.py diff [--staged]
     python3 kit/role/git_work.py add <path>…        (with what was deleted under a path)
     python3 kit/role/git_work.py restore <path>…    (the working tree back to the commit)
+    python3 kit/role/git_work.py rm <path>…         (a tracked file deleted, and staged so)
     python3 kit/role/git_work.py commit --file message.txt
         Commit what is staged, with the file as the message and the run's trailer.
     python3 kit/role/git_work.py sync
@@ -216,6 +219,10 @@ def _positive(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
+def _is_ancestor(work: Work, older: str, newer: str) -> bool:
+    return work.git("merge-base", "--is-ancestor", older, newer, check=False).returncode == 0
+
+
 def start(work: Work) -> str:
     branch = work.its_branch()
     work.git("fetch", "--quiet", "--prune", "origin")
@@ -231,8 +238,21 @@ def start(work: Work) -> str:
         mark.write_text(f"{work.follows}\n")
         return f"branch {branch} (begun again from origin/{default}, after #{work.follows}), default branch {default}"
     if local:
-        # A resumed run: the branch is as the agent left it.
+        # A resumed run: the branch is as the agent left it, unless another run or a review
+        # pushed to the remote branch since and the local one is only behind it (#4151):
+        # then it is fast-forwarded, or the run's next push would be refused. A local branch
+        # that has diverged keeps its commits, and the line says so.
         work.git("switch", "--quiet", branch)
+        if remote:
+            ours = work.git("rev-parse", "--verify", f"refs/heads/{branch}").stdout.strip()
+            theirs = work.git("rev-parse", "--verify", f"refs/remotes/origin/{branch}").stdout.strip()
+            if ours != theirs and _is_ancestor(work, f"refs/heads/{branch}", f"refs/remotes/origin/{branch}"):
+                done = work.git("merge", "--quiet", "--ff-only", "--no-verify", f"refs/remotes/origin/{branch}", check=False)
+                if done.returncode == 0:
+                    return f"branch {branch} (as this directory had it, fast-forwarded to origin/{branch}), default branch {default}"
+                return f"branch {branch} (as this directory had it, behind origin/{branch} and not fast-forwarded: {(done.stderr or done.stdout).strip()[:300]}), default branch {default}"
+            if ours != theirs and not _is_ancestor(work, f"refs/remotes/origin/{branch}", f"refs/heads/{branch}"):
+                return f"branch {branch} (as this directory had it, diverged from origin/{branch}: left as it was, and a push is refused until the two are merged), default branch {default}"
         return f"branch {branch} (as this directory had it), default branch {default}"
     if remote:
         work.git("switch", "--quiet", "--create", branch, "--track", f"origin/{branch}")
@@ -279,6 +299,20 @@ def restore(work: Work, given: list[str]) -> str:
     paths = work.paths(given)
     work.git("restore", "--staged", "--worktree", "--source=HEAD", "--", *paths)
     return f"restored {len(paths)} path(s)"
+
+
+def rm(work: Work, given: list[str]) -> str:
+    """Delete tracked files from the working tree and stage it (#4110): the run's Write and
+    Edit tools can only write a file. Never recursive, so a directory, which could hold a
+    withheld path, is refused by git itself."""
+    work.on_its_branch()
+    paths = work.paths(given)
+    # Every path is checked before any is deleted, so a refusal changes nothing.
+    for path in paths:
+        if work.git("ls-files", "--error-unmatch", "--", path, check=False).returncode != 0:
+            raise Refused(f"{path} is not tracked: nothing to delete")
+    work.git("rm", "--quiet", "--", *paths)
+    return f"removed {len(paths)} path(s)"
 
 
 def commit(work: Work, message_path: Path) -> str:
@@ -329,10 +363,12 @@ def main(argv: list[str], kit: Path = KIT, root: Path | None = None, run=_run) -
             said = add(work, rest)
         elif command == "restore":
             said = restore(work, rest)
+        elif command == "rm":
+            said = rm(work, rest)
         elif command == "commit" and len(rest) == 2 and rest[0] == "--file":
             said = commit(work, Path(rest[1]))
         else:
-            raise Refused("usage: start | status | diff [--staged] | add <path>… | restore <path>… | commit --file <file> | sync | push")
+            raise Refused("usage: start | status | diff [--staged] | add <path>… | restore <path>… | rm <path>… | commit --file <file> | sync | push")
     except Refused as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return 2

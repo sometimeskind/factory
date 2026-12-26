@@ -1,0 +1,32 @@
+# silhouette's ArgoCD (homelab#4239). Deliberately smaller than home's helm/argocd-values.yaml: no
+# SSO, no ingress, no notifications. The operator reaches it with the admin kubeconfig from the
+# workstation (`kubectl port-forward -n argocd svc/argocd-server 8080:80`, the password in
+# argocd-initial-admin-secret), and the factory never needs its UI.
+global:
+  priorityClassName: "system-cluster-critical"
+
+dex:
+  enabled: false
+
+notifications:
+  enabled: false
+
+server:
+  extraArgs:
+    - --insecure
+
+configs:
+  cm:
+    application.instanceLabelKey: argocd.argoproj.io/instance
+    timeout.reconciliation: 300s
+    resource.compareoptions: |
+      serverSideDiff: true
+    resource.exclusions: |
+      - apiGroups:
+        - ""
+        kinds:
+        - Event
+        clusters:
+        - "*"
+  params:
+    controller.diff.server.side: "true"

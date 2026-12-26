@@ -124,9 +124,52 @@ def test_a_work_item_from_before_someone_elses_edit_is_still_stale():
     assert (decision.does, decision.gate, decision.skipped) == ("none", "empty", (("wrk00001", "stale"),))
 
 
-def test_an_assess_item_on_a_revised_issue_is_claimed_with_its_current_hash():
-    decision = decide([item("assess", "ass00001")], [], [], HASHES, Gates(), config(), revised={(HOMELAB, 101): OLD})
+@pytest.mark.parametrize("carried", [None, OLD])
+def test_an_assess_item_on_a_revised_issue_is_claimed_with_its_current_hash(carried):
+    # Whatever hash the item has: an assessment is of the issue as it is now.
+    assess = item("assess", "ass00001", input_hash=carried)
+    decision = decide([assess], [], [], HASHES, Gates(), config(), revised={(HOMELAB, 101): OLD})
     assert decision.does == "start" and decision.input_hash == CURRENT
+
+
+# homelab#4078: the plan stage, one normal seat and no urgent one.
+PLAN = Stage("plan", 60, (Seat("bern", "normal"),))
+
+
+def test_a_plan_item_is_claimed_with_its_issues_current_hash():
+    decision = run([item("plan", "pln00001", on_issue=True)], stages={**STAGES, "plan": PLAN}, switched_on=frozenset({"plan"}))
+    assert (decision.does, decision.input_hash, decision.cap_minutes, decision.seat) == ("start", CURRENT, 60, Seat("bern", "normal"))
+
+
+def test_a_plan_item_written_after_its_assessments_own_revision_is_claimed_with_its_own_hash():
+    # homelab#4461: the board stamped it as it does a `work` item, with the hash from before the line.
+    old, now = issue_hash(BEFORE, "parked"), after_line()
+    plan = item("plan", "pln00001", on_issue=True, input_hash=old)
+    cfg = config(stages={**STAGES, "plan": PLAN}, switched_on=frozenset({"plan"}))
+    decision = decide([plan], [], [], {(HOMELAB, 101): issue_hash(now, "parked")}, Gates(), cfg, revised=revised_hashes(now))
+    assert (decision.does, decision.item["id"], decision.input_hash, decision.skipped) == ("start", "pln00001", old, ())
+
+
+def test_a_plan_item_under_any_other_old_hash_is_claimed_with_the_current_one():
+    # Neither the current hash nor the one before the line: the board closes it as stale at the claim.
+    now = after_line()
+    current = issue_hash(now, "parked")
+    plan = item("plan", "pln00001", on_issue=True, input_hash=OLD)
+    cfg = config(stages={**STAGES, "plan": PLAN}, switched_on=frozenset({"plan"}))
+    decision = decide([plan], [], [], {(HOMELAB, 101): current}, Gates(), cfg, revised=revised_hashes(now))
+    assert (decision.does, decision.input_hash, decision.skipped) == ("start", current, ())
+
+
+def test_a_plan_item_whose_issue_was_not_read_is_passed_over():
+    queue = [item("plan", "pln00009", number=999, on_issue=True), item("plan", "pln00001", on_issue=True)]
+    decision = run(queue, stages={**STAGES, "plan": PLAN}, switched_on=frozenset({"plan"}))
+    assert decision.item["id"] == "pln00001" and decision.skipped == (("pln00009", "no-hash"),)
+
+
+def test_a_plan_item_while_plan_is_not_switched_on_starts_nothing():
+    # As the committed definition was until homelab#4039's chunk 4: the stage defined, not on.
+    decision = run([item("plan", "pln00001", on_issue=True), item("assess", "ass00001")], stages={**STAGES, "plan": PLAN})
+    assert (decision.does, decision.item["id"], decision.off) == ("start", "ass00001", 1)
 
 
 def test_a_continuation_item_carries_no_hash_and_is_never_stale():
@@ -258,6 +301,35 @@ def test_alternation_applies_behind_an_item_passed_over_for_its_limit():
     queue = [item("deploy-check", "dck00001"), item("assess", "ass00001"), item("work", "wrk00001", number=12)]
     decision = run(queue, last=claims("assess", "assess"), gates=Gates(deploy_check_starts_last_hour=12))
     assert (decision.item["id"], decision.alternated) == ("wrk00001", True)
+
+
+# homelab#4154: one item whose start kept failing took most of an hour's starts. Gates name
+# each item in its start back-off with the hash its failed starts were claimed with.
+
+
+def test_an_item_in_its_start_backoff_is_passed_over_for_the_item_behind_it():
+    queue = [item("assess", "ass00001"), item("work", "wrk00001", number=12)]
+    decision = run(queue, gates=Gates(start_backoff={"ass00001": CURRENT}))
+    assert (decision.does, decision.item["id"], decision.skipped) == ("start", "wrk00001", (("ass00001", "start-backoff"),))
+    assert fields(decision, dry_run=True)["skipped"] == "ass00001:start-backoff"
+
+
+def test_an_item_whose_hash_changed_since_its_failed_starts_is_not_held():
+    decision = run([item("assess", "ass00001")], gates=Gates(start_backoff={"ass00001": OLD}))
+    assert (decision.does, decision.item["id"], decision.skipped) == ("start", "ass00001", ())
+
+
+def test_with_every_item_in_its_start_backoff_the_head_is_stopped():
+    queue = [item("assess", "ass00001"), item("work", "wrk00001", number=12)]
+    decision = run(queue, gates=Gates(start_backoff={"ass00001": CURRENT, "wrk00001": None}))
+    assert (decision.does, decision.gate, decision.item["id"]) == ("none", "start-backoff", "ass00001")
+
+
+def test_an_item_behind_one_in_its_start_backoff_is_still_held_by_its_start_limit():
+    queue = [item("assess", "ass00001"), item("work", "wrk00001", number=12), item("deploy-check", "dck00001")]
+    decision = run(queue, gates=Gates(start_backoff={"ass00001": CURRENT}, starts_last_hour=12))
+    assert (decision.does, decision.item["id"]) == ("start", "dck00001")
+    assert decision.skipped == (("ass00001", "start-backoff"), ("wrk00001", "start-limit"))
 
 
 def test_the_usage_back_off():
@@ -686,3 +758,90 @@ def test_a_corrupt_starts_file_is_not_rewritten(tmp_path):
     with pytest.raises(Unreadable):
         record_start(path, NOW)
     assert path.read_text() == "not json"
+
+
+# homelab#4154: the start back-off, kept in start-failures.json beside starts.json.
+
+
+def backing_off_at(state, now):
+    return read_gates(config(), state, state, now, state / "missing").start_backoff
+
+
+def test_three_failed_starts_in_a_row_back_an_item_off_for_an_hour_then_longer(tmp_path):
+    from factory.orchestrator.dispatcher import record_start_failure
+
+    path = tmp_path / "start-failures.json"
+    record_start_failure(path, "ass00001", CURRENT, NOW)
+    record_start_failure(path, "ass00001", CURRENT, NOW + timedelta(minutes=1))
+    assert backing_off_at(tmp_path, NOW + timedelta(minutes=1)) == {}
+    third = NOW + timedelta(minutes=2)
+    record_start_failure(path, "ass00001", CURRENT, third)
+    assert backing_off_at(tmp_path, third) == {"ass00001": CURRENT}
+    assert backing_off_at(tmp_path, third + timedelta(minutes=59)) == {"ass00001": CURRENT}
+    # Its hour is over: it may be started again.
+    fourth = third + timedelta(hours=1)
+    assert backing_off_at(tmp_path, fourth) == {}
+    # The next failure in a row doubles it.
+    record_start_failure(path, "ass00001", CURRENT, fourth)
+    assert backing_off_at(tmp_path, fourth + timedelta(minutes=119)) == {"ass00001": CURRENT}
+    assert backing_off_at(tmp_path, fourth + timedelta(hours=2)) == {}
+    # At most a day, however many fail.
+    later = fourth
+    for _ in range(12):
+        later += timedelta(days=1)
+        record_start_failure(path, "ass00001", CURRENT, later)
+    assert backing_off_at(tmp_path, later + timedelta(hours=23, minutes=59)) == {"ass00001": CURRENT}
+    assert backing_off_at(tmp_path, later + timedelta(hours=24)) == {}
+
+
+def test_a_start_that_succeeds_or_a_new_hash_resets_the_count(tmp_path):
+    from factory.orchestrator.dispatcher import (
+        clear_start_failures,
+        record_start_failure,
+    )
+
+    path = tmp_path / "start-failures.json"
+    for minutes in range(3):
+        record_start_failure(path, "ass00001", CURRENT, NOW + timedelta(minutes=minutes))
+    record_start_failure(path, "ass00002", CURRENT, NOW)
+    assert backing_off_at(tmp_path, NOW + timedelta(minutes=2)) == {"ass00001": CURRENT}
+    clear_start_failures(path, "ass00001")
+    record_start_failure(path, "ass00001", CURRENT, NOW + timedelta(minutes=3))
+    assert backing_off_at(tmp_path, NOW + timedelta(minutes=3)) == {}
+    # The other item's count is its own.
+    assert json.loads(path.read_text())["ass00002"]["failures"] == 1
+    # Three in a row again, then one under a new hash: the count starts again.
+    for minutes in (4, 5):
+        record_start_failure(path, "ass00001", CURRENT, NOW + timedelta(minutes=minutes))
+    assert backing_off_at(tmp_path, NOW + timedelta(minutes=5)) == {"ass00001": CURRENT}
+    record_start_failure(path, "ass00001", OLD, NOW + timedelta(minutes=6))
+    assert backing_off_at(tmp_path, NOW + timedelta(minutes=6)) == {}
+    # Clearing an item with no count, or with no file, writes nothing.
+    clear_start_failures(tmp_path / "missing.json", "ass00001")
+    assert not (tmp_path / "missing.json").exists()
+
+
+def test_a_start_failures_file_that_cannot_be_read_holds_nothing(tmp_path):
+    from factory.orchestrator.dispatcher import (
+        clear_start_failures,
+        record_start_failure,
+    )
+
+    path = tmp_path / "start-failures.json"
+    for broken in ("not json", json.dumps(["ass00001"]), json.dumps({"ass00001": {"failures": "three"}})):
+        path.write_text(broken)
+        gates = read_gates(config(), tmp_path, tmp_path, NOW, tmp_path / "missing")
+        assert gates.start_backoff == {} and gates.unreadable == ()
+    # The back-off is a guard, not a gate: a failure starts the file again.
+    clear_start_failures(path, "ass00001")
+    record_start_failure(path, "ass00001", CURRENT, NOW)
+    assert json.loads(path.read_text())["ass00001"]["failures"] == 1
+
+
+def test_an_old_count_is_forgotten(tmp_path):
+    from factory.orchestrator.dispatcher import record_start_failure
+
+    path = tmp_path / "start-failures.json"
+    record_start_failure(path, "ass00001", CURRENT, NOW)
+    record_start_failure(path, "ass00002", CURRENT, NOW + timedelta(days=8))
+    assert sorted(json.loads(path.read_text())) == ["ass00002"]

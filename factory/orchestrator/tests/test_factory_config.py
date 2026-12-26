@@ -2,6 +2,7 @@
 not a default."""
 
 import copy
+import json
 import re
 import tomllib
 from datetime import timedelta
@@ -28,7 +29,7 @@ def parse(data=None, stages=None):
 def test_the_committed_definition_loads():
     cfg = config.load()
     assert [repo.name for repo in cfg.repos if repo.issues] == ["sometimeskind/homelab"]
-    assert len(cfg.repos) == 10
+    assert len(cfg.repos) == 12
     assert cfg.trusted_authors == {"sometimeskind", "app/sometimeskind-pilot", "app/sometimeskind-handoff"}
     assert cfg.quiet_period.total_seconds() == 600
 
@@ -45,9 +46,10 @@ def test_the_committed_definition_has_the_pr_sides_keys():
 def test_the_committed_definition_says_what_each_repos_merge_deploys():
     homelab, *others = config.load().repos
     assert "kubernetes/" in homelab.deploy_paths and "talos/" in homelab.deploy_paths and homelab.deploys_through is None
-    # The factory's own repo (homelab#3254) deploys nothing: the tick picks its trunk up itself.
+    # The factory's own repo (homelab#3254): the tick picks the program up from trunk itself, and
+    # what silhouette runs deploys (homelab#4375).
     factory = next(repo for repo in others if repo.name == "sometimeskind/factory")
-    assert factory.deploys_through is None and factory.deploy_paths == ()
+    assert factory.deploys_through is None and factory.deploy_paths == ("deploy/silhouette/", "infra/silhouette/")
     satellites = [repo for repo in others if repo is not factory]
     assert all(repo.deploys_through == homelab.name and repo.deploy_paths == () for repo in satellites)
 
@@ -78,12 +80,22 @@ def test_a_wrong_hand_applied_table_is_refused(hand_applied, says):
         parse(data)
 
 
-def test_the_committed_definition_has_talos_and_helm_wait_on_the_talos_apply():
-    # Only the operator applies talos/ and helm/ (Talos's inline manifests), and the cluster
-    # shows what they change: their deploy check waits on the apply and still looks (#3857).
-    homelab, *satellites = config.load().repos
-    assert dict(homelab.cluster_applied) == {"helm/": "talos", "talos/": "talos"}
-    assert all(repo.cluster_applied == () for repo in satellites)
+def test_the_committed_definition_has_all_that_talos_reads_wait_on_the_talos_apply():
+    # Only the operator applies talos/, helm/ and the three directories under kubernetes/ that
+    # talos/ reads into inline manifests (homelab#4537), and the cluster shows what they change:
+    # their deploy check waits on the apply and still looks (#3857).
+    homelab, *others = config.load().repos
+    assert dict(homelab.cluster_applied) == {
+        "helm/": "talos",
+        "kubernetes/agent-rbac/": "talos",
+        "kubernetes/argocd-bootstrap/": "talos",
+        "kubernetes/gateway-rbac/": "talos",
+        "talos/": "talos",
+    }
+    # So does infra/silhouette/ in the factory's own repo, shown by silhouette (homelab#4375).
+    assert {repo.name: dict(repo.cluster_applied) for repo in others if repo.cluster_applied} == {
+        "sometimeskind/factory": {"infra/silhouette/": "silhouette"},
+    }
 
 
 @pytest.mark.parametrize(
@@ -183,7 +195,7 @@ def test_the_committed_definition_runs_three_stages_with_the_designs_values():
     # Phase B switches the stages on one at a time, least dangerous first.
     cfg = config.load()
     assert cfg.dispatcher_mode == "run" and cfg.dispatcher_token.startswith("op://")
-    assert cfg.switched_on == frozenset({"deploy-check", "review", "assess", "work"})
+    assert cfg.switched_on == frozenset({"deploy-check", "review", "assess", "work", "plan", "incident"})
     assert dict(cfg.pilot_seats) == {"normal": 1, "urgent": 1}
     assert (cfg.memory_floor_mb, cfg.starts_per_hour) == (1536, 12)
     # Deploy checks have a start limit of their own (#3414).
@@ -192,33 +204,64 @@ def test_the_committed_definition_runs_three_stages_with_the_designs_values():
     # The combined ceiling, and the factory's own share whatever the sessions use (#3753).
     assert (cfg.five_hour_share, cfg.seven_day_share, cfg.usage_reading.total_seconds()) == (0.85, 0.85, 600)
     assert cfg.urgent_five_hour_share == 0.85
-    assert (cfg.own_five_hour_share, cfg.own_seven_day_share) == (0.5, 0.5)
+    assert (cfg.own_five_hour_share, cfg.own_seven_day_share) == (0.5, 0.75)
 
 
 def test_the_committed_stages_have_the_designs_caps_and_a_normal_and_an_urgent_seat_each():
     stages = config.load().stages
-    assert {name: stage.cap_minutes for name, stage in stages.items()} == {"assess": 40, "work": 180, "review": 40, "deploy-check": 30}
-    for stage in stages.values():
-        assert sorted(seat.type for seat in stage.seats) == ["normal", "urgent"]
+    assert {name: stage.cap_minutes for name, stage in stages.items()} == {
+        "assess": 40, "work": 180, "review": 40, "deploy-check": 30, "plan": 60, "incident": 40,
+    }
+    for name, stage in stages.items():
+        # A plan is never urgent (homelab#4078): one normal seat, and no urgent one.
+        assert sorted(seat.type for seat in stage.seats) == (["normal"] if name == "plan" else ["normal", "urgent"])
     names = [seat.name for stage in stages.values() for seat in stage.seats]
-    assert len(names) == len(set(names)) == 8
+    assert len(names) == len(set(names)) == 11
+
+
+def test_the_committed_plan_stage_is_defined_and_switched_on():
+    """homelab#4078: the plan stage runs a plan item, and homelab#4039's chunk 4 (homelab#4132)
+    switches it on. It reads the cluster and not Grafana, and it has no fallback model: the
+    role's own (Opus) is the one it runs on."""
+    cfg = config.load()
+    plan = cfg.stages["plan"]
+    assert "plan" in cfg.switched_on
+    assert (plan.kubectl, plan.grafana, plan.fallback_model, plan.harness) == (True, False, None, "claude")
+    assert "plan" in config.STAGE_NAMES
 
 
 def test_the_committed_stages_tokens_are_the_designs():
-    # "The stages at a glance": no stage writes statuses or workflows, and only assess
-    # reaches every repo.
+    # "The stages at a glance": no stage writes statuses or workflows, and only assess,
+    # plan and incident reach every repo.
     stages = config.load().stages
+    # review reaches homelab, the issue repo, to read a done-when fact there (homelab#3952,
+    # the operator's answer to decision sp8frvzx).
     assert {name: stage.token.repos for name, stage in stages.items()} == {
-        "assess": "all", "work": "item", "review": "item", "deploy-check": "item-and-homelab",
+        "assess": "all", "work": "item", "review": "item-and-homelab", "deploy-check": "item-and-homelab", "plan": "all",
+        "incident": "all",
     }
+    # homelab#4306: only work reads its issue's repo with a second, read-only token.
+    assert {name: stage.token.reads for name, stage in stages.items()} == {
+        "assess": None, "work": "issue-repo", "review": None, "deploy-check": None, "plan": None,
+        "incident": None,
+    }
+    # checks and statuses read: the role's gh pr view reads statusCheckRollup (homelab#4379).
     assert dict(stages["assess"].token.permissions) == {
-        "issues": "write", "contents": "read", "pull_requests": "read", "actions": "read", "statuses": "read",
+        "issues": "write", "contents": "read", "pull_requests": "read", "actions": "read",
+        "checks": "read", "statuses": "read",
     }
+    # homelab#4078: every clone read, and its own issue's Order list written; no code write.
+    assert dict(stages["plan"].token.permissions) == {
+        "issues": "write", "contents": "read", "pull_requests": "read", "actions": "read",
+    }
+    # homelab#4070: a page's issue filed, and no code write: a fix goes through `work`.
+    assert dict(stages["incident"].token.permissions) == dict(stages["assess"].token.permissions)
     # checks and statuses read: gh pr checks (statusCheckRollup) and gh run watch need them (#3307).
     assert dict(stages["work"].token.permissions) == {
         "contents": "write", "pull_requests": "write", "actions": "read", "checks": "read", "statuses": "read",
     }
-    assert dict(stages["review"].token.permissions) == {"pull_requests": "write", "contents": "read", "actions": "read"}
+    # issues read: a done-when item that is a fact on GitHub is read, not taken on trust (homelab#3952).
+    assert dict(stages["review"].token.permissions) == {"pull_requests": "write", "contents": "read", "actions": "read", "issues": "read"}
     assert set(stages["deploy-check"].token.permissions.values()) == {"read"}
     for stage in stages.values():
         assert "workflows" not in stage.token.permissions and stage.token.permissions.get("statuses") != "write"
@@ -234,7 +277,7 @@ def test_the_run_mode_is_accepted_now_that_the_runner_exists():
 
 def test_the_stages_that_read_the_cluster_say_so():
     cfg = config.load()
-    assert {name for name, stage in cfg.stages.items() if stage.kubectl} == {"assess", "work", "deploy-check"}
+    assert {name for name, stage in cfg.stages.items() if stage.kubectl} == {"assess", "work", "deploy-check", "plan", "incident"}
     stages = raw_stages()
     stages["review"]["kubectl"] = "yes"
     with pytest.raises(config.ConfigError, match="kubectl must be a bool"):
@@ -298,6 +341,38 @@ def test_the_own_shares_are_optional():
     assert (cfg.own_five_hour_share, cfg.own_seven_day_share) == (None, None)
 
 
+def test_the_committed_definition_runs_both_continuation_arms_side_by_side():
+    # homelab#3693: `split` until each arm has its runs for the comparison.
+    assert config.load().continuation == "split"
+
+
+@pytest.mark.parametrize("continuation", ["resume", "handoff", "split"])
+def test_each_continuation_is_accepted(continuation):
+    data = copy.deepcopy(raw())
+    data["runner"] = {"continuation": continuation}
+    assert parse(data).continuation == continuation
+
+
+def test_without_the_runner_section_a_ticket_resumes():
+    data = copy.deepcopy(raw())
+    data.pop("runner", None)
+    assert parse(data).continuation == "resume"
+    data["runner"] = {}
+    assert parse(data).continuation == "resume"
+
+
+@pytest.mark.parametrize(
+    "runner",
+    [{"continuation": "fresh"}, {"continuation": "Split"}, {"continuation": True}, {"continuation": "split", "arms": 2}],
+    ids=["unknown-arm", "capitalised", "not-a-string", "unknown-key"],
+)
+def test_a_wrong_runner_section_is_refused(runner):
+    data = copy.deepcopy(raw())
+    data["runner"] = runner
+    with pytest.raises(config.ConfigError, match=r"\[runner\]"):
+        parse(data)
+
+
 def test_switching_on_a_stage_that_is_defined_is_accepted():
     data = copy.deepcopy(raw())
     data["dispatcher"]["switched_on"] = ["deploy-check"]
@@ -337,9 +412,19 @@ def test_run_mode_takes_several_switched_on_stages():
         (lambda s: s["work"]["token"]["permissions"].update(contents="none"), "contents"),
         (lambda s: s["work"]["token"].pop("permissions"), "permissions"),
         (lambda s: s["work"]["token"].update(scope="item"), "unknown"),
+        (lambda s: s["work"]["token"].update(reads="all"), "reads must be one of"),
+        (lambda s: s["work"]["token"].update(reads=True), "reads must be a str"),
         (lambda s: s["work"].update(harness="agy"), "harness is one of claude, claude-bg"),
         (lambda s: s["work"].update(harness="bg"), "harness is one of"),
         (lambda s: s["work"].update(harness=True), "harness must be a str"),
+        (lambda s: s["review"].update(tools="Bash"), "tools must be a list"),
+        (lambda s: s["review"].update(tools=[]), "tools names no tool"),
+        (lambda s: s["review"].update(tools=["Bash", "default"]), "is not a built-in tool's name"),
+        (lambda s: s["review"].update(tools=["Bash(git *)"]), "is not a built-in tool's name"),
+        (lambda s: s["review"].update(tools=[True]), "is not a built-in tool's name"),
+        (lambda s: s["review"].update(static_system_prompt="yes"), "static_system_prompt must be a bool"),
+        (lambda s: s["work"].update(harness="claude-bg", tools=["Bash"]), "only the claude harness"),
+        (lambda s: s["work"].update(harness="claude-bg", static_system_prompt=True), "only the claude harness"),
     ],
 )
 def test_a_wrong_stage_definition_is_refused(change, says):
@@ -355,6 +440,29 @@ def test_a_stage_names_its_harness_and_one_without_runs_claude_p():
     stages["review"].pop("harness", None)
     cfg = parse(stages=stages)
     assert (cfg.stages["work"].harness, cfg.stages["review"].harness) == ("claude-bg", "claude")
+
+
+def test_a_stage_may_have_the_tool_gateway():
+    stages = copy.deepcopy(raw_stages())
+    stages["review"].pop("gateway", None)
+    stages["work"]["gateway"] = True
+    cfg = parse(stages=stages)
+    assert (cfg.stages["work"].gateway, cfg.stages["review"].gateway) == (True, False)
+    stages["work"]["gateway"] = "yes"
+    with pytest.raises(config.ConfigError, match="gateway"):
+        parse(stages=stages)
+
+
+def test_only_the_committed_deploy_check_runs_lean():
+    # homelab#3890, step 1: a trial on deploy-check alone; the other stages follow only if it holds.
+    stages = config.load().stages
+    assert {name for name, stage in stages.items() if stage.tools or stage.static_system_prompt} == {"deploy-check"}
+    lean = stages["deploy-check"]
+    assert lean.tools == ("Bash", "Read", "Write", "Edit") and lean.static_system_prompt
+    # Every built-in tool the role allows is one the run has.
+    settings = json.loads((config.DEFAULT_PATH.parent / "roles" / "deploy-check" / "settings.json").read_text())
+    allowed = {rule.split("(")[0] for rule in settings["permissions"]["allow"] if not rule.startswith("mcp__")}
+    assert allowed <= set(lean.tools)
 
 
 def test_only_the_committed_work_stage_runs_in_the_background():
@@ -393,6 +501,11 @@ def chain_entry(data, name):
     return next(entry for entry in data["chain"]["images"] if entry["name"] == name)
 
 
+def built_in_homelab(data, **change):
+    """mail-sync as an image homelab builds itself, which needs a path."""
+    chain_entry(data, "mail-sync").update({"repo": "sometimeskind/homelab", "path": "docker/mail-sync/", **change})
+
+
 def test_the_committed_chain_maps_each_satellite_image_to_its_repo():
     chain = config.load().chain
     assert chain.registry == "ghcr.io/sometimeskind" and chain.digest_wait == timedelta(hours=3)
@@ -406,16 +519,19 @@ def test_the_committed_chain_maps_each_satellite_image_to_its_repo():
         "transaction-pipeline": ("sometimeskind/transaction-pipeline", "CI"),
         "meals-mcp": ("sometimeskind/meals-mcp", "CI"),
         "factory-gateway": ("sometimeskind/factory-gateway", "CI"),
+        # homelab#3864: a board change goes live through its own Renovate digest PR.
+        "factory-board": ("sometimeskind/factory-board", "CI"),
+        # homelab#3152: a workflow for each, so a merge that changes none builds none.
+        "goimapnotify": ("sometimeskind/homelab-images", "goimapnotify"),
+        "calendar-sync": ("sometimeskind/homelab-images", "calendar-sync"),
+        "etcd-backup": ("sometimeskind/homelab-images", "etcd-backup"),
+        "mail-sync": ("sometimeskind/homelab-images", "mail-sync"),
+        "proton-bridge": ("sometimeskind/homelab-images", "proton-bridge"),
     }
+    assert len(satellites) == len(chain.images)
+    assert "factory-board" not in chain.outside
     # One merge in music-pipeline builds both its images.
     assert [image.name for image in chain.of("sometimeskind/music-pipeline")] == ["music-pipeline", "music-mcp"]
-
-
-def test_the_committed_chain_leaves_proton_bridge_out():
-    # The operator, 2026-12-09: its build sets no revision label, and its bumps are reviewed by hand.
-    chain = config.load().chain
-    assert "proton-bridge" in chain.outside
-    assert "proton-bridge" not in {image.name for image in chain.images}
 
 
 @homelab_tree_only
@@ -423,17 +539,6 @@ def test_each_image_of_ours_the_cluster_pins_is_in_the_chain_or_named_outside_it
     chain = config.load().chain
     pinned = {name for path in (ROOT / "kubernetes").rglob("*.yaml") for name in OUR_IMAGE.findall(path.read_text())}
     assert pinned and pinned == {image.name for image in chain.images} | set(chain.outside)
-
-
-@homelab_tree_only
-def test_each_homelab_image_is_built_by_its_own_workflow_on_a_change_under_its_path():
-    homelab = [image for image in config.load().chain.images if image.repo == "sometimeskind/homelab"]
-    assert {image.name for image in homelab} == {"goimapnotify", "calendar-sync", "etcd-backup", "mail-sync"}
-    for image in homelab:
-        assert image.path == f"docker/{image.name}/"
-        workflow = (ROOT / ".github" / "workflows" / f"{image.name}.yml").read_text()
-        assert workflow.splitlines()[0] == f"name: {image.workflow}"
-        assert f"- {image.path}**" in workflow and f"images: ghcr.io/${{{{ github.repository_owner }}}}/{image.name}" in workflow
 
 
 @pytest.mark.parametrize(
@@ -452,11 +557,18 @@ def test_each_homelab_image_is_built_by_its_own_workflow_on_a_change_under_its_p
         (lambda d: chain_entry(d, "meals-mcp").update(path="docker/meals-mcp/"), "takes no path"),
         (lambda d: chain_entry(d, "meals-mcp").update(workflow=" "), "no workflow"),
         (lambda d: chain_entry(d, "meals-mcp").update(built_by="CI"), "unknown"),
-        (lambda d: chain_entry(d, "mail-sync").pop("path"), "needs a path"),
-        (lambda d: chain_entry(d, "mail-sync").update(path="docker/mail-sync"), "needs a path"),
+        (lambda d: chain_entry(d, "mail-sync").update(repo="sometimeskind/homelab"), "needs a path"),
+        (lambda d: built_in_homelab(d, path="docker/mail-sync"), "needs a path"),
         # A change under a deploy path deploys itself.
-        (lambda d: chain_entry(d, "mail-sync").update(path="kubernetes/stalwart/"), "needs a path"),
+        (lambda d: built_in_homelab(d, path="kubernetes/stalwart/"), "needs a path"),
         (lambda d: d["chain"].update(images=["mail-sync"]), "tables"),
+        (lambda d: d["chain"]["unattested"].append("made-up"), "unattested"),
+        (lambda d: d["chain"]["unattested"].append("mail-sync"), "unattested"),
+        (lambda d: d["chain"]["unattested"].append(["mail-sync"]), "unattested"),
+        (lambda d: d["chain"].pop("unattested"), "unattested"),
+        # An image that names no workflow_file is exempt, or nothing could merge.
+        (lambda d: (chain_entry(d, "mail-sync").pop("workflow_file"), d["chain"]["unattested"].remove("mail-sync")), "mail-sync: neither"),
+        (lambda d: chain_entry(d, "meals-mcp").update(workflow_file="../ci.yml"), "file name"),
     ],
 )
 def test_a_wrong_chain_table_is_refused(change, says):
@@ -464,6 +576,13 @@ def test_a_wrong_chain_table_is_refused(change, says):
     change(data)
     with pytest.raises(config.ConfigError, match=says):
         parse(data)
+
+
+def test_an_image_homelab_builds_itself_is_taken_with_a_path():
+    # No committed image is one since homelab#3152: the wrong ones above fail on the path alone.
+    data = copy.deepcopy(raw())
+    built_in_homelab(data)
+    assert [image.path for image in parse(data).chain.of("sometimeskind/homelab")] == ["docker/mail-sync/"]
 
 
 def test_a_config_without_a_chain_chains_nothing():
@@ -490,9 +609,11 @@ def test_the_committed_definition_asks_approval_for_code_owned_prs_only():
 def test_the_committed_definition_asks_approval_for_every_factory_board_gateway_and_program_pr():
     # homelab#3254: the board's repo merges through the factory, never on its CODEOWNERS alone;
     # so does the tool gateway's (homelab#3241), which holds a cluster write credential, and
-    # the factory's own program, which the tick on pilot runs from its trunk.
+    # the working rooms' code (homelab#3997), which settles the operator's sessions' approvals,
+    # and the factory's own program, which the tick on pilot runs from its trunk.
     assert [repo.name for repo in config.load().repos if repo.approve_every_pr] == [
-        "sometimeskind/factory-board", "sometimeskind/factory-gateway", "sometimeskind/factory",
+        "sometimeskind/factory-board", "sometimeskind/factory-gateway", "sometimeskind/agent-matrix",
+        "sometimeskind/factory",
     ]
 
 

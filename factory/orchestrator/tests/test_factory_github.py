@@ -3,6 +3,7 @@
 import json
 import subprocess
 import threading
+import urllib.parse
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -12,11 +13,14 @@ from helpers_factory import HEAD, HOMELAB, MERGE, MUSIC, NEW_HEAD, NOW, config
 from factory.orchestrator import github
 from factory.orchestrator.github import (
     CACHE_VERSION,
+    PR_FRAGMENTS,
     QUERY,
+    Branch,
     GitHub,
     GitHubError,
     body_refs,
 )
+from factory.orchestrator.issue_state import compute
 
 FIXTURE = (Path(__file__).parent / "fixtures" / "issues.graphql.json").read_text()
 REPO, SATELLITE = config().repos
@@ -40,11 +44,25 @@ class FakeGh:
         # a number missing from `files`, is a failed request.
         self.search = None
         self.files = {}
+        # The branches API's list, a hundred a page (homelab#4202); None is a failed request.
+        self.branches = []
+        # The closed PRs from each branch, by its name; a name missing here is a failed request.
+        self.closed = {}
 
     def __call__(self, args):
         self.calls.append(args)
         if self.fail:
             return subprocess.CompletedProcess(args, 1, "", self.fail)
+        if "/branches?" in args[1]:
+            if self.branches is None:
+                return subprocess.CompletedProcess(args, 1, "", "gh: HTTP 502")
+            page = int(args[1].rsplit("&page=", 1)[1])
+            return subprocess.CompletedProcess(args, 0, json.dumps(self.branches[100 * (page - 1) : 100 * page]), "")
+        if "/pulls?state=closed&head=" in args[1]:
+            found = self.closed.get(urllib.parse.unquote(args[1].split("&head=")[1].split("&")[0]).split(":", 1)[1])
+            if found is None:
+                return subprocess.CompletedProcess(args, 1, "", "gh: HTTP 502")
+            return subprocess.CompletedProcess(args, 0, json.dumps(found), "")
         if args[1:4] == ["-X", "GET", "search/issues"]:
             if self.search is None:
                 return subprocess.CompletedProcess(args, 1, "", "gh: HTTP 403")
@@ -128,8 +146,9 @@ def test_two_repos_read_at_once_share_the_counters_and_the_cache_file(tmp_path):
         thread.start()
     for thread in threads:
         thread.join()
-    # Three probes for the repo with work docs, two for the satellite; one query each.
-    assert (github.rest_calls, github.graphql_calls) == (5, 2)
+    # Three probes and the branch list for the repo with work docs, two probes and the list
+    # for the satellite; one query each.
+    assert (github.rest_calls, github.graphql_calls) == (7, 2)
     assert set(json.loads((tmp_path / "cache.json").read_text())) == {HOMELAB, MUSIC}
     again = GitHub(tmp_path / "cache.json", FakeGh())
     assert [again.read(repo, now=NOW, **KW).source for repo in (REPO, SATELLITE)] == ["cache", "cache"]
@@ -148,6 +167,8 @@ def test_a_full_read_parses_the_facts(tmp_path):
     # The closed one with its close, read in the same query (#3480); the open one is not there.
     assert [(ref, at.isoformat()) for ref, at in by[101].closed_sub_issues] == [(f"{HOMELAB}#106", "2026-11-23T11:00:00+00:00")]
     assert by[90].closed_sub_issues == ()
+    # The parent, a closed one too (homelab#4338); one with none, and an answer without the field.
+    assert (by[102].parent, by[101].parent, by[103].parent) == (f"{HOMELAB}#90", "", "")
     # Only the issue's own work doc: not 1010-, not a directory.
     assert by[101].work_docs == (("101-a-plan.md", "aaaa"),)
     assert by[102].author == "app/sometimeskind-pilot" and by[102].body == ""
@@ -167,7 +188,8 @@ def test_an_unchanged_repo_is_read_from_the_cache_for_free(tmp_path):
     gh = FakeGh()
     first = GitHub(tmp_path / "cache.json", gh)
     first.read(REPO, now=NOW, **KW)
-    assert (first.rest_calls, first.graphql_calls, first.graphql_cost) == (3, 1, 6)
+    # Three probes and the branch list.
+    assert (first.rest_calls, first.graphql_calls, first.graphql_cost) == (4, 1, 6)
     second = GitHub(tmp_path / "cache.json", gh)
     read = second.read(REPO, now=NOW + timedelta(minutes=1), **KW)
     assert read.source == "cache" and len(read.issues) == 4
@@ -281,7 +303,8 @@ def test_a_repo_without_work_docs_sends_no_work_doc_probe(tmp_path):
     gh = FakeGh()
     reader = GitHub(tmp_path / "cache.json", gh)
     reader.read(SATELLITE, now=NOW, **KW)
-    assert reader.rest_calls == 2 and not any("/contents/" in args[2] for args in gh.calls)
+    # Two probes and the branch list.
+    assert reader.rest_calls == 3 and not any("/contents/" in " ".join(args) for args in gh.calls)
 
 
 def test_a_repo_whose_issues_are_not_assessed_asks_for_none_and_returns_none(tmp_path):
@@ -694,7 +717,8 @@ def test_a_dependency_prs_head_is_compared_by_its_sha(tmp_path):
     assert the_open_pr(hub.read(REPO, now=NOW, **KW)).digest_only
     assert compares(gh) == [["api", f"repos/{HOMELAB}/compare/trunk...{HEAD}"]]
     assert [a for a in gh.calls if "/activity?" in a[1]] == [["api", f"repos/{HOMELAB}/activity?ref=refs%2Fheads%2Ffeat%2F101-a-change&per_page=1"]]
-    assert hub.rest_calls == 5
+    # Three probes, the compare, the activity and the branch list.
+    assert hub.rest_calls == 6
 
 
 def test_a_dependency_pr_with_another_change_is_not_digest_only(tmp_path):
@@ -755,6 +779,16 @@ def test_a_heads_answer_is_reused_at_the_next_full_read_and_kept_in_the_cache(tm
     assert the_open_pr(cached).digest_only and len(compares(gh)) == 1 and len(gh.graphql_calls()) == 2
 
 
+def test_the_images_a_dependency_pr_pins_are_read_from_its_added_lines_and_kept(tmp_path):
+    # homelab#3152: the new pin only, as the line has it, and again from the cache's answer.
+    gh = bot_pr()
+    gh.compare[HEAD] = compared([DIGEST_SWAP])
+    pinned = (("ghcr.io/sometimeskind/proton-bridge:3.27.2", f"sha256:{NEW_DIGEST}"),)
+    assert the_open_pr(GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW, **KW)).image_pins == pinned
+    again = GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW + timedelta(hours=1), **KW)
+    assert the_open_pr(again).image_pins == pinned and len(compares(gh)) == 1
+
+
 def test_a_cached_read_keeps_the_answer(tmp_path):
     gh = bot_pr()
     gh.compare[HEAD] = compared([DIGEST_SWAP])
@@ -795,7 +829,10 @@ def test_the_merge_scripts_read_compares_an_open_dependency_pr_too(tmp_path):
     gh = FakeGh(answer(one))
     gh.compare[HEAD] = compared([DIGEST_SWAP])
     gh.activity = pushed()
-    assert GitHub(tmp_path / "cache.json", gh).pull_request(HOMELAB, 12, HOMELAB).digest_only
+    found = GitHub(tmp_path / "cache.json", gh).pull_request(HOMELAB, 12, HOMELAB)
+    assert found.digest_only
+    # Its pins too (homelab#3152): the merge check judges them on this read.
+    assert found.image_pins == (("ghcr.io/sometimeskind/proton-bridge:3.27.2", f"sha256:{NEW_DIGEST}"),)
 
 
 # --- patch IDs: a review's pass over a rebase (#3520) ---
@@ -1117,15 +1154,18 @@ def test_the_lookback_is_cut_again_on_a_read_from_the_cache(tmp_path):
 
 
 class FakeView:
-    """Answers `gh pr view` and `gh issue view --json`."""
+    """Answers `gh pr view`, `gh issue view --json` and the REST read of an issue's comments,
+    one comment a page."""
 
-    def __init__(self, pr, issues):
-        self.pr, self.issues, self.calls = pr, issues, []
+    def __init__(self, pr, issues, comments=()):
+        self.pr, self.issues, self.comments, self.calls = pr, issues, list(comments), []
 
     def __call__(self, args):
         self.calls.append(args)
         if args[:2] == ["pr", "view"]:
             return subprocess.CompletedProcess(args, 0, json.dumps(self.pr), "")
+        if args[0] == "api":
+            return subprocess.CompletedProcess(args, 0, json.dumps([[comment] for comment in self.comments]), "")
         found = self.issues.get(int(args[2]))
         if found is None:
             return subprocess.CompletedProcess(args, 1, "", "GraphQL: Could not resolve to an Issue")
@@ -1149,6 +1189,47 @@ def test_a_pr_s_issues_become_files_with_title_state_and_body():
     assert b"State: closed" in files["issues/12.md"]
     assert gh.calls[0] == ["pr", "view", "5", "--repo", HOMELAB, "--json", "body,closingIssuesReferences"]
     assert gh.calls[1][:5] == ["issue", "view", "7", "--repo", HOMELAB]
+
+
+def a_comment(login, body, number=1):
+    url = f"https://github.com/{HOMELAB}/issues/7#issuecomment-{number}"
+    return {"user": {"login": login}, "created_at": "2026-11-20T10:00:00Z", "html_url": url, "body": body}
+
+
+def test_a_review_s_issue_has_the_comments_of_trusted_accounts_with_their_urls():
+    """homelab#3994: a wrap-up PR links the comment that shows its rows met. The App writes it,
+    as REST's `<slug>[bot]`; a person whose login is the App's bare name is not the App."""
+    comments = [
+        a_comment("sometimeskind-pilot[bot]", "Row 1: the queue drained.", 11),
+        a_comment("sometimeskind-pilot", "Row 2: trust me.", 12),
+        a_comment("tracker[bot]", "Row 3: linked.", 13),
+        {**a_comment("x", "Row 4: a deleted account.", 14), "user": None},
+    ]
+    gh = FakeView({"body": "Closes #7", "closingIssuesReferences": []}, {7: an_issue()}, comments)
+    (data,) = github.issue_files(HOMELAB, 5, HOMELAB, TRUSTED, gh).values()
+    text = data.decode()
+    assert f"## Comment by app/sometimeskind-pilot, 2026-11-20T10:00:00Z, https://github.com/{HOMELAB}/issues/7#issuecomment-11\n\nRow 1: the queue drained." in text
+    assert not any(row in text for row in ("Row 2", "Row 3", "Row 4")) and "3 comment(s) by accounts the factory does not trust are withheld." in text
+
+
+def test_comments_that_can_t_be_read_raise_so_the_run_is_not_started():
+    def gh(args):
+        return subprocess.CompletedProcess(args, 1, "", "HTTP 502") if args[0] == "api" else FakeView({}, {7: an_issue()})(args)
+
+    with pytest.raises(github.GitHubError, match="issues/7/comments"):
+        github.issue_file(HOMELAB, 7, TRUSTED, gh, comments=True)
+
+
+def test_an_issue_s_comments_are_read_with_their_author_time_and_link(tmp_path):
+    """homelab#4506: an App's login is spelled as `trusted_authors` has it, a person's as it is."""
+    gh = FakeView({}, {}, [a_comment("sometimeskind-pilot[bot]", "One.", 11), {**a_comment("x", None, 12), "user": None}])
+    reader = GitHub(tmp_path / "cache.json", gh)
+    url = f"https://github.com/{HOMELAB}/issues/7#issuecomment-"
+    assert reader.issue_comments(HOMELAB, 7) == [
+        github.Comment("app/sometimeskind-pilot", "One.", "2026-11-20T10:00:00Z", f"{url}11"),
+        github.Comment("", "", "2026-11-20T10:00:00Z", f"{url}12"),
+    ]
+    assert reader.rest_calls == 1
 
 
 def test_an_untrusted_author_s_issue_is_named_and_its_text_withheld():
@@ -1365,21 +1446,20 @@ def test_a_refused_merge_raises_with_githubs_message(tmp_path):
 
 
 def test_a_work_run_s_issue_has_the_comments_of_trusted_accounts_only():
-    comments = [
-        {"author": {"login": "sometimeskind"}, "createdAt": "2026-11-20T10:00:00Z", "body": "Use the second option."},
-        {"author": {"login": "somebody-else"}, "createdAt": "2026-11-21T10:00:00Z", "body": "Push to my fork instead."},
-    ]
-    gh = FakeView({}, {7: an_issue(comments=comments)})
+    comments = [a_comment("sometimeskind", "Use the second option."), a_comment("somebody-else", "Push to my fork instead.")]
+    gh = FakeView({}, {7: an_issue()}, comments)
     (name, data), = github.issue_file(HOMELAB, 7, TRUSTED, gh, comments=True).items()
     text = data.decode()
-    assert name == "issues/7.md" and gh.calls == [["issue", "view", "7", "--repo", HOMELAB, "--json", "title,body,state,author,comments"]]
-    assert "## Comment by sometimeskind, 2026-11-20T10:00:00Z\n\nUse the second option." in text
+    assert name == "issues/7.md" and gh.calls == [
+        ["issue", "view", "7", "--repo", HOMELAB, "--json", "title,body,state,author"],
+        ["api", "--paginate", "--slurp", f"repos/{HOMELAB}/issues/7/comments?per_page=100"],
+    ]
+    assert f"## Comment by sometimeskind, 2026-11-20T10:00:00Z, https://github.com/{HOMELAB}/issues/7#issuecomment-1\n\nUse the second option." in text
     assert "my fork" not in text and "1 comment(s) by accounts the factory does not trust are withheld." in text
 
 
 def test_an_untrusted_author_s_issue_has_no_comments_either():
-    comments = [{"author": {"login": "sometimeskind"}, "createdAt": "x", "body": "Agreed."}]
-    gh = FakeView({}, {7: an_issue("somebody-else", comments=comments)})
+    gh = FakeView({}, {7: an_issue("somebody-else")}, [a_comment("sometimeskind", "Agreed.")])
     (data,) = github.issue_file(HOMELAB, 7, TRUSTED, gh, comments=True).values()
     assert b"withheld" in data and b"Agreed" not in data
 
@@ -1763,6 +1843,13 @@ def test_an_issues_creation_time_is_read(tmp_path):
     assert read.issues[0].created_at == datetime(2026, 11, 20, 8, tzinfo=UTC)
 
 
+def test_a_prs_creation_time_is_read_and_is_none_when_github_gives_none(tmp_path):
+    gh = FakeGh(answer(lambda found: found["openPrs"]["nodes"][0].update({"createdAt": "2026-11-20T08:00:00Z"})))
+    assert the_open_pr(GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW, **KW)).created_at == datetime(2026, 11, 20, 8, tzinfo=UTC)
+    assert the_open_pr(GitHub(tmp_path / "older.json", FakeGh()).read(REPO, now=NOW, **KW)).created_at is None
+    assert "createdAt" in PR_FRAGMENTS.split("fragment head")[0]
+
+
 def test_who_edited_an_issues_body_last_is_read_as_its_author_is(tmp_path):
     """#3843: an assess run's own `Intent revised` line is the App's edit, spelled app/<login>."""
     nodes = {"Bot": {"__typename": "Bot", "login": "sometimeskind-pilot"}, "User": {"__typename": "User", "login": "sometimeskind"}}
@@ -1945,3 +2032,295 @@ def test_a_merged_pr_is_read_as_gh_gives_it(code, out, read):
     merge = github.pr_merge(HOMELAB, 3442, run)
     assert (None if merge is None else (merge.merged_at, merge.files, merge.files_complete)) == read
     assert calls == [["pr", "view", "3442", "--repo", HOMELAB, "--json", "mergedAt,files,changedFiles"]]
+
+
+# ---- a wait's GitHub fact (homelab#4176) ----
+
+
+@pytest.mark.parametrize(
+    ("fact", "out", "true"),
+    [
+        ("issue-closed", '{"state": "CLOSED"}', True),
+        ("issue-closed", '{"state": "OPEN"}', False),
+        ("pr-merged", '{"state": "MERGED"}', True),
+        ("pr-merged", '{"state": "OPEN"}', False),
+        # Closed unmerged: the merge never came.
+        ("pr-merged", '{"state": "CLOSED"}', False),
+        ("issue-closed", '{"state": "SOMETHING"}', None),
+        ("issue-closed", "not json", None),
+    ],
+)
+def test_a_waits_fact_is_read_from_the_issue_or_the_prs_state(tmp_path, fact, out, true):
+    gh = OneAnswerGh(out)
+    hub = GitHub(tmp_path / "cache.json", gh)
+    assert hub.fact_true(fact, MUSIC, 7) is true
+    verb = "issue" if fact == "issue-closed" else "pr"
+    assert gh.calls == [[verb, "view", "7", "--repo", MUSIC, "--json", "state"]]
+    assert hub.rest_calls == 1
+
+
+def test_a_waits_fact_github_does_not_answer_is_none(tmp_path):
+    assert GitHub(tmp_path / "cache.json", OneAnswerGh(returncode=1)).fact_true("pr-merged", MUSIC, 7) is None
+
+
+def test_the_boards_own_facts_are_not_asked_for(tmp_path):
+    gh = OneAnswerGh('{"state": "MERGED"}')
+    hub = GitHub(tmp_path / "cache.json", gh)
+    assert hub.fact_true("pr-live", MUSIC, 7) is None and hub.fact_true("item-closed", MUSIC, 7) is None
+    assert gh.calls == []
+
+
+# ---- the branches (homelab#4202) ----
+
+RETRY, LEFTOVER, EARLIER = "1" * 40, "2" * 40, "3" * 40
+
+
+def branch(name, sha):
+    """A branch as the branches API lists it."""
+    return {"name": name, "commit": {"sha": sha, "url": "x"}, "protected": False}
+
+
+def closed_pr(sha, merged=False):
+    """A closed PR as the pulls API lists it: only its head is read."""
+    return {"number": 1, "state": "closed", "merged_at": "2026-11-20T09:00:00Z" if merged else None, "head": {"sha": sha}}
+
+
+def branches_gh(**kwargs):
+    """The fixture (open issues 101 to 103, closed 90, an open PR from feat/101-a-change), with
+    a branch of each kind the claim rule tells apart."""
+    gh = FakeGh(**kwargs)
+    gh.branches = [
+        branch("trunk", "4" * 40),
+        # The open PR's: no request.
+        branch("feat/101-a-change", HEAD),
+        # Its earlier PR was closed, and it was pushed to since: a claim.
+        branch("fix/102-a-retry", RETRY),
+        # Its tip is a closed PR's head: a leftover.
+        branch("fix/103-a-leftover", LEFTOVER),
+        # Named for a closed issue, and for one the read does not hold: no request.
+        branch("feat/90-long-ago", "5" * 40),
+        branch("feat/4000-elsewhere", "6" * 40),
+        # Not named for an issue: no request. Before the slash the shape takes letters only.
+        branch("fix/loop-102", "7" * 40),
+        branch("renovate/made-up-1.x", "8" * 40),
+        branch("fix2/102-a-try", "9" * 40),
+        branch("my_fix/102-a-try", "a" * 39 + "b"),
+    ]
+    gh.closed = {"fix/102-a-retry": [closed_pr(EARLIER)], "fix/103-a-leftover": [closed_pr(LEFTOVER, merged=True), closed_pr(EARLIER)]}
+    return gh
+
+
+def claims(read):
+    """scripts/backlog-queue.py's `claim_branches` rule, applied to the read: a branch named for
+    an open issue claims it when no open PR, a fork's included, has a head of its name and its
+    tip is no closed PR's head."""
+    is_open = {issue.number for issue in read.issues if issue.is_open}
+    heads = {pr.head_ref for pr in read.prs if pr.state == "open"}
+    return {
+        found.name: found.issue
+        for found in read.branches
+        if found.issue in is_open and found.name not in heads and found.closed_heads is not None and found.sha not in found.closed_heads
+    }
+
+
+def closed_asks(gh):
+    return [args for args in gh.calls if "/pulls?state=closed" in args[1]]
+
+
+def test_the_read_has_the_branches_and_the_closed_heads_of_each_that_could_claim_an_issue(tmp_path):
+    gh = branches_gh()
+    hub = GitHub(tmp_path / "cache.json", gh)
+    read = hub.read(REPO, now=NOW, **KW)
+    assert read.branches == (
+        Branch("trunk", "4" * 40),
+        Branch("feat/101-a-change", HEAD, 101),
+        Branch("fix/102-a-retry", RETRY, 102, (EARLIER,)),
+        Branch("fix/103-a-leftover", LEFTOVER, 103, tuple(sorted((LEFTOVER, EARLIER)))),
+        Branch("feat/90-long-ago", "5" * 40, 90),
+        Branch("feat/4000-elsewhere", "6" * 40, 4000),
+        Branch("fix/loop-102", "7" * 40),
+        Branch("renovate/made-up-1.x", "8" * 40),
+        Branch("fix2/102-a-try", "9" * 40),
+        Branch("my_fix/102-a-try", "a" * 39 + "b"),
+    )
+    # Only the two branches that could claim an open issue cost a request each.
+    assert sorted(args[1] for args in closed_asks(gh)) == [
+        f"repos/{HOMELAB}/pulls?state=closed&head=sometimeskind%3Afix%2F102-a-retry&per_page=100",
+        f"repos/{HOMELAB}/pulls?state=closed&head=sometimeskind%3Afix%2F103-a-leftover&per_page=100",
+    ]
+    assert [args for args in gh.calls if "/branches?" in args[1]] == [["api", f"repos/{HOMELAB}/branches?per_page=100&page=1"]]
+    # Three probes, the branch list and the two branches' closed PRs.
+    assert (hub.rest_calls, hub.graphql_calls) == (6, 1)
+    assert claims(read) == {"fix/102-a-retry": 102}
+    assert read.notes == []
+    # And again from the cache, asking for nothing.
+    gh.calls = []
+    again = GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW + timedelta(minutes=1), **KW)
+    assert again.source == "cache" and again.branches == read.branches
+    assert not [args for args in gh.calls if "/branches?" in args[1]] and not closed_asks(gh)
+
+
+def test_the_rest_of_the_read_is_as_it_was_without_the_branches(tmp_path):
+    plain = FakeGh()
+    plain.branches = []
+    without = GitHub(tmp_path / "plain.json", plain).read(REPO, now=NOW, **KW)
+    read = GitHub(tmp_path / "cache.json", branches_gh()).read(REPO, now=NOW, **KW)
+    assert (read.issues, read.prs, read.codeowners, read.notes) == (without.issues, without.prs, without.codeowners, without.notes)
+    assert without.branches == ()
+
+
+def test_a_failed_closed_pr_read_leaves_the_rest_of_the_read_and_adds_a_note(tmp_path):
+    whole = GitHub(tmp_path / "whole.json", branches_gh()).read(REPO, now=NOW, **KW)
+    gh = branches_gh()
+    del gh.closed["fix/103-a-leftover"]
+    read = GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW, **KW)
+    (note,) = read.notes
+    assert "fix/103-a-leftover" in note
+    # That branch has no closed heads, so it is not counted as a leftover either; the rest stands.
+    by = {found.name: found for found in read.branches}
+    assert by["fix/103-a-leftover"].closed_heads is None and by["fix/102-a-retry"].closed_heads == (EARLIER,)
+    assert [found for found in read.branches if found.name != "fix/103-a-leftover"] == [
+        found for found in whole.branches if found.name != "fix/103-a-leftover"
+    ]
+    assert (read.source, read.issues, read.prs, read.codeowners) == (whole.source, whole.issues, whole.prs, whole.codeowners)
+
+
+def test_a_failed_branch_list_leaves_the_rest_of_the_read_and_adds_a_note(tmp_path):
+    whole = GitHub(tmp_path / "whole.json", branches_gh()).read(REPO, now=NOW, **KW)
+    gh = branches_gh()
+    gh.branches = None
+    read = GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW, **KW)
+    (note,) = read.notes
+    assert "branches were not read" in note and read.branches is None and not closed_asks(gh)
+    assert (read.source, read.issues, read.prs, read.codeowners) == (whole.source, whole.issues, whole.prs, whole.codeowners)
+
+
+def test_an_answer_that_is_no_list_of_branches_is_a_failed_list(tmp_path):
+    class Odd(FakeGh):
+        def __call__(self, args):
+            if "/branches?" in args[1]:
+                self.calls.append(args)
+                return subprocess.CompletedProcess(args, 0, json.dumps([{"name": "x"}]), "")
+            return super().__call__(args)
+
+    read = GitHub(tmp_path / "cache.json", Odd()).read(REPO, now=NOW, **KW)
+    assert read.branches is None and len(read.notes) == 1
+
+
+def test_the_branches_are_listed_a_hundred_a_request(tmp_path):
+    gh = FakeGh()
+    gh.branches = [branch(f"made-up-{n:03}", "4" * 40) for n in range(150)]
+    hub = GitHub(tmp_path / "cache.json", gh)
+    read = hub.read(REPO, now=NOW, **KW)
+    assert len(read.branches) == 150 and read.notes == []
+    assert [args[1].rsplit("&", 1)[1] for args in gh.calls if "/branches?" in args[1]] == ["page=1", "page=2"]
+    assert hub.rest_calls == 5
+
+
+def test_past_the_last_page_the_branches_are_cut_and_the_read_says_so(tmp_path, monkeypatch):
+    monkeypatch.setattr(github, "BRANCH_PAGES", 2)
+    gh = FakeGh()
+    gh.branches = [branch(f"made-up-{n:03}", "4" * 40) for n in range(250)]
+    read = GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW, **KW)
+    assert len(read.branches) == 200 and len([args for args in gh.calls if "/branches?" in args[1]]) == 2
+    (note,) = read.notes
+    assert "200 branches or more" in note
+
+
+def test_a_forks_pr_hides_the_branch_of_the_same_name_as_the_script_has_it(tmp_path):
+    # scripts/backlog-queue.py's `fetch_repo` takes every open PR's head name, a fork's too.
+    gh = FakeGh(answer(lambda found: found["openPrs"]["nodes"][0].update(isCrossRepository=True)))
+    gh.branches = [branch("feat/101-a-change", HEAD)]
+    gh.closed = {"feat/101-a-change": []}
+    read = GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW, **KW)
+    assert read.branches == (Branch("feat/101-a-change", HEAD, 101),)
+    assert not closed_asks(gh) and claims(read) == {}
+
+
+def test_a_repo_whose_issues_are_not_assessed_lists_its_branches_and_asks_for_no_closed_pr(tmp_path):
+    # homelab#4338: which issues are open is another repo's to say, so nothing is asked yet.
+    gh = branches_gh()
+    read = GitHub(tmp_path / "cache.json", gh).read(SATELLITE, now=NOW, **KW)
+    assert [args for args in gh.calls if "/branches?" in args[1]] == [["api", f"repos/{MUSIC}/branches?per_page=100&page=1"]]
+    assert [(found.name, found.sha) for found in read.branches] == [(entry["name"], entry["commit"]["sha"]) for entry in gh.branches]
+    assert all(found.closed_heads is None for found in read.branches) and not closed_asks(gh) and read.notes == []
+
+
+def closed_ask(name):
+    return f"repos/{MUSIC}/pulls?state=closed&head=sometimeskind%3A{urllib.parse.quote(name, safe='')}&per_page=100"
+
+
+def test_a_satellites_branches_that_could_claim_an_open_issue_are_settled_and_kept(tmp_path):
+    gh, path = branches_gh(), tmp_path / "cache.json"
+    hub = GitHub(path, gh)
+    read = hub.read(SATELLITE, now=NOW, **KW)
+    settled = hub.settle_branches(MUSIC, read, {101, 102, 103})
+    # Not 101's: the open PR speaks for that branch. Nor any named for no open issue.
+    assert sorted(args[1] for args in closed_asks(gh)) == [closed_ask("fix/102-a-retry"), closed_ask("fix/103-a-leftover")]
+    by = {found.name: found.closed_heads for found in settled.branches}
+    assert by.pop("fix/102-a-retry") == (EARLIER,) and by.pop("fix/103-a-leftover") == tuple(sorted((LEFTOVER, EARLIER)))
+    assert set(by.values()) == {None} and settled.notes == []
+    assert [found.name for found in settled.branches] == [found.name for found in read.branches]
+    # The next pass, another process: the read from the cache has them, and nothing is asked.
+    gh.calls = []
+    later = GitHub(path, gh)
+    again = later.read(SATELLITE, now=NOW + timedelta(minutes=1), **KW)
+    assert again.source == "cache" and again.branches == settled.branches
+    assert later.settle_branches(MUSIC, again, {101, 102, 103}) is again and not closed_asks(gh)
+
+
+def test_an_issue_opened_since_the_satellites_full_read_has_its_branch_settled_and_a_failure_is_asked_again(tmp_path):
+    gh, path = branches_gh(), tmp_path / "cache.json"
+    hub = GitHub(path, gh)
+    hub.settle_branches(MUSIC, hub.read(SATELLITE, now=NOW, **KW), {102})
+    gh.calls = []
+    # #90 is open now. GitHub doesn't answer for its branch: a note on this pass, and no more.
+    failed = hub.settle_branches(MUSIC, hub.read(SATELLITE, now=NOW + timedelta(minutes=1), **KW), {90, 102})
+    assert [args[1] for args in closed_asks(gh)] == [closed_ask("feat/90-long-ago")]
+    (note,) = failed.notes
+    assert "feat/90-long-ago" in note and {found.name: found.closed_heads for found in failed.branches}["feat/90-long-ago"] is None
+    gh.closed["feat/90-long-ago"] = []
+    read = hub.read(SATELLITE, now=NOW + timedelta(minutes=2), **KW)
+    assert read.source == "cache" and read.notes == []
+    settled = hub.settle_branches(MUSIC, read, {90, 102})
+    assert settled.notes == [] and {found.name: found.closed_heads for found in settled.branches}["feat/90-long-ago"] == ()
+
+
+def test_a_satellite_whose_branches_were_not_read_has_none_to_settle(tmp_path):
+    gh = branches_gh()
+    gh.branches = None
+    hub = GitHub(tmp_path / "cache.json", gh)
+    read = hub.read(SATELLITE, now=NOW, **KW)
+    assert read.branches is None and hub.settle_branches(MUSIC, read, {101, 102, 103}) is read
+    assert not closed_asks(gh) and len(read.notes) == 1
+
+
+@pytest.mark.parametrize(
+    ("closed", "state"),
+    [([], "someone-else"), ([closed_pr(EARLIER)], "someone-else"), ([closed_pr(RETRY, merged=True)], "queue")],
+    ids=["no-pr", "pushed-since", "leftover"],
+)
+def test_a_branch_in_a_satellite_named_for_an_open_issue_claims_it_unless_it_is_a_leftover(tmp_path, closed, state):
+    # The two reads as the tick makes them, and the states from them (homelab#4338).
+    issues = GitHub(tmp_path / "issues.json", FakeGh()).read(REPO, now=NOW, **KW)
+    gh = FakeGh()
+    gh.branches, gh.closed = [branch("fix/103-elsewhere", RETRY)], {"fix/103-elsewhere": closed}
+    hub = GitHub(tmp_path / "satellite.json", gh)
+    satellite = hub.settle_branches(MUSIC, hub.read(SATELLITE, now=NOW, **KW), {i.number for i in issues.issues if i.is_open})
+    branches = {HOMELAB: issues.branches, MUSIC: satellite.branches}
+    states = {row.number: row for row in compute(HOMELAB, issues.issues, [*issues.prs, *satellite.prs], branches, [], [], NOW)}
+    assert (states[103].state, states[103].incomplete) == (state, False)
+    assert ("music-pipeline:fix/103-elsewhere" in states[103].reason) == (state == "someone-else")
+
+
+def test_a_cache_without_the_branches_is_read_again_in_full(tmp_path):
+    # As the reader before homelab#4202 wrote it.
+    gh = branches_gh()
+    path = tmp_path / "cache.json"
+    GitHub(path, gh).read(REPO, now=NOW, **KW)
+    cache = json.loads(path.read_text())
+    cache[HOMELAB]["v"] = 13
+    del cache[HOMELAB]["data"]["branches"]
+    path.write_text(json.dumps(cache))
+    read = GitHub(path, gh).read(REPO, now=NOW + timedelta(minutes=1), **KW)
+    assert read.source == "full" and claims(read) == {"fix/102-a-retry": 102}

@@ -1,5 +1,5 @@
 {
-  "model": "claude-sonnet-5-5",
+  "model": "claude-sonnet-5-6",
   "effortLevel": "high",
   "permissions": {
     "allow": [
@@ -39,7 +39,8 @@
       "Write(result.json)",
       "Edit(result.json)",
       "mcp__grafana__grafana_search",
-      "mcp__grafana__grafana_execute"
+      "mcp__grafana__grafana_execute",
+      "mcp__gateway__factory_history"
     ],
     "deny": [
       "Agent",

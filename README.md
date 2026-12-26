@@ -12,6 +12,9 @@ use elsewhere.
 | Path | Holds |
 |------|-------|
 | `factory/` | The program, laid out as it was in the homelab repo: [`factory/README.md`](factory/README.md) |
+| `images/homelab-ci/` | The job image for homelab's Validate on silhouette, built here because a Talos node can't build and this repo's minutes are free (homelab#4241) |
+| `infra/silhouette/` | The factory host's Talos layer: install, disk split, and the bootstrap of its own ArgoCD: [`infra/silhouette/README.md`](infra/silhouette/README.md) (homelab#4224) |
+| `deploy/silhouette/` | What runs on silhouette, the factory host, synced by its own ArgoCD: [`deploy/silhouette/README.md`](deploy/silhouette/README.md) (homelab#4239) |
 | `docs/` | How it works: [`docs/how-it-works.md`](docs/how-it-works.md); how it runs on the dev box: [`docs/README.md`](docs/README.md) |
 
 ## History
@@ -23,14 +26,16 @@ private.
 ## What stays in the homelab repo
 
 The host side: the launcher, the systemd units, the tick script, the in-run `gh`, and the
-Grafana gate with its policy (`ucore/factory/`), installed by the dev box's bootstrap. Two
+Grafana gate with its policy (`ucore/factory/`), installed by the dev box's bootstrap. Three
 contracts cross the repos:
 
 - `ucore/gh-app-token.sh narrow` mints a run's GitHub token, as
   `factory/orchestrator/tokens.py` asks for it;
 - the runner reads the gate's installed policy,
   `/usr/local/libexec/factory/grafana-gate-policy.toml`, for the namespaces whose reads its
-  egress check counts as critical.
+  egress check counts as critical;
+- silhouette's own Grafana gate, for run pods, has a copy of that policy in
+  `deploy/silhouette/grafana-gate/`.
 
 A change that needs both repos lands in homelab first and is installed, then here.
 

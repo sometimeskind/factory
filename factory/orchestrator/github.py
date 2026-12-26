@@ -19,7 +19,8 @@ reviews of each PR awaiting the operator's approval (an open `pr-approve` item):
 touches neither the PR's `updated_at` nor the issues listing (#3425).
 
 An open dependency PR (Renovate's or Dependabot's) costs a REST request more, once per head:
-its diff and commits, for the digest-only rule (`digest_only`, `bot_commits`), and when those
+its diff and commits, for the digest-only rule (`digest_only`, `bot_commits`) and the images it
+pins (`image_pins`, homelab#3152), and when those
 pass, a second for who pushed the head (`_pushed_by`). What it found is kept in the cache with
 the PR and reused at the next full read while the head stays.
 
@@ -32,9 +33,21 @@ same base branch. A PR retargeted to another base has its cached IDs dropped. So
 pass carries over a rebase that leaves the change as it was (verdicts.carried), a bot's
 rebase after a merge to trunk included.
 
-The satellite chain (#3477) has two reads of its own, asked one at a time and not cached here:
-whether one commit includes another (`includes`), and how the build of a merge commit went
-(`build`).
+The satellite chain (#3477) has three reads of its own, asked one at a time and not cached
+here (chain.py's `read` keeps what can't change): whether one commit includes another
+(`includes`), how the build of a merge commit went (`build`), and a digest PR's files with
+their patches (`pr_files`).
+
+Every repo has its branches read too, at each full read (homelab#4202, homelab#4338): every
+branch with its tip, by REST, a hundred a request; and for each branch named for an open
+issue (`NAMED_BRANCH`) that no open PR has as its head, the heads of the closed and merged
+PRs from it, one request a branch. That is what scripts/backlog-queue.py's
+`claim_branches` reads to tell a branch that claims an issue from a leftover. Nothing here
+applies the rule. A failed request is a note on the read, and the rest of the read stands.
+Between full reads the branches are the cache's, like the rest: a push to a branch without
+a PR moves no probe, so `full_read` bounds how late it is seen. A repo whose issues are not
+read doesn't know which issues are open, so its read only lists the branches, and
+`settle_branches` asks for the closed heads once the pass has read the issues.
 
 The tick reads the repos side by side, one thread a repo, so `read` may run in several
 threads at once: the counters and the cache file are changed under a lock.
@@ -56,8 +69,10 @@ from .config import Repo
 
 # Bumped when the query's shape changes, or the cache's (11: each patch ID kept with its base
 # and read again under `patch_id`'s rule of #3541; 12: an issue's `editor`, #3843; 13: the
-# base's tip and the check runs' starts, #3539), so an older cache is read again in full.
-CACHE_VERSION = 13
+# base's tip and the check runs' starts, #3539; 14: the branches, homelab#4202; 15: when a
+# PR was opened, homelab#4104; 16: every repo's branches and an issue's parent,
+# homelab#4338), so an older cache is read again in full.
+CACHE_VERSION = 16
 # The orchestrator's own verdict (build step 4) is not a CI check.
 VERDICT_CONTEXT = "pipeline/review"
 # GitHub's limit on a commit status's description.
@@ -100,6 +115,7 @@ fragment facts on Issue {
   author { __typename login }
   editor { __typename login }
   labels(first: 30) { nodes { name } }
+  parent { number repository { nameWithOwner } }
   subIssues(first: 100) { nodes { number state closedAt repository { nameWithOwner } } }
   timelineItems(itemTypes: [REOPENED_EVENT], last: 1) {
     nodes { ... on ReopenedEvent { createdAt } }
@@ -111,7 +127,7 @@ fragment facts on Issue {
 # read and the one-PR read, so both parse into the same PullRequest.
 PR_FRAGMENTS = """
 fragment pr on PullRequest {
-  number state title body baseRefName headRefName headRefOid isCrossRepository mergedAt closedAt
+  number state title body baseRefName headRefName headRefOid isCrossRepository createdAt mergedAt closedAt
   author { __typename login }
   labels(first: 20) { nodes { name } }
   mergeCommit { oid }
@@ -150,6 +166,23 @@ query($owner: String!, $name: String!, $number: Int!) {
 }
 """
 
+# A repo's merged PRs, newest change first, a page at a time: the invariant checker's read
+# (`GitHub.merged`, for invariants.py), with what an open PR's head has.
+MERGED_QUERY = """
+query($owner: String!, $name: String!, $cursor: String) {
+  rateLimit { cost remaining }
+  repository(owner: $owner, name: $name) {
+    pullRequests(states: MERGED, first: 50, after: $cursor,
+                 orderBy: {field: UPDATED_AT, direction: DESC}) {
+      pageInfo { hasNextPage endCursor }
+      nodes { updatedAt ...pr ...head }
+    }
+  }
+}
+"""
+# At most this many pages of it are read: past them the read says it is cut.
+MERGED_PAGES = 10
+
 # A dependency PR is one by these authors (docs/README.md, the Dependency PRs row): only
 # theirs have their diff read for the digest-only rule (verdicts.mechanical).
 RENOVATE, DEPENDABOT = "app/renovate", "app/dependabot"
@@ -161,9 +194,11 @@ _REBASE_TICKED = re.compile(r"\[[xX]\]\s*<!-- rebase-check -->")
 DEPENDABOT_REBASE = "@dependabot rebase"
 # An image digest pinned on a reference, the one value a digest-only line may change.
 _DIGEST = re.compile(r"@sha256:[0-9a-f]{64}")
-# Bumped whenever `digest_only`, `bot_commits`, `version_lines` or the pusher check changes,
+# The same with the reference it is pinned on: what stands before the `@` in a manifest.
+_PIN = re.compile(r"([^\s\"'@]*)@(sha256:[0-9a-f]{64})")
+# Bumped whenever `digest_only`, `bot_commits`, `version_lines`, `image_pins` or the pusher check changes,
 # so a head's cached answer under an older rule is read again.
-DIGEST_RULE = 3
+DIGEST_RULE = 4
 # `_pushed_by`'s answer when the branch's newest push is another commit than the head the
 # query read (#3402). Not a login: GitHub's have no angle brackets.
 OVERTAKEN = "<overtaken>"
@@ -202,6 +237,13 @@ RERUN_CONCLUSIONS = ("failure", "timed_out")
 _KEYWORD = r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|refs?)\b:?\s+"
 _CODE = re.compile(r"```.*?```|~~~.*?~~~|`[^`\n]*`", re.DOTALL)
 
+# A branch named for an issue, `<letters>/<N>-...`: scripts/backlog-queue.py's NAMED_BRANCH
+# (homelab#4202). Keep the two in step.
+NAMED_BRANCH = re.compile(r"^[A-Za-z]+/(\d+)-")
+# The branches are listed a hundred a request, at most this many requests a full read: past
+# that the rest are left out, and the read says so.
+BRANCH_PAGES = 10
+
 Run = Callable[[list[str]], subprocess.CompletedProcess]
 
 
@@ -232,6 +274,9 @@ class Issue:
     # Who edited the body last, as `author` (GitHub's `editor`); "" when nobody has since it
     # was opened. An assess run's own `Intent revised` line is the App's (#3843). Not in the hash.
     editor: str = ""
+    # The issue it is a sub-issue of, open or not, as `owner/repo#number`; "" when it has none
+    # (homelab#4338). Not in the hash.
+    parent: str = ""
 
 
 @dataclass(frozen=True)
@@ -321,6 +366,45 @@ class PullRequest:
     # The base branch each of `patch_ids` was read against, as (SHA, name) pairs (#3541): a
     # pass carries only between heads read on `base_ref` (verdicts.carried).
     patch_bases: tuple[tuple[str, str], ...] = ()
+    # The image references a dependency PR's diff adds with a digest, as (reference, digest)
+    # (`image_pins`, homelab#3152). From the same diff as `digest_only`.
+    image_pins: tuple[tuple[str, str], ...] = ()
+    # What attestations.py knows of them, not GitHub's read: the digests whose attestation
+    # verified, as `<image>@<digest>`, and since when one of this PR's has not.
+    attested: frozenset[str] = frozenset()
+    unverified_since: datetime | None = None
+    # When the PR was opened. None when GitHub gave no time.
+    created_at: datetime | None = None
+
+
+@dataclass(frozen=True)
+class Branch:
+    """A branch of a repo, as its last full read saw it (homelab#4202)."""
+
+    name: str
+    # The commit at its tip.
+    sha: str
+    # The issue its name is for (`NAMED_BRANCH`), open or not; None for a name of another shape.
+    issue: int | None = None
+    # The head SHAs of the PRs from it GitHub lists as closed, merged ones included: read only
+    # for a branch that could claim an open issue (named for one, and no open PR, a fork's
+    # included, has a head of its name). None for any other branch, when that request failed
+    # (the read has a note then), and in a repo whose issues are not read until
+    # `GitHub.settle_branches` asked.
+    closed_heads: tuple[str, ...] | None = None
+
+
+@dataclass(frozen=True)
+class Comment:
+    """A comment on an issue (`GitHub.issue_comments`)."""
+
+    # As Issue.author.
+    author: str
+    body: str
+    # When it was written, as GitHub gives it; "" when it gave none.
+    created_at: str
+    # Its link; "" when GitHub gave none.
+    url: str
 
 
 # A read's note when its closed issues are cut: an issue missing from it may still be
@@ -337,6 +421,9 @@ class Read:
     prs: list[PullRequest] = field(default_factory=list)
     # The repo's .github/CODEOWNERS on its default branch, "" when it has none.
     codeowners: str = ""
+    # The repo's branches (homelab#4202). None when the list could not be read (the read has a
+    # note then).
+    branches: tuple[Branch, ...] | None = None
 
 
 def _run(args: list[str]) -> subprocess.CompletedProcess:
@@ -439,6 +526,7 @@ def _login(author: dict | None) -> str:
 def _issue(repo: str, node: dict, docs: list[dict]) -> Issue:
     prefix = f"{node['number']}-"
     reopened = [n.get("createdAt") for n in node["timelineItems"]["nodes"] if n]
+    parent = node.get("parent")
     return Issue(
         repo=repo,
         number=node["number"],
@@ -465,6 +553,7 @@ def _issue(repo: str, node: dict, docs: list[dict]) -> Issue:
             if sub.get("state") == "CLOSED" and sub.get("closedAt")
         ),
         editor=_login(node.get("editor")),
+        parent=f"{parent['repository']['nameWithOwner']}#{parent['number']}" if parent else "",
     )
 
 
@@ -622,12 +711,14 @@ def _pr(repo: str, node: dict, issue_repo: str) -> PullRequest:
         conflict_unknown=node.get("mergeable") == "UNKNOWN",
         files_moved=any(entry.get("changeType") in ("RENAMED", "COPIED") for entry in files["nodes"]),
         digest_only=node.get("digestOnly") is True,
+        image_pins=tuple((reference, digest) for reference, digest in node.get("imagePins") or ()),
         head_unsettled=node.get("headUnsettled") is True,
         title=node.get("title") or "",
         labels=frozenset(label["name"] for label in (node.get("labels") or {}).get("nodes") or []),
         failed_since=_failed_since(node),
         base_sha=((node.get("baseRef") or {}).get("target") or {}).get("oid"),
         base_moved=_base_moved(node),
+        created_at=_time(node.get("createdAt")),
     )
 
 
@@ -666,6 +757,18 @@ def digest_only(files: list[dict]) -> bool:
                         return False
                 removed, added = [], []
     return True
+
+
+def image_pins(files: list[dict]) -> list[tuple[str, str]]:
+    """Every image reference the added lines pin by digest, as (reference, digest) with its tag:
+    the reference is what the line has before the `@`, as it stands (attestations.py reads it)."""
+    return sorted({
+        (reference, digest)
+        for entry in files
+        for line in (entry.get("patch") or "").split("\n")
+        if line.startswith("+")
+        for reference, digest in _PIN.findall(line[1:])
+    })
 
 
 def patch_id(files: list[dict]) -> str | None:
@@ -723,6 +826,12 @@ def _with_patch_ids(pr: PullRequest, heads: dict, unread: bool) -> PullRequest:
         patch_bases=tuple((sha, entry[1]) for sha, entry in entries),
         patch_ids_unread=unread,
     )
+
+
+def _branch(entry: dict) -> Branch:
+    """A branch as `GitHub._branches` keeps it in the cache."""
+    closed = entry.get("closedHeads")
+    return Branch(entry["name"], entry["sha"], entry.get("issue"), None if closed is None else tuple(closed))
 
 
 def version_lines(files: list[dict]) -> list[list[str]]:
@@ -785,7 +894,8 @@ def issue_files(
     repo: str, number: int, issue_repo: str, trusted: frozenset[str] | tuple[str, ...] | list[str], run: Run = _run
 ) -> dict[str, bytes]:
     """The issues a PR references, as files for a review run's kit: `issues/<number>.md`,
-    each with the issue's title, state and body as they are now.
+    each with the issue's title, state, body and trusted comments as they are now: a wrap-up
+    PR's body links the comment that shows its done-when rows met (homelab#3994).
 
     Which issues: the same as a deploy-check item's (`body_refs` on the PR body, and
     GitHub's closing references), in the repo whose issues are assessed, the lowest
@@ -809,8 +919,24 @@ def issue_files(
             numbers.add(closing["number"])
     files = {}
     for issue in sorted(numbers)[:KIT_ISSUES_MAX]:
-        files |= issue_file(issue_repo, issue, trusted, run)
+        files |= issue_file(issue_repo, issue, trusted, run, comments=True)
     return files
+
+
+def _issue_comments(repo: str, number: int, run: Run) -> list[dict]:
+    """An issue's comments, oldest first, from REST: `gh issue view --json comments` gives a
+    bot's login bare, as a person's account of that name would have it."""
+    done = run(["api", "--paginate", "--slurp", f"repos/{repo}/issues/{number}/comments?per_page=100"])
+    if done.returncode != 0:
+        raise GitHubError(f"gh api issues/{number}/comments: {done.stderr.strip()[:200]}")
+    return [comment for page in json.loads(done.stdout) for comment in page]
+
+
+def _rest_login(user: dict | None) -> str:
+    """REST's `<slug>[bot]`, which no person's login can be, as `app/<slug>`: how gh and
+    [github] trusted_authors spell an App."""
+    login = (user or {}).get("login") or ""
+    return f"app/{login.removesuffix('[bot]')}" if login.endswith("[bot]") else login
 
 
 def issue_file(
@@ -818,11 +944,10 @@ def issue_file(
 ) -> dict[str, bytes]:
     """One issue as a file for a run's kit, `issues/<number>.md`: its title, state and body
     as they are now, read as `core`, so the run's own token needs no read of the issue's
-    repository. With `comments`, the comments of trusted authors follow, oldest first, and
-    the others are counted and withheld. An issue opened by anyone but a trusted author
+    repository. With `comments`, the comments of trusted authors follow, oldest first,
+    each under its URL, and the others are counted and withheld. An issue opened by anyone but a trusted author
     gets a file that withholds all of it. A failed read raises."""
-    fields = "title,body,state,author" + (",comments" if comments else "")
-    done = run(["issue", "view", str(number), "--repo", issue_repo, "--json", fields])
+    done = run(["issue", "view", str(number), "--repo", issue_repo, "--json", "title,body,state,author"])
     if done.returncode != 0:
         raise GitHubError(f"gh issue view {number} --repo: {done.stderr.strip()[:200]}")
     found = json.loads(done.stdout)
@@ -833,12 +958,12 @@ def issue_file(
     else:
         text = f"{head}: {found.get('title') or ''}\n\nState: {str(found.get('state') or '').lower()}\n\n{found.get('body') or ''}\n"
         withheld = 0
-        for comment in found.get("comments") or []:
-            login = (comment.get("author") or {}).get("login")
+        for comment in _issue_comments(issue_repo, number, run) if comments else []:
+            login = _rest_login(comment.get("user"))
             if login not in trusted:
                 withheld += 1
                 continue
-            text += f"\n## Comment by {login}, {comment.get('createdAt') or ''}\n\n{comment.get('body') or ''}\n"
+            text += f"\n## Comment by {login}, {comment.get('created_at') or ''}, {comment.get('html_url') or ''}\n\n{comment.get('body') or ''}\n"
         if withheld:
             text += f"\n{withheld} comment(s) by accounts the factory does not trust are withheld.\n"
     return {f"issues/{number}.md": text.encode()[:KIT_ISSUE_BYTES]}
@@ -914,10 +1039,11 @@ class GitHub:
             # What the last read found of each head's diff holds while the head does.
             # An answer of another version of the rule is asked again.
             known = {
-                node["headRefOid"]: (node["digestOnly"], node["versionLines"])
+                node["headRefOid"]: (node["digestOnly"], node["versionLines"], node["imagePins"])
                 for node in (cached or {}).get("data", {}).get("open_prs", [])
                 if isinstance(node.get("digestOnly"), bool)
                 and isinstance(node.get("versionLines"), list)
+                and isinstance(node.get("imagePins"), list)
                 and node.get("digestRule") == DIGEST_RULE
             }
             unsettled_since = {
@@ -930,6 +1056,9 @@ class GitHub:
                 repo.name, data["open_prs"], (cached or {}).get("data", {}).get("patchIds") or {}, reviewed_heads or {}
             )
             data["reverts"] = self._reverts(repo.name, data["open_prs"], now, (cached or {}).get("data", {}).get("reverts"))
+            # A repo whose issues are not read has no open issue here: its branches are listed,
+            # and `settle_branches` asks for their closed PRs.
+            data["branches"] = self._branches(repo.name, data["open"], data["open_prs"], data["notes"])
             with self._lock:
                 self._cache[repo.name] = {"v": CACHE_VERSION, "read_at": now.isoformat(), "etags": etags, "data": data}
                 self._save()
@@ -948,12 +1077,14 @@ class GitHub:
             # The cache may be older than the window's edge: cut it here, at every read.
             if (pr.merged_at or pr.closed_at or since) >= since:
                 prs.append(pr)
+        branches = data.get("branches")
         return Read(
             [_issue(repo.name, node, data["docs"]) for node in data["open"] + data["closed"]],
             source,
             data["notes"],
             prs,
             data["codeowners"],
+            branches=None if branches is None else tuple(_branch(entry) for entry in branches),
         )
 
     def verdict(self, repo: str, sha: str) -> tuple[str, str] | None:
@@ -1018,6 +1149,44 @@ class GitHub:
             return BUILD_FAILED
         return NO_BUILD
 
+    def pr_files(self, repo: str, number: int) -> list[dict] | None:
+        """A PR's files with their patches, the first hundred, as REST lists them: where a
+        digest PR's new pins are (chain.py, #3978). None when GitHub did not answer."""
+        return self._pr_files(repo, number)
+
+    def fact_true(self, fact: str, repo: str, number: int) -> bool | None:
+        """Whether a wait's GitHub fact is true now (homelab#4176), asked for now: for
+        `issue-closed` the issue is closed, for `pr-merged` the PR is merged. One request, for
+        a fact the repo's read does not settle (reconciler.wait_facts_to_read). None when
+        GitHub did not say, and for any other fact."""
+        if fact == "issue-closed":
+            args, states = ["issue", "view", str(number), "--repo", repo, "--json", "state"], {"CLOSED": True, "OPEN": False}
+        elif fact == "pr-merged":
+            args, states = ["pr", "view", str(number), "--repo", repo, "--json", "state"], {"MERGED": True, "OPEN": False, "CLOSED": False}
+        else:
+            return None
+        done = self._run(args)
+        if done.returncode != 0:
+            return None
+        with self._lock:
+            self.rest_calls += 1
+        try:
+            state = json.loads(done.stdout).get("state")
+        except (ValueError, AttributeError):
+            return None
+        return states.get(str(state).upper())
+
+    def issue_comments(self, repo: str, number: int) -> list[Comment]:
+        """An issue's comments as they are now, oldest first, whoever wrote them: the caller
+        decides whom it trusts (closes_on.py, homelab#4506). Raises when GitHub does not answer."""
+        found = _issue_comments(repo, number, self._run)
+        with self._lock:
+            self.rest_calls += 1
+        return [
+            Comment(_rest_login(one.get("user")), one.get("body") or "", one.get("created_at") or "", one.get("html_url") or "")
+            for one in found
+        ]
+
     def write_verdict(self, repo: str, sha: str, state: str, description: str, url: str | None = None) -> None:
         """Write the `pipeline/review` status on the commit, as whoever `gh` is: on pilot the
         App (`core`), the only identity that holds statuses: write. A status is on a commit,
@@ -1068,6 +1237,18 @@ class GitHub:
             ):
                 found.append((run["id"], str(run.get("name") or "")))
         return sorted(found)
+
+    def pr_head(self, repo: str, number: int) -> str:
+        """The commit a PR's head is at, asked for now: the re-run's last look before it runs a
+        head again (homelab#4410). Raises when GitHub does not answer with a commit."""
+        done = self._rest(["api", f"repos/{repo}/pulls/{number}"], f"{repo}#{number} head")
+        try:
+            sha = json.loads(done.stdout)["head"]["sha"]
+        except (ValueError, KeyError, TypeError) as exc:
+            raise GitHubError(f"{repo}#{number} head: no head commit in the answer") from exc
+        if not isinstance(sha, str) or not _COMMIT.fullmatch(sha):
+            raise GitHubError(f"{repo}#{number} head: no head commit in the answer")
+        return sha
 
     def rerun_failed_jobs(self, repo: str, run_id: int) -> None:
         """Run the failed jobs of a workflow run again (`gh run rerun --failed`), as whoever `gh`
@@ -1152,6 +1333,58 @@ class GitHub:
         reverts = self._reverts(repo, [node], now, cached_reverts)
         return replace(found, reverted_by=reverted_by(node.get("versionLines"), reverts, now))
 
+    def merged(
+        self, repo: str, since: datetime, until: datetime, issue_repo: str, reviewed_heads: Mapping[int, Collection[str]]
+    ) -> tuple[list[PullRequest], bool]:
+        """The repo's PRs merged from `since` to before `until`, each at the head it merged
+        with, and whether that is all of them: the invariant checker's read (invariants.py),
+        asked now, never from the cache, and kept nowhere. Each is parsed as `pull_request`
+        parses an open one, with what GitHub still answers after a merge: the approvals of
+        the head, its files, its patch ID and those of `reviewed_heads` (the heads its review
+        items name, by number), and for a dependency PR whether it is digest-only.
+
+        A dependency PR whose digest rule got no answer (a failed request, or the head's push
+        not among its branch's newest hundred changes) is `head_unsettled`: the rule could not
+        be judged, which is not the same as "not digest-only". A patch ID that could not be
+        read is `patch_ids_unread`, as on an open PR.
+
+        Newest change first, 50 a page: a merge changes its PR, so a page that ends before
+        `since` has every merge of the window before it. Not all of them when `MERGED_PAGES`
+        pages did not reach back that far. Raises when GitHub refuses a page."""
+        owner, name = repo.split("/")
+        nodes: list[dict] = []
+        cursor, complete = None, False
+        for _ in range(MERGED_PAGES):
+            args = ["api", "graphql", "-f", f"query={MERGED_QUERY}{PR_FRAGMENTS}", "-f", f"owner={owner}", "-f", f"name={name}"]
+            if cursor:
+                args += ["-f", f"cursor={cursor}"]
+            done = self._run(args)
+            if done.returncode != 0:
+                raise GitHubError(f"{repo} graphql: {done.stderr.strip()[:200]}")
+            body = json.loads(done.stdout)
+            if body.get("errors"):
+                raise GitHubError(f"{repo} graphql: {str(body['errors'])[:200]}")
+            with self._lock:
+                self.graphql_calls += 1
+                self.graphql_cost += body["data"]["rateLimit"]["cost"]
+            page = body["data"]["repository"]["pullRequests"]
+            nodes += page["nodes"]
+            if not page["pageInfo"]["hasNextPage"] or (page["nodes"] and _time(page["nodes"][-1]["updatedAt"]) < since):
+                complete = True
+                break
+            cursor = page["pageInfo"]["endCursor"]
+        nodes = [node for node in nodes if since <= _time(node["mergedAt"]) < until]
+        self._mark_digests(repo, nodes, {}, merged=True)
+        for node in nodes:
+            bot = _login(node.get("author")) in DEPENDENCY_AUTHORS and not node.get("isCrossRepository")
+            if bot and not isinstance(node.get("digestOnly"), bool):
+                node["headUnsettled"] = True
+        kept, unread = self._patch_ids(repo, nodes, {}, reviewed_heads)
+        return [
+            _with_patch_ids(_pr(repo, node, issue_repo), kept.get(str(node["number"])) or {}, str(node["number"]) in unread)
+            for node in nodes
+        ], complete
+
     def _mark_digests(
         self,
         repo: str,
@@ -1161,13 +1394,14 @@ class GitHub:
         now: datetime | None = None,
         unsettled_since: dict[str, str] | None = None,
         notes: list[str] | None = None,
+        merged: bool = False,
     ) -> None:
-        """Set `digestOnly` and `versionLines` on each open dependency PR's node: from `known`
+        """Set `digestOnly`, `versionLines` and `imagePins` on each open dependency PR's node: from `known`
         by its head, or from its diff, one REST request a PR. A PR whose files GraphQL already
         shows are not all modified, or not all read, is not digest-only without asking, and its
         diff is still read for its version lines (the revert rule). A failed request leaves
         the node without them (not digest-only, no revert seen), and the next full read asks
-        again."""
+        again. `merged`: the nodes are merged PRs (`merged`), whose branch is gone."""
         asked = []
         for node in nodes:
             author = _login(node.get("author"))
@@ -1175,7 +1409,7 @@ class GitHub:
                 continue
             head = node["headRefOid"]
             if head in known:
-                (node["digestOnly"], node["versionLines"]), node["digestRule"] = known[head], DIGEST_RULE
+                (node["digestOnly"], node["versionLines"], node["imagePins"]), node["digestRule"] = known[head], DIGEST_RULE
                 continue
             if node.get("baseRefName"):
                 asked.append(node)
@@ -1183,12 +1417,12 @@ class GitHub:
         # in turn took most of the tick's time (#3352): a few are asked at once. Each request
         # changes only its own node; the notes are added in the PRs' order.
         with ThreadPoolExecutor(max_workers=DIGEST_WORKERS) as pool:
-            found = list(pool.map(lambda node: self._mark_digest(repo, node, now, unsettled_since), asked))
+            found = list(pool.map(lambda node: self._mark_digest(repo, node, now, unsettled_since, merged), asked))
         if notes is not None:
             notes.extend(note for note in found if note)
 
     def _mark_digest(
-        self, repo: str, node: dict, now: datetime | None, unsettled_since: dict[str, str] | None
+        self, repo: str, node: dict, now: datetime | None, unsettled_since: dict[str, str] | None, merged: bool = False
     ) -> str | None:
         """`_mark_digests` for one PR whose head has no answer yet, by its diff and its push.
         Returns the read's note about the head, if it has one."""
@@ -1215,10 +1449,11 @@ class GitHub:
         # The same diff gives the head's patch ID (#3520): no request of its own.
         node[_HEAD_PATCH] = (True, patch_id(files))
         node["versionLines"] = version_lines(files)
+        node["imagePins"] = image_pins(files)
         if ruled_out or not (isinstance(commits, list) and bot_commits(commits, total, author) and digest_only(files)):
             node["digestOnly"], node["digestRule"] = False, DIGEST_RULE
             return None
-        pushed = self._pushed_by(repo, node["headRefName"], head)
+        pushed = self._pushed_by(repo, node["headRefName"], head, merged=merged)
         if pushed is None:
             return None
         if pushed == OVERTAKEN:
@@ -1354,15 +1589,133 @@ class GitHub:
             self.rest_calls += 1
         return files if isinstance(files, list) else None
 
-    def _pushed_by(self, repo: str, branch: str, head: str) -> str | None:
+    def _branches(self, repo: str, open_issues: list[dict], open_prs: list[dict], notes: list[str]) -> list[dict] | None:
+        """The repo's branches as the cache keeps them (`_branch`): each one's name, tip and the
+        issue it is named for, and, for a branch that could claim an open issue, the heads of
+        the closed PRs from it. The list is asked for a hundred a request, at most
+        `BRANCH_PAGES`; then the closed PRs of each such branch, one request a branch, a few
+        side by side. No other branch costs a request. A failed request is a note in `notes`:
+        None when it was the list's, and a branch without its closed heads otherwise."""
+        listed: list[dict] = []
+        for page in range(1, BRANCH_PAGES + 1):
+            done = self._run(["api", f"repos/{repo}/branches?per_page=100&page={page}"])
+            if done.returncode != 0:
+                notes.append(f"the branches were not read: {done.stderr.strip()[:200]}")
+                return None
+            try:
+                found = json.loads(done.stdout)
+            except ValueError:
+                found = None
+            if not isinstance(found, list) or not all(
+                isinstance(entry, dict)
+                and isinstance(entry.get("name"), str)
+                and isinstance((entry.get("commit") or {}).get("sha"), str)
+                for entry in found
+            ):
+                notes.append("the branches were not read: GitHub's answer is not a list of branches")
+                return None
+            with self._lock:
+                self.rest_calls += 1
+            listed += found
+            if len(found) < 100:
+                break
+        else:
+            notes.append(f"{100 * BRANCH_PAGES} branches or more: any past them are left out")
+        is_open = {node["number"] for node in open_issues}
+        # Every open PR's head by name, a fork's included, as the script's `fetch_repo` has them.
+        heads = {node["headRefName"] for node in open_prs}
+        branches = []
+        for entry in listed:
+            named = NAMED_BRANCH.match(entry["name"])
+            branches.append(
+                {
+                    "name": entry["name"],
+                    "sha": entry["commit"]["sha"],
+                    "issue": int(named.group(1)) if named else None,
+                    "closedHeads": None,
+                }
+            )
+        asked = [branch for branch in branches if branch["issue"] in is_open and branch["name"] not in heads]
+        with ThreadPoolExecutor(max_workers=DIGEST_WORKERS) as pool:
+            found_heads = list(pool.map(lambda branch: self._closed_heads(repo, branch["name"]), asked))
+        for branch, closed in zip(asked, found_heads, strict=True):
+            if closed is None:
+                notes.append(f"branch {branch['name']}: its closed PRs were not read")
+            else:
+                branch["closedHeads"] = closed
+        return branches
+
+    def settle_branches(self, repo: str, read: Read, issues: Collection[int]) -> Read:
+        """The read of a repo whose issues are not read, with the closed heads of each branch
+        there that could claim one of `issues`, the open issues of the issue repo (homelab#4338):
+        named for one, and no open PR of `repo` has a head of its name. One request a branch, a
+        few side by side, and the answers are kept in the cache with the repo's read, so a pass
+        asks only about a branch, or an issue, that is new since the repo's last full read. A
+        failed request is a note on the read returned, not kept: the next pass asks again."""
+        heads = {pr.head_ref for pr in read.prs if pr.state == "open"}
+        asked = [
+            branch.name
+            for branch in read.branches or ()
+            if branch.issue in issues and branch.name not in heads and branch.closed_heads is None
+        ]
+        if not asked:
+            return read
+        with ThreadPoolExecutor(max_workers=DIGEST_WORKERS) as pool:
+            answers = list(pool.map(lambda name: self._closed_heads(repo, name), asked))
+        found = {name: closed for name, closed in zip(asked, answers, strict=True) if closed is not None}
+        if found:
+            with self._lock:
+                data = (self._cache.get(repo) or {}).get("data") or {}
+                for entry in data.get("branches") or []:
+                    if entry["name"] in found:
+                        entry["closedHeads"] = found[entry["name"]]
+                self._save()
+        return replace(
+            read,
+            notes=[*read.notes, *(f"branch {name}: its closed PRs were not read" for name in asked if name not in found)],
+            branches=tuple(
+                replace(branch, closed_heads=tuple(found[branch.name])) if branch.name in found else branch
+                for branch in read.branches or ()
+            ),
+        )
+
+    def _closed_heads(self, repo: str, branch: str) -> list[str] | None:
+        """The head SHAs of the PRs from this repo's `branch` that GitHub lists as closed, merged
+        ones included, sorted; the newest hundred. None when GitHub did not answer."""
+        owner = repo.split("/")[0]
+        ref = urllib.parse.quote(f"{owner}:{branch}", safe="")
+        done = self._run(["api", f"repos/{repo}/pulls?state=closed&head={ref}&per_page=100"])
+        if done.returncode != 0:
+            return None
+        try:
+            found = json.loads(done.stdout)
+        except ValueError:
+            return None
+        if not isinstance(found, list):
+            return None
+        with self._lock:
+            self.rest_calls += 1
+        shas = set()
+        for pr in found:
+            head = pr.get("head") if isinstance(pr, dict) else None
+            sha = head.get("sha") if isinstance(head, dict) else None
+            if isinstance(sha, str):
+                shas.add(sha)
+        return sorted(shas)
+
+    def _pushed_by(self, repo: str, branch: str, head: str, *, merged: bool = False) -> str | None:
         """Who pushed the branch's newest change, when that change set it to `head`: GitHub's
         own record of the push (the activity API), which a commit's author and committer,
         written by whoever made the commit, are not. `OVERTAKEN` when the newest push set
         another commit (one since the query, or the head's own not recorded yet: #3402), ""
         when the newest change is no push or none is recorded, None when GitHub did not
-        answer."""
+        answer.
+
+        `merged`: the PR merged, so its branch is deleted, or in use again by the bot's next
+        PR. The change that set it to `head` is then looked for among the branch's newest
+        hundred, and it is `OVERTAKEN` when none of them did."""
         ref = urllib.parse.quote(f"refs/heads/{branch}", safe="")
-        done = self._run(["api", f"repos/{repo}/activity?ref={ref}&per_page=1"])
+        done = self._run(["api", f"repos/{repo}/activity?ref={ref}&per_page={100 if merged else 1}"])
         if done.returncode != 0:
             return None
         try:
@@ -1371,6 +1724,10 @@ class GitHub:
             return None
         with self._lock:
             self.rest_calls += 1
+        if merged and isinstance(newest, list):
+            newest = [entry for entry in newest if isinstance(entry, dict) and entry.get("after") == head][:1]
+            if not newest:
+                return OVERTAKEN
         if not isinstance(newest, list) or not newest or not isinstance(newest[0], dict):
             return ""
         entry = newest[0]

@@ -5,16 +5,14 @@ run's record of what it read before it is submitted."""
 import asyncio
 import dataclasses
 import json
-import shutil
 from pathlib import Path
 
 import pytest
-from helpers_factory import STAGES, config
+from helpers_factory import STAGES, FakeSchemas, config
 from test_factory_runner import (
     EXITED,
     HEALTHY,
     ITEM,
-    RESULTS,
     RUN_ID,
     RUN_TOKEN,
     FakeDispatcher,
@@ -43,8 +41,6 @@ def definition(tmp_path):
     role.mkdir(parents=True)
     (role / "AGENTS.md").write_text("You check that a merged change is live and healthy.\n")
     (role / "settings.json").write_text(json.dumps({"model": "sonnet", "permissions": {"deny": ["WebFetch"]}}))
-    (root / "results").mkdir()
-    shutil.copy(RESULTS / "deploy-check.json", root / "results" / "deploy-check.json")
     return root
 
 
@@ -63,6 +59,7 @@ def make(tmp_path, definition, *, grafana=True, sudo=None, board_log=None):
         sha="abc1234",
         grafana_counts=tmp_path / "grafana",
         grafana_policy=tmp_path / "policy" / "grafana-gate-policy.toml",
+        result_schemas=FakeSchemas(),
     )
     return runner, log
 

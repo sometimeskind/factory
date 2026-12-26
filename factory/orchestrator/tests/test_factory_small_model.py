@@ -6,13 +6,12 @@ fallback works on the small model as it does on the role's."""
 import asyncio
 import dataclasses
 import json
-import shutil
 import subprocess
 import tomllib
 from pathlib import Path
 
 import pytest
-from helpers_factory import HOMELAB, STAGES, config
+from helpers_factory import HOMELAB, STAGES, FakeSchemas, config
 from test_factory_runner import GH_TOKEN, RUN_TOKEN, FakeRunBoard, FakeSudo, untar
 
 from factory.orchestrator.config import ConfigError, Seat, _stage
@@ -22,7 +21,7 @@ from factory.orchestrator.secret import Secret
 from factory.orchestrator.tokens import GitHubToken
 
 FACTORY = Path(__file__).resolve().parents[2]
-OWN, DEPENDENCY, SMALL, FALLBACK = "claude-fable-5-2", "claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5"
+OWN, DEPENDENCY, SMALL, FALLBACK = "claude-fable-5-2", "claude-sonnet-5-6", "claude-opus-5-6", "claude-haiku-5-5"
 SMALL_LINES = 100
 RUN_ID = "review-20261203T070000Z-abc123"
 ITEM = {
@@ -42,8 +41,6 @@ def definition(tmp_path):
     role.mkdir(parents=True)
     (role / "AGENTS.md").write_text("You review a pull request.\n")
     (role / "settings.json").write_text(json.dumps({"model": OWN}))
-    (root / "results").mkdir()
-    shutil.copy(FACTORY / "results" / "review.json", root / "results" / "review.json")
     return root
 
 
@@ -63,6 +60,7 @@ class World:
             sha="abc1234",
             pr_author=lambda repo, number: author,
             pr_lines=lambda repo, number: self.asked.append((repo, number)) or lines,
+            result_schemas=FakeSchemas(),
         )
 
     def start(self):
@@ -153,7 +151,7 @@ def test_the_review_stage_reviews_every_code_pr_on_its_own_model():
     stage = _stage("review", table)
     assert (stage.small_model, stage.small_lines) == (None, None)
     assert stage.dependency_model == DEPENDENCY
-    assert json.loads((FACTORY / "roles" / "review" / "settings.json").read_text())["model"] == "claude-opus-5-5"
+    assert json.loads((FACTORY / "roles" / "review" / "settings.json").read_text())["model"] == "claude-opus-5-6"
 
 
 def answered(code, out):

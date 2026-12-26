@@ -3,8 +3,9 @@
 The `work` stage is ticket-long: one agent takes an issue from its first pull request to its
 last, and each of its runs ends with a pull request handed over. Between two runs the run's
 directory stays parked on pilot (`factory-run park`), with the clone and Claude Code's
-session, and the next run of the ticket starts in it with `--resume`. This file is what
-finds that directory again:
+session, and the next run of the ticket starts in it: with `--resume`, or with a new session
+when `[runner] continuation` puts the ticket in the `handoff` arm (`arm`, homelab#3693). This
+file is what finds that directory again:
 
     ~/.local/state/factory/tickets/<owner>__<repo>__<number>.json
     {"issue": {"repo": …, "number": …},
@@ -13,7 +14,8 @@ finds that directory again:
      "pull_requests": [{"repo": …, "number": …}],     # what the ticket's runs closed with
      "runs": 3, "points": 12, "cost_usd": 4.31,       # the 5-hour window's points, and dollars
      "tokens_in": 812, "tokens_out": 90311,           # the runs' tokens, summed (#3692): fresh
-     "cache_read": 6120544, "cache_write": 402117}    # input, output, and the prompt cache's
+     "cache_read": 6120544, "cache_write": 402117,    # input, output, and the prompt cache's
+     "handoff": "…", "handoff_run": "<run>"}           # the latest run's note for the next (#3693)
 
 A run's item names its ticket: an issue's `work` item by `fields.issue`, a continuation item
 by its pull request, which an earlier run of the ticket closed with. A continuation item no
@@ -102,11 +104,18 @@ def ended(
     points: int,
     cost_usd: float | None,
     tokens: dict[str, int | None] | None = None,
+    handoff: tuple[str, str] | None = None,
 ) -> dict[str, Any]:
     """The ticket after one more of its runs: where it is parked, and what it has used.
-    `tokens` are the run's token counts by name (`tokens_in`, `cache_read`, …); the ticket
-    keeps the sum of each, and a count the run did not have adds nothing, as a missing cost."""
+    `run_id` is the run whose directory is the ticket's home. `tokens` are the run's token
+    counts by name (`tokens_in`, `cache_read`, …); the ticket keeps the sum of each, and a
+    count the run did not have adds nothing, as a missing cost. `handoff` is the run's own ID
+    and the note it left for the next run (homelab#3693): the ticket keeps the latest written,
+    with the run that wrote it (`handoff_run`), so a run that wrote none (it hit its cap)
+    leaves the one before."""
     after = dict(ticket)
+    if handoff is not None:
+        after["handoff_run"], after["handoff"] = handoff
     after.setdefault("home", run_id)
     after["session_id"] = session_id
     after["runs"] = int(ticket.get("runs", 0)) + 1
@@ -119,6 +128,17 @@ def ended(
     if pull_request is not None and pull_request not in known:
         after["pull_requests"] = [*ticket.get("pull_requests", []), {"repo": pull_request[0], "number": pull_request[1]}]
     return after
+
+
+def arm(continuation: str, ticket: dict[str, Any]) -> str:
+    """How the ticket's next run in its parked directory goes on (homelab#3693): `resume` its
+    session or `handoff` to a new one. `continuation` is `[runner] continuation`; under `split`
+    the ticket's issue number picks the arm, an even one `resume` and an odd one `handoff`, so
+    every run of one ticket is in the same arm."""
+    if continuation != "split":
+        return continuation
+    issue = _named(ticket.get("issue"))
+    return "resume" if issue is None or issue[1] % 2 == 0 else "handoff"
 
 
 def window_points(fields: dict[str, Any]) -> int:

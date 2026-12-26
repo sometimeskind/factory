@@ -53,6 +53,18 @@ def test_a_claim_answers_the_run_and_its_token_as_a_secret():
     assert TOKEN not in repr(outcome)
 
 
+def test_a_claim_answers_the_run_s_gateway_token_as_a_secret_when_the_board_mints_one():
+    gateway = "gateway-token-s3cret-0123456789"
+    outcome = claim(Calls({"status": "claimed", "token": TOKEN, "gateway_token": gateway}))
+    assert isinstance(outcome, Claimed) and outcome.gateway_token is not None
+    assert (outcome.token.reveal(), outcome.gateway_token.reveal()) == (TOKEN, gateway)
+    assert gateway not in repr(outcome)
+    # A board that mints none (before homelab#3991), or answers something that is no token.
+    for answer in ({}, {"gateway_token": None}, {"gateway_token": ""}, {"gateway_token": 7}):
+        outcome = claim(Calls({"status": "claimed", "token": TOKEN} | answer))
+        assert isinstance(outcome, Claimed) and outcome.gateway_token is None
+
+
 def test_a_claim_without_a_hash_sends_none():
     board = Calls({"status": "claimed", "token": TOKEN})
     claim(board)
@@ -105,6 +117,27 @@ def test_a_release_sends_the_reason():
     board = Calls({"status": "released"})
     assert asyncio.run(board.release("ass00001", "start-failed")) == {"status": "released"}
     assert board.calls == [("release", {"item_id": "ass00001", "reason": "start-failed"})]
+
+
+def test_a_run_s_record_is_sent_as_the_tool_s_one_argument():
+    # factory-board's `report_run(record: RunRecord)` (homelab#3979).
+    record = {"run": "work-20261126T120000Z-def456", "outcome": "closed", "minutes": 12, "cost_usd": 1.25}
+    board = Calls({"status": "recorded", "run": record["run"]}, RuntimeError("run x has a record already, and it differs"))
+    assert asyncio.run(board.report_run(record)) == {"status": "recorded", "run": record["run"]}
+    assert board.calls == [("report_run", {"record": record})]
+    with pytest.raises(RuntimeError, match="differs"):
+        asyncio.run(board.report_run(record))
+
+
+def test_the_ticks_status_is_sent_as_the_tool_s_one_argument():
+    # factory-board's `report_status(status: TickStatus)` (homelab#4121).
+    status = {"at": "2026-11-24T12:00:00+00:00", "decision": {"action": "none", "gate": "empty"}}
+    answer = {"status": "stored", "gate_since": "2026-11-24T11:00:00+00:00", "received_at": "2026-11-24T12:00:01+00:00"}
+    board = Calls(answer, RuntimeError("1 validation error for report_status"))
+    assert asyncio.run(board.report_status(status)) == answer
+    assert board.calls == [("report_status", {"status": status})]
+    with pytest.raises(RuntimeError, match="validation error"):
+        asyncio.run(board.report_status(status))
 
 
 class DyingTokenClient:
@@ -170,6 +203,18 @@ class ReconcilerCalls(McpBoard):
         return {"status": "created"} if self.answer is None else self.answer
 
 
+def test_the_issues_are_sent_as_the_tool_s_two_arguments():
+    # factory-board's `report_issues(repos: SnapshotRepos, issues: SnapshotIssues)` (homelab#4122).
+    entry = {
+        "repo": "sometimeskind/homelab", "number": 101, "title": "made up", "created_at": "2026-11-21T12:00:00+00:00",
+        "state": "queue", "reason": "nothing claims it", "labels": ["bug"], "parent": 100,
+    }
+    answer = {"status": "stored", "received_at": "2026-11-24T12:00:01+00:00"}
+    board = ReconcilerCalls(answer)
+    assert asyncio.run(board.report_issues(["sometimeskind/homelab"], [entry])) == answer
+    assert board.calls == [("report_issues", {"repos": ["sometimeskind/homelab"], "issues": [entry]})]
+
+
 ANSWERED = {"id": "dec00001", "kind": "decision", "open": False, "resolution": "answered", "result": {"option": "As built"}}
 
 
@@ -179,6 +224,18 @@ def test_get_item_reads_one_item_by_its_id(answer):
     board = ReconcilerCalls(answer)
     assert asyncio.run(board.get_item("dec00001")) == ANSWERED
     assert board.calls == [("get_item", {"item_id": "dec00001"})]
+
+
+def test_a_close_sends_a_comment_s_link_only_when_it_has_one():
+    # homelab#4506: the board refuses `comment` with every cause but `commented`.
+    link = "https://github.com/sometimeskind/homelab/issues/101#issuecomment-1"
+    board = ReconcilerCalls()
+    asyncio.run(board.close_for_fact("sess0001", "commented", superseded=False, comment=link))
+    asyncio.run(board.close_for_fact("sess0001", "merged", superseded=False))
+    assert board.calls == [
+        ("close_for_fact", {"item_id": "sess0001", "cause": "commented", "superseded": False, "comment": link}),
+        ("close_for_fact", {"item_id": "sess0001", "cause": "merged", "superseded": False}),
+    ]
 
 
 def test_a_stage_item_is_sent_urgent_only_when_it_is():
