@@ -5,8 +5,10 @@
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:
-# Bumped by hand: Dependabot reads no URL. Check rancher/local-path-provisioner's releases.
-- https://raw.githubusercontent.com/rancher/local-path-provisioner/v0.0.39/deploy/local-path-storage.yaml
+# An unmodified copy of upstream's deploy/local-path-storage.yaml at v0.0.39, so that a render
+# (CI's, ArgoCD's) needs no download; our changes are the patches below. Bumped by hand: replace
+# the whole file with the new release's (rancher/local-path-provisioner), and the version here.
+- local-path-storage.yaml
 patches:
 # Its helper pods mount the host path, which Talos's default baseline PodSecurity refuses.
 - target:
