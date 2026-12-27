@@ -8,3 +8,4 @@ resources:
 - factory-agent
 - host-stack
 - factory-runs
+- grafana-gate

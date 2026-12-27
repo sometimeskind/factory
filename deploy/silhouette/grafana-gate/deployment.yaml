@@ -1,0 +1,114 @@
+---
+# The gate (homelab#4603): grafana-gate.py on a stock Python image, with the mcp-grafana binary
+# copied out of its own upstream image, so no image is built for it. README.md has the design.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: grafana-gate
+  namespace: grafana-gate
+spec:
+  replicas: 1
+  # Sessions are in the process's memory and the counts on one volume, so never two at once.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: grafana-gate
+  template:
+    metadata:
+      labels:
+        app: grafana-gate
+    spec:
+      serviceAccountName: grafana-gate
+      # No GRAFANA_GATE_* variables from the Service of that name beside the program's own.
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+      # The version pilot's runs use (homelab's ucore/pilot-bootstrap.sh).
+      - name: mcp-grafana
+        image: docker.io/grafana/mcp-grafana:2.10.0@sha256:9386f8f1779b6bdbe25e50b54754348bbea39f1e37894f4e1601c18e2cef983d
+        command: ["cp", "/app/mcp-grafana", "/opt/mcp-grafana/mcp-grafana"]
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: ["ALL"]
+        resources:
+          requests:
+            cpu: 10m
+            memory: 32Mi
+          limits:
+            memory: 256Mi
+        volumeMounts:
+        - name: mcp-grafana
+          mountPath: /opt/mcp-grafana
+      containers:
+      - name: grafana-gate
+        # Debian, not Alpine: a mcp-grafana linked against glibc would not start there.
+        image: docker.io/library/python:3.15-slim@sha256:0f67aa500f18586fe4e9bb124c4431661e28e5254fddab76027fc8b8fc751b8a
+        command: ["python3", "-I", "/opt/grafana-gate/grafana-gate.py"]
+        env:
+        - name: GRAFANA_GATE_UPSTREAM
+          value: /opt/mcp-grafana/mcp-grafana
+        ports:
+        - name: http
+          containerPort: 8080
+        # A TCP connect: an HTTP request from the node is refused, since the node is no run pod.
+        readinessProbe:
+          tcpSocket:
+            port: http
+        livenessProbe:
+          tcpSocket:
+            port: http
+          periodSeconds: 30
+          failureThreshold: 5
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: ["ALL"]
+        # Each run's session has a mcp-grafana process of its own.
+        resources:
+          requests:
+            cpu: 50m
+            memory: 128Mi
+          limits:
+            memory: 1Gi
+        volumeMounts:
+        - name: program
+          mountPath: /opt/grafana-gate
+          readOnly: true
+        - name: mcp-grafana
+          mountPath: /opt/mcp-grafana
+          readOnly: true
+        - name: token
+          mountPath: /etc/grafana-gate
+          readOnly: true
+        - name: counts
+          mountPath: /var/lib/grafana-gate
+        - name: tmp
+          mountPath: /tmp
+      volumes:
+      - name: program
+        configMap:
+          name: grafana-gate-program
+      - name: mcp-grafana
+        emptyDir: {}
+      # Optional: without it the gate starts, is ready and refuses the calls. A token that arrives
+      # later shows up in the mount within a minute or two, and the next session uses it.
+      - name: token
+        secret:
+          secretName: grafana-gate-token
+          optional: true
+          defaultMode: 0440
+      - name: counts
+        persistentVolumeClaim:
+          claimName: grafana-gate-counts
+      - name: tmp
+        emptyDir: {}

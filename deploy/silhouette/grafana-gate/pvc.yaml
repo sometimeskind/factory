@@ -1,0 +1,13 @@
+---
+# The runs' counts, one small file a run, kept a week by the gate itself.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: grafana-gate-counts
+  namespace: grafana-gate
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 100Mi
