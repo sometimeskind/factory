@@ -863,8 +863,10 @@ def test_apply_writes_nothing_unless_told_to():
 def test_one_refused_write_does_not_stop_the_rest():
     board = FakeBoard(refuse={101})
     actions = [Action("assess", HOMELAB, n, ("new",), not_before=NOW) for n in (101, 102)]
-    written, errors = asyncio.run(apply(actions, board, write=True))
+    taken = []
+    written, errors = asyncio.run(apply(actions, board, write=True, taken=taken))
     assert written == 1 and len(errors) == 1 and "#101" in errors[0]
+    assert taken == [actions[1]]
 
 
 def test_apply_writes_a_review_and_a_continuation_as_stage_items():

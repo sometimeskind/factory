@@ -326,6 +326,8 @@ class FakeBoard:
         return {"status": "recorded"}
 
     async def close_for_fact(self, item_id, cause, *, superseded=True, comment=None):
+        if item_id in self.refuse:
+            raise RuntimeError("the board refused the close")
         # A close that sends a comment's link has it as a fourth value (homelab#4506).
         self.closes.append((item_id, cause, superseded) if comment is None else (item_id, cause, superseded, comment))
         return {"status": "superseded" if superseded else "done"}

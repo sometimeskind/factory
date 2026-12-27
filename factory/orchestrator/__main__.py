@@ -12,7 +12,9 @@ would be started on and its seat, or the gate that stops it. The same pass sends
 status (`report_status`, homelab#4121): its time, the usage reading, the decision and each
 running seat's counts; a failed call is an `event=error` line and nothing more. A pass in the
 reconciler's `write` mode also sends the board every open issue with its state
-(`report_issues`, homelab#4338, issue_state.py), on the same terms. In `run` mode a start adds one
+(`report_issues`, homelab#4338, issue_state.py), on the same terms. A pass that reads the board
+leaves `closes-on.json` in the state directory: the operator's items closed on a declared fact
+and the `closes_on` mismatches (closes_on.py, homelab#4586). In `run` mode a start adds one
 `event=start` line: the run's ID and how the claim and the start went; and a run that ended
 gets one `event=run` line in the tick that submits its result (runner.py).
 The merge script (merge.py) runs after the dispatcher's read of the pause: one `event=merge`
@@ -794,15 +796,25 @@ async def tick(
     older = closes_on.to_read(prs, operator_items, cfg)
     found = await asyncio.to_thread(closes_on.read, github, older, cfg.issue_repo) if older else []
     closes, mismatches = closes_on.decide([*prs, *found], operator_items, cfg)
-    actions += closes
     # Those that close on a comment on their ticket (homelab#4506), each ticket read on its own.
     talked = closes_on.tickets_to_read(operator_items)
     comments = await asyncio.to_thread(closes_on.read_comments, github, talked) if talked else {}
-    actions += closes_on.decide_comments(comments, operator_items, cfg)
+    closes += closes_on.decide_comments(comments, operator_items, cfg)
+    actions += closes
     # Every action is carried out: each decision is an item under its key (homelab#4095).
     writes = actions
-    written, errors = await apply(writes, board, write=cfg.mode == "write")
+    taken: list[Action] = []
+    written, errors = await apply(writes, board, write=cfg.mode == "write", taken=taken)
     errors = read_errors + errors
+    # What closed on its fact and what does not match, for a reader without a board token
+    # (homelab#4586). A view, as the board's status is: a report that can't be written is one
+    # line, and the pass goes on. A github-only pass reads no items, so it has none to report.
+    if cfg.mode != "github-only":
+        try:
+            closed_on_fact = [action for action in closes if action in taken]
+            closes_on.write_report(seen_path.with_name(closes_on.REPORT_FILE), operator_items, closed_on_fact, mismatches, now)
+        except OSError as exc:
+            _line(event="error", error=json.dumps(f"closes-on: {closes_on.REPORT_FILE} not written: {str(exc)[:120]}"))
     # The caps on `work` tickets, from the runner's state on pilot. Items this pass closed
     # already are not closed again.
     closed = {action.item_id for action in writes if action.item_id}
