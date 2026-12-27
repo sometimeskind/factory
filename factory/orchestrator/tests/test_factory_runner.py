@@ -320,6 +320,22 @@ def test_a_run_without_a_read_token_starts_as_it_did(tmp_path, definition):
     assert args[3] == "yes" and "clone_read" not in json.loads(untar(stdin)["manifest.json"])
 
 
+@pytest.mark.parametrize(
+    ("permissions", "allowed"),
+    [({"contents": "write", "workflows": "write"}, True), ({"contents": "write"}, None), ({"contents": "write", "workflows": "read"}, None)],
+    ids=["granted", "not-granted", "read-only"],
+)
+def test_the_manifest_allows_workflows_only_when_github_granted_them(tmp_path, definition, permissions, allowed):
+    """homelab#4109: git_work.py withholds .github/workflows/ without the key."""
+    sudo = FakeSudo()
+    runner, _ = make(tmp_path, definition, sudo=sudo)
+    token = GitHubToken(Secret(GH_TOKEN), "2026-11-26T13:00:00Z", (HOMELAB,), permissions)
+    asyncio.run(runner.start(Run(ITEM, RUN_ID, Secret(RUN_TOKEN), Seat("nairobi", "normal"), token, 30)))
+    ((_, stdin),) = sudo.calls
+    manifest = json.loads(untar(stdin)["manifest.json"])
+    assert manifest.get("workflows") is allowed and ("workflows" in manifest) == bool(allowed)
+
+
 def test_a_start_the_wrapper_refuses_leaves_no_read_token_behind(tmp_path, definition):
     runner, _ = make(tmp_path, definition, sudo=FakeSudo(fail={"start"}))
     with pytest.raises(RunnerError):

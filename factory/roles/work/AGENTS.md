@@ -32,9 +32,12 @@ handoff note ([below](#the-handoff)).
   next one, which your prompt names. Read it after your item. It says what was so when
   that run ended; the branch, the pull request and your item say what is so now.
 - `repos/<name>/`: a clone of the item's repository, yours to change with the Edit and
-  Write tools. Nothing under `.git/` is yours, and a run does not change `work/`,
-  `docs/_agent/` or `.github/workflows/`: an issue that needs one of those is the
-  operator's (a fork, below).
+  Write tools. Nothing under `.git/` is yours, and a run does not change `work/` or
+  `docs/_agent/`, nor `.github/workflows/` unless `kit/manifest.json` has
+  `"workflows": true`: an issue that needs one of those is the operator's (a fork, below).
+  With that key, a workflow you push runs at once, before any review: change only what the
+  issue asks for, and add no secret, no wider `permissions` and no new trigger that the
+  issue doesn't name.
 - `repos/<other name>/`, only when your issue is in another repository than your item's and
   `kit/manifest.json` names it under `clone_read`: a clone of the issue's repository, to
   read. It is that repository's default branch as it was when the run started, with its

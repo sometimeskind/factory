@@ -696,7 +696,7 @@ def test_assess_hands_an_issue_too_large_for_work_to_the_plan_stage():
     decide = " ".join(steps.split("11. **Decide from the rubric.**", 1)[1].split("\n12. ", 1)[0].split())
     assert "the gate fails only on its size or its repositories" in decide
     assert "`plan`, with the `plan` field (`why` `repositories`, or `size` when it is one repository) and no `session` item" in decide
-    assert "the gate fails on anything else (a work doc, a file under `.claude/`, `.github/workflows/`, `work/` or `docs/_agent/`, a first step that is the operator's)" in decide
+    assert "the gate fails on anything else (a work doc, a file under `.claude/`, `work/` or `docs/_agent/`, one under `.github/workflows/` in a repository without `workflows = true`, a first step that is the operator's)" in decide
     assert "`plan`, with one `session` item whose `prompt`" in decide
     assert "If it still can't be located without the live system or the web, `plan` with a `session` item" in decide
     parent = " ".join(text.split("## A parent with an Order list", 1)[1].split("\n## ", 1)[0].split())
@@ -749,8 +749,14 @@ def test_no_role_sends_work_an_issue_whose_files_its_script_withholds():
         "incident's condition": incident.split("**Write a `work` object too", 1)[1].split("A revert is such a fix", 1)[0],
     }
     assert git_work.WITHHELD
-    missing = [(place, path) for place, text in places.items() for path in git_work.WITHHELD if f"`{path}/`" not in text]
+    withheld = (*git_work.WITHHELD, git_work.WORKFLOWS)
+    missing = [(place, path) for place, text in places.items() for path in withheld if f"`{path}/`" not in text]
     assert missing == []
+    # A workflow is withheld only where the repo isn't listed (homelab#4109): each place says so.
+    exception = "`.github/workflows/` in a repository without `workflows = true`"
+    assert [place for place, text in places.items() if exception not in text] == []
+    bump = assess.split("A fix that would change", 1)[1].split("If the pull request is", 1)[0]
+    assert exception in bump
 
 
 def test_incident_reads_the_cluster_and_writes_one_issue_and_its_result():

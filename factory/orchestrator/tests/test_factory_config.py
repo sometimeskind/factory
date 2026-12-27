@@ -279,7 +279,7 @@ def test_the_committed_approver_stage_reaches_the_tool_gateway_alone():
 
 
 def test_the_committed_stages_tokens_are_the_designs():
-    # "The stages at a glance": no stage writes statuses or workflows, and only assess,
+    # "The stages at a glance": no stage writes statuses, and only assess,
     # plan and incident reach every repo. The approver has none.
     stages = {name: stage for name, stage in config.load().stages.items() if name != "approver"}
     # review reaches homelab, the issue repo, to read a done-when fact there (homelab#3952,
@@ -311,6 +311,10 @@ def test_the_committed_stages_tokens_are_the_designs():
     # issues read: a done-when item that is a fact on GitHub is read, not taken on trust (homelab#3952).
     assert dict(stages["review"].token.permissions) == {"pull_requests": "write", "contents": "read", "actions": "read", "issues": "read"}
     assert set(stages["deploy-check"].token.permissions.values()) == {"read"}
+    # homelab#4109: only work may push a workflow, and only in a repo listed for it.
+    assert {name for name, stage in stages.items() if stage.token.workflows is not None} == {"work"}
+    assert stages["work"].token.workflows == "listed-repos"
+    assert [repo.name for repo in config.load().repos if repo.workflows] == ["sometimeskind/homelab"]
     for stage in stages.values():
         assert "workflows" not in stage.token.permissions and stage.token.permissions.get("statuses") != "write"
 
@@ -460,6 +464,11 @@ def test_run_mode_takes_several_switched_on_stages():
         (lambda s: s["work"]["token"]["permissions"].update(pull_request="write"), "GitHub knows"),
         (lambda s: s["work"]["token"]["permissions"].update(organization_administration="read"), "GitHub knows"),
         (lambda s: s["work"]["token"]["permissions"].update(workflows="read"), "workflows"),
+        (lambda s: s["work"]["token"]["permissions"].update(workflows="write"), "granted per repo"),
+        (lambda s: s["work"]["token"].update(repos="item", workflows="all"), "workflows must be one of"),
+        (lambda s: s["work"]["token"].update(repos="item", workflows=True), "workflows must be a str"),
+        (lambda s: s["work"]["token"].update(repos="item-and-homelab", workflows="listed-repos"), "workflows needs repos"),
+        (lambda s: s["work"]["token"].update(repos="all", workflows="listed-repos"), "workflows needs repos"),
         (lambda s: s["work"]["token"]["permissions"].update(contents="admin"), "contents"),
         (lambda s: s["work"]["token"]["permissions"].update(contents="none"), "contents"),
         (lambda s: s["work"]["token"].pop("permissions"), "permissions"),
@@ -484,6 +493,23 @@ def test_a_wrong_stage_definition_is_refused(change, says):
     change(stages)
     with pytest.raises(config.ConfigError, match=says):
         parse(stages=stages)
+
+
+@pytest.mark.parametrize("value", ["yes", 1, "listed-repos"])
+def test_a_repo_s_workflows_flag_is_a_bool(value):
+    data = copy.deepcopy(raw())
+    data["github"]["repos"][0]["workflows"] = value
+    with pytest.raises(config.ConfigError, match="workflows must be a bool"):
+        parse(data)
+
+
+def test_a_repo_is_not_listed_for_workflows_unless_it_says_so():
+    data = copy.deepcopy(raw())
+    for entry in data["github"]["repos"]:
+        entry.pop("workflows", None)
+    assert not any(repo.workflows for repo in parse(data).repos)
+    data["github"]["repos"][0]["workflows"] = True
+    assert parse(data).repos[0].workflows is True
 
 
 def test_a_stage_names_its_harness_and_one_without_runs_claude_p():

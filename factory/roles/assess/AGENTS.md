@@ -274,9 +274,11 @@ answer.
       repository; the issue has no work doc (`work/<number>-*.md` on the default branch: an
       effort with one is an interactive session's); its first step is not the operator's;
       and no file it changes is under a `.claude/` directory at any depth (Claude Code
-      refuses an agent's edits there), under `.github/workflows/` (the stage's token may
-      not push it), or under `work/` or `docs/_agent/` at the repository's root (the stage's
-      git script refuses both: they are an interactive session's to write). An image's
+      refuses an agent's edits there), under `work/` or `docs/_agent/` at the repository's
+      root (the stage's git script refuses both: they are an interactive session's to
+      write), or under `.github/workflows/` in a repository without `workflows = true` in
+      `factory/factory.toml` (the stage's token may push a workflow only in a repository
+      listed so; in one that is, a workflow is a file like any other). An image's
       digest bump in homelab is not a second repository when the image is in `[[chain.images]]` of `factory/factory.toml` (a satellite's, and
       factory-board's since homelab#3864): Renovate opens that bump and the factory merges
       it, so an issue whose only homelab part is that bump is `work` in the image's own
@@ -304,8 +306,8 @@ answer.
       (`why` `repositories`, or `size` when it is one repository) and no `session` item. The plan stage splits the issue
       into an Order list ([Handing an issue to the plan stage](#handing-an-issue-to-the-plan-stage)).
     - No check failed but the gate fails on anything else (a work doc, a file under
-      `.claude/`, `.github/workflows/`, `work/` or `docs/_agent/`, a first step that is the
-      operator's), whatever its size or repositories: `plan`, with one `session` item whose
+      `.claude/`, `work/` or `docs/_agent/`, one under `.github/workflows/` in a repository
+      without `workflows = true`, a first step that is the operator's), whatever its size or repositories: `plan`, with one `session` item whose
       `prompt` is one line a fresh session can start from: the issue, what to plan or which
       step of its work doc is next, what you found.
     - Only `located` failed: read further first. If it still can't be located without the
@@ -523,7 +525,8 @@ operator's item is needed. Its fields:
 
 The rest still goes to the operator as a `session` item, with no `plan` field, whatever the
 issue's size or repositories: an issue with a work doc, a change under `.claude/`,
-`.github/workflows/`, `work/` or `docs/_agent/`, a first step that is the operator's,
+`work/` or `docs/_agent/`, one under `.github/workflows/` in a repository without
+`workflows = true` in `factory/factory.toml`, a first step that is the operator's,
 `located` still failing after reading further, a sub-issue whose link was refused, and an
 issue to revise with the operator (step 9).
 
@@ -550,7 +553,8 @@ head and the block's reason (the review's comment has all of it). File the issue
 needs, as below, for the version the pull request is at now, with a done-when that names
 that version and what the fix changes. Nothing is pushed to the bot's branch; the bot closes
 its pull request once the update is on the default branch. A fix that would change
-`.github/workflows/` is `operator` with one `decision` item instead. If the pull request is
+`.github/workflows/` in a repository without `workflows = true` in `factory/factory.toml` is
+`operator` with one `decision` item instead. If the pull request is
 closed or merged, file nothing and say so. While the issue you file is open, the bump gets
 no new review or decision (`dependencies.fixing` reads the plain line `issue.py file` ends
 the issue with), so close it only when the fix is merged or not wanted.

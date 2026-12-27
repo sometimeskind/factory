@@ -46,6 +46,9 @@ TOKEN_REPOS = ("item", "item-and-homelab", "all")
 # A repo a run reads beside those, with a second token that is `contents: read` on it alone
 # (homelab#4306): the repo of the item's issue, when the item's token does not reach it.
 TOKEN_READS = ("issue-repo",)
+# Where a stage's token may also push under .github/workflows/ (homelab#4109): only when the
+# item's repo has `workflows = true` in [[github.repos]].
+TOKEN_WORKFLOWS = ("listed-repos",)
 # The repository permissions GitHub accepts on an installation token, with their levels (the
 # `app-permissions` schema of GitHub's REST API description, read 2026-11-26). Organization
 # and account permissions are refused too: no stage needs one.
@@ -102,6 +105,11 @@ class Repo:
     # terraform-apply item per module, as `hand_applied` does, and its deploy-check waits on
     # them, but does not name them: the run still looks for the change (#3857).
     cluster_applied: tuple[tuple[str, str], ...] = ()
+    # A run whose stage says `workflows = "listed-repos"` may change .github/workflows/ here.
+    # Such a change runs on its branch before any review, with the repo's Actions secrets, so
+    # those are checked before this is set (homelab#4109,
+    # docs/notes/work-pushes-workflows-in-listed-repos.md).
+    workflows: bool = False
 
 
 # The Terraform root modules the board's terraform-apply item takes: homelab's, and silhouette,
@@ -177,6 +185,8 @@ class TokenSpec:
     permissions: Mapping[str, str]
     # One of TOKEN_READS, or None: the run reads no repo but its token's.
     reads: str | None = None
+    # One of TOKEN_WORKFLOWS, or None: the token never has `workflows: write`.
+    workflows: str | None = None
 
 
 @dataclass(frozen=True)
@@ -342,21 +352,36 @@ def _hour(table: dict, name: str, key: str) -> time:
 
 
 def _token(where: str, table: dict) -> TokenSpec:
-    _take(table, f"{where} token", {"repos": str, "permissions": dict, "reads": str}, optional=frozenset({"reads"}))
+    _take(
+        table,
+        f"{where} token",
+        {"repos": str, "permissions": dict, "reads": str, "workflows": str},
+        optional=frozenset({"reads", "workflows"}),
+    )
     if table["repos"] not in TOKEN_REPOS:
         raise ConfigError(f"[{where} token] repos must be one of: {', '.join(TOKEN_REPOS)}")
     if "reads" in table and table["reads"] not in TOKEN_READS:
         raise ConfigError(f"[{where} token] reads must be one of: {', '.join(TOKEN_READS)}")
+    if "workflows" in table and table["workflows"] not in TOKEN_WORKFLOWS:
+        raise ConfigError(f"[{where} token] workflows must be one of: {', '.join(TOKEN_WORKFLOWS)}")
+    # A token has one set of permissions for all its repos: one that reaches a second repo
+    # would carry the listed repo's grant there.
+    if "workflows" in table and table["repos"] != "item":
+        raise ConfigError(f"[{where} token] workflows needs repos = \"item\"")
     # GitHub reads a token call without permissions as "all the App has": never that.
     if not table["permissions"]:
         raise ConfigError(f"[{where} token.permissions] names no permission")
     for permission, level in table["permissions"].items():
+        if permission == "workflows":
+            raise ConfigError(f"[{where} token.permissions] workflows is granted per repo: [{where} token] workflows")
         if permission not in TOKEN_PERMISSIONS:
             raise ConfigError(f"[{where} token.permissions] {permission} is not a repository permission GitHub knows")
         if level not in TOKEN_PERMISSIONS[permission]:
             allowed = ", ".join(TOKEN_PERMISSIONS[permission])
             raise ConfigError(f"[{where} token.permissions] {permission} is {allowed}, not {level!r}")
-    return TokenSpec(table["repos"], MappingProxyType(dict(table["permissions"])), table.get("reads"))
+    return TokenSpec(
+        table["repos"], MappingProxyType(dict(table["permissions"])), table.get("reads"), table.get("workflows")
+    )
 
 
 # A model ID as the harness takes it on its command line: never an option.
@@ -609,14 +634,14 @@ def parse(data: dict, stages: dict[str, dict]) -> Config:
     for entry in github["repos"]:
         keys = {
             "name", "issues", "work_docs", "deploy_paths", "deploys_through", "merge", "hand_applied", "session_paths",
-            "approve_every_pr", "cluster_applied",
+            "approve_every_pr", "cluster_applied", "workflows",
         }
         extra = sorted(set(entry) - keys)
         if extra or "name" not in entry:
             raise ConfigError(f"[[github.repos]] needs name and has unknown key(s): {extra}")
         if "deploy_paths" in entry and "deploys_through" in entry:
             raise ConfigError(f"[[github.repos]] {entry['name']} has both deploy_paths and deploys_through")
-        for flag in ("merge", "approve_every_pr"):
+        for flag in ("merge", "approve_every_pr", "workflows"):
             if type(entry.get(flag, False)) is not bool:
                 raise ConfigError(f"[[github.repos]] {entry['name']} {flag} must be a bool")
         deploy_paths = tuple(entry.get("deploy_paths", ()))
@@ -654,6 +679,7 @@ def parse(data: dict, stages: dict[str, dict]) -> Config:
                 tuple(session_paths),
                 entry.get("approve_every_pr", False),
                 tuple(sorted(cluster_applied.items())),
+                entry.get("workflows", False),
             )
         )
     if len({repo.name for repo in repos}) != len(repos):

@@ -34,10 +34,11 @@ type = "normal"
 name = "lima"
 type = "urgent"
 
-# The item's repo only. No workflows (GitHub refuses a push under .github/workflows/ from
-# such a token) and statuses read only (the verdict is the orchestrator's to write). Checks
-# and statuses read are what `gh pr checks` (statusCheckRollup) and `gh run watch` need to
-# wait for CI, as the role says (#3307).
+# The item's repo only. `workflows: write`, without which GitHub refuses a push under
+# .github/workflows/, is added for a repo with `workflows = true` in factory.toml and for no
+# other (homelab#4109); it is never a permission below. Statuses read only (the verdict is
+# the orchestrator's to write). Checks and statuses read are what `gh pr checks`
+# (statusCheckRollup) and `gh run watch` need to wait for CI, as the role says (#3307).
 #
 # No `issues` permission: a run reads its issue from the kit's issues/ (homelab#3265), and in
 # a private repo `gh issue view` and `gh issue list` are refused, as the role says
@@ -49,6 +50,7 @@ type = "urgent"
 [token]
 repos = "item"
 reads = "issue-repo"
+workflows = "listed-repos"
 
 [token.permissions]
 contents = "write"

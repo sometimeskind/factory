@@ -73,6 +73,48 @@ def test_a_deploy_check_reaches_its_prs_repo_and_homelab():
     assert body("deploy-check", pr_item("deploy-check", merge_sha=MERGE))["repositories"] == ["homelab"]
 
 
+# --- a push under .github/workflows/ (homelab#4109) ---
+
+PUSHING = dataclasses.replace(STAGES["work"], token=dataclasses.replace(STAGES["work"].token, workflows="listed-repos"))
+LISTED = dataclasses.replace(CFG, repos=tuple(dataclasses.replace(repo, workflows=repo.name == HOMELAB) for repo in CFG.repos))
+
+
+def test_a_work_item_in_a_listed_repo_may_push_a_workflow():
+    for item in (work_item(), pr_item("work", cause="conflict")):
+        assert tokens.body(PUSHING, item, LISTED) == {
+            "repositories": ["homelab"],
+            "permissions": {**STAGES["work"].token.permissions, "workflows": "write"},
+        }
+
+
+def test_no_other_item_gets_the_workflows_permission():
+    # A repo that is not listed, an issue in a listed one notwithstanding.
+    assert "workflows" not in tokens.body(PUSHING, work_item(repo=MUSIC), LISTED)["permissions"]
+    # No repo listed.
+    assert "workflows" not in tokens.body(PUSHING, work_item(), CFG)["permissions"]
+    # A stage that does not opt in.
+    assert "workflows" not in tokens.body(STAGES["work"], work_item(), LISTED)["permissions"]
+    assert "workflows" not in tokens.body(STAGES["assess"], assess_item(101), LISTED)["permissions"]
+
+
+def test_a_token_that_reaches_an_unlisted_repo_too_gets_no_workflows_permission():
+    # The config refuses such a stage; the body does not rely on it.
+    wide = dataclasses.replace(PUSHING, token=dataclasses.replace(PUSHING.token, repos="item-and-homelab"))
+    asked = tokens.body(wide, work_item(repo=MUSIC), LISTED)
+    assert asked["repositories"] == ["homelab", "music-pipeline"] and "workflows" not in asked["permissions"]
+
+
+def test_a_renewal_keeps_the_workflows_permission():
+    requests = []
+
+    def call(request):
+        requests.append(request)
+        return granted(request)
+
+    token = tokens.renew([HOMELAB], {"contents": "write", "workflows": "write", "metadata": "read"}, call)
+    assert requests[0]["permissions"]["workflows"] == "write" and token.permissions["workflows"] == "write"
+
+
 # --- a repo the run only reads (homelab#4306) ---
 
 READING = dataclasses.replace(STAGES["work"], token=dataclasses.replace(STAGES["work"].token, reads="issue-repo"))
