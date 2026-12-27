@@ -13,6 +13,9 @@ the tests use a fake.
   the repo with issues = true), `all` (every repo in [[github.repos]]). An item's repo must
   be one of those: it is board data, and must not widen a token to a repo the factory
   doesn't know.
+- `workflows: write` is never among the stage's own permissions: a stage whose `[token]` says
+  `workflows = "listed-repos"` gets it for an item whose repo has `workflows = true` in
+  [[github.repos]], and for no other (homelab#4109).
 - GitHub's answer is checked against the body: a permission or a repo the call did not ask
   for (but `metadata: read`, which every token carries) refuses the token.
 - A stage without a `[token]` gets none.
@@ -106,10 +109,12 @@ def body(stage: Stage, item: dict[str, Any], cfg: Config) -> dict[str, Any]:
     owners = {repo.split("/", 1)[0] for repo in repos}
     if len(owners) != 1:
         raise TokenError(f"one installation has one owner, and the token would reach {sorted(owners)}")
-    return {
-        "repositories": [repo.split("/", 1)[1] for repo in repos],
-        "permissions": dict(stage.token.permissions),
-    }
+    permissions = dict(stage.token.permissions)
+    listed = {repo.name for repo in cfg.repos if repo.workflows}
+    # Every repo the token reaches is listed, not only the item's: the permission is for all.
+    if stage.token.workflows == "listed-repos" and set(repos) <= listed:
+        permissions["workflows"] = "write"
+    return {"repositories": [repo.split("/", 1)[1] for repo in repos], "permissions": permissions}
 
 
 def read_repo(stage: Stage, item: dict[str, Any], cfg: Config) -> str | None:

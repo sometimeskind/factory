@@ -57,6 +57,11 @@ session_paths = [
   "talos/", "helm/", "backblaze/", "desec/", "cloudflare/", "tailscale/", "hetzner/", "uptimerobot/",
 ]
 merge = true
+# A work run may change .github/workflows/ here (homelab#4109). Its workflow runs on the branch
+# before any review, so a repo gets this only once the operator has confirmed in its Settings
+# that it has no repository secret for Actions, and that each environment with a secret deploys
+# from the default branch alone (docs/notes/work-pushes-workflows-in-listed-repos.md).
+workflows = true
 
 [[github.repos]]
 name = "sometimeskind/document-pipeline"

@@ -1165,6 +1165,10 @@ class SystemdRunner:
             # The repo the run only reads (homelab#4306): the setup clones it whole, with the
             # read token. Not in a manifest without one, which is as it was.
             manifest["clone_read"] = list(run.read_token.repositories)
+        if run.github_token is not None and run.github_token.permissions.get("workflows") == "write":
+            # The run may change .github/workflows/ (homelab#4109): what GitHub granted, not what
+            # the config asks for. The work role's git_work.py withholds the path without it.
+            manifest["workflows"] = True
         if home:
             manifest["resumes"] = home
             # Whether the session goes on, or a new one starts in the parked directory.

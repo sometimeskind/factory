@@ -10,7 +10,7 @@ The notes: [board-is-not-a-tracker](notes/board-is-not-a-tracker.md),
 [factory-runs-as-own-user](notes/factory-runs-as-own-user.md),
 [factory-tuning-register](notes/factory-tuning-register.md),
 [verdict-written-by-the-tick](notes/verdict-written-by-the-tick.md),
-[work-never-pushes-workflows](notes/work-never-pushes-workflows.md).
+[work-pushes-workflows-in-listed-repos](notes/work-pushes-workflows-in-listed-repos.md).
 
 ## The factory's tick
 

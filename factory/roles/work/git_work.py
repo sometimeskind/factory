@@ -27,8 +27,9 @@ script, which changes the one clone the run's item names and pushes one branch:
 
 Nothing else of git is reachable: no option, no remote, no ref is an argument. A path is
 inside the clone, never under `.git/`, and never under a directory the factory's runs do
-not write (WITHHELD). git runs with no hook, no pager, no editor, no signing and no
-filesystem monitor, so nothing in the clone is run by it.
+not write (WITHHELD, and WORKFLOWS unless the kit's manifest allows it). git runs with no
+hook, no pager, no editor, no signing and no filesystem monitor, so nothing in the clone is
+run by it.
 
 The clone and the branch are never arguments: they come from `kit/item.json`, beside this
 file's directory, which the unit mounts read-only. Standard library only; `git` and `gh` are
@@ -47,9 +48,11 @@ REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/([A-Za-z0-9_][A-Za-z0-9._-]{0,
 BRANCH = re.compile(r"fix/loop-[1-9][0-9]{0,8}")
 DEFAULT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
 RUN_ID = re.compile(r"work-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6}")
-# Work docs and agent lessons are an interactive session's to write, and a push under
-# .github/workflows/ is refused by GitHub for a run's token anyway.
-WITHHELD = ("work", "docs/_agent", ".github/workflows")
+# Work docs and agent lessons are an interactive session's to write.
+WITHHELD = ("work", "docs/_agent")
+# Withheld too, unless the manifest says the run's token may push it (homelab#4109): a workflow
+# on a branch runs before any review, so only a repo whose Actions secrets were checked is listed.
+WORKFLOWS = ".github/workflows"
 MESSAGE_MAX = 5000
 # The App's identity, as its interactive sessions commit.
 # The clone's own config, as `git clone --filter=blob:none` and this script's `switch` leave
@@ -103,6 +106,8 @@ class Work:
         self.run_id = manifest.get("run_id") if isinstance(manifest, dict) else None
         if not isinstance(self.run_id, str) or not RUN_ID.fullmatch(self.run_id):
             raise Refused("the manifest names no work run")
+        # Only `true` itself allows it: a manifest without the key withholds the workflows.
+        self.withheld = WITHHELD if manifest.get("workflows") is True else (*WITHHELD, WORKFLOWS)
         self.repo = fields.get("repo")
         named = REPO.fullmatch(self.repo) if isinstance(self.repo, str) else None
         if not named:
@@ -208,7 +213,7 @@ class Work:
             parent = (clone / path).parent.resolve() if path.parts else clone
             if parent != clone and clone not in parent.parents:
                 raise Refused(f"{text} is outside the clone")
-            for withheld in WITHHELD:
+            for withheld in self.withheld:
                 if relative == withheld or relative.startswith(f"{withheld}/"):
                     raise Refused(f"{withheld}/ is not a work run's to change")
             kept.append(relative)
@@ -279,13 +284,13 @@ def add(work: Work, given: list[str]) -> str:
     staged = work.git("diff", "--staged", "--name-only", "--no-renames", "--no-ext-diff").stdout.split("\n")
     # A directory's add may have swept a withheld path in: nothing the run changed of those
     # is ever staged.
-    swept = [name for name in staged if name and any(name == w or name.startswith(f"{w}/") for w in WITHHELD)]
+    swept = [name for name in staged if name and any(name == w or name.startswith(f"{w}/") for w in work.withheld)]
     if swept:
         # A merge of the default branch (`sync`) stages that branch's own changes to them (a
         # `work/` file it deleted): those stay, or the merge commit would revert them. Only a
         # path staged otherwise than `origin/<default>` has it is the run's change. The
         # pathspecs are the withheld directories, so the two lists name a path alike.
-        theirs = work.git("diff", "--staged", "--name-only", "--no-renames", "--no-ext-diff", f"origin/{work.default()}", "--", *WITHHELD)
+        theirs = work.git("diff", "--staged", "--name-only", "--no-renames", "--no-ext-diff", f"origin/{work.default()}", "--", *work.withheld)
         changed = set(theirs.stdout.split("\n"))
         swept = [name for name in swept if name in changed]
     if swept:

@@ -254,6 +254,42 @@ def test_a_directory_s_add_never_stages_a_withheld_path(run_dir, capsys):
     assert git(clone, "diff", "--staged", "--name-only") == "a.txt"
 
 
+def allow_workflows(run_dir, value=True):
+    (run_dir / "kit" / "manifest.json").write_text(json.dumps({"run_id": RUN, "workflows": value}))
+
+
+def test_a_run_whose_token_may_push_workflows_changes_them(run_dir, capsys):
+    """homelab#4109: the manifest says so, and what else is withheld stays so."""
+    clone = run_dir / "repos" / "widgets"
+    allow_workflows(run_dir)
+    assert call(run_dir, ["start"]) == 0
+    (clone / ".github" / "workflows" / "ci.yml").write_text("two\n")
+    assert call(run_dir, ["add", ".github/workflows/ci.yml"]) == 0
+    assert git(clone, "diff", "--staged", "--name-only") == ".github/workflows/ci.yml"
+    assert call(run_dir, ["restore", ".github/workflows/ci.yml"]) == 0
+    (clone / ".github" / "workflows" / "new.yml").write_text("new\n")
+    assert call(run_dir, ["add", "."]) == 0
+    assert git(clone, "diff", "--staged", "--name-only") == ".github/workflows/new.yml"
+    assert call(run_dir, ["rm", ".github/workflows/ci.yml"]) == 0
+    (clone / "work" / "plan.md").write_text("changed\n")
+    capsys.readouterr()
+    assert call(run_dir, ["add", "work/plan.md"]) == 2 and call(run_dir, ["add", "."]) == 2
+    assert "work/plan.md" in capsys.readouterr().err
+    assert git(clone, "diff", "--staged", "--name-only").split() == [".github/workflows/ci.yml", ".github/workflows/new.yml"]
+
+
+@pytest.mark.parametrize("value", [False, None, "true", 1, "write", {}])
+def test_only_true_in_the_manifest_allows_a_workflow(run_dir, capsys, value):
+    clone = run_dir / "repos" / "widgets"
+    allow_workflows(run_dir, value)
+    assert call(run_dir, ["start"]) == 0
+    (clone / ".github" / "workflows" / "ci.yml").write_text("two\n")
+    capsys.readouterr()
+    for argv in (["add", ".github/workflows/ci.yml"], ["add", "."], ["rm", ".github/workflows/ci.yml"]):
+        assert call(run_dir, argv) == 2 and ".github/workflows" in capsys.readouterr().err
+    assert git(clone, "diff", "--staged", "--name-only") == ""
+
+
 def test_a_symlinked_directory_does_not_lead_out_of_the_clone(run_dir, capsys):
     clone = run_dir / "repos" / "widgets"
     assert call(run_dir, ["start"]) == 0
