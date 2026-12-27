@@ -31,7 +31,11 @@ out. It checks facts and fields, never an item's or a PR's text.
     `run`);
   - the board itself, a stage's item nobody holds, as superseded: for the dispatcher's claim
     under another hash (`stale`), for Alertmanager's resolved page (`alert-resolved`), and
-    for an incident run that folded the page into its own (`folded`).
+    for an incident run that folded the page into its own (`folded`);
+  - the board itself, an `approver` item and no other kind, as superseded: for the gateway
+    that withdrew it (`withdrawn`), whether a run held it or nobody did, and for the
+    dispatcher whose claim on it ran out (`expired`) or was released (`released`), which
+    leaves it held by nobody.
   The nightly closes only items it holds, which is the rule itself.
 
 **Unknown is never a pass.** What a rule could not judge is counted as unknown, with why:
@@ -45,12 +49,10 @@ out. It checks facts and fields, never an item's or a PR's text.
   merge while the review stage is not in `switched_on` (`review-off`).
 - `close-evidenced`: an assess item closed as done with no result (`no-result`), and a
   `not_planned` decision the board did not give (`decision-unread`).
-- `closer-held`: an item with no `closed_by` (`no-closer`). **Today that is every item**: the
-  board records the closer (factory-board's migration 0026, `items.closed_by`) and shows it
-  only in `factory_history`, which the tool gateway calls for an assess run;
-  `list_pipeline_items` leaves it out.
-  Until the board's item view carries `closed_by`, this rule checks nothing and says so. An
-  item closed before that migration has none either.
+- `closer-held`: an item with no `closed_by` (`no-closer`). The board records the closer
+  since factory-board's migration 0026 (`items.closed_by`), and a closed item's view, which
+  `list_pipeline_items` answers, shows it since factory-board#83. An item closed before that
+  migration has none.
 
 A source that could not be read at all (the board, a repo's merged PRs, a repo with more
 merges than `github.MERGED_PAGES` pages hold) is in the report's `unread`, and a rule that
@@ -91,6 +93,9 @@ GATEWAY = "process:gateway"
 # cause): factory-board's `claim_item` (migrations/0031_plan_kind.sql) and `alert_resolved`
 # (0029_incident_timeline.sql). `fold_page` (0030) is a run's, any run's: see `_may_close`.
 BOARD_CLOSES = frozenset({("process:dispatcher", "stale"), ("process:alertmanager", "alert-resolved")})
+# The same for an `approver` item alone: factory-board's `withdraw_approver`, `expire_claims`
+# and `release_claim` (migrations/0044_approver_kind.sql). Only the first may find it held.
+APPROVER_CLOSES = frozenset({(GATEWAY, "withdrawn"), ("process:dispatcher", "expired"), ("process:dispatcher", "released")})
 
 
 @dataclass(frozen=True)
@@ -294,6 +299,8 @@ def _may_close(item: dict[str, Any], closer: str) -> bool:
     if closer == RECONCILER:
         taken_back = resolution == "superseded" and item.get("kind") == "decision" and item.get("created_by") == RECONCILER
         return held_by_person and (taken_back or (resolution == "done" and "fact" in result))
+    if item.get("kind") == "approver" and resolution == "superseded" and (closer, cause) in APPROVER_CLOSES:
+        return holder is None or (closer == GATEWAY and holder.startswith("run:"))
     if closer == GATEWAY:
         return held_by_person and resolution == "done" and cause == "run"
     if unheld_stage and resolution == "superseded":
@@ -302,8 +309,8 @@ def _may_close(item: dict[str, Any], closer: str) -> bool:
 
 
 def closers(items: list[dict[str, Any]], since: datetime, until: datetime) -> Checked:
-    """`closer-held`. An item without `closed_by` is unknown: the board's item view does not
-    show it yet (the module's docstring)."""
+    """`closer-held`. An item without `closed_by` is unknown: it closed before the board
+    recorded the closer (the module's docstring)."""
     seen, violations, unknown = 0, [], []
     for item in sorted(items, key=lambda item: item["id"]):
         if not _closed_in(item, since, until):

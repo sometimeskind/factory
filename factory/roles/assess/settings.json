@@ -40,7 +40,9 @@
       "Edit(result.json)",
       "mcp__grafana__grafana_search",
       "mcp__grafana__grafana_execute",
-      "mcp__gateway__factory_history"
+      "mcp__gateway__factory_history",
+      "mcp__gateway__request_action",
+      "mcp__gateway__web-fetch"
     ],
     "deny": [
       "Agent",
@@ -57,7 +59,7 @@
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Write|Edit|MultiEdit|NotebookEdit|Bash",
+        "matcher": "Write|Edit|MultiEdit|NotebookEdit|Bash|mcp__gateway__request_action|mcp__gateway__web-fetch",
         "hooks": [
           {
             "type": "command",

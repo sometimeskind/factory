@@ -22,7 +22,9 @@
       "Write(order.md)",
       "Edit(order.md)",
       "Write(result.json)",
-      "Edit(result.json)"
+      "Edit(result.json)",
+      "mcp__gateway__request_action",
+      "mcp__gateway__web-fetch"
     ],
     "deny": [
       "Agent",
@@ -41,7 +43,7 @@
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Write|Edit|MultiEdit|NotebookEdit|Bash",
+        "matcher": "Write|Edit|MultiEdit|NotebookEdit|Bash|mcp__gateway__request_action|mcp__gateway__web-fetch",
         "hooks": [
           {
             "type": "command",

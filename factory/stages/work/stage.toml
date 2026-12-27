@@ -11,9 +11,13 @@ cap_minutes = 180
 # kube-system/factory-agent): its unit checks the kubeconfig before the agent starts.
 kubectl = true
 
-# The run reads Prometheus, alert state and Loki through the Grafana gate, its one MCP
+# The run reads Prometheus, alert state and Loki through the Grafana gate, an MCP
 # server (#3275, docs/README.md "Grafana in a run").
 grafana = true
+
+# The run may ask the tool gateway for the web, and for nothing else there (homelab#4576;
+# docs/README.md, "The tool gateway in a run"). It starts and goes on without a gateway.
+gateway = true
 
 # A run is a background session, `claude --bg`, not `claude -p` (#3242): on this subscription
 # -p used the 5-hour window about 2.4 times as fast for the same cached tokens (the spike of
@@ -34,6 +38,10 @@ type = "urgent"
 # such a token) and statuses read only (the verdict is the orchestrator's to write). Checks
 # and statuses read are what `gh pr checks` (statusCheckRollup) and `gh run watch` need to
 # wait for CI, as the role says (#3307).
+#
+# No `issues` permission: a run reads its issue from the kit's issues/ (homelab#3265), and in
+# a private repo `gh issue view` and `gh issue list` are refused, as the role says
+# (homelab#4585).
 #
 # An issue in another repo than the one the run changes (homelab#4306): the run also gets a
 # clone of the issue's repo, made with a second token that is contents: read on that repo

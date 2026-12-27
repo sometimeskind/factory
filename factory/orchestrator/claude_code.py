@@ -18,8 +18,9 @@ phase 0 tested (homelab#3001; docs/README.md, "The runner"):
   else needs an allow rule; the run directory is the working directory, so its clones are in
   reach and nothing outside is.
 - `--strict-mcp-config`: no MCP server but the run's own `--mcp-config`, so never the board.
-  A stage with `grafana = true` gets `kit/mcp.json`, the Grafana gate's socket (#3275,
-  docs/README.md, "Grafana in a run"); a stage without starts with no server at all.
+  `kit/mcp.json` names the Grafana gate's socket for a stage with `grafana = true` (#3275,
+  docs/README.md, "Grafana in a run") and the tool gateway's bridge for a run with
+  `gateway` (homelab#3991, "The tool gateway in a run"); with neither there is no server.
 - `--tools` and `--exclude-dynamic-system-prompt-sections`, for a stage whose `stage.toml` has
   `tools` or `static_system_prompt` (homelab#3890): only the built-in tools the role uses, on
   top of the role's denies. Without `ToolSearch` among them the MCP tools are loaded at the
@@ -63,7 +64,8 @@ class AgentJob:
     # A model in place of the role's (`--model`, which wins over the settings file's): the
     # stage's fallback while the role's model is past its usage limit (#3235). None: the role's.
     model: str | None = None
-    # The run's MCP config (`kit/mcp.json`: the Grafana gate, #3275), or None for no server.
+    # The run's MCP config (`kit/mcp.json`: the Grafana gate, #3275, and the tool gateway,
+    # homelab#3991), or None for no server.
     mcp_config: str | None = None
     # The built-in tools the session has at all (`--tools`, homelab#3890). Empty: Claude Code's
     # default set. MCP tools are not built-ins: they come with `mcp_config` either way.

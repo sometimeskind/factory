@@ -21,7 +21,10 @@ at the evidence, never quote it), and this module is its check, in three places:
   is one `git_read.py` command and nothing else sends nothing, whatever it searches for:
   only its own text is checked (homelab#4373). A request to the tool gateway
   (`request_action`, homelab#4526) is prose too: the board keeps its target and its
-  justification. Only a role that allows the tool has it in its hook's matcher.
+  justification. So is a page the gateway is told to fetch (`web-fetch`, homelab#4576): the
+  URL goes out to its host. Both are read as written and percent-decoded, so an encoded
+  address or copy is refused as a plain one is. Only a role that allows the tools has them
+  in its hook's matcher.
 - `check_result`, from the runner, as `core`, on the collected `result.json` and record,
   so a result is checked by something the run can't change.
 
@@ -41,6 +44,7 @@ import sys
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 WINDOW = 8
 HASH_BYTES = 8
@@ -56,6 +60,12 @@ CONFIG = "egress.json"
 GRAFANA_TOOL = "mcp__grafana__grafana_execute"
 # A run's request for an action, whose text the tool gateway hands to the board.
 REQUEST_TOOL = "mcp__gateway__request_action"
+# A page the tool gateway fetches for a run under a grant (homelab#4576): its URL leaves the network.
+FETCH_TOOL = "mcp__gateway__web-fetch"
+# The gateway's tools whose every text is checked as prose, and what a refusal calls the call.
+GATEWAY_PROSE = {REQUEST_TOOL: "request", FETCH_TOOL: "fetch"}
+# How many times over a text of theirs is percent-decoded. One encoded deeper is refused.
+DECODE_MAX = 5
 
 # An image reference that carries a digest, `repository[:tag]@sha256:<64 hex>`, is one word
 # (homelab#4523): split up it is eight or more, so naming an image the run saw would be a copy.
@@ -148,6 +158,34 @@ def verdict(text: str, critical: set[bytes], other: set[bytes], prose: bool) -> 
         found = shapes(text)
         if found:
             return f"it holds {' and '.join(found)}"
+    return None
+
+
+def readings(text: str) -> list[str] | None:
+    """The text as a URL or a query may be read: as written, then percent-decoded until nothing
+    changes, each also with `+` as the space a query writes it for, and on one line, since an
+    encoded line break ends no line of a URL. None when it is encoded more than DECODE_MAX
+    times over."""
+    found = [text]
+    for _ in range(DECODE_MAX + 1):
+        found += [" ".join(text.split()), " ".join(text.replace("+", " ").split())]
+        decoded = unquote(text)
+        if decoded == text:
+            return found
+        text = decoded
+    return None
+
+
+def sent_verdict(texts: Iterable[str], critical: set[bytes], other: set[bytes]) -> str | None:
+    """Why a call to the tool gateway with these texts may not go out, or None."""
+    for text in texts:
+        found = readings(text)
+        if found is None:
+            return f"it is percent-encoded more than {DECODE_MAX} times over, so it can't be read"
+        for reading in found:
+            why = verdict(reading, critical, other, prose=True)
+            if why is not None:
+                return why
     return None
 
 
@@ -538,10 +576,10 @@ def check(event: dict[str, Any], run_dir: Path) -> str | None:
             critical = critical - shingles(_before(path))
         why = verdict(text, critical, other, prose=not code)
         return None if why is None else f"{name} can't be written: {why}"
-    if tool == REQUEST_TOOL:
+    if tool in GATEWAY_PROSE:
         # Every text of the call, whatever its field is called.
-        why = verdict("\n".join(_strings(tool_input)), critical, other, prose=True)
-        return None if why is None else f"this request can't be sent: {why}"
+        why = sent_verdict(_strings(tool_input), critical, other)
+        return None if why is None else f"this {GATEWAY_PROSE[tool]} can't be sent: {why}"
     if tool == "Bash":
         command = tool_input.get("command", "")
         if not isinstance(command, str):

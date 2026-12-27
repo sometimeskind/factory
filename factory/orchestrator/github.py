@@ -300,7 +300,8 @@ class PullRequest:
     # The changed paths, and whether that is all of them (GitHub gives the first 100).
     files: tuple[str, ...]
     files_complete: bool
-    # The numbers of the issues it references, in the repo whose issues are assessed.
+    # The numbers of the issues it references, in the repo whose issues are assessed: those
+    # its body names first, in its order (`_referenced`).
     issues: tuple[int, ...]
     merged_at: datetime | None
     closed_at: datetime | None
@@ -557,8 +558,9 @@ def _issue(repo: str, node: dict, docs: list[dict]) -> Issue:
     )
 
 
-def body_refs(body: str | None, repo: str, issue_repo: str) -> set[int]:
-    """The issues of `issue_repo` that a PR body in `repo` names after a keyword.
+def body_refs(body: str | None, repo: str, issue_repo: str) -> list[int]:
+    """The issues of `issue_repo` that a PR body in `repo` names after a keyword, each once,
+    first mention first.
 
     In the issue repo itself a bare `#12` counts; anywhere else the reference must name the
     repo (`homelab#12` or `owner/homelab#12`), since a bare number is that repo's own.
@@ -571,7 +573,15 @@ def body_refs(body: str | None, repo: str, issue_repo: str) -> set[int]:
     lists = re.compile(rf"{_KEYWORD}((?:{ref})(?:(?:\s*,\s*|\s+and\s+)(?:{ref}))*)", re.IGNORECASE)
     one = re.compile(ref, re.IGNORECASE)
     text = _CODE.sub(" ", body or "")
-    return {int(number) for found in lists.finditer(text) for number in one.findall(found.group(1))}
+    return list(dict.fromkeys(int(number) for found in lists.finditer(text) for number in one.findall(found.group(1))))
+
+
+def _referenced(body: str | None, closing: Collection[int], repo: str, issue_repo: str) -> list[int]:
+    """The issues a PR references, in the order every cap and every "first issue" takes them
+    (homelab#4588): those its body names after a keyword, first mention first, then those of
+    GitHub's closing references (`closing`) that it does not name so, by number. A PR's own
+    issue opens its body, and is usually newer, so higher, than the others it mentions."""
+    return list(dict.fromkeys([*body_refs(body, repo, issue_repo), *sorted(closing)]))
 
 
 def _checks(node: dict) -> str:
@@ -674,10 +684,11 @@ def _withdrawn(dismissals: list[dict], head: str) -> set[str]:
 
 def _pr(repo: str, node: dict, issue_repo: str) -> PullRequest:
     head = node["headRefOid"]
-    issues = body_refs(node.get("body"), repo, issue_repo)
-    for closing in (node.get("closingIssuesReferences") or {}).get("nodes") or []:
-        if closing["repository"]["nameWithOwner"] == issue_repo:
-            issues.add(closing["number"])
+    closing = [
+        linked["number"]
+        for linked in (node.get("closingIssuesReferences") or {}).get("nodes") or []
+        if linked["repository"]["nameWithOwner"] == issue_repo
+    ]
     reviews = (node.get("latestOpinionatedReviews") or {}).get("nodes") or []
     dismissals = (node.get("dismissals") or {}).get("nodes") or []
     files = node["files"] or {"totalCount": 0, "nodes": []}
@@ -702,7 +713,7 @@ def _pr(repo: str, node: dict, issue_repo: str) -> PullRequest:
         approval_withdrawn_by=frozenset(_withdrawn(dismissals, head)),
         files=tuple(entry["path"] for entry in files["nodes"]),
         files_complete=files["totalCount"] <= len(files["nodes"]),
-        issues=tuple(sorted(issues)),
+        issues=tuple(_referenced(node.get("body"), closing, repo, issue_repo)),
         merged_at=_time(node.get("mergedAt")),
         closed_at=_time(node.get("closedAt")),
         merge_sha=(node.get("mergeCommit") or {}).get("oid"),
@@ -898,8 +909,10 @@ def issue_files(
     PR's body links the comment that shows its done-when rows met (homelab#3994).
 
     Which issues: the same as a deploy-check item's (`body_refs` on the PR body, and
-    GitHub's closing references), in the repo whose issues are assessed, the lowest
-    KIT_ISSUES_MAX numbers. An issue opened by anyone but a trusted author gets a file that
+    GitHub's closing references), in the repo whose issues are assessed. When there are more
+    than KIT_ISSUES_MAX, the first ones are kept: those the body names after a keyword, first
+    mention first, then GitHub's closing references by number (`_referenced`). So the issue
+    the body opens with always has its file. An issue opened by anyone but a trusted author gets a file that
     withholds its text: the reviewer measures the change against these files, so they hold
     only what assess would read. A PR that references none gets no file. A failed read
     raises: the run is not started on half its input.
@@ -912,13 +925,13 @@ def issue_files(
         return json.loads(done.stdout)
 
     pr = gh(["pr", "view", str(number), "--repo", repo, "--json", "body,closingIssuesReferences"])
-    numbers = body_refs(pr.get("body"), repo, issue_repo)
-    for closing in pr.get("closingIssuesReferences") or []:
-        named = closing.get("repository") or {}
+    closing = []
+    for linked in pr.get("closingIssuesReferences") or []:
+        named = linked.get("repository") or {}
         if f"{(named.get('owner') or {}).get('login')}/{named.get('name')}" == issue_repo:
-            numbers.add(closing["number"])
+            closing.append(linked["number"])
     files = {}
-    for issue in sorted(numbers)[:KIT_ISSUES_MAX]:
+    for issue in _referenced(pr.get("body"), closing, repo, issue_repo)[:KIT_ISSUES_MAX]:
         files |= issue_file(issue_repo, issue, trusted, run, comments=True)
     return files
 

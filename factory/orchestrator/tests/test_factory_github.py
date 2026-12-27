@@ -1084,8 +1084,8 @@ def test_the_issue_repo_may_be_spelled_out_there(tmp_path):
     assert open_pr(tmp_path, body="Refs sometimeskind/homelab#101").issues == (101,)
 
 
-def test_a_list_after_one_keyword_references_each(tmp_path):
-    assert open_pr(tmp_path, body="Refs #103, #101 and #102.\n\nCloses #90").issues == (90, 101, 102, 103)
+def test_a_list_after_one_keyword_references_each_in_the_order_the_body_names_them(tmp_path):
+    assert open_pr(tmp_path, body="Refs #103, #101 and #102.\n\nCloses #90, refs #101").issues == (103, 101, 102, 90)
 
 
 def test_a_number_without_a_keyword_is_no_reference(tmp_path):
@@ -1116,15 +1116,20 @@ def test_an_issue_github_links_as_closing_is_referenced(tmp_path):
     assert open_pr(tmp_path, body="Refs #101", closingIssuesReferences=linked).issues == (101, 105)
 
 
+def test_the_issues_the_body_names_come_before_githubs_links_which_go_by_number(tmp_path):
+    linked = {"nodes": [{"number": number, "repository": {"nameWithOwner": HOMELAB}} for number in (90, 105, 80, 101)]}
+    assert open_pr(tmp_path, body="Refs #105 and #101", closingIssuesReferences=linked).issues == (105, 101, 80, 90)
+
+
 def test_a_closing_link_to_another_repos_issue_is_not(tmp_path):
     linked = {"nodes": [{"number": 7, "repository": {"nameWithOwner": MUSIC}}]}
     assert open_pr(tmp_path, SATELLITE, body="", closingIssuesReferences=linked).issues == ()
 
 
 def test_body_refs_reads_the_same_grammar_directly():
-    assert body_refs("Closes #12 and #13", HOMELAB, HOMELAB) == {12, 13}
-    assert body_refs("Closes #12 and homelab#13", MUSIC, HOMELAB) == set()
-    assert body_refs("Closes homelab#13", MUSIC, HOMELAB) == {13}
+    assert list(body_refs("Closes #12 and #13", HOMELAB, HOMELAB)) == [12, 13]
+    assert list(body_refs("Closes #12 and homelab#13", MUSIC, HOMELAB)) == []
+    assert list(body_refs("Closes homelab#13", MUSIC, HOMELAB)) == [13]
 
 
 # --- the lookback on merged and closed PRs ---
@@ -1245,7 +1250,15 @@ def test_a_pr_that_references_no_issue_gets_no_file_and_asks_for_none():
     assert len(gh.calls) == 1
 
 
-def test_a_satellite_s_pr_names_the_issue_repo_and_only_the_lowest_five_are_read():
+@pytest.mark.parametrize("prose", ["Done before: closes #201, closes #202, closes #203, closes #204, closes #205, closes #206.", "A list of closed issues."])
+def test_the_issue_a_pr_opens_with_is_read_however_many_lower_ones_github_links(prose):
+    """homelab#4588: the cap took the lowest numbers, and the PR's own issue was the one cut."""
+    closing = [{"number": n, "repository": {"name": "homelab", "owner": {"login": "sometimeskind"}}} for n in range(201, 207)]
+    gh = FakeView({"body": f"Refs {HOMELAB}#900\n\n{prose}", "closingIssuesReferences": closing}, {n: an_issue() for n in (*range(201, 207), 900)})
+    assert list(github.issue_files(HOMELAB, 5, HOMELAB, TRUSTED, gh)) == [f"issues/{n}.md" for n in (900, 201, 202, 203, 204)]
+
+
+def test_a_satellite_s_pr_names_the_issue_repo_and_only_the_first_five_are_read():
     body = "Refs homelab#1, homelab#2, homelab#3, homelab#4, homelab#5, homelab#6 and #9"
     gh = FakeView({"body": body, "closingIssuesReferences": []}, {n: an_issue(body="x" * 300_000) for n in range(1, 7)})
     files = github.issue_files("sometimeskind/music-pipeline", 5, HOMELAB, TRUSTED, gh)

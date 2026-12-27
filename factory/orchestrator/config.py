@@ -192,7 +192,7 @@ class Stage:
     # The model a run starts on while the role's own is past its usage limit (#3235). None:
     # the stage has no fallback, and a usage limit stops every stage, as before.
     fallback_model: str | None = None
-    # The run gets the Grafana gate as its one MCP server (#3275): Prometheus, alert state
+    # The run gets the Grafana gate as an MCP server (#3275): Prometheus, alert state
     # and Loki, through /run/factory-grafana-mcp.sock (docs/README.md, "Grafana in a run").
     grafana: bool = False
     # The review stage only (#3411): the model a review of a Renovate or Dependabot PR starts

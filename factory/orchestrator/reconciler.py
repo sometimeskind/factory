@@ -731,9 +731,10 @@ def decide_daily(pipeline_items: list[dict[str, Any]], cfg: Config, now: datetim
     return actions
 
 
-async def apply(actions: list[Action], board: Board, *, write: bool) -> tuple[int, list[str]]:
+async def apply(actions: list[Action], board: Board, *, write: bool, taken: list[Action] | None = None) -> tuple[int, list[str]]:
     """Carry the actions out. Returns how many were written and the errors; one failed write
-    does not stop the rest, and the next tick tries it again."""
+    does not stop the rest, and the next tick tries it again. Each action the board took is
+    added to `taken`, for a caller that must know which (homelab#4586)."""
     written, errors = 0, []
     if not write:
         return written, errors
@@ -793,6 +794,8 @@ async def apply(actions: list[Action], board: Board, *, write: bool) -> tuple[in
                 # and a rerun pull_requests.rerun's.
                 continue
             written += 1
+            if taken is not None:
+                taken.append(action)
         except Exception as exc:  # noqa: BLE001 - the board's refusal is the message
             errors.append(f"{action.key}: {str(exc)[:200]}")
     return written, errors

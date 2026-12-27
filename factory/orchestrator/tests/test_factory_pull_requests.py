@@ -26,7 +26,7 @@ from helpers_factory import (
     work_item,
 )
 
-from factory.orchestrator import chain, verdicts
+from factory.orchestrator import chain, github, verdicts
 from factory.orchestrator.config import Chain, ChainImage, Repo, load
 from factory.orchestrator.github import BUILD_FAILED, BUILDING, BUILT, NO_BUILD
 from factory.orchestrator.pull_requests import (
@@ -805,6 +805,29 @@ def test_a_merge_with_more_changed_paths_than_were_read_may_deploy():
 def test_a_deploy_check_carries_the_issues_the_pr_references():
     action = one([merged(issues=(101, 102))])
     assert action.item["issues"] == [{"repo": HOMELAB, "number": 101}, {"repo": HOMELAB, "number": 102}]
+
+
+def issues_of_a_pr_with_lower_links():
+    """The issues GitHub's read gives a PR whose body opens with `Refs` to 900 and names twelve
+    lower ones as closed further down, which GitHub links too (the read asks for ten)."""
+    lower = range(201, 213)
+    node = {
+        "number": 12, "state": "OPEN", "headRefName": "feat/900-a-change", "headRefOid": HEAD, "files": None,
+        "body": f"Refs {HOMELAB}#900\n\nDone before: " + ", ".join(f"closes #{number}" for number in lower),
+        "closingIssuesReferences": {"nodes": [{"number": number, "repository": {"nameWithOwner": HOMELAB}} for number in lower[:10]]},
+    }
+    return github._pr(HOMELAB, node, HOMELAB).issues
+
+
+def test_a_deploy_check_has_the_issue_the_pr_opens_with_however_many_lower_ones_it_links():
+    # homelab#4588: the item takes ten, and they were the lowest ten.
+    issues = one([merged(issues=issues_of_a_pr_with_lower_links())]).item["issues"]
+    assert len(issues) == 10 and issues[0] == {"repo": HOMELAB, "number": 900}
+
+
+def test_an_operator_items_ticket_is_the_issue_the_pr_opens_with():
+    approve = one([pr(files=OWNED, issues=issues_of_a_pr_with_lower_links())], [passes()])
+    assert approve.kind == "pr-approve" and approve.item["ticket"] == {"repo": HOMELAB, "number": 900}
 
 
 def test_a_satellites_deploy_check_names_the_issues_in_the_issue_repo():

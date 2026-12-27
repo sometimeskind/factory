@@ -33,11 +33,23 @@ item is open on it.
 Never asked for, since the board refuses it and a refused close fails the pass: an item that
 waits on another (it closes on the pass after the other did) and a `decision`, which only the
 operator's answer closes.
+
+Each pass that reads the board leaves a report in the state directory (`write_report`,
+homelab#4586), for a reader that has no board token: `closes-on.json`, replaced whole, with
+
+- `at`: the time of the pass;
+- `closes`: the items closed on their fact in the last 7 days, each with its `item` (the ID), its
+  `subject` and its `fact` as the board lists them, the `cause` and the time (`at`). One the board
+  refused is not there;
+- `mismatches`: the ones standing in this pass, with `item`, `subject`, `fact` and the `guard`.
 """
 
+import json
+import os
 import re
 from collections.abc import Mapping, Sequence
-from datetime import datetime
+from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 from .config import Config
@@ -50,6 +62,9 @@ COMMENT_DONE = "comment-done"
 ISSUE_BRANCH = re.compile(r"(?:feat|fix|chore)/(\d+)-")
 # No mismatch: GitHub or the board gave no time, and a later read may.
 TIME_UNKNOWN = "time-unknown"
+# The report in the state directory, and how long a close stays in it (homelab#4586).
+REPORT_FILE = "closes-on.json"
+REPORT_KEEP = timedelta(days=7)
 # A PR as a fact names it, or an item's ticket: (repo, number).
 Ref = tuple[str, int]
 # The start of a Markdown line that may open a block inside list items.
@@ -237,3 +252,42 @@ def decide_comments(comments: Mapping[Ref, Sequence[Comment]], operator_items: S
                 closes.append(Action("done", *ticket, ("commented",), item_id=item["id"], comment=comment.url))
                 break
     return closes
+
+
+def _reported(path: Path, now: datetime) -> list[dict[str, Any]]:
+    """The closes the last report has that are still inside `REPORT_KEEP`. None from a report
+    that is missing or can't be read: the next one starts again."""
+    try:
+        report = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return []
+    closes = report.get("closes") if isinstance(report, dict) else None
+    return [
+        close for close in (closes if isinstance(closes, list) else [])
+        if isinstance(close, dict) and (at := _aware(close.get("at"))) is not None and now - at < REPORT_KEEP
+    ]
+
+
+def write_report(
+    path: Path, operator_items: Sequence[dict[str, Any]], closed: Sequence[Action], mismatches: Sequence[Action], now: datetime
+) -> None:
+    """Replace the report with this pass's (the module's docstring has its shape). `closed`: the
+    closes of `decide` and `decide_comments` that the board took; `mismatches`: `decide`'s.
+    Raises OSError when it can't be written."""
+    items = {item["id"]: item for item in operator_items}
+
+    def about(action: Action) -> dict[str, Any]:
+        item = items[str(action.item_id)]
+        return {"item": item["id"], "subject": item.get("subject"), "fact": item["closes_on"]}
+
+    closes = _reported(path, now) + [about(action) | {"cause": action.why[0], "at": now.isoformat()} for action in closed]
+    standing: list[dict[str, Any]] = []
+    for action in mismatches:
+        entry = about(action) | {"guard": action.why[2]}
+        # Two PRs from one branch may fail the same guard: one mismatch of the item's.
+        if entry not in standing:
+            standing.append(entry)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial = path.with_suffix(".tmp")
+    partial.write_text(json.dumps({"at": now.isoformat(), "closes": closes, "mismatches": standing}, indent=1) + "\n")
+    os.replace(partial, path)

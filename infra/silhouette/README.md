@@ -98,7 +98,8 @@ export KUBECONFIG=~/.kube/silhouette.yaml TALOSCONFIG=~/.talos/silhouette.yaml
    ```
 
 4. Remove what Talos left. Only after the apply: before it, Talos creates them again. The first
-   two commands list what there is, and the deletes should cover all of it:
+   two commands list what there is, and the deletes should cover all of it. kube-proxy's ConfigMap
+   has a hash in its name, so its delete looks the name up:
 
    ```
    kubectl -n kube-system get daemonset,configmap,serviceaccount -o name | grep -E 'flannel|kube-proxy'
@@ -106,6 +107,7 @@ export KUBECONFIG=~/.kube/silhouette.yaml TALOSCONFIG=~/.talos/silhouette.yaml
 
    kubectl -n kube-system delete --ignore-not-found daemonset kube-flannel kube-proxy
    kubectl -n kube-system delete --ignore-not-found configmap kube-flannel-cfg
+   kubectl -n kube-system get configmap -o name | grep kube-proxy-config- | xargs -r kubectl -n kube-system delete
    kubectl -n kube-system delete --ignore-not-found serviceaccount flannel kube-proxy
    kubectl delete --ignore-not-found clusterrole flannel
    kubectl delete --ignore-not-found clusterrolebinding flannel kube-proxy
