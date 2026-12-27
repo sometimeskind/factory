@@ -17,7 +17,7 @@ Every PR here needs the operator's approval, and whatever merges here runs on th
 | `local-path/` | rancher/local-path-provisioner, the default StorageClass, on the `local-path` user volume (`/var/mnt/local-path`). One disk, no replication: only rebuildable data goes there |
 | `ci-runner/` | homelab's Validate runner, each job in its own pod (below) |
 | `factory-agent/` | The read-only account of the factory's runs (below) |
-| `factory-runs/` | The namespace of the factory's run pods, defined there and nowhere else. No run starts in it yet (homelab#3913) |
+| `factory-runs/` | The namespace of the factory's run pods, defined there and nowhere else, and each stage's egress proxy (below). No run starts in it yet (homelab#3913) |
 | `grafana-gate/` | The Grafana gate of the factory's run pods, in a namespace of its own (below) |
 | `host-stack/` | silhouette's own metrics and logs: VictoriaMetrics, VictoriaLogs and a Grafana (below) |
 
@@ -64,6 +64,59 @@ ClusterRole `factory-agent-read` and nothing else. The deploy check of a merge t
   would let it.
 - **No token is in the cluster or in git.** The operator mints a bound one through the
   TokenRequest API.
+
+## The runs' namespace and their egress proxies (homelab#4599)
+
+`factory-runs/` holds the namespace `factory-runs` and one egress proxy for each stage that has an
+allowlist. The proxy is an HTTP proxy that tunnels (CONNECT) to the destinations on its stage's
+list and refuses and counts everything else. **No run starts here yet** (homelab#3913), and until
+homelab#4356 adds the policies, nothing holds a pod to its proxy: egress is open.
+
+- **A run finds its proxy** at a fixed Service address, so it needs no DNS. The proxy resolves the
+  names. The addresses are in 10.96.0.0/24, the part of the service range that Kubernetes hands
+  out last; no other Service here may take one of them.
+
+  | Stage | Proxy |
+  |-------|-------|
+  | `approver` | `10.96.0.80:3128` |
+  | `assess` | `10.96.0.81:3128` |
+  | `deploy-check` | `10.96.0.82:3128` |
+  | `digest` | `10.96.0.83:3128` |
+  | `health` | `10.96.0.84:3128` |
+  | `incident` | `10.96.0.85:3128` |
+  | `plan` | `10.96.0.86:3128` |
+  | `retro` | `10.96.0.87:3128` |
+  | `review` | `10.96.0.88:3128` |
+  | `work` | `10.96.0.89:3128` |
+
+- **A run names itself** by the username of the proxy URL, `http://<run ID>:x@<address>`. That is
+  for the counts and the log only; the list is the control.
+- **The allowlists** are `factory-runs/stages/<stage>/allowlist.txt`, one `host:port` a line. They
+  are copies of homelab's `ucore/factory/allowlists/<stage>.txt`, which the dev box uses: a change
+  is made there first, then here. A changed list rolls that stage's proxy, which ends its open
+  connections.
+- **Not reachable from here yet**: the pods have IPv4 only, and some lists name the home cluster's
+  API server by its IPv6 address. The first stage that runs here settles that (homelab#3913).
+- **A new stage** gets a directory under `stages/` with its list and the next free address, a line in
+  `factory-runs/kustomization.yaml` and a row above.
+  `factory/orchestrator/tests/test_factory_silhouette_egress_proxies.py` fails when a stage has no
+  list, when a list has no proxy, or when a proxy has another stage's list.
+- **A proxy pod** carries `factory.prins.id/proxy: <stage>`, never the two labels of a run. Its log
+  has a line for each decision. The counts in its stats file last as long as the pod.
+
+**The images** are built here by `.github/workflows/factory-images.yml` and pulled from GHCR
+without a secret, so both packages are public:
+
+| Image | Holds |
+|-------|-------|
+| `ghcr.io/sometimeskind/factory-egress-proxy` | The proxy (`images/factory-egress-proxy/`), a copy of the dev box's program. `factory-runs/proxy/deployment.yaml` pins it by digest, and Dependabot bumps it |
+| `ghcr.io/sometimeskind/factory-run` | What a run needs, Claude Code, `gh` and `kubectl` included (`images/factory-run/`). Nothing uses it yet |
+
+After a sync, every proxy is ready:
+
+```
+kubectl --kubeconfig ~/.kube/silhouette.yaml -n factory-runs get deployments,services
+```
 
 ## The Grafana gate (homelab#4464)
 

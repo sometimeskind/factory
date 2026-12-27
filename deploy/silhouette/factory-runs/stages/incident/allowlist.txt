@@ -1,0 +1,28 @@
+# The incident stage's allowlist for the egress proxy (factory-egress-proxy.py, #4167).
+# One host:port a line; a leading `*.` label is the only wildcard. What a run of the stage
+# reaches today; nothing reads this file yet but the proxy and its tests.
+#
+# Left out on purpose, in every stage's file: the board (a run gets no board token,
+# factory-run.sh), the Grafana gate (a Unix socket, not the network), Claude Code's
+# telemetry and error reports (nonessential: turned off when a run is put behind the
+# proxy), and agy's Google endpoints (agy runs get their own list when they are).
+
+# The model API, with the runs' Claude token.
+api.anthropic.com:443
+
+# GitHub: git over HTTPS (the setup's clones, fetch) and gh's API.
+github.com:443
+api.github.com:443
+# CI logs (gh run view --log, --log-failed): the API redirects to these. The blob
+# line is the widest here, any Azure storage account; the refusal count will say
+# whether a narrower name does.
+*.actions.githubusercontent.com:443
+*.blob.core.windows.net:443
+
+# The cluster's API server (talos/cluster.tf, cluster_endpoint), for the run's
+# read-only kubectl.
+[fd00:0:0:11::32]:6443
+
+# The tool gateway's MCP on the private gateway (#3991), with the run's gateway token: a run
+# may ask for the web there (#4535).
+gateway.prins.id:443

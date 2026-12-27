@@ -1,0 +1,53 @@
+# The image of a factory run's pod on silhouette (homelab#4599). Nothing starts one yet
+# (homelab#3913). Built here and pulled from GHCR, since a Talos node can't build.
+#
+# The base and the packages are those of the dev box's run image, homelab's
+# ucore/factory/Containerfile.run: a package added there is added here too. That one mounts Claude
+# Code, gh and kubectl from its host. A pod on silhouette has no host to take them from, so they are
+# in this image, and a new version comes with a new image, never in place.
+#
+# Antigravity (agy) is not in it.
+FROM docker.io/library/debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
+
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends \
+     ca-certificates curl git jq less procps python3 tini \
+  && rm -rf /var/lib/apt/lists/*
+
+# Bumped by hand: Dependabot reads the base image only. Each SHA-256 is the release's own, and
+# moves with its version:
+#   Claude Code  https://downloads.claude.ai/claude-code-releases/<version>/manifest.json (linux-x64)
+#   gh           gh_<version>_checksums.txt on its GitHub release (linux_amd64.tar.gz)
+#   kubectl      https://dl.k8s.io/release/v<version>/bin/linux/amd64/kubectl.sha256
+# kubectl follows the clusters' Kubernetes version, from which it may differ by one minor.
+ARG CLAUDE_VERSION=2.1.358
+ARG CLAUDE_SHA256=b4867406bbf4053e627d466a46dde08b509962e4f0cd240deefc08ed440617d5
+ARG GH_VERSION=2.108.0
+ARG GH_SHA256=09e70fd99387e52be0194131aafbac111d3404970ccc0a936f77654bba5f691e
+ARG KUBECTL_VERSION=1.36.7
+ARG KUBECTL_SHA256=b08f96b43904747897fe569b3c51056b00ddfc67847f6db1bf9fe0c9583a2d26
+RUN set -eu; \
+  cd /tmp; \
+  get() { curl -fsSL --retry 5 --retry-delay 20 --retry-all-errors -o "$1" "$2"; echo "$3  $1" | sha256sum -c -; }; \
+  get claude "https://downloads.claude.ai/claude-code-releases/$CLAUDE_VERSION/linux-x64/claude" "$CLAUDE_SHA256"; \
+  get gh.tar.gz "https://github.com/cli/cli/releases/download/v$GH_VERSION/gh_${GH_VERSION}_linux_amd64.tar.gz" "$GH_SHA256"; \
+  get kubectl "https://dl.k8s.io/release/v$KUBECTL_VERSION/bin/linux/amd64/kubectl" "$KUBECTL_SHA256"; \
+  tar -xzf gh.tar.gz --strip-components=2 "gh_${GH_VERSION}_linux_amd64/bin/gh"; \
+  install -m 755 claude gh kubectl /usr/local/bin/; \
+  rm -f claude gh gh.tar.gz kubectl
+
+# The user and home of a run on the dev box. A pod may mount an empty volume over the home, so
+# nothing it needs is in there.
+RUN groupadd --gid 1000 factory \
+  && mkdir -p /var/home \
+  && useradd --uid 1000 --gid 1000 --create-home --home-dir /var/home/factory --shell /bin/bash factory
+
+ENV DISABLE_AUTOUPDATER=1 \
+    HOME=/var/home/factory \
+    LANG=C.UTF-8
+
+# By number, so Kubernetes' runAsNonRoot can tell that it isn't root.
+USER 1000:1000
+WORKDIR /var/home/factory
+
+ENTRYPOINT ["/usr/bin/tini", "--"]

@@ -1,0 +1,66 @@
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: egress-proxy
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: egress-proxy
+  template:
+    metadata:
+      labels:
+        app: egress-proxy
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: proxy
+        # images/factory-egress-proxy/, published by .github/workflows/factory-images.yml.
+        image: ghcr.io/sometimeskind/factory-egress-proxy:latest@sha256:91f59255b5f8b85311a19f8298ce1f6e9a3a2c9022acc25d24d8f7fa60d5f738
+        args:
+        - --allowlist=/etc/egress-proxy/allowlist.txt
+        - --listen=0.0.0.0:3128
+        - --stats=/var/lib/egress-proxy/stats.json
+        ports:
+        - name: proxy
+          containerPort: 3128
+        # Whether something listens on 3128 (0C38), read from the kernel's table: the proxy would
+        # log and count a probe's connection as a refused request. No liveness probe for the same
+        # reason; the process exits when it can't serve.
+        readinessProbe:
+          exec:
+            command: ["grep", "-q", "^ *[0-9]*: 00000000:0C38 00000000:0000 0A ", "/proc/net/tcp"]
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: ["ALL"]
+        resources:
+          requests:
+            cpu: 10m
+            memory: 32Mi
+          limits:
+            memory: 128Mi
+        volumeMounts:
+        - name: allowlist
+          mountPath: /etc/egress-proxy
+          readOnly: true
+        - name: stats
+          mountPath: /var/lib/egress-proxy
+      volumes:
+      - name: allowlist
+        configMap:
+          name: egress-allowlist
+      # The counts of the runs since the pod started. Its log has every decision.
+      - name: stats
+        emptyDir:
+          sizeLimit: 10Mi

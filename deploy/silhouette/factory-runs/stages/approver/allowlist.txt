@@ -1,0 +1,16 @@
+# The approver stage's allowlist for the egress proxy (factory-egress-proxy.py, #4167).
+# One host:port a line; a leading `*.` label is the only wildcard. All that a run of the stage
+# may reach (#4544); nothing reads this file yet but the proxy and its tests.
+#
+# Left out on purpose, in every stage's file: the board (a run gets no board token,
+# factory-run.sh), the Grafana gate (a Unix socket, not the network), Claude Code's
+# telemetry and error reports (nonessential: turned off when a run is put behind the
+# proxy), and agy's Google endpoints (agy runs get their own list when they are).
+# Left out of this one alone: GitHub. An approver judges the request it was given and reaches
+# nothing else, so it has no cluster and no Grafana (grafana-gate-policy.toml) either.
+
+# The model API, with the runs' Claude token.
+api.anthropic.com:443
+
+# The tool gateway's MCP on the private gateway (#3991), with the run's gateway token.
+gateway.prins.id:443
