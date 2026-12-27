@@ -103,7 +103,7 @@ def said(row):
 ])
 def test_body_refs(body, homelab, want):
     # The read's grammar (github.body_refs) is the script's.
-    assert body_refs(body, HOMELAB if homelab else MUSIC, HOMELAB) == want
+    assert set(body_refs(body, HOMELAB if homelab else MUSIC, HOMELAB)) == want
 
 
 def test_pr_issues_reads_the_branch_name_only_in_homelab():
