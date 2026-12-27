@@ -22,7 +22,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
-import yaml
 
 DEPLOY = Path(__file__).resolve().parents[3] / "deploy" / "silhouette"
 PROGRAM = DEPLOY / "grafana-gate" / "grafana-gate.py"
@@ -824,11 +823,3 @@ def test_the_readme_names_the_labels_and_every_setting():
     assert len(settings) == 7
     for name in (gate_mod.RUN_LABEL, gate_mod.STAGE_LABEL, gate_mod.RUN_HEADER, *settings):
         assert f"`{name}`" in readme
-
-
-def test_the_gate_is_not_deployed():
-    """Its directory has no manifest and the root kustomization does not name it. The change that
-    deploys it drops this test."""
-    root = yaml.safe_load((DEPLOY / "kustomization.yaml").read_text())
-    assert not [resource for resource in root["resources"] if "grafana" in resource]
-    assert not [path for path in (DEPLOY / "grafana-gate").iterdir() if path.suffix in (".yaml", ".yml")]
