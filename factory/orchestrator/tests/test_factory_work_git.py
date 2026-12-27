@@ -18,6 +18,7 @@ RUN = "work-20261129T120000Z-0a1b2c"
 ON_ISSUE = {"kind": "work", "fields": {"kind": "work", "issue": {"repo": "sometimeskind/homelab", "number": 41}, "repo": REPO, "files": ["a.txt"]}}
 ON_PR = {"kind": "work", "fields": {"kind": "work", "repo": REPO, "number": 7, "head_sha": "0" * 40, "cause": "review-blocked"}}
 ENV = {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "PATH": "/usr/bin:/bin:/usr/local/bin:/home/linuxbrew/.linuxbrew/bin"}
+NOT_SERVED = "fatal: could not fetch 0a1b2c from promisor remote\n"
 
 
 def git(cwd, *args):
@@ -48,12 +49,17 @@ def run_dir(tmp_path):
     return root
 
 
-def call(root, argv, item=ON_ISSUE, pr=None):
+def call(root, argv, item=ON_ISSUE, pr=None, failing=None):
+    """`failing` holds what each of the next merges leaves in the clone before it fails: one
+    is taken for each merge, and a merge with none left is git's own."""
     (root / "kit" / "item.json").write_text(json.dumps(item))
 
     def run(command, cwd=None):
         if command[0] == "gh":
             return subprocess.CompletedProcess(command, 0, json.dumps(pr or {}), "")
+        if failing and "merge" in command and "--no-edit" in command:
+            failing.pop(0)(cwd)
+            return subprocess.CompletedProcess(command, 128, "", NOT_SERVED)
         # The local remote is a path: the script's own refusal of the file protocol is lifted
         # for the test alone.
         command = ["protocol.file.allow=always" if word == "protocol.file.allow=never" else word for word in command]
@@ -382,6 +388,102 @@ def test_sync_merges_the_default_branch_and_leaves_a_conflict_to_resolve(run_dir
     assert call(run_dir, ["add", "a.txt"]) == 0 and call(run_dir, ["commit", "--file", str(run_dir / "message.txt")]) == 0
     assert call(run_dir, ["push"]) == 0
     assert len(git(clone, "log", "-1", "--format=%P").split()) == 2
+
+
+def trunk_moves_on(run_dir):
+    """The run is on its branch, and trunk has since made a.txt a directory and added sub/b.txt."""
+    clone, seed = run_dir / "repos" / "widgets", run_dir.parent / "seed"
+    assert call(run_dir, ["start"]) == 0
+    (seed / "a.txt").unlink()
+    for name in ("a.txt/x.txt", "sub/b.txt"):
+        (seed / name).parent.mkdir()
+        (seed / name).write_text("trunk's\n")
+    git(seed, "add", "-A")
+    git(seed, "commit", "-q", "-m", "theirs")
+    git(seed, "push", "-q", str(run_dir.parent / "remote.git"), "trunk")
+    return clone
+
+
+def part_way(clone):
+    """A merge that dies while it writes the working tree: a tracked file is deleted, two of
+    trunk's files are there, and neither the index nor HEAD knows."""
+    (clone / "a.txt").unlink()
+    for name in ("a.txt/x.txt", "sub/b.txt"):
+        (clone / name).parent.mkdir()
+        (clone / name).write_text("trunk's\n")
+
+
+def not_committed(clone):
+    """A merge that dies before its commit: all of it is staged, and MERGE_HEAD is there."""
+    git(clone, "merge", "--no-commit", "--no-ff", "origin/trunk")
+    assert (clone / ".git" / "MERGE_HEAD").is_file()
+
+
+def changes_dropped(clone):
+    """A merge that dies while git itself puts the tree back: it resets the tree first, and
+    the uncommitted changes, which it stashed, are not back yet."""
+    git(clone, "reset", "-q", "--hard", "HEAD")
+    part_way(clone)
+
+
+def state(clone):
+    return [git(clone, *argv) for argv in (["rev-parse", "HEAD"], ["ls-files", "--stage"], ["status", "--porcelain", "--untracked-files=all"])]
+
+
+FAILURES = pytest.mark.parametrize("failure", [part_way, not_committed, changes_dropped])
+
+
+@FAILURES
+def test_sync_tries_a_merge_that_failed_part_way_once_more(run_dir, capsys, failure):
+    clone = trunk_moves_on(run_dir)
+    failing = [failure]
+    capsys.readouterr()
+    assert call(run_dir, ["sync"], failing=failing) == 0, capsys.readouterr().err
+    assert failing == [] and capsys.readouterr().out.startswith("merged origin/trunk: ")
+    assert git(clone, "rev-parse", "HEAD^2") == git(clone, "rev-parse", "origin/trunk")
+    assert git(clone, "diff", "--name-only", "origin/trunk", "HEAD") == ""
+    assert git(clone, "status", "--porcelain", "--untracked-files=all") == ""
+
+
+@FAILURES
+def test_sync_that_fails_twice_leaves_the_clone_as_it_was(run_dir, capsys, failure):
+    clone = trunk_moves_on(run_dir)
+    before = state(clone)
+    failing = [failure, failure]
+    capsys.readouterr()
+    assert call(run_dir, ["sync"], failing=failing) == 2
+    assert failing == [] and capsys.readouterr().err == f"refused: git merge failed: {NOT_SERVED}"
+    assert state(clone) == before
+    assert (clone / "a.txt").read_text() == "one\n" and not (clone / "sub").exists()
+    assert not (clone / ".git" / "MERGE_HEAD").exists()
+
+
+@FAILURES
+def test_a_failing_sync_keeps_what_the_run_had_not_committed(run_dir, capsys, failure):
+    clone = trunk_moves_on(run_dir)
+    (clone / "work" / "plan.md").write_text("the run's\n")
+    (clone / "new.txt").write_text("untracked\n")
+    before = state(clone)
+    assert call(run_dir, ["sync"], failing=[failure, failure]) == 2
+    assert (clone / "work" / "plan.md").read_text() == "the run's\n"
+    assert (clone / "new.txt").read_text() == "untracked\n"
+    assert state(clone) == before
+    # And a sync whose second try passes merges around them.
+    assert call(run_dir, ["sync"], failing=[failure]) == 0, capsys.readouterr().err
+    assert (clone / "work" / "plan.md").read_text() == "the run's\n"
+    assert (clone / "new.txt").read_text() == "untracked\n"
+    assert (clone / "sub" / "b.txt").read_text() == "trunk's\n"
+
+
+def test_sync_leaves_a_merge_that_is_resolved_and_not_committed(run_dir, capsys):
+    clone = merge_with_a_conflict(run_dir, capsys, lambda path: path.write_text("trunk's\n"))
+    (clone / "a.txt").write_text("both\n")
+    assert call(run_dir, ["add", "a.txt"]) == 0
+    before = state(clone)
+    capsys.readouterr()
+    assert call(run_dir, ["sync"]) == 2 and "MERGE_HEAD" in capsys.readouterr().err
+    assert state(clone) == before and (clone / "a.txt").read_text() == "both\n"
+    assert (clone / ".git" / "MERGE_HEAD").is_file()
 
 
 def merge_with_a_conflict(run_dir, capsys, trunk_change):
