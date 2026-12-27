@@ -1,0 +1,17 @@
+# The digest stage's allowlist for the egress proxy (factory-egress-proxy.py, #4167).
+# One host:port a line; a leading `*.` label is the only wildcard. What a run of the stage
+# reaches today; nothing reads this file yet but the proxy and its tests.
+#
+# Left out on purpose, in every stage's file: the board (a run gets no board token,
+# factory-run.sh), the Grafana gate (a Unix socket, not the network), Claude Code's
+# telemetry and error reports (nonessential: turned off when a run is put behind the
+# proxy), and agy's Google endpoints (agy runs get their own list when they are).
+# No cluster: the pre-step reads it beforehand, as core (README.md, "Pre-steps"), and the
+# run reads only its files.
+
+# The model API, with the runs' Claude token.
+api.anthropic.com:443
+
+# GitHub: git over HTTPS (the setup's clones) and gh's API.
+github.com:443
+api.github.com:443

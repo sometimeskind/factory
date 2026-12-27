@@ -1,0 +1,13 @@
+---
+# Each stage's patch gives it a fixed address, so a run finds its proxy without DNS.
+apiVersion: v1
+kind: Service
+metadata:
+  name: egress-proxy
+spec:
+  selector:
+    app: egress-proxy
+  ports:
+  - name: proxy
+    port: 3128
+    targetPort: proxy

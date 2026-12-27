@@ -7,3 +7,4 @@ resources:
 - ci-runner
 - factory-agent
 - host-stack
+- factory-runs
