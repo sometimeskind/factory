@@ -32,7 +32,7 @@ spec:
       initContainers:
       # The version pilot's runs use (homelab's ucore/pilot-bootstrap.sh).
       - name: mcp-grafana
-        image: docker.io/grafana/mcp-grafana:2.10.0
+        image: docker.io/grafana/mcp-grafana:2.10.0@sha256:9386f8f1779b6bdbe25e50b54754348bbea39f1e37894f4e1601c18e2cef983d
         command: ["cp", "/app/mcp-grafana", "/opt/mcp-grafana/mcp-grafana"]
         securityContext:
           allowPrivilegeEscalation: false
