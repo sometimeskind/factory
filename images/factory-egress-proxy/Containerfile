@@ -1,0 +1,17 @@
+# The factory's egress proxy on silhouette (homelab#4599): one process per stage, the way out for
+# that stage's run pods. Built here and pulled from GHCR, since a Talos node can't build.
+#
+# factory-egress-proxy.py is a byte-for-byte copy of homelab's ucore/factory/factory-egress-proxy.py,
+# which the dev box runs and whose tests are there: a change is made there first, then copied here.
+#
+# The arguments follow the entrypoint: `--allowlist <file> --listen <ip:port> --stats <file>`. The
+# stage's list is not in the image. The stats file's directory has to be writable by uid 1000.
+FROM docker.io/library/python:3.15-slim@sha256:0f67aa500f18586fe4e9bb124c4431661e28e5254fddab76027fc8b8fc751b8a
+
+COPY --chmod=755 factory-egress-proxy.py /usr/local/bin/factory-egress-proxy
+
+# By number, so Kubernetes' runAsNonRoot can tell that it isn't root.
+USER 1000:1000
+
+# The script's shebang names /usr/bin/python3, which this base does not have.
+ENTRYPOINT ["python3", "-I", "/usr/local/bin/factory-egress-proxy"]
