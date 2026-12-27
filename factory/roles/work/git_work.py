@@ -20,7 +20,9 @@ script, which changes the one clone the run's item names and pushes one branch:
         Commit what is staged, with the file as the message and the run's trailer.
     python3 kit/role/git_work.py sync
         Fetch and merge the default branch into the run's branch. A conflict is left in
-        the working tree: resolve it, `add`, `commit`.
+        the working tree: resolve it, `add`, `commit`. A merge that fails otherwise (the
+        clone is partial, so it fetches while it runs) is undone, with what was not committed
+        kept, and tried once more.
     python3 kit/role/git_work.py push
         Push the run's branch to the branch of the same name, and nowhere else. Never
         forced: the branch is only ever added to (`sync` merges, nothing rebases).
@@ -335,17 +337,81 @@ def commit(work: Work, message_path: Path) -> str:
     return "committed " + work.git("rev-parse", "HEAD").stdout.strip()
 
 
+class Before:
+    """The clone as it is before a merge of `other`, to put back when the merge fails part
+    way (homelab#4611): HEAD, the index, and every file the merge could change. Those are the
+    files HEAD and `other` have differently (renames are off, so a merge writes no other
+    path), and the run's uncommitted ones, which git may stash and reset. They are kept as
+    bytes: git could need the remote again to write them."""
+
+    def __init__(self, work: Work, other: str):
+        self.work = work
+        self.head = work.git("rev-parse", "HEAD").stdout.strip()
+        names = ["diff", "--name-only", "-z", "--no-renames", "--no-ext-diff"]
+        listed = work.git(*names, "HEAD", other, "--").stdout + work.git(*names, "HEAD", "--").stdout
+        self.files = {path: self._file(path) for path in listed.split("\0") if path}
+        self.index = work.clone / ".git" / "index"
+        self.staged = self.index.read_bytes()
+
+    def _file(self, path: str) -> tuple[int | None, bytes] | None:
+        """A file's mode and bytes, or None and a link's target. None when no file is there:
+        a directory is none, nor is what a linked directory leads to."""
+        clone, at = self.work.clone, self.work.clone / path
+        if any((clone / parent).is_symlink() for parent in list(Path(path).parents)[:-1]):
+            return None
+        if at.is_symlink():
+            return None, os.fsencode(os.readlink(at))
+        return (at.stat().st_mode & 0o777, at.read_bytes()) if at.is_file() else None
+
+    def put_back(self) -> None:
+        clone = self.work.clone
+        changed = {path: was for path, was in self.files.items() if self._file(path) != was}
+        # What the merge wrote goes first, with the directories it made: a file may have been
+        # where one of them is.
+        for path in changed:
+            if self._file(path) is not None:
+                (clone / path).unlink()
+        for path in self.files:
+            for parent in list(Path(path).parents)[:-1]:
+                try:
+                    (clone / parent).rmdir()
+                except OSError:
+                    continue  # not empty, or not there
+        for path, was in changed.items():
+            if was is None:
+                continue
+            at, (mode, held) = clone / path, was
+            at.parent.mkdir(parents=True, exist_ok=True)
+            if mode is None:
+                at.symlink_to(os.fsdecode(held))
+            else:
+                at.write_bytes(held)
+                at.chmod(mode)
+        self.index.write_bytes(self.staged)
+        # Without this a later commit would record the merge with none of its changes.
+        self.work.git("merge", "--quit")
+        self.work.git("reset", "--quiet", "--soft", self.head)
+
+
 def sync(work: Work) -> str:
     work.on_its_branch()
     default = work.default()
     work.git("fetch", "--quiet", "origin")
-    done = work.git("merge", "--no-edit", "--no-verify", f"origin/{default}", check=False)
-    if done.returncode == 0:
-        return f"merged origin/{default}: " + work.git("rev-parse", "HEAD").stdout.strip()
-    unmerged = work.git("diff", "--name-only", "--diff-filter=U", "--no-ext-diff").stdout.split()
-    if not unmerged:
-        raise Refused(f"git merge failed: {(done.stderr or done.stdout).strip()[:500]}")
-    return f"conflict with origin/{default} in: {', '.join(unmerged)}\nresolve each, then add and commit"
+    # With a merge the run has not committed yet, git refuses to begin another and changes
+    # nothing: that merge is the run's, so it is neither put back nor tried again.
+    before = None if (work.clone / ".git" / "MERGE_HEAD").exists() else Before(work, f"origin/{default}")
+    for _ in range(1 if before is None else 2):
+        done = work.git("merge", "--no-edit", "--no-verify", f"origin/{default}", check=False)
+        if done.returncode == 0:
+            return f"merged origin/{default}: " + work.git("rev-parse", "HEAD").stdout.strip()
+        # Read from the index alone: a `git diff` here could need a blob the clone does not have.
+        listed = work.git("ls-files", "--unmerged").stdout.splitlines()
+        unmerged = list(dict.fromkeys(line.partition("\t")[2] for line in listed))
+        if unmerged:
+            return f"conflict with origin/{default} in: {', '.join(unmerged)}\nresolve each, then add and commit"
+        if before is not None:
+            before.put_back()
+    raise Refused(f"git merge failed: {(done.stderr or done.stdout).strip()[:500]}")
 
 
 def push(work: Work) -> str:
