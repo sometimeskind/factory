@@ -17,7 +17,8 @@ Every PR here needs the operator's approval, and whatever merges here runs on th
 | `local-path/` | rancher/local-path-provisioner, the default StorageClass, on the `local-path` user volume (`/var/mnt/local-path`). One disk, no replication: only rebuildable data goes there |
 | `ci-runner/` | homelab's Validate runner, each job in its own pod (below) |
 | `factory-agent/` | The read-only account of the factory's runs (below) |
-| `grafana-gate/` | The Grafana gate of the factory's run pods: a program and its policy, not deployed yet (below) |
+| `factory-runs/` | The namespace of the factory's run pods, defined there and nowhere else. No run starts in it yet (homelab#3913) |
+| `grafana-gate/` | The Grafana gate of the factory's run pods, in a namespace of its own (below) |
 | `host-stack/` | silhouette's own metrics and logs: VictoriaMetrics, VictoriaLogs and a Grafana (below) |
 
 ## The CI runner (homelab#4241)
@@ -68,8 +69,9 @@ ClusterRole `factory-agent-read` and nothing else. The deploy check of a merge t
 
 `grafana-gate/grafana-gate.py` serves Grafana to the factory's run pods, as homelab's
 `ucore/factory/grafana-gate.py` does on the dev box ([Grafana in a run](../../docs/README.md#grafana-in-a-run)):
-the same two tools, the same policy, the same rule for when a call needs a reason. **Nothing
-deploys it yet**: the directory has no manifest, and the root kustomization doesn't name it.
+the same two tools, the same policy, the same rule for when a call needs a reason. It runs without
+Grafana's token until the operator [seals one](#sealing-its-token): it is ready then, and refuses
+the calls.
 
 - **It speaks** MCP over Streamable HTTP at `/mcp`. Each session has its own `mcp-grafana`, so a
   hung call holds up no other run. One limit of 100 s covers all a request waits for, the start
@@ -112,6 +114,145 @@ since an HTTP request from the node is refused. Its settings are environment var
 | `GRAFANA_GATE_COUNTS_DIR` | `/var/lib/grafana-gate` | The runs' counts, a directory it can write |
 | `GRAFANA_GATE_API_URL` | `https://kubernetes.default.svc` | The API |
 | `GRAFANA_GATE_API_CREDENTIALS` | `/var/run/secrets/kubernetes.io/serviceaccount` | The directory of its ServiceAccount's `token` and `ca.crt` |
+
+### How it is deployed (homelab#4603)
+
+Everything is in the namespace `grafana-gate`, which no run can reach into, but the Role and its
+binding, which are in `factory-runs`.
+`factory/orchestrator/tests/test_factory_silhouette_grafana_gate_deploy.py` fails when the account
+may do more, when the NetworkPolicy lets in another source, or when anything outside the namespace
+holds or mounts the token.
+
+- **A run pod reaches it** at `http://10.96.0.64:8080/mcp`, the Service's fixed address, so it needs
+  no DNS. No other Service here may take that address.
+- **Only pods of `factory-runs` can connect** (`networkpolicy.yaml`), and only to that port. The
+  policies that are to hold a run pod to its proxy (homelab#4356) have to allow this egress too, to
+  the pods of `grafana-gate` on 8080, or no run reaches the gate.
+- **No image is built for it.** The program and its policy are a ConfigMap on a stock Python image,
+  and an init container copies the `mcp-grafana` binary out of upstream's image. A change to either
+  file rolls the gate, which ends the open sessions: a run then gets a 404 and opens a new one.
+- **Bumps**: Dependabot has both images. Keep `mcp-grafana` at the version pilot's runs use
+  (`FACTORY_MCP_GRAFANA_VERSION` in homelab's `ucore/pilot-bootstrap.sh`), since the policy names
+  that version's tools and flags.
+- **The counts** are on the claim `grafana-gate-counts`, so a restart keeps them. Like all on
+  local-path, they are not backed up.
+
+### Sealing its token
+
+By the operator, on the workstation. First make the Grafana service account `silhouette-mcp`
+(role Viewer) and a token for it: homelab's `docs/pilot/runbook-grafana-mcp-token.md`, "The token of
+silhouette's gate". Then, in a checkout of this repo, seal it with **silhouette's** key. This repo is
+public: only the sealed form goes in it.
+
+1. Fetch silhouette's sealing certificate, over a port-forward in a second terminal:
+
+   ```
+   kubectl --kubeconfig ~/.kube/silhouette.yaml -n sealed-secrets port-forward svc/sealed-secrets 8085:8080
+   ```
+
+   ```
+   curl -sf http://127.0.0.1:8085/v1/cert.pem -o /tmp/silhouette-seal.pem
+   openssl x509 -in /tmp/silhouette-seal.pem -noout -enddate
+   ```
+
+2. Seal the token. It is read without echo and is in no command line or file:
+
+   ```
+   read -rs GRAFANA_TOKEN
+   printf %s "$GRAFANA_TOKEN" \
+     | kubectl create secret generic grafana-gate-token -n grafana-gate --from-file=token=/dev/stdin --dry-run=client -o yaml \
+     | kubeseal --cert /tmp/silhouette-seal.pem --format yaml > deploy/silhouette/grafana-gate/sealedsecret.yaml
+   unset GRAFANA_TOKEN
+   ```
+
+3. Add `- sealedsecret.yaml` to `resources` in `grafana-gate/kustomization.yaml`, and commit both
+   through a pull request.
+
+The gate needs no restart. The token is in its mount a minute or two after the sync, and the next
+session uses it. A wipe of silhouette makes a new sealing key, so the token has to be sealed again.
+
+### What has to hold before a call gets through
+
+- **The node's route** to `192.168.11.21`: [`infra/silhouette/`](../../infra/silhouette/README.md#the-route-to-the-home-private-gateway).
+- **The router's rule pair** for silhouette to that address on 443: homelab's
+  `docs/networking/notes/silhouette-vip-allowlist.md`. On 2026-12-27 it was still to be added.
+- **The name.** A pod has to resolve `grafana.prins.id` to `192.168.11.21`. Not checked yet:
+
+  ```
+  kubectl --kubeconfig ~/.kube/silhouette.yaml run name-check --rm -i --restart=Never --image=busybox:1.37 -- nslookup grafana.prins.id
+  ```
+
+### Checking it
+
+Without a token, the pod of `grafana-gate` is Ready, the claim is Bound and the root Application is
+Synced and Healthy:
+
+```
+export KUBECONFIG=~/.kube/silhouette.yaml
+kubectl -n grafana-gate get pods,pvc
+kubectl -n argocd get application silhouette
+```
+
+With the token sealed and the three points above in place, by the operator:
+
+1. Start a pod that looks like a run, and open a shell in it:
+
+   ```
+   kubectl -n factory-runs run gate-check --image=docker.io/curlimages/curl:8.10.1 \
+     --labels=factory.prins.id/run=review-20260101T000000Z-000000,factory.prins.id/stage=review \
+     --command -- sleep 3600
+   kubectl -n factory-runs wait --for=condition=Ready pod/gate-check
+   kubectl -n factory-runs exec -it gate-check -- sh
+   ```
+
+2. In that shell, open a session. The last line prints its ID, 32 hexadecimal characters:
+
+   ```
+   GATE=http://10.96.0.64:8080/mcp
+   INIT='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}'
+   SESSION=$(curl -sS -D - -o /dev/null -d "$INIT" $GATE | tr -d '\r' | sed -n 's/^Mcp-Session-Id: //p')
+   call() { curl -sS -H "Mcp-Session-Id: $SESSION" -d "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":$1}" $GATE; echo; }
+   echo "$SESSION"
+   ```
+
+3. Ask it for the tools, for Prometheus and for Loki. Each answer is a `result` without `isError`:
+   the list of tools, then samples of `up`, then a count.
+
+   ```
+   call '{"name":"grafana_search","arguments":{}}'
+   call '{"name":"grafana_execute","arguments":{"tool":"query_prometheus","arguments":{"datasourceUid":"prometheus","expr":"count(up)","queryType":"instant","endTime":"now"}}}'
+   call '{"name":"grafana_execute","arguments":{"tool":"query_loki_logs","arguments":{"datasourceUid":"P8E80F9AEF21F6940","logql":"sum(count_over_time({namespace=\"argocd\"}[5m]))","queryType":"instant"}}}'
+   ```
+
+   Without a token each says that the gate has none. A timeout is the route, the rules or the name,
+   and a 401 is the token.
+
+4. Name another run. The gate refuses with a 403, "the request names another run than its pod's":
+
+   ```
+   curl -sS -i -H 'X-Factory-Run: review-20260101T000000Z-111111' -d "$INIT" $GATE
+   ```
+
+5. Look for the token in the pod's environment and files (Grafana's start with `glsa_`). Both print
+   nothing:
+
+   ```
+   env | grep -i -e grafana -e glsa_
+   grep -rl glsa_ /etc /home /opt /root /run /tmp /usr /var 2>/dev/null
+   ```
+
+6. Leave the shell and connect from another namespace. It times out:
+
+   ```
+   kubectl -n default run gate-check --rm -i --restart=Never --image=busybox:1.37 -- nc -zv -w 5 10.96.0.64 8080
+   ```
+
+7. See the calls in the gate's log, under the run's name, then delete the pod:
+
+   ```
+   kubectl -n grafana-gate logs deployment/grafana-gate | grep event=grafana-
+   kubectl -n factory-runs delete pod gate-check
+   ```
 
 ## The metrics and logs stack (homelab#4318)
 

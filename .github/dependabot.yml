@@ -20,6 +20,7 @@ updates:
       - /images/homelab-ci
       - /deploy/silhouette/ci-runner
       - /deploy/silhouette/host-stack
+      - /deploy/silhouette/grafana-gate
     schedule:
       interval: weekly
   # silhouette's Terraform providers (homelab#4224). The Talos, Kubernetes and chart versions

@@ -1,0 +1,18 @@
+---
+# A fixed address, so a run pod finds the gate without DNS. It is in the part of the service range
+# (10.96.0.0/12, Talos's default) that Kubernetes hands out last, 10.96.0.0/24. Cilium serves it in
+# the node and keeps the pod's own source address, which is how the gate knows its caller: no
+# proxy, ingress or gateway may be put in front.
+apiVersion: v1
+kind: Service
+metadata:
+  name: grafana-gate
+  namespace: grafana-gate
+spec:
+  clusterIP: 10.96.0.64
+  selector:
+    app: grafana-gate
+  ports:
+  - name: http
+    port: 8080
+    targetPort: http

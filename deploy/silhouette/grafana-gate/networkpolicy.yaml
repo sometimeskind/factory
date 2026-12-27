@@ -1,0 +1,20 @@
+---
+# Only a pod of factory-runs may connect, and only to the gate's port. CI jobs run a pull request's
+# code on this node. The kubelet's probes come from the node, which Cilium lets in. Egress is open:
+# the gate needs the API, DNS and the home cluster's private gateway.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: factory-runs-only
+  namespace: grafana-gate
+spec:
+  podSelector: {}
+  policyTypes: ["Ingress"]
+  ingress:
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: factory-runs
+    ports:
+    - protocol: TCP
+      port: 8080

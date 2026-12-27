@@ -1,0 +1,33 @@
+---
+# The gate names a caller by the pod that has its source address, so it reads the pods of
+# factory-runs, and nothing else anywhere.
+# factory/orchestrator/tests/test_factory_silhouette_grafana_gate_deploy.py holds this.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: grafana-gate
+  namespace: grafana-gate
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: grafana-gate-pods
+  namespace: factory-runs
+rules:
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: grafana-gate-pods
+  namespace: factory-runs
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: grafana-gate-pods
+subjects:
+- kind: ServiceAccount
+  name: grafana-gate
+  namespace: grafana-gate

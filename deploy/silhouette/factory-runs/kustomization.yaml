@@ -1,0 +1,6 @@
+# The namespace of the factory's run pods, defined here and nowhere else;
+# deploy/silhouette/README.md says what it is for.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+- namespace.yaml

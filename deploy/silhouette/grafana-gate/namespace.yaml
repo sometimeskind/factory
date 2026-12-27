@@ -1,0 +1,11 @@
+---
+# The Grafana gate of the factory's run pods (homelab#4603), apart from the pods it serves: its
+# Secret is Grafana's token, which no run may reach. Nothing here needs more than the restricted
+# PodSecurity.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: grafana-gate
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/warn: restricted
