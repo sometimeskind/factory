@@ -39,6 +39,10 @@ type = "urgent"
 # and statuses read are what `gh pr checks` (statusCheckRollup) and `gh run watch` need to
 # wait for CI, as the role says (#3307).
 #
+# No `issues` permission: a run reads its issue from the kit's issues/ (homelab#3265), and in
+# a private repo `gh issue view` and `gh issue list` are refused, as the role says
+# (homelab#4585).
+#
 # An issue in another repo than the one the run changes (homelab#4306): the run also gets a
 # clone of the issue's repo, made with a second token that is contents: read on that repo
 # alone. This token, which writes, never reaches it.

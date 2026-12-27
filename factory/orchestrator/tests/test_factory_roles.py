@@ -300,6 +300,29 @@ def test_work_writes_a_handoff_note_and_reads_the_one_in_its_kit():
     assert result.count('"handoff": "…"') == 3
 
 
+def test_the_work_role_says_its_token_reads_no_issue_in_a_private_repository():
+    """homelab#4585: the work token has no `issues` permission, so the role sends a run to
+    `kit/issues/`, says what `gh` answers in a private repository, the item's own included, and
+    what to do when an issue it needs is not in the kit."""
+    assert "issues" not in config.load().stages["work"].token.permissions
+    stage = (DEFINITION / "stages" / "work" / "stage.toml").read_text()
+    comment = stage.split("\n[token]\n", 1)[0].rsplit("\n\n", 1)[1]
+    assert "No `issues` permission" in comment
+    text = (DEFINITION / "roles" / "work" / "AGENTS.md").read_text()
+    have = " ".join(text.split("\n## What you have\n", 1)[1].split("\n## ", 1)[0].split())
+    # The list of `gh` reads a run has names no issue read.
+    listed = have.split("- `gh`, always with `--repo <repo>`:", 1)[1].split(" - ", 1)[0]
+    assert "gh pr view" in listed and "gh issue" not in listed
+    issues = have.split("- **Issues are read from `kit/issues/`, not with `gh`.**", 1)[1].split(" - ", 1)[0]
+    assert "In a private repository your token is refused `gh issue view` and `gh issue list`, your item's own repository included" in issues
+    assert "An empty `gh issue list --search` does not show that nothing matches" in issues
+    assert "When the change needs an issue that `kit/issues/` does not have" in issues
+    assert "say so in your summary and name `github` in `wanted`" in issues
+    # Step 1 no longer reads as if only another repository's issues were refused.
+    read = " ".join(text.split("\n1. **Read** your item", 1)[1].split("\n2. ", 1)[0].split())
+    assert "another repository's issue" not in read and "gh issue" not in read
+
+
 @pytest.mark.parametrize("role", sorted(NO_TEXT))
 def test_a_role_whose_close_takes_no_text_asks_for_none(role):
     text = (DEFINITION / "roles" / role / "AGENTS.md").read_text()
