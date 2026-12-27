@@ -22,6 +22,7 @@ updates:
       - /images/factory-egress-proxy
       - /deploy/silhouette/ci-runner
       - /deploy/silhouette/host-stack
+      - /deploy/silhouette/factory-runs/proxy
     schedule:
       interval: weekly
   # silhouette's Terraform providers (homelab#4224). The Talos, Kubernetes and chart versions

@@ -1,0 +1,11 @@
+---
+# The factory's run pods (homelab#3913). Nothing starts one yet: the namespace is here because the
+# Grafana gate's Role and NetworkPolicy name it (homelab#4603). Baseline PodSecurity, as Talos sets
+# by default: it refuses a pod on the node's network, whose address the gate could not tell apart.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: factory-runs
+  labels:
+    pod-security.kubernetes.io/enforce: baseline
+    pod-security.kubernetes.io/warn: restricted

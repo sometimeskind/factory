@@ -1,0 +1,6 @@
+# One stage's egress proxy, without its list, name and address: ../stages/<stage>/ adds those.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+- deployment.yaml
+- service.yaml
