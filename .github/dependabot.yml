@@ -14,10 +14,12 @@ updates:
     directory: /factory/orchestrator
     schedule:
       interval: weekly
-  # Image pins: the homelab CI image's base and silhouette's manifests (homelab#4241).
+  # Image pins: the bases of the images built here and silhouette's manifests (homelab#4241).
   - package-ecosystem: docker
     directories:
       - /images/homelab-ci
+      - /images/factory-run
+      - /images/factory-egress-proxy
       - /deploy/silhouette/ci-runner
       - /deploy/silhouette/host-stack
     schedule:

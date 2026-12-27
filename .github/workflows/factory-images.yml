@@ -1,0 +1,124 @@
+name: factory images
+
+# The images of the factory's run pods on silhouette and of their egress proxies (homelab#4599). A
+# pull request builds and checks both; a push to trunk also publishes them to GHCR, where
+# silhouette pulls them. This repo is public, so these minutes are free.
+
+on:
+  pull_request:
+    branches:
+      - trunk
+    paths:
+      - images/factory-run/**
+      - images/factory-egress-proxy/**
+      - .github/workflows/factory-images.yml
+  push:
+    branches:
+      - trunk
+    paths:
+      - images/factory-run/**
+      - images/factory-egress-proxy/**
+      - .github/workflows/factory-images.yml
+
+concurrency:
+  group: factory-images-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    name: Build, check and push ${{ matrix.image }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [factory-run, factory-egress-proxy]
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GitHub Container Registry
+        if: github.event_name == 'push' && github.ref == 'refs/heads/trunk'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}
+          tags: |
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/trunk' }}
+            type=sha,format=short
+
+      - name: Build image
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: images/${{ matrix.image }}
+          file: images/${{ matrix.image }}/Containerfile
+          load: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=${{ matrix.image }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image }}
+
+      # Before anything is published. As a pod runs it: no root, no capability, a read-only root
+      # filesystem and an empty home.
+      - name: Check the run image
+        if: matrix.image == 'factory-run'
+        env:
+          IMAGE_ID: ${{ steps.build.outputs.imageid }}
+        run: |
+          docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges \
+            --tmpfs /tmp --tmpfs /var/home/factory:uid=1000,gid=1000,mode=700 "$IMAGE_ID" bash -euc '
+            test "$(id -u):$(id -g)" = 1000:1000
+            test "$HOME" = /var/home/factory
+            test "$(getent passwd factory | cut -d: -f6)" = "$HOME"
+            touch "$HOME/writable"
+            for tool in curl git jq less ps python3 tini; do command -v "$tool"; done
+            claude --version
+            gh --version
+            kubectl version --client
+          '
+
+      # The program itself is tested in homelab. This is what the image adds: it starts as the pod
+      # runs it, tunnels to a listed destination and refuses another.
+      - name: Check the proxy image
+        if: matrix.image == 'factory-egress-proxy'
+        env:
+          IMAGE_ID: ${{ steps.build.outputs.imageid }}
+        run: |
+          echo github.com:443 > "$RUNNER_TEMP/allowlist.txt"
+          docker run -d --name proxy --read-only --cap-drop ALL --security-opt no-new-privileges \
+            --tmpfs /stats:uid=1000,gid=1000 -v "$RUNNER_TEMP/allowlist.txt:/allowlist.txt:ro" \
+            -p 127.0.0.1:3128:3128 "$IMAGE_ID" \
+            --allowlist /allowlist.txt --listen 0.0.0.0:3128 --stats /stats/stats.json
+          trap 'docker logs proxy; docker rm -f proxy >/dev/null' EXIT
+          for _ in $(seq 20); do docker logs proxy 2>&1 | grep -q event=egress-proxy-listening && break; sleep 0.5; done
+          test "$(docker exec proxy id -u)" = 1000
+          connect() { curl -s -o /dev/null -w '%{http_connect}' --max-time 20 -x http://127.0.0.1:3128 "$1" || true; }
+          test "$(connect https://github.com/)" = 200
+          test "$(connect https://example.com/)" = 403
+
+      - name: Push image
+        if: github.event_name == 'push' && github.ref == 'refs/heads/trunk'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: images/${{ matrix.image }}
+          file: images/${{ matrix.image }}/Containerfile
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=${{ matrix.image }}
