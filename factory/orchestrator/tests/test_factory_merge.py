@@ -3,11 +3,13 @@ and where the step sits in the tick (after the pause read, never after a failed 
 
 import asyncio
 import dataclasses
+import json
 
 import pytest
 from helpers_factory import (
     HEAD,
     HOMELAB,
+    MERGE,
     MUSIC,
     NEW_HEAD,
     NOW,
@@ -18,7 +20,7 @@ from helpers_factory import (
     pr_item,
     reviewed_item,
 )
-from test_factory_tick import ISSUES, FakeQueue
+from test_factory_tick import CHAINED, DIGEST, ISSUES, ChainGitHub, FakeQueue
 from test_factory_tick import FakeGitHub as TickGitHub
 
 from factory.orchestrator import merge
@@ -69,10 +71,10 @@ class FakeMerges:
         self.forgotten.append(repo)
 
 
-def step(github, items, *, board=None, closing=(), cfg=None, **changes):
+def step(github, items, *, board=None, closing=(), cfg=None, only=None, **changes):
     cfg = cfg or merging(**{"merge_mode": "run", **changes})
     board = board or FakeBoard()
-    outcomes, errors = asyncio.run(merge.step(cfg, github, board, list(items), OWNERS, set(closing)))
+    outcomes, errors = asyncio.run(merge.step(cfg, github, board, list(items), OWNERS, set(closing), only=only))
     return [(outcome.does, outcome.number, outcome.why) for outcome in outcomes], errors, board
 
 
@@ -234,6 +236,12 @@ def test_at_most_one_merge_a_repo_in_a_tick():
     assert github.merges == [(HOMELAB, 12, HEAD), (MUSIC, 7, HEAD)]
 
 
+def test_a_pr_the_pause_lets_merge_still_meets_every_condition():
+    github = FakeMerges(passed(12), passed(13, files=("kubernetes/apps/made-up.yaml",)))
+    done, _, _ = step(github, [*items_for(12), *items_for(13)], only=frozenset({(HOMELAB, 13)}))
+    assert done == [("skip", 13, "not-approved")] and github.merges == []
+
+
 def test_a_skipped_pr_does_not_use_up_its_repos_merge():
     github = FakeMerges(passed(12, is_draft=True), passed(13))
     done, _, _ = step(github, [*items_for(12), *items_for(13)])
@@ -366,6 +374,96 @@ def test_nothing_merges_while_the_factory_is_paused(tmp_path, capsys):
     assert ticked(github, FakeBoard(pipeline=items_for()), tmp_path, queue=queue) == 0
     assert github.merges == [] and github.read_calls == []
     assert merge_lines(capsys.readouterr().out) == ["event=merge mode=run does=none gate=paused items=1"]
+
+
+# Under an incident's pause (homelab#4654) the board names the fix's PRs in `let_through`.
+
+
+def incident_queue(*prs, **kw):
+    queue = FakeQueue(**kw)
+    queue.listing["paused"] = {"since": "2026-01-01T00:00:00+00:00", "by": "run:incident-1", "reason": "made up"}
+    queue.listing["let_through"] = {"items": [], "prs": [{"repo": repo, "number": number} for repo, number in prs]}
+    return queue
+
+
+def test_an_incidents_pause_merges_the_fixs_pr_and_no_other(tmp_path, capsys):
+    github = FakeGitHub([passed(12), passed(13)])
+    board = FakeBoard(pipeline=[*items_for(12), *items_for(13)])
+    assert ticked(github, board, tmp_path, queue=incident_queue((HOMELAB, 13))) == 0
+    assert github.merges == [(HOMELAB, 13, HEAD)] and github.read_calls == [(HOMELAB, 13, HOMELAB)]
+    assert merge_lines(capsys.readouterr().out) == [
+        "event=merge mode=run does=none gate=paused items=1",
+        f"event=merge mode=run does=merged pr={HOMELAB}#13 head={HEAD[:12]}",
+    ]
+
+
+def test_an_incidents_pause_with_no_pr_of_the_fix_merges_nothing(tmp_path, capsys):
+    github = FakeGitHub([passed()])
+    assert ticked(github, FakeBoard(pipeline=items_for()), tmp_path, queue=incident_queue()) == 0
+    assert github.merges == [] and github.read_calls == []
+    assert merge_lines(capsys.readouterr().out) == ["event=merge mode=run does=none gate=paused items=1"]
+
+
+class ChainMerges(ChainGitHub, FakeMerges):
+    """The tick's reader with the satellite chain's reads, and the step's fresh reads."""
+
+    def __init__(self, prs, **kw):
+        ChainGitHub.__init__(self, [], prs, **kw)
+        FakeMerges.__init__(self, *prs)
+
+    def forget(self, repo):
+        FakeMerges.forget(self, repo)
+
+
+def digest_only(number):
+    """Renovate's open digest-only PR in homelab, green, with the success its rule wrote."""
+    return passed(number, author="app/renovate", digest_only=True, files=("kubernetes/made-up/deployment.yaml",))
+
+
+def carrying(tmp_path, items, queue):
+    """One tick over the merged fix, music-pipeline#7, and two digest-only PRs: #30 pins the
+    image built from the fix's merge, #29 pins none of ours. Both heads' pins and the image's
+    revision were read in an earlier pass and kept."""
+    (tmp_path / "chain.json").write_text(json.dumps({
+        "pins": {f"{HOMELAB}#29@{HEAD}": [], f"{HOMELAB}#30@{HEAD}": [["music-pipeline", DIGEST]]},
+        "revisions": {f"music-pipeline@{DIGEST}": MERGE},
+    }))
+    github = ChainMerges([merged(7, repo=MUSIC), digest_only(29), digest_only(30)], includes={(MERGE, MERGE): True})
+    board = FakeBoard(pipeline=items)
+    return ticked(github, board, tmp_path, queue=queue, **CHAINED), github, board
+
+
+def test_an_incidents_pause_merges_the_digest_only_pr_that_carries_the_fix_and_no_other(tmp_path, capsys):
+    # The board can't name #30: no item of a digest-only PR says what it carries before the merge.
+    items = [pr_item("merge", 29, item_id="mrg00029"), pr_item("merge", 30, item_id="mrg00030")]
+    status, github, _ = carrying(tmp_path, items, incident_queue((MUSIC, 7)))
+    assert status == 0 and github.merges == [(HOMELAB, 30, HEAD)]
+    assert "event=merge mode=run does=none gate=paused items=1" in merge_lines(capsys.readouterr().out)
+
+
+def test_an_incidents_pause_of_another_fix_merges_neither_digest_pr(tmp_path):
+    items = [pr_item("merge", 29, item_id="mrg00029"), pr_item("merge", 30, item_id="mrg00030")]
+    status, github, _ = carrying(tmp_path, items, incident_queue((MUSIC, 8)))
+    assert status == 0 and github.merges == []
+
+
+def merges_written(board):
+    return [write[0]["number"] for write in board.writes if write[0]["kind"] == "merge"]
+
+
+def test_the_tick_reads_an_incidents_pause_before_it_decides_the_merge_lane(tmp_path):
+    # #29's open merge item holds the lane, but not against the fix's digest PR under its pause.
+    status, _, board = carrying(tmp_path, [pr_item("merge", 29, item_id="mrg00029")], incident_queue((MUSIC, 7)))
+    assert status == 0 and merges_written(board) == [30]
+    status, _, board = carrying(tmp_path, [pr_item("merge", 29, item_id="mrg00029")], FakeQueue())
+    assert status == 0 and merges_written(board) == []
+
+
+def test_a_pause_that_can_not_be_read_leaves_the_reconcilers_pass_as_it_is(tmp_path, capsys):
+    # The dispatcher's own read fails after it, and fails the tick as before.
+    status, _, board = carrying(tmp_path, [pr_item("merge", 29, item_id="mrg00029")], incident_queue((MUSIC, 7), fail=True))
+    assert status == 1 and merges_written(board) == [] and board.heartbeats == 1
+    assert "the pause was not read" in capsys.readouterr().out
 
 
 def test_a_paused_factory_with_no_merge_item_says_nothing(tmp_path, capsys):

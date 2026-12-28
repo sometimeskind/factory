@@ -233,7 +233,9 @@ class McpDispatcherBoard(_McpClient):
     async def list_claimable(self) -> dict[str, Any]:
         """The queue in the order to take it (`items`, each with its `rank`), the two claims
         made last (`last_claims`), the claims that have not ended with their seats
-        (`running`) and the pause (`paused`). The board first counts the claims that ran out."""
+        (`running`), the pause (`paused`) and, under an incident's pause only, what it lets
+        through (`let_through`, `dispatcher.let_through`). The board first counts the claims
+        that ran out."""
         return await self._call("list_claimable", {})
 
     async def claim(

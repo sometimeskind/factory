@@ -367,7 +367,8 @@ urgent = 1
 approver = 1
 
 # The merge script (factory/orchestrator/merge.py), which runs in the tick after the
-# dispatcher's read of the pause and merges nothing while the factory is paused.
+# dispatcher's read of the pause and merges nothing while the factory is paused, but for the
+# PRs an incident's pause lets through (homelab#4654).
 [merge]
 # off:     nothing is read and nothing merged. The reconciler still writes and closes
 #          `merge` items.

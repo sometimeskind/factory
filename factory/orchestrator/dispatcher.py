@@ -25,11 +25,15 @@ The rules (docs/how-it-works.md, "The loop"; docs/README.md, "The factory's tick
     assess run's own line: then with that one, as a `work` item is (homelab#4461). One with
     any other old hash is not skipped as `stale`: the claim closes it as superseded.
   - `no-stage`: a stage with no `factory/stages/<stage>/stage.toml`, so no seat and no cap.
-- The pause: while the operator's pause stands on the board (`paused` in the answer of
+- The pause: while a pause stands on the board (`paused` in the answer of
   `list_claimable`), only a `health` or a `digest` item is considered. With none of those
   to claim the line says `gate=paused` and names the item at the head of the queue. An
   urgent item waits too. The other gates still apply to a `health` or `digest` item. An
   answer without `paused` (a board from before the flag) is not paused.
+- An incident's pause (homelab#4654): the board answers `let_through` beside `paused`
+  (`let_through` below reads it), and the items considered are the ones it lists, whatever
+  their stage, and no others. The board decides which those are: `health`, `digest` and the
+  incident's own work. Every other rule and gate here holds them as it does without a pause.
 - Switched on: only an item of a stage that `[dispatcher] switched_on` lists is
   considered, and `off` counts the items passed over for it. Stages are switched on one at
   a time, least dangerous first; trunk lists all four. While no listed item's stage is
@@ -56,8 +60,8 @@ The rules (docs/how-it-works.md, "The loop"; docs/README.md, "The factory's tick
   the gateway refuses the request ten minutes after it was made. So with an approver seat free
   the item goes before every other, one the seats would hold at the head of the queue
   included. With none free it is skipped as `seat` when another item waits, and holds nothing
-  up. Every other gate below holds it as any urgent item, and so does a pause: its request
-  then runs out, which grants nothing.
+  up. Every other gate below holds it as any urgent item, and so does a pause that does not
+  let it through: its request then runs out, which grants nothing.
 - Alternation: after two `assess` claims in a row, an ordinary `assess` item gives way to
   the oldest ordinary `work` item, if one waits.
 - The gates, in the order they are reported. The first that stops the start is logged:
@@ -109,8 +113,8 @@ The rules (docs/how-it-works.md, "The loop"; docs/README.md, "The factory's tick
   choice (nothing is decided on a queue the reconciler could not refresh in this tick),
   the second is a tick with nothing to claim.
 - Neither `health` nor `digest` has a stage.toml yet (the nightly and the digest still run
-  from their own timers), so today a pause stops every start, and the items the reconciler
-  writes for them each day (homelab#3975) are passed over as `no-stage`.
+  from their own timers), so today a pause that is no incident's stops every start, and the
+  items the reconciler writes for them each day (homelab#3975) are passed over as `no-stage`.
 
 A start in `run` mode appends its time to `starts.json` once the claim succeeds
 (`record_start`), so a claim whose run then fails to start still counts against the hour. A
@@ -149,8 +153,9 @@ FIRST_START_BACKOFF = timedelta(hours=1)
 LONGEST_START_BACKOFF = timedelta(hours=24)
 FORGET_START_FAILURES = timedelta(days=7)
 MEMINFO = Path("/proc/meminfo")
-# The stages that still start while the factory is paused, and whatever the usage windows
-# read (`usage-share`) or the factory's own points are (`own-share`).
+# The stages that still start while the factory is paused (under an incident's pause the board
+# lists the items instead, `LetThrough`), and whatever the usage windows read (`usage-share`)
+# or the factory's own points are (`own-share`).
 STARTS_WHEN_PAUSED = frozenset({"health", "digest"})
 USAGE_SHARES = frozenset({"usage-share", "own-share"})
 # The stages whose item on an issue is claimed with the issue's current hash, whatever the item
@@ -210,12 +215,32 @@ class Decision:
     alternated: bool = False
     # The gates that are closed because their file could not be read.
     unreadable: tuple[str, ...] = ()
-    # The operator's pause stood on the board.
+    # A pause stood on the board, whoever set it.
     paused: bool = False
     # Items passed over because their stage is not switched on.
     off: int = 0
     # An urgent item started past `five_hour_share`, under `urgent_five_hour_share` (#3453).
     urgent_share: bool = False
+
+
+@dataclass(frozen=True)
+class LetThrough:
+    """What an incident's pause lets through (homelab#4654): the IDs of the items that may be
+    claimed, and as (repo, number) the PRs that may merge, the fix's and the digest PRs the
+    board knows to carry one of them."""
+
+    items: frozenset[str]
+    prs: frozenset[tuple[str, int]]
+
+
+def let_through(listing: Mapping[str, Any]) -> LetThrough | None:
+    """`let_through` in an answer of `list_claimable`. None when nothing is paused, and under a
+    pause that lets nothing through: the operator's, the reconciler's, or an older board's.
+    One that is not in the board's shape raises, so nothing starts or merges on it."""
+    found = listing.get("let_through")
+    if not listing.get("paused") or found is None:
+        return None
+    return LetThrough(frozenset(found["items"]), frozenset((pr["repo"], pr["number"]) for pr in found["prs"]))
 
 
 class Unreadable(Exception):
@@ -509,8 +534,10 @@ def decide(
     cfg: Config,
     *,
     paused: bool = False,
+    through: LetThrough | None = None,
     revised: dict[tuple[str, int], str] | None = None,
 ) -> Decision:
+    """`through`: what the pause lets through, when it is an incident's (`let_through`)."""
     counts: dict[str, Any] = {
         "queue": len(queue),
         "running": len(running),
@@ -522,7 +549,9 @@ def decide(
         return Decision("none", "empty", None, **counts, skipped=tuple(skipped))
     if paused:
         head = candidates[0][0]
-        candidates = [(i, h) for i, h in candidates if i["kind"] in STARTS_WHEN_PAUSED]
+        candidates = [
+            (i, h) for i, h in candidates if (i["kind"] in STARTS_WHEN_PAUSED if through is None else i["id"] in through.items)
+        ]
         if not candidates:
             return Decision("none", "paused", head, **counts, skipped=tuple(skipped))
     switched_on = [(i, h) for i, h in candidates if i["kind"] in cfg.switched_on]

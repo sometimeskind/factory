@@ -18,9 +18,13 @@ one. This step takes the open ones, oldest first, and for each:
 It never reads the PR's body: a hold is said by making the PR a draft.
 
 **The pause stops it.** A tripped wire means a verdict nobody accounts for, so nothing merges
-while the factory is paused. Only the dispatcher's read shows the pause, so the tick runs
-this step after that read (`dispatch` in `__main__.py`), and never after a failed reconciler
-pass.
+while the factory is paused, but for one case. Under an incident's pause (homelab#4654) the
+step takes the `merge` items of the PRs the board lets through (`let_through.prs`) and of the
+digest PRs this pass's chain read shows to carry the merge of one of them, on the same
+conditions as ever: the board can't name a digest-only PR before it merged, since no item of
+its says what it carries. Every other `merge` item waits. Only the dispatcher's read shows the
+pause, so the tick runs this step after that read (`dispatch` in `__main__.py`), and never
+after a failed reconciler pass.
 
 **A merge GitHub refuses is tried once.** When the merge fails, the PR is read once more: if
 it is merged after all, the merge counts; if a condition stopped holding (the head moved),
@@ -72,10 +76,20 @@ class Outcome:
         return f"{self.does} {self.repo}#{self.number} {self.why} {self.head[:12]}"
 
 
-def candidates(items: list[dict[str, Any]], closing: set[str | None]) -> list[dict[str, Any]]:
+def candidates(
+    items: list[dict[str, Any]], closing: set[str | None], only: frozenset[tuple[str, int]] | None = None
+) -> list[dict[str, Any]]:
     """The open `merge` items this pass's reconciler left open, oldest first (the board's
-    order). One it just superseded or closed is not tried."""
-    return [item for item in items if item.get("kind") == "merge" and item.get("open") and item.get("id") not in closing]
+    order). One it just superseded or closed is not tried. `only`: the PRs a pause lets merge,
+    as (repo, number); None is no pause."""
+    return [
+        item
+        for item in items
+        if item.get("kind") == "merge"
+        and item.get("open")
+        and item.get("id") not in closing
+        and (only is None or (item["fields"]["repo"], item["fields"]["number"]) in only)
+    ]
 
 
 def _block(pr: PullRequest, head: str, items: list[dict[str, Any]], owners: str, cfg: Config) -> str | None:
@@ -152,17 +166,20 @@ async def step(
     owners: dict[str, str],
     closing: set[str | None],
     attested: frozenset[str] = frozenset(),
+    *,
+    only: frozenset[tuple[str, int]] | None = None,
 ) -> tuple[list[Outcome], list[str]]:
     """Take the open `merge` items. Returns what was done with each and the errors; one
-    failed item does not stop the rest. The caller has read the pause: this is not called
-    while the factory is paused. `attested`: the digests that verified (`attestations.attested`)."""
+    failed item does not stop the rest. The caller has read the pause: `only` has the PRs it
+    lets merge (`candidates`), None when nothing is paused. `attested`: the digests that
+    verified (`attestations.attested`)."""
     outcomes: list[Outcome] = []
     errors: list[str] = []
     if cfg.merge_mode == "off":
         return outcomes, errors
     run = cfg.merge_mode == RUN_MODE and cfg.mode == "write"
     tried: set[str] = set()
-    for item in candidates(items, closing):
+    for item in candidates(items, closing, only):
         fields = item["fields"]
         repo, number = fields["repo"], fields["number"]
         if repo in tried:
