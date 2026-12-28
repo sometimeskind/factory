@@ -373,6 +373,35 @@ def test_a_verdict_the_factory_wrote_trips_nothing(tmp_path):
     assert status == 0 and board.pauses == [] and github.statuses == []
 
 
+# homelab#4634: a draft open far longer than the item lookback, on the head its review passed.
+OPENED = NOW - timedelta(days=75)
+LEFT_THE_READ = NOW - timedelta(days=31)
+
+
+def long_open(**kw):
+    return pr(**({"is_draft": True, "verdict": "success", "created_at": OPENED} | kw))
+
+
+def test_a_success_whose_pass_left_the_item_lookback_trips_nothing(tmp_path):
+    board = FakeBoard(older=[reviewed_item("pass", closed_at=LEFT_THE_READ)])
+    status, github = run("write", board, tmp_path, issues=[], prs=[long_open()])
+    assert status == 0 and board.pauses == [] and board.operator_writes == [] and github.statuses == []
+    # The second read goes back to when the PR was opened: no review of it is older.
+    assert board.closed_since == [(NOW - timedelta(days=30)).isoformat(), OPENED.isoformat()]
+
+
+def test_an_old_success_with_no_review_on_the_board_still_pauses_the_factory(tmp_path):
+    # Another PR's pass and another head's are no record, however far back the read goes.
+    board = FakeBoard(older=[
+        reviewed_item("pass", 13, item_id="rev00013", closed_at=LEFT_THE_READ),
+        reviewed_item("pass", item_id="rev00012", head_sha="b" * 40, closed_at=LEFT_THE_READ),
+    ])
+    status, _ = run("write", board, tmp_path, issues=[], prs=[long_open()])
+    assert status == 0 and board.calls == ["pause", "write_operator_item"]
+    ((item, key, urgent),) = board.operator_writes
+    assert (item["kind"], key, urgent) == ("decision", f"tripwire:homelab:12:{'a' * 12}", True)
+
+
 def tick_with(github, board, tmp_path, mode="write"):
     return asyncio.run(tick(config(mode), github, board, NOW, tmp_path / "seen.json"))
 
