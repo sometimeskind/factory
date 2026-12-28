@@ -1,7 +1,8 @@
 # images/factory-run
 
 The image of a factory run's pod on silhouette, and what runs a run in it (homelab#4666).
-**Nothing starts such a pod yet** (homelab#3913). This page is what the code that starts one goes by.
+**Nothing starts such a pod yet** (homelab#3913). This page is what the code that starts one goes by,
+`factory/orchestrator/pod_runner.py`, which nothing calls yet (homelab#4672).
 
 | File | In the image | What it is |
 |------|--------------|------------|
@@ -26,8 +27,9 @@ copied here. So their comments speak of the dev box's units.
 | `/run/credentials/factory-run` | The run's Secrets, read-only, readable by uid 1000 (`fsGroup: 1000`) |
 | Environment | The stage's proxy, as `HTTPS_PROXY`, with the Grafana gate in `NO_PROXY`. No credential |
 
-The files of the credentials directory. The launcher reads this one directory, so two Secrets are
-mounted there as one `projected` volume, never with `subPath`, which would not see a renewal:
+The files of the credentials directory. The launcher reads this one directory, so the run's Secrets
+(the login's, the GitHub token's and one for the rest) are mounted there as one `projected` volume,
+never with `subPath`, which would not see a renewal:
 
 | File | For |
 |------|-----|

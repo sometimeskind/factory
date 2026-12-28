@@ -1,7 +1,8 @@
 """The runner (#3001, build step 4, phase A): a run starts as a system transient unit of the
 user `factory`, and its result is submitted by `core` once the agent has finished.
 
-What the dispatcher hands a runner is a `Run`; `SystemdRunner` is the one runner. It knows no
+What the dispatcher hands a runner is a `Run`; `SystemdRunner` is the one runner. (`pod_runner.py`
+has the calls for a run as a pod on silhouette, which nothing makes yet, homelab#4672.) It knows no
 harness: what only Claude Code understands is in its adapters, `claude_code.py` (`claude -p`)
 and `claude_bg.py` (`claude --bg`, #3242); a stage names its own in `stage.toml` (`harness`),
 and the run's record keeps the one it started with, which its end is read by.
