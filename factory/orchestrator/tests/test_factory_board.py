@@ -215,6 +215,14 @@ def test_the_issues_are_sent_as_the_tool_s_two_arguments():
     assert board.calls == [("report_issues", {"repos": ["sometimeskind/homelab"], "issues": [entry]})]
 
 
+def test_the_lift_of_an_incident_s_pause_is_asked_with_no_argument():
+    # factory-board#110's `lift_incident_pause()`: the board judges the checks itself (homelab#4673).
+    answer = {"status": "waiting", "incidents": [{"incident": "inc00001", "failing": ["fix-live"]}]}
+    board = ReconcilerCalls(answer)
+    assert asyncio.run(board.lift_incident_pause()) == answer
+    assert board.calls == [("lift_incident_pause", {})]
+
+
 ANSWERED = {"id": "dec00001", "kind": "decision", "open": False, "resolution": "answered", "result": {"option": "As built"}}
 
 
