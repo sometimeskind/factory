@@ -914,6 +914,22 @@ def test_talos_beside_a_hand_applied_module_gets_an_apply_item_a_module_and_wait
     assert action.item["hand_applied"] == ["hetzner"]
 
 
+@pytest.mark.parametrize("path", ["talos/argocd-projects.yaml", "helm/made-up/values.yaml"])
+def test_the_talos_apply_item_names_the_manifest_sync_between_the_apply_and_done(path):
+    # The apply alone leaves an existing inline-manifest object as it is (homelab#4636).
+    ((_, apply),) = one([merged(files=(path,))], cfg=APPLIED).after_items
+    summary = apply["summary"]
+    assert "inline manifest" in summary
+    assert 0 <= summary.find("apply talos") < summary.find("/sync-manifests") < summary.find("Done")
+
+
+def test_another_modules_apply_item_names_no_manifest_sync():
+    after = one([merged(files=("talos/cluster.tf", "hetzner/main.tf"))], cfg=APPLIED).after_items
+    apply = dict(after)["apply:homelab:12:hetzner"]
+    assert apply["summary"] == "homelab#12 is merged: apply hetzner. Its deploy check waits on this item's Done."
+    assert "/sync-manifests" not in str(apply)
+
+
 def test_a_merge_that_changes_only_markdown_under_talos_and_helm_gets_no_apply_item():
     action = one([merged(files=("talos/README.md", "helm/made-up/NOTES.md"))], cfg=APPLIED)
     assert (action.kind, action.why, action.closed_as) == ("deploy-check", ("merged",), None)
