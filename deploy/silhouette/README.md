@@ -41,7 +41,8 @@ Every PR here needs the operator's approval, and whatever merges here runs on th
   `container:` image, `ghcr.io/sometimeskind/homelab-ci` (`images/homelab-ci/`). A job without a
   container is refused.
   - A job pod runs as `runner`, never root, mounts only its runner's workspace volume `work-runner-<n>`, gets
-    no service account token, and is held to 6 GB (`job-template.yaml`).
+    no service account token, and is held to 6 GB (`job-template.yaml`). It requests half a core, so
+    that three fit on the node, and has no CPU limit, so it uses the cores that are idle.
   - The runner's ServiceAccount may manage pods, Jobs and Secrets in `ci-runner` only.
 - **Egress is an allowlist**: [what a CI job can reach](#what-a-ci-job-can-reach-homelab4622). The
   factory's run pods have [policies of their own](#what-a-run-pod-can-reach-homelab4356).
