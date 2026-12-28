@@ -2109,3 +2109,93 @@ def test_a_refused_report_is_one_error_line_and_changes_nothing_else(tmp_path, c
     (line,) = [line for line in out.splitlines() if line.startswith("event=error ")]
     assert "report_issues" in line and "1 validation error" in line and "#102 title" in line
     assert "a private title" not in out and "errors=0 heartbeat=yes" in out
+
+
+# --- the lift of an incident's pause, asked of the board (homelab#4673) ---
+
+STANDING = {
+    "since": NOW.isoformat(), "by": "run:incident-1", "reason": "a made-up reason",
+    "incidents": [
+        {"incident": "inc00001", "merge": {"repo": HOMELAB, "number": 12}},
+        {"incident": "inc00002", "merge": {"repo": MUSIC, "number": 7}},
+    ],
+}
+TAKEN_OVER = {"since": NOW.isoformat(), "by": "process:reconciler", "reason": "tripwire: made up"}
+
+
+def lifting(answer, tmp_path, capsys, **kw):
+    """A writing pass on a board whose lift gives `answer`: its status, the board, the lines
+    about the pause or an error, and the pass's whole output."""
+    board = FakeBoard()
+    board.lift = answer
+    status, _ = run("write", board, tmp_path, **kw)
+    out = capsys.readouterr().out
+    said = [line for line in out.splitlines() if line.startswith(("event=incident-pause ", "event=error "))]
+    return status, board, said, out
+
+
+def test_a_writing_pass_asks_for_the_lift_once_after_its_other_writes(tmp_path):
+    # The pass writes an assess item, closes a parked one's, trips the tripwire (a pause and an
+    # operator item), reports the issues and records its heartbeat.
+    board = FakeBoard(pipeline=[assess_item(102, item_id="park0001", reasons=["new"])])
+    status, _ = run("write", board, tmp_path, prs=[pr(verdict="success", checks="failed")])
+    assert status == 0 and board.lifts == [board.written()]
+    assert all(count > 0 for count in board.written().values())
+
+
+@pytest.mark.parametrize("mode", ["log-only", "github-only"])
+def test_a_pass_that_writes_nothing_does_not_ask_for_the_lift(tmp_path, mode):
+    board = FakeBoard()
+    status, _ = run(mode, board, tmp_path)
+    assert status == 0 and board.lifts == []
+
+
+def test_a_waiting_lift_logs_each_incident_with_its_failing_checks_every_pass(tmp_path, capsys):
+    answer = {
+        "status": "waiting", "paused": STANDING,
+        "incidents": [
+            {"incident": "inc00001", "failing": ["fix-live", "pages-quiet", "closed-resolved"]},
+            {"incident": "inc00002", "failing": []},
+        ],
+    }
+    for _ in range(2):
+        status, board, said, out = lifting(answer, tmp_path, capsys)
+        assert status == 0 and board.operator_writes == [] and board.pauses == []
+        assert said == [
+            "event=incident-pause does=waiting incident=inc00001 failing=fix-live,pages-quiet,closed-resolved",
+            "event=incident-pause does=waiting incident=inc00002 failing=none",
+        ]
+        assert "a made-up reason" not in out
+
+
+def test_a_lifted_pause_is_one_line_that_names_its_incidents(tmp_path, capsys):
+    status, board, said, _ = lifting({"status": "lifted", "was": STANDING}, tmp_path, capsys)
+    assert status == 0 and said == ["event=incident-pause does=lifted incidents=inc00001,inc00002"]
+    # The board tells the operator: the reconciler writes no item for it.
+    assert board.operator_writes == []
+
+
+@pytest.mark.parametrize("answer", [{"status": "not-paused"}, {"status": "not-an-incidents", "paused": TAKEN_OVER}], ids=["none", "kept"])
+def test_no_incident_s_pause_logs_nothing(tmp_path, capsys, answer):
+    status, board, said, _ = lifting(answer, tmp_path, capsys)
+    assert status == 0 and len(board.lifts) == 1 and said == []
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [RuntimeError("Error calling tool 'lift_incident_pause': refused\nthe second line"), {"status": "made-up"}, {"status": "waiting"}],
+    ids=["refused", "unknown", "malformed"],
+)
+def test_a_failed_lift_is_one_error_line_and_no_error_of_the_pass(tmp_path, capsys, answer):
+    status, board, said, out = lifting(answer, tmp_path, capsys)
+    assert status == 0 and board.heartbeats == 1 and "errors=0 heartbeat=yes" in out
+    (line,) = said
+    assert line.startswith("event=error ") and "lift_incident_pause" in line and "the second line" not in out
+
+
+def test_a_failed_lift_leaves_the_dispatch_to_run(tmp_path, capsys):
+    board = FakeBoard()
+    board.lift = RuntimeError("the board refused the lift")
+    status = dispatched(board, FakeQueue([queued_assess()]), tmp_path)
+    (line,) = dispatch_lines(capsys.readouterr().out)
+    assert status == 0 and len(board.lifts) == 1 and "does=would-start item=ass00001" in line

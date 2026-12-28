@@ -50,6 +50,7 @@ class Board(Protocol):
     ) -> dict[str, Any]: ...
     async def heartbeat(self) -> dict[str, Any]: ...
     async def pause(self, reason: str) -> dict[str, Any]: ...
+    async def lift_incident_pause(self) -> dict[str, Any]: ...
     async def record_lead(self, item_id: str, lead: dict[str, Any]) -> dict[str, Any]: ...
     async def report_issues(self, repos: list[str], issues: list[dict[str, Any]]) -> dict[str, Any]: ...
 
@@ -142,6 +143,9 @@ class NoBoard:
         raise RuntimeError("github-only mode has no board to write to")
 
     async def pause(self, reason):
+        raise RuntimeError("github-only mode has no board to write to")
+
+    async def lift_incident_pause(self):
         raise RuntimeError("github-only mode has no board to write to")
 
     async def record_lead(self, item_id, lead):
@@ -446,9 +450,17 @@ class McpBoard(_McpClient):
         return await self._call("heartbeat", {})
 
     async def pause(self, reason):
-        """Pause the factory. A pause that already stands is kept, with its own reason; only
-        the operator lifts one."""
+        """Pause the factory. A pause of the operator's or the reconciler's that already stands
+        is kept, with its own reason; an incident's becomes the reconciler's. Only the operator
+        lifts one set here."""
         return await self._call("pause", {"reason": reason})
+
+    async def lift_incident_pause(self):
+        """Ask the board to lift an incident's pause (factory-board#110, homelab#4673). The board
+        judges the checks and lifts no other pause. It answers `lifted` (the pause that stood as
+        `was`, with its `incidents`), `waiting` (`incidents`: each `incident` with its `failing`
+        checks), `not-an-incidents` or `not-paused`."""
+        return await self._call("lift_incident_pause", {})
 
     async def record_lead(self, item_id, lead):
         """Record a factory merge on an open page's assess item as a lead (#3697): once per
