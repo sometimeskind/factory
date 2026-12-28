@@ -3,7 +3,7 @@
 import dataclasses
 import json
 import os
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 from helpers_factory import (
@@ -647,6 +647,24 @@ def test_health_and_digest_are_not_held_by_the_usage_windows(stage, gates, gate)
     assert run([item("review", "rev00001")], gates=gates, **WITH_HEALTH).gate == gate
     # The back-off after a limit end still holds them.
     assert run(queue, gates=dataclasses.replace(gates, usage_backoff=True), **WITH_HEALTH).gate == "usage-backoff"
+
+
+def test_a_health_item_starts_a_run_on_its_own_utc_day_alone():
+    """homelab#4674: one that a run gave back after midnight, before the reconciler closes it,
+    is passed over and holds nothing behind it."""
+    old = daily_item("health", "2026-11-23", item_id="hlt00001")
+    today = daily_item("health", "2026-11-24", item_id="hlt00002")
+
+    def at(now, *queue):
+        return decide(list(queue), [], [], HASHES, Gates(), config(**WITH_HEALTH), now=now)
+
+    decision = at(NOW, old, today)
+    assert (decision.does, decision.item["id"], decision.skipped) == ("start", "hlt00002", (("hlt00001", "past-day"),))
+    alone = at(NOW, old)
+    assert (alone.does, alone.gate, alone.skipped) == ("none", "empty", (("hlt00001", "past-day"),))
+    # The day is the UTC date, whatever zone the time is in: 01:00 on the 24th at +02:00.
+    assert at(datetime(2026, 11, 24, 1, 0, tzinfo=timezone(timedelta(hours=2))), old).does == "start"
+    assert at(NOW, daily_item("digest", "2026-11-23", item_id="dig00001")).does == "start"
 
 
 def test_the_other_gates_still_stop_a_health_item_while_paused():

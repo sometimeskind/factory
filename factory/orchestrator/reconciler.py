@@ -87,8 +87,11 @@ writes one `health` item a UTC date, keyed `health:<YYYY-MM-DD>`, at or after `h
 one `digest` item, keyed `digest:<YYYY-MM-DD>`, once that day's `health` item is closed, or at
 or after `digest_at` whatever became of it, so a failed health run still gets a digest. A key
 the board lists, open or closed, is not written again. Only the date of the pass is looked at,
-so a day with no pass after its hour is skipped, never caught up. The items are about no issue
-and no PR, and no run starts on them while their stage has no stage.toml (dispatcher.py).
+so a day with no pass after its hour is skipped, never caught up. For the same reason an older
+day's `health` item that is still open, and that no run holds, is closed as superseded
+(`past-day`, homelab#4674): a run judges the current day alone. The items are about no issue
+and no PR. A run starts on a `health` item only while the stage is switched on, and on no
+`digest` item, whose stage has no stage.toml (dispatcher.py).
 """
 
 import re
@@ -97,6 +100,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any
 
+from . import health as health_stage
 from .board import Board
 from .config import Config
 from .github import Issue, PullRequest
@@ -170,7 +174,8 @@ class Action:
     # "wake": a dated assess item woken by a fact its wait names (`decide_waits`,
     # homelab#4176); its `item` is the assess item with the facts in `woken_by`.
     # "health" and "digest": the day's items (`decide_daily`, homelab#3975), each under its
-    # `item_key`, which names the day.
+    # `item_key`, which names the day. An older day's open `health` item gets a "supersede"
+    # with the subject "day" (homelab#4674).
     kind: str
     repo: str
     number: int
@@ -714,13 +719,18 @@ def decide_daily(pipeline_items: list[dict[str, Any]], cfg: Config, now: datetim
     """The day's `health` and `digest` items that are due and not on the board yet
     (homelab#3975; the module's docstring has the rule). `pipeline_items` lists the closed ones
     of the item lookback too: the board keeps one item open a key, and a closed one does not
-    stop a second write. Without the hours nothing is written."""
+    stop a second write. Without the hours nothing is written. An older day's `health` item
+    that is open and that no run holds is closed first (homelab#4674)."""
     if cfg.health_at is None or cfg.digest_at is None:
         return []
     at = now.astimezone(UTC)
     health_key, digest_key = (f"{kind}:{at.date().isoformat()}" for kind in ("health", "digest"))
     health = [item for item in pipeline_items if item.get("key") == health_key]
-    actions = []
+    actions = [
+        Action("supersede", "", 0, (health_stage.PAST_DAY,), item_id=item["id"], subject="day", item_key=item["key"])
+        for item in pipeline_items
+        if item.get("kind") == health_stage.STAGE and item.get("open") and item.get("held_by") is None and health_stage.past(item, now)
+    ]
     if not health and at.time() >= cfg.health_at:
         actions.append(Action("health", "", 0, ("due",), subject="day", item_key=health_key))
     if not any(item.get("key") == digest_key for item in pipeline_items):

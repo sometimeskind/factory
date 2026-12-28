@@ -1434,6 +1434,40 @@ def test_a_missed_digest_is_not_caught_up_the_next_day():
     assert passes(items, at(0, 0, NEXT_DAY), at(5, 29, NEXT_DAY)) == []
 
 
+def test_an_older_days_open_health_item_is_closed_and_not_run():
+    """homelab#4674: a run judges the current day alone, so a missed day's item is closed."""
+    items = [daily_item("health", "2026-11-22", item_id="hea11220"), daily_item("health", DAY, item_id="hea11240")]
+    board = FakeBoard()
+    late = decide_daily(items, DAILY, at(23, 59))
+    assert [action.item_id for action in late if action.kind == "supersede"] == ["hea11220"]
+    # From the first pass of the next UTC day on, before that day's own item is due.
+    actions = decide_daily(items, DAILY, at(0, 0, NEXT_DAY))
+    assert [(action.kind, action.subject, action.item_id, action.item_key, action.why) for action in actions] == [
+        ("supersede", "day", "hea11220", "health:2026-11-22", ("past-day",)),
+        ("supersede", "day", "hea11240", f"health:{DAY}", ("past-day",)),
+    ]
+    assert asyncio.run(apply(actions, board, write=True)) == (2, [])
+    assert board.closes == [("hea11220", "past-day", True), ("hea11240", "past-day", True)] and board.writes == []
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        daily_item("health", NEXT_DAY),
+        # A run that went on past midnight still closes its own item.
+        daily_item("health", DAY, held_by="run:health-20261124T235000Z-abcdef"),
+        daily_item("health", DAY, is_open=False),
+        daily_item("digest", DAY),
+        # The day is the key's: one that names none says nothing.
+        {**daily_item("health", DAY), "key": "health:daily"},
+        {**daily_item("health", DAY), "key": None},
+    ],
+    ids=["todays", "held", "closed", "a-digest", "no-day", "no-key"],
+)
+def test_no_other_daily_item_is_closed(item):
+    assert [action for action in decide_daily([item], DAILY, at(5, 29, NEXT_DAY)) if action.kind == "supersede"] == []
+
+
 def test_the_days_hours_come_from_the_config():
     later = config(health_at=time(13, 0), digest_at=time(14, 0))
     assert decide_daily([], later, at(12, 59)) == []

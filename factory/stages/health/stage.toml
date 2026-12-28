@@ -1,0 +1,38 @@
+# The health stage (homelab#4674; docs/README.md, "A health run"). Read by
+# factory/orchestrator/config.py, which refuses a key it does not know. The stage is started
+# only while factory.toml's [dispatcher] switched_on lists it, which it does not yet. What a run
+# may write is held by factory.toml's [health] dry_run.
+# The role that does the work is factory/roles/health/.
+
+# Minutes a run may take. The board ends the claim ten minutes after it. The catalogue's
+# scripts have run before it starts (the pre-step), so what is left is reading and follow-up.
+cap_minutes = 30
+
+# The run reads the cluster with factory's read-only kubeconfig (ServiceAccount
+# kube-system/factory-agent): its unit checks the kubeconfig before the agent starts.
+kubectl = true
+
+# The run reads Prometheus, alert state and Loki through the Grafana gate, an MCP
+# server (#3275, docs/README.md "Grafana in a run").
+grafana = true
+
+# The built-in tools its runs have at all. No Edit: a run writes its result.json whole, and
+# nothing else.
+tools = ["Bash", "Read", "Write"]
+
+# Where a run sits while it holds its claim (see stages/assess/stage.toml). The day's item is
+# never urgent, and there is one a day: one normal seat.
+[[seats]]
+name = "geneva"
+type = "normal"
+
+# The run's GitHub token, minted per run and narrowed to these. Every listed repo, since the
+# day's item names none: homelab's clone has the catalogue, and a finding may come from a merge
+# in any of them. Read only.
+[token]
+repos = "all"
+
+[token.permissions]
+contents = "read"
+pull_requests = "read"
+actions = "read"

@@ -248,15 +248,45 @@ def test_the_committed_stages_have_the_designs_caps_and_a_normal_and_an_urgent_s
     stages = config.load().stages
     assert {name: stage.cap_minutes for name, stage in stages.items()} == {
         "assess": 40, "work": 180, "review": 40, "deploy-check": 30, "plan": 60, "incident": 40,
-        "approver": 10,
+        "approver": 10, "health": 30,
     }
     # A plan is never urgent (homelab#4078): one normal seat, and no urgent one. An approver sits
-    # in a seat of its own type (homelab#4574).
-    alone = {"plan": ["normal"], "approver": ["approver"]}
+    # in a seat of its own type (homelab#4574). The day's health item is never urgent (homelab#4674).
+    alone = {"plan": ["normal"], "approver": ["approver"], "health": ["normal"]}
     for name, stage in stages.items():
         assert sorted(seat.type for seat in stage.seats) == alone.get(name, ["normal", "urgent"])
     names = [seat.name for stage in stages.values() for seat in stage.seats]
-    assert len(names) == len(set(names)) == 12
+    assert len(names) == len(set(names)) == 13
+
+
+def test_the_committed_health_stage_is_defined_in_dry_run_and_not_switched_on():
+    """homelab#4674: the stage reads the cluster and Grafana, has no tool gateway and no Edit
+    tool, and its token only reads. The dry run is on."""
+    cfg = config.load()
+    health = cfg.stages["health"]
+    assert "health" not in cfg.switched_on and "health" in config.STAGE_NAMES
+    assert raw()["health"] == {"dry_run": True} and cfg.health_dry_run is True
+    assert (health.kubectl, health.grafana, health.gateway, health.harness) == (True, True, False, "claude")
+    assert health.tools == ("Bash", "Read", "Write")
+    assert dict(health.token.permissions) == {"contents": "read", "pull_requests": "read", "actions": "read"}
+
+
+def test_a_definition_that_does_not_say_is_a_dry_run():
+    data = copy.deepcopy(raw())
+    data["health"] = {"dry_run": False}
+    assert parse(data).health_dry_run is False
+    data["health"] = {}
+    assert parse(data).health_dry_run is True
+    del data["health"]
+    assert parse(data).health_dry_run is True
+
+
+@pytest.mark.parametrize("section", [{"dry_run": "yes"}, {"dry_run": 1}, {"dryrun": True}])
+def test_a_dry_run_setting_of_another_shape_is_refused(section):
+    data = copy.deepcopy(raw())
+    data["health"] = section
+    with pytest.raises(config.ConfigError, match="health"):
+        parse(data)
 
 
 def test_the_committed_plan_stage_is_defined_and_switched_on():
@@ -280,18 +310,18 @@ def test_the_committed_approver_stage_reaches_the_tool_gateway_alone():
 
 def test_the_committed_stages_tokens_are_the_designs():
     # "The stages at a glance": no stage writes statuses, and only assess,
-    # plan and incident reach every repo. The approver has none.
+    # plan, incident and health reach every repo. The approver has none.
     stages = {name: stage for name, stage in config.load().stages.items() if name != "approver"}
     # review reaches homelab, the issue repo, to read a done-when fact there (homelab#3952,
     # the operator's answer to decision sp8frvzx).
     assert {name: stage.token.repos for name, stage in stages.items()} == {
         "assess": "all", "work": "item", "review": "item-and-homelab", "deploy-check": "item-and-homelab", "plan": "all",
-        "incident": "all",
+        "incident": "all", "health": "all",
     }
     # homelab#4306: only work reads its issue's repo with a second, read-only token.
     assert {name: stage.token.reads for name, stage in stages.items()} == {
         "assess": None, "work": "issue-repo", "review": None, "deploy-check": None, "plan": None,
-        "incident": None,
+        "incident": None, "health": None,
     }
     # checks and statuses read: the role's gh pr view reads statusCheckRollup (homelab#4379).
     assert dict(stages["assess"].token.permissions) == {
@@ -329,7 +359,7 @@ def test_the_run_mode_is_accepted_now_that_the_runner_exists():
 
 def test_the_stages_that_read_the_cluster_say_so():
     cfg = config.load()
-    assert {name for name, stage in cfg.stages.items() if stage.kubectl} == {"assess", "work", "deploy-check", "plan", "incident"}
+    assert {name for name, stage in cfg.stages.items() if stage.kubectl} == {"assess", "work", "deploy-check", "plan", "incident", "health"}
     stages = raw_stages()
     stages["review"]["kubectl"] = "yes"
     with pytest.raises(config.ConfigError, match="kubectl must be a bool"):
@@ -534,9 +564,10 @@ def test_a_stage_may_have_the_tool_gateway():
 def test_only_the_committed_deploy_check_runs_lean():
     # homelab#3890, step 1: a trial on deploy-check alone; the other stages follow only if it holds.
     # The approver's `tools` are no trial: they keep its runs from reading a file (homelab#4574).
+    # Nor are health's: they leave out Edit (homelab#4674).
     stages = config.load().stages
     assert {name for name, stage in stages.items() if stage.static_system_prompt} == {"deploy-check"}
-    assert {name for name, stage in stages.items() if stage.tools} == {"deploy-check", "approver"}
+    assert {name for name, stage in stages.items() if stage.tools} == {"deploy-check", "approver", "health"}
     lean = stages["deploy-check"]
     assert lean.tools == ("Bash", "Read", "Write", "Edit") and lean.static_system_prompt
     # Every built-in tool the role allows is one the run has.

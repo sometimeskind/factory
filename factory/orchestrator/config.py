@@ -319,6 +319,9 @@ class Config:
     # both; None, which only a Config built by hand has, writes neither item.
     health_at: time | None = None
     digest_at: time | None = None
+    # `[health] dry_run` (homelab#4674): while it holds, a health run files no issue and writes
+    # no operator item. A definition that does not say is dry.
+    health_dry_run: bool = True
 
     @property
     def issue_repo(self) -> str:
@@ -549,7 +552,7 @@ def _chain(table: dict, repos: list[Repo]) -> Chain:
 
 def parse(data: dict, stages: dict[str, dict]) -> Config:
     """`data` is factory.toml, `stages` each stage.toml by its directory's name."""
-    unknown = sorted(set(data) - {"board", "github", "reconciler", "dispatcher", "merge", "chain", "runner"})
+    unknown = sorted(set(data) - {"board", "github", "reconciler", "dispatcher", "merge", "chain", "runner", "health"})
     if unknown:
         raise ConfigError(f"unknown section(s): {', '.join(unknown)}")
     board = _take(data.get("board", {}), "board", {"url": str, "reconciler_token": str, "dispatcher_token": str})
@@ -616,6 +619,7 @@ def parse(data: dict, stages: dict[str, dict]) -> Config:
     runner = _take(data.get("runner", {}), "runner", {"continuation": str}, optional=frozenset({"continuation"}))
     if runner.get("continuation", "resume") not in CONTINUATIONS:
         raise ConfigError(f"[runner] continuation must be one of: {', '.join(CONTINUATIONS)}")
+    health = _take(data.get("health", {}), "health", {"dry_run": bool}, optional=frozenset({"dry_run"}))
 
     defined = {name: _stage(name, table) for name, table in sorted(stages.items())}
     seen: dict[str, str] = {}
@@ -741,6 +745,7 @@ def parse(data: dict, stages: dict[str, dict]) -> Config:
         continuation=runner.get("continuation", "resume"),
         health_at=health_at,
         digest_at=digest_at,
+        health_dry_run=health.get("dry_run", True),
     )
 
 

@@ -30,7 +30,8 @@ and the run's record keeps the one it started with, which its end is read by.
    prompt, the result check and the schema of step 3, for a review run the text of the issues its
    PR references with their trusted comments, read here with `core`'s `gh`, and for a deploy check why its release is
    refused, from the merged PR as `gh` reads it, #3657; for an assess run the probes of its
-   issue's latest closed `work` item with its PR's merge time, #3680) and hand it on stdin to
+   issue's latest closed `work` item with its PR's merge time, #3680; for a health run the
+   pre-step's files of its item's day, homelab#4674) and hand it on stdin to
    `sudo -n /usr/local/libexec/factory/factory-run start <run> <cap> <yes|no>`, the one
    command `core` may run as root without a password (`ucore/factory/factory-run.sh`). The
    wrapper checks every argument, unpacks the kit as `factory` into
@@ -82,6 +83,7 @@ harness's output, and then:
 | A result file that checks | Creates its items, then closes or releases with the run's token |
 | A result file that does not check, or that the board refuses | Releases as `result-refused`, which the board counts like an expiry, and logs why |
 | A deploy check's release the role forbids (`release_refused`, #3657) | Releases as `result-refused` without submitting it, logged as `outcome=release-refused` |
+| A health run's result with anything beside its close, in a dry run (`[health] dry_run`, homelab#4674) | Releases as `result-refused` without submitting it, logged as `outcome=dry-run-refused` |
 | Every call of one tool failed, DEAD_TOOL_CALLS or more of them (a hollow run, homelab#3483; a request to the tool gateway or a web fetch is never that tool, homelab#4576) | Submits nothing, whatever result it left, and releases as `result-refused`, logged as `outcome=hollow` with the tools in `dead_tools` |
 | No result file | Releases as `result-refused`: it counts the same, and the seat is free in this tick, not when the claim runs out |
 | The run's board token is gone (a reboot empties `/run/user`) | Releases as `stopped` |
@@ -132,6 +134,7 @@ from . import (
     claude_code,
     egress,
     git_read,
+    health,
     incidents,
     result_check,
     ticket_caps,
@@ -834,6 +837,7 @@ def kit(
     probes: dict[str, Any] | None = None,
     handoff: str | None = None,
     pages: dict[str, Any] | None = None,
+    prestep: dict[str, bytes] | None = None,
 ) -> bytes:
     """The files a run starts from, as a tar for the wrapper's stdin. They are unpacked into
     the run's `kit/`, which the unit mounts read-only, so the agent can't change its own
@@ -849,7 +853,10 @@ def kit(
     (`role/probes.py`) runs before the model starts, writing `probe-results.json` beside it.
     `handoff` is for a `work` run of a ticket that does not resume the session before it
     (homelab#3693): the ticket's latest handoff note, as `handoff.md`. `pages` is for an incident run:
-    the other pages, as `incidents.json` (incidents.py). Every kit has the
+    the other pages, as `incidents.json` (incidents.py). `prestep` is for a health run: the
+    pre-step's files of its item's day, by name, under `prestep/`, which is there even when it
+    is empty (health.py). A manifest that says whether the run is a dry run (`dry_run`) has it
+    in `check/dry-run.json` too, which the result check reads. Every kit has the
     egress hooks' script and the critical namespaces they read (none: every read counts as
     critical)."""
     buffer = io.BytesIO()
@@ -876,6 +883,8 @@ def kit(
         _add(archive, "check/result.schema.json", (json.dumps(schema, indent=2, sort_keys=True) + "\n").encode())
         if refused is not None:
             _add(archive, f"check/{result_check.RELEASE_FILE}", json.dumps({"refused": refused}, indent=1).encode())
+        if "dry_run" in manifest:
+            _add(archive, f"check/{result_check.DRY_RUN_FILE}", json.dumps({"dry_run": manifest["dry_run"]}).encode())
         # The role's hooks: what the run read, and what it may write out (#3275).
         _add(archive, "check/egress.py", Path(egress.__file__).read_bytes())
         _add(archive, f"check/{egress.CONFIG}", json.dumps({"critical_namespaces": critical_namespaces or []}).encode())
@@ -892,6 +901,10 @@ def kit(
             _add(archive, HANDOFF_FILE, handoff.encode())
         if pages is not None:
             _add(archive, incidents.KIT_FILE, json.dumps(pages, indent=1).encode())
+        if prestep is not None:
+            _add_dir(archive, health.KIT_DIR)
+            for name in sorted(prestep):
+                _add(archive, f"{health.KIT_DIR}/{name}", prestep[name])
         if issues is not None:
             _add_dir(archive, "issues")
             for name in sorted(issues):
@@ -1236,9 +1249,17 @@ class SystemdRunner:
         probes = await asyncio.to_thread(self._probes, issue_items) if issue_items is not None and stage in PROBED else None
         # The other pages, for a run that works one (homelab#4070).
         pages = await self._pages(item) if stage == incidents.STAGE else None
+        prestep = None
+        if stage == health.STAGE:
+            # What the pre-step wrote on the item's day, and in the manifest, so in the record
+            # too, what became of each file and whether this is a dry run (homelab#4674).
+            prestep, manifest["prestep"] = await asyncio.to_thread(
+                health.prestep, self._state_dir / health.PRESTEP_DIR, health.day(item)
+            )
+            manifest["dry_run"] = self._cfg.health_dry_run
         packed = kit(
             manifest, item, agent, role, schema, issues, issue_items,
-            mcp, self.critical_namespaces(), refused, probes, handoff, pages,
+            mcp, self.critical_namespaces(), refused, probes, handoff, pages, prestep,
         )
         secrets = self._secrets / run.run_id
         github = secrets / "github-token"
@@ -1402,8 +1423,8 @@ class SystemdRunner:
 
     def _lost_start(self, run_id: str, now: datetime) -> str | None:
         """The stage of a running claim's run when the claim may be a start that never
-        happened: a run of a stage this runner starts (`health` and `digest` have no
-        stage.toml and run from their own timers), older than START_LOST_AFTER and younger
+        happened: a run of a stage this runner starts (`digest` has no
+        stage.toml and runs from its own timer), older than START_LOST_AFTER and younger
         than its stage's cap, with no record, and not removed by `finish` in this tick. Else
         None. A capped run's claim is left to expire, and the board counts it when it runs
         out: `finish` removed the run with its record, in this tick or an earlier one. The
@@ -1869,6 +1890,14 @@ class SystemdRunner:
         if refusals:
             _line(event="error", error=json.dumps(f"run {run_id}: result refused here: {'; '.join(refusals)[:300]}"))
             fields["outcome"] = "release-refused"
+            fields["released"] = await self._release(board, item_id, REFUSED)
+            return fields
+        # A dry run's close is all it may write (homelab#4674), whatever the board's schema for
+        # the stage allows. The record says what the run was told at its start.
+        writes = result_check.refused_in_dry_run(data, record.get("dry_run") is True)
+        if writes:
+            _line(event="error", error=json.dumps(f"run {run_id}: result refused here: {'; '.join(writes)[:300]}"))
+            fields["outcome"] = "dry-run-refused"
             fields["released"] = await self._release(board, item_id, REFUSED)
             return fields
         record_files ={name.removeprefix(f"{egress.RECORD_DIR}/"): data for name, data in files.items() if name in EGRESS_COLLECTED}

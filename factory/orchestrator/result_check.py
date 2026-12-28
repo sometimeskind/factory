@@ -54,6 +54,12 @@ why the runner refuses this run's release, worked out at the start (runner.py's
 `release_refused`, #3657), each line saying what to do instead. The check reports a release
 as one problem per line there, and the runner refuses it again from its record. A kit
 without the file refuses no release.
+
+A health run's kit has `check/dry-run.json` there, `{"dry_run": true | false}` (factory.toml's
+`[health] dry_run`, homelab#4674). In a dry run the close is all a result may hold: an item for
+the operator, an issue's `work` item or any other field beside it is refused, whatever the
+stage's schema allows, and the runner refuses it again from its record. A kit without the file
+is no dry run.
 """
 
 import json
@@ -68,6 +74,8 @@ from typing import Any
 MAX_BYTES = 256 * 1024
 # The runner's refusals of the run's release, beside the schema file in the kit (#3657).
 RELEASE_FILE = "release.json"
+# Whether the run is a dry run, beside the schema file in the kit (homelab#4674).
+DRY_RUN_FILE = "dry-run.json"
 MAX_CREATES = 5
 # A placeholder for an ID the runner fills in after the create, so the close can be checked
 # before the item exists. It has the shape of the board's ItemRef.
@@ -447,6 +455,30 @@ def load_refused(path: Path) -> list[str]:
     return refused
 
 
+def refused_in_dry_run(data: Any, dry_run: bool) -> list[str]:
+    """The problems of a dry run's result that would write anything (homelab#4674): one for
+    each field beside its close. None when the run is no dry run. A release is not this
+    rule's: it writes nothing."""
+    if not dry_run or not isinstance(data, dict):
+        return []
+    return [
+        f"/{name}: refused: a dry run files no issue and writes no item; say it as a finding"
+        for name in sorted(set(data) - {"close", "release"})
+    ]
+
+
+def load_dry_run(path: Path) -> bool:
+    """Whether a kit's `dry-run.json` says it is a dry run; False when there is no such file."""
+    try:
+        data = json.loads(path.read_text())
+    except FileNotFoundError:
+        return False
+    dry_run = data.get("dry_run") if isinstance(data, dict) else None
+    if not isinstance(dry_run, bool):
+        raise SchemaError(f"{path}: does not say whether this is a dry run")
+    return dry_run
+
+
 def read(path: Path) -> tuple[Any, list[str]]:
     """A result file's content, or the problem that keeps it from being read."""
     try:
@@ -467,9 +499,10 @@ def main(argv: list[str]) -> int:
         return 2
     schema = load_schema(Path(argv[0]))
     refused = load_refused(Path(argv[0]).parent / RELEASE_FILE)
+    dry_run = load_dry_run(Path(argv[0]).parent / DRY_RUN_FILE)
     data, problems = read(Path(argv[1]))
     if not problems:
-        problems = check(data, schema) + refused_release(data, refused)
+        problems = check(data, schema) + refused_release(data, refused) + refused_in_dry_run(data, dry_run)
     for problem in problems:
         print(problem)
     if problems:

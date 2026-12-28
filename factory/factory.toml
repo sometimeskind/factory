@@ -296,7 +296,8 @@ orphan_sweep = true
 orphan_limit = 2
 # The day's items (homelab#3975), written once a UTC date, since the board has no clock. Both
 # are times of day in UTC, HH:MM, the digest's after the health's.
-# The `health` item is written from this time on; a day with no pass after it is skipped.
+# The `health` item is written from this time on; a day with no pass after it is skipped, and
+# an item still open on a later day is closed without a run (homelab#4674).
 health_at_utc = "05:30"
 # The `digest` item is written once the day's `health` item is closed, and from this time on
 # although it isn't, so a failed health run still gets a digest.
@@ -321,6 +322,7 @@ mode = "run"
 # (FACTORY_BOARD_ALERT_STAGE in homelab's kubernetes/factory-board/).
 # approver since homelab#4574. It has an item only while a row of the tool gateway's policy
 # table says `approver`.
+# health is defined and not listed yet (homelab#4674).
 switched_on = ["deploy-check", "review", "assess", "work", "plan", "incident", "approver"]
 # Nothing starts while pilot has less memory available than this.
 memory_floor_mb = 1536
@@ -396,3 +398,12 @@ approve_every_pr = false
 # split since 2026-12-17 (homelab#3693): until each arm has at least 10 continuation runs, then
 # the comparison (cost, the cache split, minutes, outcome) decides which one stays.
 continuation = "split"
+
+# The health stage (homelab#4674; docs/README.md, "A health run").
+[health]
+# true:  a run reads and judges as it would, and its close with its findings is all it writes:
+#        a result that files an issue or writes an item for the operator is refused.
+# false: that refusal is off. What a run may write is then the board's schema for the stage and
+#        its role, which today give it nothing beside its close.
+# homelab's pre-step is to read this key too, as health.dry_run: keep its name and its place.
+dry_run = true
