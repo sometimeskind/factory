@@ -246,6 +246,12 @@ OPERATOR_WAIT = timedelta(hours=6)
 # The operator items a deploy check waits on: the board's decision after two failed runs,
 # and a hand-applied module's apply (`after`, #3312).
 WAIT_KINDS = ("decision", "terraform-apply")
+# What the `talos` apply item's summary adds (homelab#4636): Talos creates missing inline-manifest
+# objects at an apply and updates none, so a changed one is live only after homelab's skill.
+TALOS_SYNC = (
+    "If the change alters an inline manifest, run /sync-manifests after the apply and before marking this Done: "
+    "the apply alone leaves existing objects as they are."
+)
 # The operator's `session` item for a bump an interactive session merges (`_session_item`): it
 # names its PR by its key alone. Open on a merged bump, the change is not rolled out yet
 # (#3738): the bump holds no turn, and its deploy check waits on the item.
@@ -895,7 +901,8 @@ def _apply_items(
     module touched only past that, and its deploy-check polls as before. A Markdown file
     (`*.md`) does not count: Terraform reads none, so a PR whose files under a prefix are all
     Markdown has nothing to apply there (#3389). Every other file counts, since a module can
-    read any file through `templatefile` or `file`."""
+    read any file through `templatefile` or `file`. The `talos` item's summary also names the
+    manifest sync (`TALOS_SYNC`, homelab#4636)."""
     touched: dict[str, list[str]] = {}
     for prefix, module in applied:
         if any(path.startswith(prefix) and not path.endswith(".md") for path in pr.files):
@@ -905,12 +912,13 @@ def _apply_items(
     applies = []
     for module, prefixes in sorted(touched.items()):
         under = ", ".join(prefixes)
+        sync = f" {TALOS_SYNC}" if module == "talos" else ""
         applies.append((
             f"apply:{name}:{pr.number}:{module}",
             {
                 "kind": "terraform-apply",
                 "ticket": tickets[0] if tickets else None,
-                "summary": f"{name}#{pr.number} is merged: apply {module}. Its deploy check waits on this item's Done.",
+                "summary": f"{name}#{pr.number} is merged: apply {module}.{sync} Its deploy check waits on this item's Done.",
                 "module": module,
                 "pr": {"repo": pr.repo, "number": pr.number},
                 "expected_plan": f"The change of {name}#{pr.number} under {under}; anything else in the plan is drift to read first.",

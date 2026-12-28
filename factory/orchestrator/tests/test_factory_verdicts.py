@@ -1,6 +1,8 @@
 """The verdict writer rule by rule: which closed review item becomes which commit status, and
 how the write asks GitHub first."""
 
+import asyncio
+import dataclasses
 from datetime import timedelta
 
 import pytest
@@ -12,6 +14,7 @@ from helpers_factory import (
     MUSIC,
     NEW_HEAD,
     NOW,
+    FakeBoard,
     config,
     merged,
     pr,
@@ -512,6 +515,77 @@ def test_a_success_on_a_docs_pr_a_review_blocked_trips():
 
 def test_a_success_on_a_docs_pr_that_touches_more_trips():
     assert len(tripped([pr(verdict="success", **(INDEX | {"files": ("docs/README.md", "factory/factory.toml")}))], [])) == 1
+
+
+# --- a PR open past the item lookback (homelab#4634) ---
+
+
+OPENED = NOW - timedelta(days=75)
+LEFT_THE_READ = NOW - timedelta(days=40)
+
+
+class FakePatchIds:
+    """GitHub's patch IDs by head; a head missing here is one it did not answer for."""
+
+    def __init__(self, ids=()):
+        self.ids, self.asked = dict(ids), []
+
+    def read_patch_ids(self, found, heads):
+        self.asked.append((found.number, set(heads)))
+        ids = dict(found.patch_ids) | {head: self.ids[head] for head in heads if head in self.ids}
+        return dataclasses.replace(
+            found, patch_ids=tuple(ids.items()), patch_bases=tuple((head, found.base_ref) for head in ids),
+            patch_ids_unread=not set(heads) <= set(ids),
+        )
+
+
+def looked_back(prs, older, items=(), github=None):
+    """The PRs that trip after the look further back, by number, and the board it asked."""
+    board = FakeBoard(pipeline=items, older=older)
+    actions, errors = asyncio.run(verdicts.tripwire(prs, list(items), CFG, board, github or FakePatchIds(), NOW))
+    assert errors == []
+    return [action.number for action in actions], board
+
+
+def long_open(number=12, **kw):
+    return pr(number, **({"verdict": "success", "created_at": OPENED} | kw))
+
+
+def test_only_the_pr_whose_old_review_is_missing_trips():
+    # One read, back to when the oldest of them was opened.
+    prs = [long_open(12), long_open(13, created_at=OPENED - timedelta(days=5)), long_open(14)]
+    older = [reviewed_item("pass", 12, item_id="rev00012", closed_at=LEFT_THE_READ),
+             reviewed_item("pass", 13, item_id="rev00013", closed_at=OPENED - timedelta(days=1))]
+    tripping, board = looked_back(prs, older)
+    assert tripping == [14] and board.closed_since == [(OPENED - timedelta(days=5)).isoformat()]
+
+
+def test_an_old_pass_with_a_later_block_on_the_head_trips():
+    older = [reviewed_item("pass", item_id="rev00001", closed_at=LEFT_THE_READ)]
+    block = reviewed_item("block", item_id="rev00002", closed_at=NOW - timedelta(days=2))
+    assert looked_back([long_open()], older, [block])[0] == [12]
+
+
+def test_an_old_tripwire_item_does_not_keep_a_new_one_back():
+    asked = {"id": "item0009", "kind": "decision", "key": KEY, "open": False, "closed_at": LEFT_THE_READ.isoformat(), "fields": {"kind": "decision"}}
+    assert looked_back([long_open()], [asked])[0] == [12]
+
+
+def test_nothing_older_is_read_while_nothing_trips():
+    tripping, board = looked_back([long_open()], [], [reviewed_item("pass")])
+    assert tripping == [] and board.closed_since == []
+
+
+@pytest.mark.parametrize(
+    ("ids", "tripping"), [({HEAD: "same"}, []), ({HEAD: "other"}, [12]), ({}, [])], ids=["carried", "another-change", "unread"]
+)
+def test_an_old_pass_a_rebase_carried_is_found_by_its_heads_patch_id(ids, tripping):
+    # The read keeps no ID of a head only an old review names, so it is asked for. One GitHub
+    # gives no answer for waits, as it does within the lookback.
+    github = FakePatchIds(ids)
+    older = [reviewed_item("pass", closed_at=LEFT_THE_READ)]
+    found, _ = looked_back([long_open(head_sha=NEW_HEAD, patch_ids={NEW_HEAD: "same"})], older, github=github)
+    assert found == tripping and github.asked == [(12, {HEAD})]
 
 
 def test_a_satellites_key_names_its_repo():

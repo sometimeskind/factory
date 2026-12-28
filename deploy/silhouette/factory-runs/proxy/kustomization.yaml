@@ -1,6 +1,8 @@
-# One stage's egress proxy, without its list, name and address: ../stages/<stage>/ adds those.
+# One stage's egress proxy and the policy that lets the stage's run pods connect to it, without the
+# stage's list, name and address: ../stages/<stage>/ adds those.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:
 - deployment.yaml
+- networkpolicy.yaml
 - service.yaml
