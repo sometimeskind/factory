@@ -1,6 +1,7 @@
 """One factory run as a pod on silhouette (homelab#4672): start it, read where it is, keep its
-cap, renew its GitHub token, collect what it left and remove it. **Nothing calls this yet**: every
-run is still a unit of pilot's, `runner.py`'s.
+cap, renew its GitHub token, collect what it left and remove it. `runner.py` calls this, through
+`pods.py`, for a stage whose `runs_on` is `silhouette` (homelab#4677). A run of any other stage is a
+unit of pilot's.
 
 What runs in the pod, and what each `exec` verb and exit status means, is
 `images/factory-run/README.md`, the contract this goes by. The namespace, the account and the
@@ -54,6 +55,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
+from .config import RUN_IMAGE
 from .runner import (
     COLLECT_MAX_BYTES,
     COLLECT_REFUSED_EXIT,
@@ -62,6 +64,7 @@ from .runner import (
     KIT_MAX_BYTES,
     RUN_ID,
     CollectRefused,
+    NotRemoved,
     RunnerError,
     Sudo,
     sudo_wrapper,
@@ -71,8 +74,6 @@ from .secret import Secret
 NAMESPACE = "factory-runs"
 # core's kubeconfig of the account factory-runs/factory-dispatcher (homelab#4665).
 KUBECONFIG = "~/.kube/silhouette-dispatcher.yaml"
-# The run image, by digest: a tag could be another image for the next run.
-IMAGE = re.compile(r"ghcr\.io/sometimeskind/factory-run(:[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}")
 CONTAINER = "run"
 LAUNCHER = "/usr/local/libexec/factory/factory-run-pod"
 CREDENTIALS_DIR = "/run/credentials/factory-run"
@@ -97,8 +98,10 @@ GRAFANA_GATE = "10.96.0.64"
 GITHUB_TOKEN = "github-token"
 CREDENTIALS = frozenset({GITHUB_TOKEN, "github-read-token", "gateway-token", "kubeconfig"})
 
-# From the cap to the pod's own deadline: the kit and the setup come before the cap's count and
-# collecting after it. Past the deadline the results are gone.
+# From the cap to the pod's own deadline. The cap counts from the container's start (`keep_cap`), so
+# the kit and the setup are inside it, which a unit's cap leaves out. The deadline counts from the
+# pod's start: beyond the cap come the image's pull before it, and after it the tick that stops the
+# run and the one that collects it. Past the deadline the results are gone.
 BEYOND_CAP = timedelta(minutes=30)
 CAP_MAX_MINUTES = 1440
 # How long a start waits for the container, the image's first pull included.
@@ -130,10 +133,6 @@ GONE = "gone"
 GOING = frozenset({WAITING, SETUP, RUNNING})
 SETUP_FAILED_EXIT = 1
 STOPPED_EXIT = 143
-
-
-class NotRemoved(RunnerError):
-    """Something of the run is still there: `remove` has to be called again."""
 
 
 class ApiError(RunnerError):
@@ -208,7 +207,7 @@ class PodRun:
     run_id: str
     # The stage's cap, which `keep_cap` keeps.
     cap_minutes: int
-    # The run image, by digest (IMAGE).
+    # The run image, by digest (config.RUN_IMAGE).
     image: str
     # `runner.kit`'s tar.
     kit: bytes = field(repr=False)
@@ -473,7 +472,7 @@ class PodRunner:
         """Create the run's Secrets and its pod and hand it the kit. Its setup may still fail, which
         `read` says. When this raises, nothing of the run is left, unless it raises NotRemoved."""
         stage_of(run.run_id)
-        if not IMAGE.fullmatch(run.image):
+        if not RUN_IMAGE.fullmatch(run.image):
             raise RunnerError("the run image is not named by its digest")
         if not 1 <= run.cap_minutes <= CAP_MAX_MINUTES:
             raise RunnerError(f"a cap is 1 to {CAP_MAX_MINUTES} minutes")
@@ -558,8 +557,9 @@ class PodRunner:
         raise RunnerError(f"{pod_name(run_id)} did not say where it is: {said}")
 
     def keep_cap(self, run_id: str, state: RunState, cap_minutes: int, now: datetime) -> bool:
-        """Stop the run when its container has run for the cap. Whether it did: the end then shows in
-        `read` within half a minute or so, and the results can be collected."""
+        """Stop the run when its container has run for the cap, the setup included. Whether it did: the
+        end then shows in `read` within half a minute or so, and the results can be collected. When it
+        raises, the stop may have reached the run all the same."""
         if state.name not in GOING or state.started_at is None or now - state.started_at < timedelta(minutes=cap_minutes):
             return False
         self.stop(run_id)

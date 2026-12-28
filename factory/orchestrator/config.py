@@ -24,6 +24,12 @@ MERGE_MODES = ("off", "dry-run", RUN_MODE)
 # ticket's session; `handoff`, a new session, with what the earlier run left for it; or
 # `split` by the ticket's issue number, so the two arms run side by side (tickets.arm).
 CONTINUATIONS = ("resume", "handoff", "split")
+# Where a stage's runs run (homelab#4677): as units of the user `factory` on pilot, or as pods
+# on silhouette (pod_runner.py), which start from the run image, `[runner] run_image`.
+PILOT, SILHOUETTE = "pilot", "silhouette"
+RUNS_ON = (PILOT, SILHOUETTE)
+# The run image, by digest: a tag could be another image for the next run.
+RUN_IMAGE = re.compile(r"ghcr\.io/sometimeskind/factory-run(:[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}")
 # The stages a stage.toml may define: the board's stage kinds but `merge`, which is a script
 # in the tick and takes no seat. A misspelt directory must not leave a stage unread. `plan`
 # (homelab#4078, the board's since factory-board#63) writes an issue's `## Order` list.
@@ -231,6 +237,8 @@ class Stage:
     # The per-machine sections of Claude Code's system prompt go into the first message
     # (homelab#3890), so the system prompt is the same in every run of the stage.
     static_system_prompt: bool = False
+    # One of RUNS_ON. A shadow arm's runs are units on pilot whatever this says.
+    runs_on: str = PILOT
 
 
 @dataclass(frozen=True)
@@ -314,6 +322,9 @@ class Config:
     # One of CONTINUATIONS: `[runner] continuation`. "resume" is how a ticket went on before
     # homelab#3693.
     continuation: str = "resume"
+    # `[runner] run_image` (RUN_IMAGE): what a run on silhouette starts from. None only while no
+    # stage runs there.
+    run_image: str | None = None
     # The day's items (homelab#3975): from when each day, in UTC, the `health` item is written,
     # and the `digest` item although `health` is still open. The committed definition needs
     # both; None, which only a Config built by hand has, writes neither item.
@@ -433,13 +444,15 @@ def _stage(name: str, table: dict) -> Stage:
         {
             "cap_minutes": int, "seats": list, "token": dict, "kubectl": bool, "fallback_model": str, "grafana": bool,
             "dependency_model": str, "small_model": str, "small_lines": int, "shadows": list, "harness": str,
-            "gateway": bool, "tools": list, "static_system_prompt": bool,
+            "gateway": bool, "tools": list, "static_system_prompt": bool, "runs_on": str,
         },
         optional=frozenset({
             "token", "kubectl", "fallback_model", "grafana", "dependency_model", "small_model", "small_lines", "shadows",
-            "harness", "gateway", "tools", "static_system_prompt",
+            "harness", "gateway", "tools", "static_system_prompt", "runs_on",
         }),
     )
+    if table.get("runs_on", PILOT) not in RUNS_ON:
+        raise ConfigError(f"[{where}] runs_on is one of {', '.join(RUNS_ON)}, not {table['runs_on']!r}")
     if table.get("harness", "claude") not in RUN_HARNESSES:
         raise ConfigError(f"[{where}] harness is one of {', '.join(RUN_HARNESSES)}, not {table['harness']!r}")
     if "tools" in table and not table["tools"]:
@@ -490,7 +503,7 @@ def _stage(name: str, table: dict) -> Stage:
         table.get("grafana", False), table.get("dependency_model"), table.get("small_model"),
         table.get("small_lines"), _shadows(where, table["shadows"]) if "shadows" in table else (),
         table.get("harness", "claude"), table.get("gateway", False),
-        tuple(table.get("tools", ())), table.get("static_system_prompt", False),
+        tuple(table.get("tools", ())), table.get("static_system_prompt", False), table.get("runs_on", PILOT),
     )
 
 
@@ -616,14 +629,20 @@ def parse(data: dict, stages: dict[str, dict]) -> Config:
         raise ConfigError(f"[merge] mode must be one of: {', '.join(MERGE_MODES)}")
     if merge["mode"] != "off" and disp["mode"] == "off":
         raise ConfigError("[merge] needs a dispatcher that is not off: only its read shows the pause")
-    runner = _take(data.get("runner", {}), "runner", {"continuation": str}, optional=frozenset({"continuation"}))
+    runner = _take(
+        data.get("runner", {}), "runner", {"continuation": str, "run_image": str}, optional=frozenset({"continuation", "run_image"})
+    )
     if runner.get("continuation", "resume") not in CONTINUATIONS:
         raise ConfigError(f"[runner] continuation must be one of: {', '.join(CONTINUATIONS)}")
+    if "run_image" in runner and not RUN_IMAGE.fullmatch(runner["run_image"]):
+        raise ConfigError("[runner] run_image is ghcr.io/sometimeskind/factory-run by its digest: …@sha256:<64 hex digits>")
     health = _take(data.get("health", {}), "health", {"dry_run": bool}, optional=frozenset({"dry_run"}))
 
     defined = {name: _stage(name, table) for name, table in sorted(stages.items())}
     seen: dict[str, str] = {}
     for stage in defined.values():
+        if stage.runs_on == SILHOUETTE and "run_image" not in runner:
+            raise ConfigError(f"[stages/{stage.name}] runs_on = \"{SILHOUETTE}\" needs [runner] run_image, the run image by its digest")
         for seat in stage.seats:
             if seat.name in seen:
                 raise ConfigError(f"seat {seat.name} is at {seen[seat.name]} and at {stage.name}: a seat's name is unique")
@@ -743,6 +762,7 @@ def parse(data: dict, stages: dict[str, dict]) -> Config:
         own_seven_day_share=disp.get("own_seven_day_share"),
         chain=_chain(data.get("chain", {}), repos),
         continuation=runner.get("continuation", "resume"),
+        run_image=runner.get("run_image"),
         health_at=health_at,
         digest_at=digest_at,
         health_dry_run=health.get("dry_run", True),

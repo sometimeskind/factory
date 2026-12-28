@@ -1,8 +1,9 @@
 # images/factory-run
 
 The image of a factory run's pod on silhouette, and what runs a run in it (homelab#4666).
-**Nothing starts such a pod yet** (homelab#3913). This page is what the code that starts one goes by,
-`factory/orchestrator/pod_runner.py`, which nothing calls yet (homelab#4672).
+**No run is such a pod yet** (homelab#3913): the tick starts one for a stage whose `stage.toml` says
+`runs_on = "silhouette"` (homelab#4677), and none does. This page is what the code that starts one
+goes by, `factory/orchestrator/pod_runner.py`.
 
 | File | In the image | What it is |
 |------|--------------|------------|
