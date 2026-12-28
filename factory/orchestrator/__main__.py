@@ -108,6 +108,7 @@ from .github import (
     pr_lines,
     pr_merge,
 )
+from .pods import SilhouettePods
 from .reconciler import (
     Action,
     apply,
@@ -149,8 +150,9 @@ class Starter:
     # The shadow reviewers (#3410): stepped once a tick after the decision. None: no shadow run.
     shadows: ShadowRunner | None = None
     # A running run's counts as JSON (`sudo -n factory-run progress <run>`), for the seats of
-    # the board's status (homelab#4121). None: the status lists no seats.
-    progress: Callable[[str], bytes] | None = None
+    # the board's status (homelab#4121). None: the status lists no seats. An answer of None is a
+    # run whose counts nothing reads, one on silhouette (homelab#4677): its seat is left out.
+    progress: Callable[[str], bytes | None] | None = None
 
 
 # The board's rules for the tick's status (factory-board kinds.py `TickStatus`, homelab#4121):
@@ -400,12 +402,13 @@ def seat_counts(data: object) -> dict[str, object]:
     return counts
 
 
-async def _seats(cfg: config_module.Config, running: list[dict], progress: Callable[[str], bytes] | None) -> list[dict] | None:
+async def _seats(cfg: config_module.Config, running: list[dict], progress: Callable[[str], bytes | None] | None) -> list[dict] | None:
     """One entry a seat whose run is going, from the board's running claims: the seat, the run
     and its counts from `progress`. Only a run of a stage this runner starts is asked (a
     `digest` claim has no run of the runner's); a seat is listed once. A call
     that fails, or answers outside the board's rules, drops that seat with one `event=error`
-    line. None when there is no `progress` to ask: the status then lists no seats."""
+    line, and one that answers None drops it with none. None when there is no `progress` to
+    ask: the status then lists no seats."""
     if progress is None:
         return None
     seats: list[dict] = []
@@ -421,7 +424,10 @@ async def _seats(cfg: config_module.Config, running: list[dict], progress: Calla
         if len(seats) >= STATUS_MAX_SEATS:
             break
         try:
-            counts = seat_counts(json.loads(await asyncio.to_thread(progress, run_id)))
+            answer = await asyncio.to_thread(progress, run_id)
+            if answer is None:
+                continue
+            counts = seat_counts(json.loads(answer))
         except Exception as exc:  # noqa: BLE001 - the seat is left out, and the pass goes on
             _line(event="error", error=json.dumps(f"status: progress {run_id}: {type(exc).__name__}: {str(exc)[:200]}"))
             continue
@@ -1070,6 +1076,9 @@ async def _main(args: argparse.Namespace) -> int:
         result_schemas=queue.result_schemas,
         # The other pages for an incident run's kit (homelab#4070), over the same connection.
         pipeline_items=queue.list_pipeline_items,
+        # In every tick, whatever the stages say now: a run there is finished after its stage moved
+        # back to pilot too. It reads nothing until such a run starts or has a record.
+        pods=SilhouettePods(),
     )
     starter = Starter(
         runner,
@@ -1077,7 +1086,7 @@ async def _main(args: argparse.Namespace) -> int:
         usage_path=_state_dir() / usage.READING_FILE,
         usage_probe=probe,
         shadows=shadows if shadows.arms else None,
-        progress=lambda run_id: sudo_wrapper(["progress", run_id], None),
+        progress=lambda run_id: None if runner.is_on_silhouette(run_id) else sudo_wrapper(["progress", run_id], None),
     )
     async with board:
         return await tick(cfg, github, board, now, seen_path, dispatcher_board=queue, gates=gates, starter=starter)

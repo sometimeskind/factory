@@ -161,9 +161,10 @@ run's pod to it. **No run starts here yet** (homelab#3913).
 
 ### The dispatcher's account (homelab#4663)
 
-The ServiceAccount `factory-runs/factory-dispatcher` is what pilot's dispatcher will start runs with.
-**Nothing uses it yet.** It is bound to the Role of the same name in `factory-runs`
-(`factory-runs/dispatcher.yaml`) and to nothing else, so it reaches no other namespace.
+The ServiceAccount `factory-runs/factory-dispatcher` is what pilot's dispatcher starts, reads and
+removes runs with, for a stage whose `stage.toml` says `runs_on = "silhouette"` (homelab#4677). **None
+does yet**, and the tick makes no call with it until one does. It is bound to the Role of the same name
+in `factory-runs` (`factory-runs/dispatcher.yaml`) and to nothing else, so it reaches no other namespace.
 
 | On | It may | For |
 |----|--------|-----|

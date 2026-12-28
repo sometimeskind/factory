@@ -303,7 +303,35 @@ sessions were run by hand on pilot on 2026-11-26 and 27 ([seen live](#seen-live-
 | The issues' states on the board | Each pass in the reconciler's `write` mode sends one report to factory-board's `report_issues` with the reconciler's token, after its writes and before the heartbeat (homelab#4338). It names every repo whose issues are read (`issues = true`: homelab) and replaces the board's snapshot of them, with one entry per open issue: `repo`, `number`, `title`, `created_at`, `state`, `reason`, `labels`, and `parent` when the parent is an issue of the same repo. The board shows them on the overview page and as `factory_board_issue_state`. The state is computed from what the pass read, before its own writes, by the rules at the top of `factory/orchestrator/issue_state.py`; a branch named for the issue in any repo of `[[github.repos]]` counts. **Left out**: an issue whose state is a guess, because a branch that might claim it could not be read. When a repo's whole branch list could not be read, that is every issue that would be in `waiting` or `queue`, until that repo's next full read. Each entry is brought within the board's bounds first (`issue_state.report`: the title, the reason and each label on one line without control or format characters and cut to 256, 200 and 50 characters, at most 20 labels), since one entry outside them has the whole report refused. A pass whose GitHub or board reads failed ends before it and sends nothing, as does one in `log-only` or `github-only` mode; a failed write doesn't stop it. A refused or failed call is one `event=error` line (`issues: report_issues: …`, with the number and the field of an entry the board refused, never a title) and changes neither the exit status nor the heartbeat |
 | Points per dollar | `journalctl --user -u factory-tick -o cat \| grep event=run`: a run's `w5_end` minus `w5_start` over its `cost_usd`, by `stage`. It is the run's own only when nothing else used the window meanwhile (the operator's sessions, a second seat), so read it from the night's runs. Measured on 2026-11-28 with Sonnet and no caching: `claude -p` used the 5-hour window about twice as fast as `claude --bg` for the same tokens (homelab#3240's comment, #3242); a whole window was about $50 of `assess` runs on Fable through `-p`. With caching on and Opus, `-p` used it about 2.4 times as fast (the spike on #3242, 2026-12-11), which is why `work` runs on `--bg` |
 
-To look at a run: `systemctl status factory-run-<run>.service`, then
+### A run on silhouette (homelab#4677)
+
+A stage whose `stage.toml` says `runs_on = "silhouette"` has its runs as pods on silhouette, the
+factory host, instead of units on pilot. **No stage says so yet**, and a tick with none makes no call
+to silhouette. Such a stage needs `[runner] run_image` in `factory.toml`, the run image by its digest:
+without it the config is refused. The code is `pod_runner.py` (the calls) and `pods.py` (a pod's
+state in a unit's words) in `factory/orchestrator/`, the pod is
+[`images/factory-run/README.md`](../images/factory-run/README.md)'s, and the account is
+[`deploy/silhouette/README.md`](../deploy/silhouette/README.md#the-dispatchers-account-homelab4663)'s.
+The kit, the checks of the result, the submit and the reasons for a release are those of the table
+above. What differs:
+
+| | |
+|---|---|
+| Where a run is | Its record says it (`runs_on`), so a run is finished where it started, also after its stage moved |
+| Its credentials | Secrets of its own there: the login, made by `factory-run login`, and the same GitHub token, read token and gateway token a unit gets. The board token stays with `core` |
+| Its start | The record is written first, with `starting`. The start waits for the setup, at most five minutes in all, so a setup that fails is a failed start and counts in the item's start back-off. A longer one is left to the next tick |
+| A tick killed in the start | The next tick finds the record. A pod that never got its kit is removed and the claim released as `start-failed`; one that has it goes on |
+| Its cap | Kept by each tick, not by the host. It counts from the container's start, so the kit and the setup are in it, which a unit's leaves out. The tick that finds a run at its cap stops it, and a later one reads its end: `outcome=cap`, as a unit's |
+| Its end | The pod and every Secret are deleted, whatever the outcome. A deletion that fails keeps the record, and each tick tries again until all of it is gone |
+| A container that ended with nothing to collect | `outcome=no-result`, released as `result-refused`. When it was the setup that failed after all, `start-failed` |
+| A ticket | Nothing is parked, so the ticket's next run starts fresh, with the handoff note. A directory parked on pilot by an earlier run stays until the issue is closed |
+| The status on the board | Its seat is left out: `factory-run progress` reads units only |
+
+A [shadow run](#shadow-reviewers) is a unit on pilot, whatever its stage says.
+
+### Looking at a run
+
+To look at a run on pilot: `systemctl status factory-run-<run>.service`, then
 `sudo tail -f /var/home/factory/runs/<run>/harness.out | jq -c 'select(.type=="assistant")'`. There
 is no attach to a `-p` session. A `--bg` run's `harness.out` holds only the launcher's lines; its
 conversation is the transcript under `/var/home/factory/runs/<run>/claude/projects/`, and nobody

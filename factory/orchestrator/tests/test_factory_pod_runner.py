@@ -988,13 +988,3 @@ def test_a_setup_that_fails_in_the_launcher(api, real):
     pod.refresh()
     state = pods.read(RUN)
     assert (state.name, state.exit_status) == (SETUP_FAILED, 1) and "setup failed" in state.detail
-
-
-# --- Nothing uses it yet ----------------------------------------------------------------------
-
-
-def test_no_stage_starts_a_run_on_silhouette():
-    modules = [path for path in (ROOT / "factory").rglob("*.py") if "tests" not in path.parts and path.name != "pod_runner.py"]
-    assert len(modules) > 20
-    assert not [path.name for path in modules if re.search(r"^\s*(from|import)\b.*\bpod_runner\b", path.read_text(), re.MULTILINE)]
-    assert not [path for path in (ROOT / "factory").rglob("*.toml") if "silhouette-dispatcher" in path.read_text()]

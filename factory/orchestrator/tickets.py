@@ -98,7 +98,7 @@ def drop(directory: Path, ticket: dict[str, Any]) -> None:
 
 def ended(
     ticket: dict[str, Any],
-    run_id: str,
+    run_id: str | None,
     session_id: str | None,
     close: Any,
     points: int,
@@ -107,7 +107,8 @@ def ended(
     handoff: tuple[str, str] | None = None,
 ) -> dict[str, Any]:
     """The ticket after one more of its runs: where it is parked, and what it has used.
-    `run_id` is the run whose directory is the ticket's home. `tokens` are the run's token
+    `run_id` is the run whose directory is the ticket's home, or None for a run on silhouette,
+    which leaves no directory: the home stays what it was. `tokens` are the run's token
     counts by name (`tokens_in`, `cache_read`, …); the ticket keeps the sum of each, and a
     count the run did not have adds nothing, as a missing cost. `handoff` is the run's own ID
     and the note it left for the next run (homelab#3693): the ticket keeps the latest written,
@@ -116,7 +117,8 @@ def ended(
     after = dict(ticket)
     if handoff is not None:
         after["handoff_run"], after["handoff"] = handoff
-    after.setdefault("home", run_id)
+    if run_id is not None:
+        after.setdefault("home", run_id)
     after["session_id"] = session_id
     after["runs"] = int(ticket.get("runs", 0)) + 1
     after["points"] = int(ticket.get("points", 0)) + max(points, 0)

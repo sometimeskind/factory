@@ -398,6 +398,9 @@ approve_every_pr = false
 # split since 2026-12-17 (homelab#3693): until each arm has at least 10 continuation runs, then
 # the comparison (cost, the cache split, minutes, outcome) decides which one stays.
 continuation = "split"
+# `run_image` is the image a run on silhouette starts from, by its digest (homelab#4677):
+# ghcr.io/sometimeskind/factory-run@sha256:…, from images/factory-run. It is needed once a stage's
+# stage.toml has `runs_on = "silhouette"`, and none has: every run is a unit on pilot.
 
 # The health stage (homelab#4674; docs/README.md, "A health run").
 [health]

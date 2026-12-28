@@ -584,6 +584,62 @@ def test_only_the_committed_work_stage_runs_in_the_background():
     }
 
 
+# --- where a stage's runs run (homelab#4677) ---
+
+RUN_IMAGE = "ghcr.io/sometimeskind/factory-run:latest@sha256:" + "a" * 64
+
+
+def placed(where, runner):
+    """The committed definition with the work stage's `runs_on` and the [runner] section given."""
+    data, stages = copy.deepcopy(raw()), copy.deepcopy(raw_stages())
+    data["runner"] = runner
+    stages["work"]["runs_on"] = where
+    return parse(data, stages)
+
+
+def test_no_committed_stage_runs_on_silhouette():
+    # Moving one there is a change of its own, which changes this test with it.
+    assert {stage.runs_on for stage in config.load().stages.values()} == {"pilot"}
+
+
+def test_a_stage_runs_on_silhouette_only_when_it_says_so():
+    cfg = placed("silhouette", {"run_image": RUN_IMAGE})
+    assert (cfg.stages["work"].runs_on, cfg.run_image) == ("silhouette", RUN_IMAGE)
+    assert {stage.runs_on for name, stage in cfg.stages.items() if name != "work"} == {"pilot"}
+    # On pilot no image is needed.
+    cfg = placed("pilot", {})
+    assert (cfg.stages["work"].runs_on, cfg.run_image) == ("pilot", None)
+
+
+def test_a_stage_on_silhouette_with_no_run_image_is_refused():
+    with pytest.raises(config.ConfigError, match=r"stages/work.*needs \[runner\] run_image"):
+        placed("silhouette", {"continuation": "resume"})
+
+
+@pytest.mark.parametrize("where", ["silhouette", "pilot"])
+@pytest.mark.parametrize(
+    "image",
+    [
+        "ghcr.io/sometimeskind/factory-run:latest",
+        "ghcr.io/sometimeskind/factory-run",
+        "ghcr.io/sometimeskind/factory-run@sha256:" + "a" * 63,
+        "ghcr.io/sometimeskind/homelab-ci@sha256:" + "a" * 64,
+        "docker.io/sometimeskind/factory-run@sha256:" + "a" * 64,
+        "",
+    ],
+    ids=["a-tag", "bare", "a-short-digest", "another-image", "another-registry", "empty"],
+)
+def test_a_run_image_that_is_not_named_by_its_digest_is_refused(where, image):
+    with pytest.raises(config.ConfigError, match="run_image is .* by its digest"):
+        placed(where, {"run_image": image})
+
+
+@pytest.mark.parametrize("where", ["Silhouette", "homelab", "", True])
+def test_a_stage_on_another_host_is_refused(where):
+    with pytest.raises(config.ConfigError, match="runs_on"):
+        placed(where, {"run_image": RUN_IMAGE})
+
+
 def test_a_stage_without_a_token_gets_none():
     stages = copy.deepcopy(raw_stages())
     del stages["deploy-check"]["token"]

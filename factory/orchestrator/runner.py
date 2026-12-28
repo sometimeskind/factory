@@ -1,8 +1,9 @@
 """The runner (#3001, build step 4, phase A): a run starts as a system transient unit of the
 user `factory`, and its result is submitted by `core` once the agent has finished.
 
-What the dispatcher hands a runner is a `Run`; `SystemdRunner` is the one runner. (`pod_runner.py`
-has the calls for a run as a pod on silhouette, which nothing makes yet, homelab#4672.) It knows no
+What the dispatcher hands a runner is a `Run`; `SystemdRunner` is the one runner. A stage whose
+`stage.toml` has `runs_on = "silhouette"` has its runs as pods there instead ("A run on
+silhouette", below); no stage has it yet. The runner knows no
 harness: what only Claude Code understands is in its adapters, `claude_code.py` (`claude -p`)
 and `claude_bg.py` (`claude --bg`, #3242); a stage names its own in `stage.toml` (`harness`),
 and the run's record keeps the one it started with, which its end is read by.
@@ -110,9 +111,30 @@ or failed call is an `event=error` line and changes nothing else: the run is clo
 released and its line written all the same. The record is kept in the run's record until the
 board takes it, so a tick that collects the run again (a cleanup that failed) sends the same
 one, which the board answers `already-recorded`.
+
+**A run on silhouette** (homelab#4677, `pods.py` over `pod_runner.py`) has the same kit, record,
+tokens, checks and submit as a unit. The record says where the run is (`runs_on`), so a stage that
+moves back still has its last runs collected. What differs:
+
+- **Its credentials** are handed over as Secrets of the pod's namespace, and never written to a file
+  here. The board token stays in `core`'s runtime directory, as for a unit.
+- **The record is what finds its pod and Secrets again**, since nothing can list the Secrets. It is
+  written before the start and dropped only once `remove` has returned. A start that failed and could
+  not be cleaned up keeps it, marked as handled, and each later tick calls `remove` again. One that
+  still says `starting` is a start whose tick was killed: a run that never got its kit is released as
+  `start-failed` and removed.
+- **The cap** is the tick's to keep, since nothing there stops the run: each tick stops one whose
+  container has run for the cap, its setup included, and a later tick collects it, as a unit that
+  hit its cap.
+- **A run whose container ended with nothing to collect** is released as `result-refused`, as a run
+  that left no result.
+- **It is always removed, never parked.** A pod takes the run's directory with it, so a ticket's run
+  there starts with a new session and the ticket's handoff note. The directory that an earlier run of
+  the ticket parked on pilot is kept until the issue closes.
 """
 
 import asyncio
+import contextlib
 import io
 import json
 import os
@@ -122,7 +144,7 @@ import subprocess
 import tarfile
 import tomllib
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -143,7 +165,7 @@ from . import (
 )
 from . import usage as usage_module
 from .board import DispatcherBoard, RunBoard
-from .config import Config, Repo, Seat
+from .config import SILHOUETTE, Config, Repo, Seat
 from .dispatcher import USAGE_LIMIT_FLAG
 from .github import DEPENDENCY_AUTHORS, Merge
 from .secret import Secret
@@ -256,6 +278,10 @@ class CollectRefused(RunnerError):
     """What the run left can't be taken: the run's outcome, not a failure to retry."""
 
 
+class NotRemoved(RunnerError):
+    """Something of a run on silhouette is still there: `remove` has to be called again."""
+
+
 @dataclass(frozen=True)
 class Run:
     """One run, claimed and ready to start."""
@@ -322,6 +348,8 @@ class UnitState:
     sub: str = ""
     result: str = ""
     exec_status: str = ""
+    # Why a run on silhouette failed, for the log. systemd says nothing here.
+    detail: str = ""
 
     @property
     def busy(self) -> bool:
@@ -334,6 +362,44 @@ class UnitState:
     def gone(self) -> bool:
         """Stopped, so unloaded by systemd: by the operator, by a shutdown, or never started."""
         return self.load == "not-found" or self.active == "inactive"
+
+
+# A unit's result at its cap (`RuntimeMaxSec`), which a run on silhouette stopped at its cap has too.
+TIMEOUT = "timeout"
+# The result of a run on silhouette whose container ended with nothing to collect.
+POD_FAILED = "pod-failed"
+
+
+class Pods(Protocol):
+    """The runs on silhouette (pods.py). Every call blocks."""
+
+    def start(self, run_id: str, cap_minutes: int, image: str, kit: bytes, credentials: Mapping[str, Secret]) -> None:
+        """Start the run and wait for its setup. When this raises, nothing of the run is left, unless
+        it raises NotRemoved."""
+        ...
+
+    def look(self, record: dict[str, Any], now: datetime) -> UnitState:
+        """Where the run is, in a unit's words, once its cap is kept. Changes the record, also when
+        it raises."""
+        ...
+
+    def renew(self, run_id: str, token: Secret) -> None: ...
+
+    def collect(self, run_id: str) -> dict[str, bytes]:
+        """The files of COLLECTED the run left, within their sizes. Raises CollectRefused."""
+        ...
+
+    def out(self, run_id: str, name: str) -> bytes: ...
+
+    def remove(self, run_id: str) -> None:
+        """Remove the run's pod and Secrets. Raises NotRemoved while one is still there."""
+        ...
+
+
+def on_silhouette(record: dict[str, Any]) -> bool:
+    """Whether the record's run is a pod there. The record says so, not the stage's config, which can
+    have changed since the start."""
+    return record.get("runs_on") == SILHOUETTE
 
 
 # The wrapper's call: its arguments and stdin in, its stdout out.
@@ -977,7 +1043,10 @@ class SystemdRunner:
         grafana_policy: Path = GRAFANA_POLICY,
         result_schemas: ResultSchemas | None = None,
         pipeline_items: PipelineItems | None = None,
+        pods: Pods | None = None,
     ) -> None:
+        # The runs on silhouette (homelab#4677). None starts none there, and finishes none.
+        self._pods = pods
         # The other pages for an incident run's kit (homelab#4070). None shows it none.
         self._pipeline_items = pipeline_items
         # The stage's result schema from the running board, at a start (homelab#4166). None
@@ -1108,6 +1177,10 @@ class SystemdRunner:
         # What the run's result may hold, from the running board (homelab#4166): in the kit,
         # and in the record for the check before the submit.
         schema = await self._result_schema(stage)
+        if ticket is not None and self._cfg.stages[stage].runs_on == SILHOUETTE:
+            # A pod can't go on in a directory parked on pilot (homelab#4677). The ticket keeps
+            # its own copy of both, so the sweep still finds the directory.
+            ticket = {key: value for key, value in ticket.items() if key not in ("home", "session_id")}
         # A ticket with a parked directory starts there: with its session, or with a new one
         # when its last run named none (#3242) or the ticket is in the `handoff` arm
         # (homelab#3693).
@@ -1262,21 +1335,25 @@ class SystemdRunner:
             mcp, self.critical_namespaces(), refused, probes, handoff, pages, prestep,
         )
         secrets = self._secrets / run.run_id
-        github = secrets / "github-token"
-        github_read = secrets / "github-read-token"
-        gateway_file = secrets / "gateway-token"
+        in_pod = self._cfg.stages[stage].runs_on == SILHOUETTE
+        # The run's credentials by the name each has in the run, a unit's and a pod's alike. The
+        # board token is none of them.
+        credentials: dict[str, Secret] = {}
+        if run.github_token is not None:
+            credentials["github-token"] = run.github_token.token
+        if run.read_token is not None:
+            credentials["github-read-token"] = run.read_token.token
+        if gateway and run.gateway_token is not None:
+            # Only the gateway's bridge reads it.
+            credentials["gateway-token"] = run.gateway_token
         try:
+            if run.read_token is not None and run.github_token is None:
+                raise RunnerError("a read token goes with a run's own token, and this run has none")
             _write_private(secrets / "board-token", run.run_token.reveal())
-            if run.github_token is not None:
-                _write_private(github, run.github_token.token.reveal())
-            if run.read_token is not None:
-                if run.github_token is None:
-                    raise RunnerError("a read token goes with a run's own token, and this run has none")
-                _write_private(github_read, run.read_token.token.reveal())
-            if gateway and run.gateway_token is not None:
-                # For the unit's LoadCredential=, as the GitHub token: the wrapper loads it
-                # when the file is there, and only the gateway's bridge reads it.
-                _write_private(gateway_file, run.gateway_token.reveal())
+            if not in_pod:
+                # For the unit's LoadCredential=: the wrapper loads each whose file is there.
+                for name, value in credentials.items():
+                    _write_private(secrets / name, value.reveal())
             # The record only: the kit's manifest is what the launcher and the run read.
             start = {} if run.usage is None else {"usage_start": usage_module.as_json(run.usage)}
             # The ticket's issue, so the run's end knows whose it is.
@@ -1292,25 +1369,103 @@ class SystemdRunner:
             checked = {"result_schema": schema}
             # What the run's GitHub token is, never the token, for its renewal (homelab#3482).
             github_held = {} if run.github_token is None else {"github_token": tokens.held(run.github_token)}
-            _write_whole(
-                self._records / f"{run.run_id}.json",
-                manifest | start | whose | reviewed | release | page | checked | github_held,
-            )
+            record = manifest | start | whose | reviewed | release | page | checked | github_held
+            if in_pod:
+                await self._start_pod(run, record, packed, credentials)
+                return
+            self._keep_record(record)
             has_token = "yes" if run.github_token is not None else "no"
             if run.read_token is not None:
                 # A wrapper from before the flag refuses it, and the start fails (homelab#4306).
                 has_token = "yes+read"
             parked = [home] if home else []
             await asyncio.to_thread(self._sudo, ["start", run.run_id, str(run.cap_minutes), has_token, *parked], packed)
+        except NotRemoved:
+            # Something of the run is still on silhouette, and its record is what `finish` goes by.
+            raise
         except Exception:
             # Nothing was started (the wrapper removes what it made): the dispatcher releases.
             self._forget(run.run_id)
             raise
         finally:
             # PID 1 has read them by the time the start returns (Type=exec).
-            github.unlink(missing_ok=True)
-            github_read.unlink(missing_ok=True)
-            gateway_file.unlink(missing_ok=True)
+            for name in credentials:
+                (secrets / name).unlink(missing_ok=True)
+
+    async def _start_pod(self, run: Run, record: dict[str, Any], packed: bytes, credentials: Mapping[str, Secret]) -> None:
+        """Start the run as a pod on silhouette (homelab#4677). Its record is kept first, as a start
+        that is going on: a tick killed from here on leaves what `finish` removes the run by. It is
+        kept too when the start failed and left something there, as a run with nothing to handle:
+        the dispatcher releases the claim, and `finish` only removes it."""
+        pods, image = self._silhouette(), self._cfg.run_image
+        if image is None:
+            raise RunnerError("a run on silhouette needs [runner] run_image")
+        record |= {"runs_on": SILHOUETTE, "starting": True}
+        self._keep_record(record)
+        try:
+            await asyncio.to_thread(pods.start, run.run_id, run.cap_minutes, image, packed, credentials)
+        except NotRemoved:
+            # The record that is there already does too, when this one can't be written.
+            with contextlib.suppress(OSError):
+                self._keep_record(record | {"handled": START_FAILED})
+            raise
+        del record["starting"]
+        # The run goes on, so nothing may fail the start now. With `starting` left in the record,
+        # `finish` finds a run that has its kit and takes it off.
+        with contextlib.suppress(OSError):
+            self._keep_record(record)
+
+    def _keep_record(self, record: dict[str, Any]) -> None:
+        _write_whole(self._records / f"{record['run_id']}.json", record)
+
+    def _silhouette(self) -> Pods:
+        if self._pods is None:
+            raise RunnerError("this runner has no calls for a run on silhouette")
+        return self._pods
+
+    async def _state(self, record: dict[str, Any]) -> UnitState:
+        """Where the record's run is. One on silhouette also has its cap kept, and what was learned of
+        it is kept in its record, also when it could not be stopped."""
+        if not on_silhouette(record):
+            return await asyncio.to_thread(self._show, record["run_id"])
+        before = dict(record)
+        try:
+            return await asyncio.to_thread(self._silhouette().look, record, datetime.now(UTC))
+        finally:
+            if record != before:
+                self._keep_record(record)
+
+    async def _files(self, record: dict[str, Any]) -> dict[str, bytes]:
+        """What an ended run left, by the names of COLLECTED. Raises CollectRefused for anything else
+        under them."""
+        run_id = record["run_id"]
+        if on_silhouette(record):
+            return await asyncio.to_thread(self._silhouette().collect, run_id)
+        return _collected(await asyncio.to_thread(self._sudo, ["collect", run_id], None))
+
+    async def _clean(self, record: dict[str, Any], state: UnitState | None) -> None:
+        """Remove an ended run, or park it for its ticket. A pod is always removed: it takes the
+        run's directory with it."""
+        run_id = record["run_id"]
+        if on_silhouette(record):
+            await asyncio.to_thread(self._silhouette().remove, run_id)
+        elif record.get("ticket") is None:
+            await asyncio.to_thread(self._sudo, ["remove", run_id], None)
+        elif state is not None and state.gone:
+            # A unit that is gone (a stop, a reboot) left its directory kitted: it is parked by its
+            # home, the run the directory is named after, since the launcher finds a gone unit's
+            # directory by that name (homelab#4118).
+            await asyncio.to_thread(self._sudo, ["park", record.get("resumes") or run_id], None)
+        else:
+            await asyncio.to_thread(self._sudo, ["park", run_id], None)
+
+    def is_on_silhouette(self, run_id: str) -> bool:
+        """Whether this is a run there, by its record: pilot's wrapper knows nothing of it."""
+        try:
+            record = _json((self._records / f"{run_id}.json").read_bytes())
+        except OSError:
+            return False
+        return isinstance(record, dict) and on_silhouette(record)
 
     def _renewal_due(self, record: dict[str, Any], now: datetime) -> bool:
         """Whether the record's token ends within RENEW_WITHIN (or has ended: the run may
@@ -1340,8 +1495,8 @@ class SystemdRunner:
     async def renew_tokens(self, mint: Mint, now: datetime) -> None:
         """Renew the GitHub token of every live run whose token ends within RENEW_WITHIN
         (homelab#3482, the module's "The token's renewal"). The new token goes from the token
-        call to the wrapper's stdin and nowhere else: no file of `core`'s, no argument, no
-        log line."""
+        call to the wrapper's stdin (or, for a run on silhouette, into the Secret its pod mounts)
+        and nowhere else: no file of `core`'s, no argument, no log line."""
         for record in self.records():
             if not self._renewal_due(record, now):
                 continue
@@ -1349,17 +1504,20 @@ class SystemdRunner:
             held = record["github_token"]
             new: GitHubToken | None = None
             try:
-                state = await asyncio.to_thread(self._show, run_id)
-                if not (state.active == "active" and state.sub == "running"):
+                state = await self._state(record)
+                if not (state.active == "active" and state.sub == "running") or record.get("stopped"):
                     # Not started yet, or over: `finish` has it from here.
                     continue
                 # Kept before the try, so a tick killed in it is not tried again at once.
                 held["tried_at"] = now.isoformat(timespec="seconds")
-                _write_whole(self._records / f"{run_id}.json", record)
+                self._keep_record(record)
                 new = await asyncio.to_thread(tokens.renew, held.get("repositories"), held.get("permissions"), mint)
-                await asyncio.to_thread(self._sudo, ["token", run_id], new.token.reveal().encode())
+                if on_silhouette(record):
+                    await asyncio.to_thread(self._silhouette().renew, run_id, new.token)
+                else:
+                    await asyncio.to_thread(self._sudo, ["token", run_id], new.token.reveal().encode())
                 record["github_token"] = tokens.held(new)
-                _write_whole(self._records / f"{run_id}.json", record)
+                self._keep_record(record)
                 _line(event="token", run=run_id, outcome="renewed", expires=_word(new.expires_at))
             except Exception as exc:  # noqa: BLE001 - logged and tried again; the run goes on
                 said = f"{type(exc).__name__}: {exc}"
@@ -1580,10 +1738,11 @@ class SystemdRunner:
         for record in self.records():
             run_id = record["run_id"]
             try:
-                state = await asyncio.to_thread(self._show, run_id)
-                if state.busy:
+                # One on silhouette that was handled is only to be removed, wherever it is.
+                state = None if on_silhouette(record) and "handled" in record else await self._state(record)
+                if state is not None and state.busy:
                     continue
-                if "handled" not in record:
+                if state is not None and "handled" not in record:
                     fields = await self._handle(record, state, board)
                     # The close's own `wanted`, for the board's record: `_ticket_after` takes
                     # `closed_with` off the record.
@@ -1593,8 +1752,11 @@ class SystemdRunner:
                             self._on_review(record, fields)
                         except Exception as exc:  # noqa: BLE001 - a shadow is never in the way of a result
                             _line(event="error", error=json.dumps(f"runner {run_id}: not queued for shadows: {type(exc).__name__}: {str(exc)[:200]}"))
-                    fields |= await self._windows(record)
-                    fields |= self._ticket_after(record, fields)
+                    if fields["outcome"] != START_FAILED:
+                        # A run that never started used nothing: as a failed start of a unit's, it
+                        # counts on no ticket and in no window.
+                        fields |= await self._windows(record)
+                        fields |= self._ticket_after(record, fields)
                     try:
                         # How long the run held its seat, for the time cap's signal (#3259).
                         took = datetime.now(UTC) - datetime.fromisoformat(record["started_at"])
@@ -1614,15 +1776,7 @@ class SystemdRunner:
                 if "report" in record:
                     await self._report(board, record)
                 # A ticket's run is parked for the ticket's next run; any other is removed.
-                # A unit that is gone (a stop, a reboot) left its directory kitted: it is parked
-                # by its home, the run the directory is named after, since the launcher finds a
-                # gone unit's directory by that name (homelab#4118).
-                if record.get("ticket") is None:
-                    await asyncio.to_thread(self._sudo, ["remove", run_id], None)
-                elif state.gone:
-                    await asyncio.to_thread(self._sudo, ["park", record.get("resumes") or run_id], None)
-                else:
-                    await asyncio.to_thread(self._sudo, ["park", run_id], None)
+                await self._clean(record, state)
                 self._forget(run_id)
                 self._removed.add(run_id)
             except Exception as exc:  # noqa: BLE001 - logged, and tried again next tick
@@ -1660,10 +1814,12 @@ class SystemdRunner:
                 counts[name] = int(fields[name])
             except (KeyError, ValueError):
                 counts[name] = None
+        in_pod = on_silhouette(record)
         after = tickets.ended(
             ticket,
-            record.get("resumes") or record["run_id"],
-            record["session_id"],
+            # A pod parks nothing, and its session went with it (homelab#4677).
+            None if in_pod else record.get("resumes") or record["run_id"],
+            None if in_pod else record["session_id"],
             self._its_own(issue, record.pop("closed_with", None)),
             tickets.window_points(fields),
             cost,
@@ -1780,7 +1936,7 @@ class SystemdRunner:
         """Read the session a capped run's harness named, if it named one. Best effort: a
         collect that fails leaves the session the run started with."""
         try:
-            files = _collected(await asyncio.to_thread(self._sudo, ["collect", record["run_id"]], None))
+            files = await self._files(record)
         except Exception as exc:  # noqa: BLE001 - the cap is the outcome either way
             _line(event="error", error=json.dumps(f"run {record['run_id']}: its session not read at the cap: {type(exc).__name__}"))
             return
@@ -1788,15 +1944,18 @@ class SystemdRunner:
         if session:
             record["session_id"] = fields["session"] = session
 
-    async def _tools(self, run_id: str, harness: Any, end: claude_code.AgentEnd) -> dict[str, list[int]] | None:
+    async def _tools(self, record: dict[str, Any], harness: Any, end: claude_code.AgentEnd) -> dict[str, list[int]] | None:
         """The run's answered tool calls by tool, `[calls, failed]`: from its end, or for a
         harness whose end does not say (`tools_in`) from its whole stream, which the wrapper's
-        `out` hands back (its last 16 MiB). None when neither tells: the run is then judged
-        without them, as every run was before."""
+        `out` hands back (its last 16 MiB), or the pod's. None when neither tells: the run is
+        then judged without them, as every run was before."""
+        run_id = record["run_id"]
         tools_in = getattr(harness, "tools_in", None)
         if end.tools is not None or tools_in is None:
             return end.tools
         try:
+            if on_silhouette(record):
+                return tools_in(await asyncio.to_thread(self._silhouette().out, run_id, "harness.out"))
             return tools_in(await asyncio.to_thread(self._sudo, ["out", run_id, "harness.out"], None))
         except Exception as exc:  # noqa: BLE001 - a run whose calls can't be counted is still collected
             _line(event="error", error=json.dumps(f"run {run_id}: its tool calls not counted: {type(exc).__name__}: {str(exc)[:200]}"))
@@ -1811,7 +1970,16 @@ class SystemdRunner:
             fields["outcome"] = "stopped"
             fields["released"] = await self._release(board, item_id, STOPPED)
             return fields
-        if state.result == "timeout":
+        if state.result in (START_FAILED, POD_FAILED):
+            # On silhouette only: nothing is there to collect. A setup that failed after its start
+            # returned, or a start that was never finished, is a failed start; anything else is a
+            # run with no result, which counts.
+            failed_start = state.result == START_FAILED
+            _line(event="error", error=json.dumps(f"run {run_id}: {state.result}: {state.detail or 'no reason given'}"[:300]))
+            fields["outcome"] = START_FAILED if failed_start else "no-result"
+            fields["released"] = await self._release(board, item_id, START_FAILED if failed_start else REFUSED)
+            return fields
+        if state.result == TIMEOUT:
             # The stage's cap: an expiry the board counts, as it counts a crash.
             fields["outcome"], fields["released"] = "cap", "no"
             if getattr(harness, "SESSION_FROM_END", False):
@@ -1819,7 +1987,7 @@ class SystemdRunner:
                 await self._session_from(harness, record, fields)
             return fields
         try:
-            files = _collected(await asyncio.to_thread(self._sudo, ["collect", run_id], None))
+            files = await self._files(record)
         except CollectRefused as exc:
             # As a result that does not check: released, and the run is still removed.
             _line(event="error", error=json.dumps(f"run {run_id}: {str(exc)[:300]}"))
@@ -1840,7 +2008,7 @@ class SystemdRunner:
         if self._cfg.stages[record["stage"]].grafana:
             # calls/gated/refused through the Grafana gate, or `-` when the run made none.
             fields["grafana"] = self._grafana_line(run_id)
-        tools = await self._tools(run_id, harness, end)
+        tools = await self._tools(record, harness, end)
         # `-` when they could not be counted (homelab#3483).
         fields["tool_calls"] = "-" if tools is None else str(sum(calls for calls, _ in tools.values()))
         fields["tool_errors"] = "-" if tools is None else str(sum(failed for _, failed in tools.values()))
