@@ -78,6 +78,36 @@ same for all: how often the limit is reached, and what the operator then chose.
 | `work`'s gate: at most 3 pull requests, no work doc, one repository | `factory/roles/assess/AGENTS.md` | Share of `work` items that end `gave-up` or `fork`; share of `plan` outcomes whose session then did it in three pull requests or fewer | Loosen: `plan` items turn out small. Tighten: gave-up and fork are common on 2- and 3-PR tickets | Work and assess results |
 | Trusted authors, the strict path list | `factory/factory.toml`, `.github/CODEOWNERS` | Not tuned by a signal: a security boundary, changed by decision | | |
 
+### What the move from 5.5 to 5.6 did to usage
+
+Finished runs in the 48 hours before and the 48 hours after the merge of factory#52
+(2026-12-22 09:20 UTC, homelab#4240), from their run records. Each cell is before → after;
+points, dollars and minutes are means a run. The after window ends before deploy-check's
+lean flags came (factory#84).
+
+| Stage | Line | Runs | Points of the 5-hour window | Cost (USD) | Minutes |
+|---|---|---|---|---|---|
+| work | Opus | 30 → 37 | 1.52 → 1.59 | 3.00 → 2.08 | 13.7 → 12.0 |
+| review | Opus | 28 → 153 | 0.75 → 0.72 | 0.71 → 0.93 | 2.3 → 2.6 |
+| review of a dependency bump | Sonnet | 12 → 28 | 0.33 → 0.37 | 0.21 → 0.34 | 1.4 → 2.1 |
+| assess | Sonnet | 98 → 160 | 0.38 → 0.52 | 0.26 → 0.52 | 2.0 → 2.8 |
+| deploy-check | Sonnet | 51 → 133 | 0.20 → 0.48 | 0.14 → 0.41 | 1.1 → 2.3 |
+| plan | Opus | 3 → 5 | 1.67 → 0.60 | 1.23 → 1.32 | 3.7 → 3.4 |
+
+- **Opus:** a work or review run used about the same points as before. Work cost about 30%
+  less a run, review about 30% more. Plan has too few runs to read.
+- **Sonnet:** a run used more. An assess run took about 1.4 times the points and twice the
+  dollars, a deploy check about 2.4 times the points and 2.9 times the dollars. Dependency
+  reviews cost about 1.6 times as much, on few runs.
+- **The model is not shown to be the cause.** Claude Code was updated to 2.1.354 on the same
+  day, and the two windows worked different items.
+- **Trust the dollars before the points.** Points are whole numbers read at a run's start and
+  end and include whatever else used the window meanwhile: deploy checks on Sonnet 5.5 used
+  about 0.46 points a run on 2026-12-10 (the first row above), as many as on 5.6 here, at
+  $0.13. Runs that crossed a reset of the window are not in the points means.
+- This is usage only. Whether the results got better or worse was not compared, and no value
+  was changed on this reading.
+
 ## Whether a stage judges well
 
 The hardest to see, and no count of runs shows it. The ground truth is what happened
