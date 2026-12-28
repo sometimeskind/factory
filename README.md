@@ -13,7 +13,7 @@ use elsewhere.
 |------|-------|
 | `factory/` | The program, laid out as it was in the homelab repo: [`factory/README.md`](factory/README.md) |
 | `images/homelab-ci/` | The job image for homelab's Validate on silhouette, built here because a Talos node can't build and this repo's minutes are free (homelab#4241) |
-| `images/factory-run/` | The image of a run's pod on silhouette: the dev box's run image plus Claude Code, `gh` and `kubectl`, pinned in its Containerfile and bumped by hand. Nothing starts one yet (homelab#4599) |
+| `images/factory-run/` | The image of a run's pod on silhouette: the dev box's run image plus Claude Code, `gh` and `kubectl`, pinned in its Containerfile and bumped by hand, and the pod's launcher, with copies of homelab's in-run programs: [`images/factory-run/README.md`](images/factory-run/README.md). Nothing starts one yet (homelab#4599, homelab#4666) |
 | `images/factory-egress-proxy/` | The egress proxy of silhouette's run pods. Its program is a copy of homelab's `ucore/factory/factory-egress-proxy.py`: a change is made there first, then here (homelab#4599) |
 | `infra/silhouette/` | The factory host's Talos layer: install, disk split, and the bootstrap of its own ArgoCD: [`infra/silhouette/README.md`](infra/silhouette/README.md) (homelab#4224) |
 | `deploy/silhouette/` | What runs on silhouette, the factory host, synced by its own ArgoCD: [`deploy/silhouette/README.md`](deploy/silhouette/README.md) (homelab#4239) |
@@ -37,8 +37,9 @@ contracts cross the repos:
   `/usr/local/libexec/factory/grafana-gate-policy.toml`, for the namespaces whose reads its
   egress check counts as critical;
 - silhouette's own Grafana gate, for run pods, has a copy of that policy in
-  `deploy/silhouette/grafana-gate/`, and the image of its egress proxies has a copy of the dev
-  box's proxy program.
+  `deploy/silhouette/grafana-gate/`, the image of its egress proxies has a copy of the dev
+  box's proxy program, and the image of its run pods has copies of the launcher, the in-run `gh`
+  and the tool gateway's wrapper and bridge.
 
 A change that needs both repos lands in homelab first and is installed, then here.
 
