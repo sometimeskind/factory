@@ -17,7 +17,7 @@ Every PR here needs the operator's approval, and whatever merges here runs on th
 | `local-path/` | rancher/local-path-provisioner, the default StorageClass, on the `local-path` user volume (`/var/mnt/local-path`). One disk, no replication: only rebuildable data goes there |
 | `ci-runner/` | homelab's Validate runner, each job in its own pod (below) |
 | `factory-agent/` | The read-only account of the factory's runs (below) |
-| `factory-runs/` | The namespace of the factory's run pods, defined there and nowhere else, each stage's egress proxy, and the policies that make the proxy a run's exit (below). No run starts in it yet (homelab#3913) |
+| `factory-runs/` | The namespace of the factory's run pods, defined there and nowhere else, the account that will start them, each stage's egress proxy, and the policies that make the proxy a run's exit (below). No run starts in it yet (homelab#3913) |
 | `grafana-gate/` | The Grafana gate of the factory's run pods, in a namespace of its own (below) |
 | `host-stack/` | silhouette's own metrics and logs: VictoriaMetrics, VictoriaLogs and a Grafana (below) |
 
@@ -158,6 +158,29 @@ run's pod to it. **No run starts here yet** (homelab#3913).
   list, when a list has no proxy, or when a proxy has another stage's list.
 - **A proxy pod** carries `factory.prins.id/proxy: <stage>`, never the two labels of a run. Its log
   has a line for each decision. The counts in its stats file last as long as the pod.
+
+### The dispatcher's account (homelab#4663)
+
+The ServiceAccount `factory-runs/factory-dispatcher` is what pilot's dispatcher will start runs with.
+**Nothing uses it yet.** It is bound to the Role of the same name in `factory-runs`
+(`factory-runs/dispatcher.yaml`) and to nothing else, so it reaches no other namespace.
+
+| On | It may | For |
+|----|--------|-----|
+| Pods | `get`, `list`, `watch`, `create`, `delete` | Starting, watching and removing a run |
+| `pods/exec` | `get`, `create` | Collecting what a run wrote |
+| Secrets | `create`, `update`, `delete` | Handing a run its secrets, and renewing them |
+
+- **It may not** read a Secret through the API, read pod logs, attach, port-forward or request a
+  token. `patch` on Secrets is left out because its answer holds the whole Secret. So a renewal is an
+  `update`, which replaces all of the Secret's data: what is renewed alone belongs in a Secret of its own.
+- **That is no wall against whoever holds the account.** It may create a pod and exec into it, so it
+  can reach whatever a pod of `factory-runs` can mount, every Secret there included. Keep out of the
+  namespace what the dispatcher must not have.
+- **No token is in the cluster or in git.** The operator mints a bound one through the TokenRequest
+  API, and a pod that names the account gets none by default.
+- `factory/orchestrator/tests/test_factory_silhouette_dispatcher_rbac.py` fails when the account is
+  bound anywhere else, or has one grant more or less than the table.
 
 ### What a run pod can reach (homelab#4356)
 
