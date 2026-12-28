@@ -124,12 +124,15 @@ class Script:
         return Done(0, self.files.get(name, "").encode())
 
 
+# The API's verb for a method. A GET's depends on the path.
+VERBS = {"POST": "create", "PUT": "update", "DELETE": "delete", "PATCH": "patch"}
+
+
 class FakeApi:
     """silhouette's API for the pods and Secrets of factory-runs. It answers 403 to what the Role
     does not grant, and keeps it in `refused`."""
 
     PATH = re.compile(r"/api/v1/(?:namespaces/factory-runs/)?(pods|secrets)(?:/([a-z0-9.-]+))?(/[a-z]+)?(?:\?.*)?")
-    VERBS = {"POST": "create", "PUT": "update", "DELETE": "delete", "PATCH": "patch"}
 
     def __init__(self):
         self.granted = granted()
@@ -159,7 +162,7 @@ class FakeApi:
             self.refused.append((method, path))
             return self.error(403, "Forbidden")
         resource, name, sub = found[1], found[2], found[3] or ""
-        verb = self.VERBS.get(method) or ("get" if name else "list")
+        verb = VERBS.get(method) or ("get" if name else "list")
         if not self.ask(resource + sub, verb, name):
             return self.error(403, "Forbidden")
         if sub:
@@ -783,16 +786,19 @@ def test_the_fake_api_refuses_what_the_role_does_not_grant():
     assert len(api.refused) == len(asks)
 
 
+# The discovery that every account may read.
+DISCOVERY = {
+    "/api": {"kind": "APIVersions", "versions": ["v1"], "serverAddressByClientCIDRs": []},
+    "/apis": {"kind": "APIGroupList", "apiVersion": "v1", "groups": []},
+    "/api/v1": {"kind": "APIResourceList", "groupVersion": "v1", "resources": [
+        {"name": "pods", "singularName": "pod", "namespaced": True, "kind": "Pod", "verbs": ["get"], "shortNames": ["po"]}]},
+}
+
+
 class Handler(BaseHTTPRequestHandler):
-    """The fake API over HTTP, with the discovery that every account may read."""
+    """The fake API over HTTP, with DISCOVERY."""
 
     protocol_version = "HTTP/1.1"
-    DISCOVERY = {
-        "/api": {"kind": "APIVersions", "versions": ["v1"], "serverAddressByClientCIDRs": []},
-        "/apis": {"kind": "APIGroupList", "apiVersion": "v1", "groups": []},
-        "/api/v1": {"kind": "APIResourceList", "groupVersion": "v1", "resources": [
-            {"name": "pods", "singularName": "pod", "namespaced": True, "kind": "Pod", "verbs": ["get"], "shortNames": ["po"]}]},
-    }
 
     def body(self):
         if self.headers.get("Transfer-Encoding", "").lower() == "chunked":
@@ -807,7 +813,7 @@ class Handler(BaseHTTPRequestHandler):
     def answer(self):
         body = self.body()
         plain = self.path.split("?")[0]
-        code, said = (200, self.DISCOVERY[plain]) if plain in self.DISCOVERY else self.server.api.request(self.command, self.path, body)
+        code, said = (200, DISCOVERY[plain]) if plain in DISCOVERY else self.server.api.request(self.command, self.path, body)
         data = json.dumps(said).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
