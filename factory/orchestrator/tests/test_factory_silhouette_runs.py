@@ -19,6 +19,7 @@ from test_factory_pod_runner import (
     POD,
     Clock,
     FakeApi,
+    Script,
     Sudo,
     terminated,
 )
@@ -33,14 +34,23 @@ from test_factory_runner import (
     untar,
 )
 from test_factory_runner_tokens import NEW_TOKEN, minting
-from test_factory_tick import GH_TOKEN, ISSUES, RUN_TOKEN, FakeGitHub, FakeQueue
+from test_factory_tick import (
+    CONTINUATION,
+    GH_TOKEN,
+    ISSUES,
+    RUN_TOKEN,
+    FakeGitHub,
+    FakeQueue,
+    dispatch_lines,
+)
 
 from factory.orchestrator import __main__ as main_module
-from factory.orchestrator import pod_runner, tickets
+from factory.orchestrator import dispatcher, pod_runner, tickets
 from factory.orchestrator.__main__ import Starter, tick
 from factory.orchestrator.board import Claimed
 from factory.orchestrator.pod_runner import Done, PodRunner
 from factory.orchestrator.pods import SilhouettePods
+from factory.orchestrator.reconciler import issue_hash
 from factory.orchestrator.runner import SystemdRunner
 from factory.orchestrator.secret import Secret
 
@@ -65,10 +75,17 @@ class Queue(FakeQueue):
     def __init__(self):
         super().__init__([WORK], refuse=Claimed(RUN, Secret(RUN_TOKEN), Secret(GATEWAY_TOKEN)))
         self.reports = []
+        # Called when a claim was given back, before the tick reads the queue again.
+        self.given_back = lambda: None
 
     async def claim(self, *args):
         self.listing["items"] = []
         return await super().claim(*args)
+
+    async def release(self, *args):
+        answer = await super().release(*args)
+        self.given_back()
+        return answer
 
     async def report_run(self, record):
         self.reports.append(record)
@@ -139,6 +156,16 @@ class World:
 
     def records(self):
         return self.runner().records()
+
+    def fail_starts(self, times):
+        """Starts of the item that failed before, one after the other."""
+        for _ in range(times):
+            dispatcher.record_start_failure(self.state / "start-failures.json", "wrk00002", None, NOW)
+
+    def failed_starts(self):
+        """The item's failed starts in a row, as its start back-off counts them."""
+        path = self.state / "start-failures.json"
+        return json.loads(path.read_text()).get("wrk00002", {}).get("failures", 0) if path.exists() else 0
 
     def closes(self):
         return [call[1] for call in self.log if call[0] == "close_my_item"]
@@ -362,7 +389,73 @@ def test_a_setup_longer_than_a_start_waits_is_left_to_the_next_tick(make):
     assert world.tick() == 0 and world.closes() == [READY["close"]] and world.gone()
 
 
-# --- A removal that fails ---------------------------------------------------------------------
+# --- The start back-off, for a setup that outlasts the start's wait (homelab#4683) --------------
+
+
+def slow_setup(world):
+    """The next pod's setup is still going when its start has waited for it."""
+    world.up_for(minutes=1)
+    world.api.pod = Script()
+    world.api.pod.then = {"state": "setup"}
+    world.leaves(READY)
+
+
+def test_an_item_whose_setup_fails_after_the_start_s_wait_three_times_in_a_row_backs_off(make, capsys):
+    world = make()
+    current = issue_hash(ISSUES[0], "parked")
+    item = {**WORK, "input_hash": current}
+
+    def queued():
+        world.queue.listing["items"] = [item]
+        slow_setup(world)
+
+    queued()
+    # A claim that is given back is in the queue again for the same tick's decision.
+    world.queue.given_back = queued
+    assert world.tick() == 0
+    for failures in (1, 2):
+        world.api.status = terminated(1, "setup failed at clone")
+        capsys.readouterr()
+        assert world.tick() == 0 and world.failed_starts() == failures
+        assert "does=start item=wrk00002" in dispatch_lines(capsys.readouterr().out)[0]
+    world.api.status = terminated(1, "setup failed at clone")
+    assert world.tick() == 0 and world.failed_starts() == 3
+    # Held in the very tick that counted the third.
+    assert "does=none gate=start-backoff item=wrk00002" in dispatch_lines(capsys.readouterr().out)[0]
+    assert world.queue.releases == [FAILED_START] * 3 and [claim["hash"] for claim in world.queue.claims] == [current] * 3 and world.gone()
+    assert json.loads((world.state / "start-failures.json").read_text())["wrk00002"]["hash"] == current
+    # And passed over for the item behind it.
+    world.cfg = dataclasses.replace(world.cfg, dispatcher_mode="dry-run")
+    world.queue.listing["items"] = [item, CONTINUATION]
+    assert world.tick() == 0
+    (line,) = dispatch_lines(capsys.readouterr().out)
+    assert "does=would-start item=wrk00001" in line and "skipped=wrk00002:start-backoff" in line
+
+
+@pytest.mark.parametrize(
+    "now",
+    [{"state": "running"}, {"state": "ended", "exit_status": 0, "stopped": False}, {"state": "ended", "exit_status": 1, "stopped": False}],
+    ids=["it-runs", "it-ended", "its-harness-failed"],
+)
+def test_a_setup_that_outlasts_the_wait_and_succeeds_clears_the_count_once_it_is_over(make, now):
+    world = make()
+    world.fail_starts(2)
+    slow_setup(world)
+    # Neither the start nor a tick that finds the setup going on says anything about it.
+    for _ in range(2):
+        assert world.tick() == 0 and set(world.api.objects) == ALL and world.failed_starts() == 2
+    world.api.pod.now = now
+    assert world.tick() == 0 and world.failed_starts() == 0
+
+
+@pytest.mark.parametrize("runs_on", ["silhouette", "pilot"])
+def test_a_start_that_saw_its_setup_succeed_clears_the_count(make, runs_on):
+    world = make(runs_on=runs_on)
+    world.fail_starts(2)
+    assert world.tick() == 0 and len(world.records()) == 1 and world.failed_starts() == 0
+
+
+# --- A removal that fails---------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("name", [POD, LOGIN, GITHUB, CREDENTIALS])
@@ -424,6 +517,8 @@ def test_a_start_whose_tick_was_killed_leaves_nothing_for_good(make, step, after
     revive()
     assert world.tick() == 0
     assert world.queue.releases == [FAILED_START] and world.gone()
+    # As a lost start's (#3424), it says nothing about the item.
+    assert world.failed_starts() == 0
 
 
 def test_a_run_that_has_its_kit_goes_on_though_its_tick_was_killed(make):
