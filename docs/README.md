@@ -9,6 +9,7 @@ The design, its terms and the loop are in [how-it-works](how-it-works.md).
 The notes: [board-is-not-a-tracker](notes/board-is-not-a-tracker.md),
 [factory-runs-as-own-user](notes/factory-runs-as-own-user.md),
 [factory-tuning-register](notes/factory-tuning-register.md),
+[run-pods-reach-the-gate-beside-their-proxy](notes/run-pods-reach-the-gate-beside-their-proxy.md),
 [verdict-written-by-the-tick](notes/verdict-written-by-the-tick.md),
 [work-pushes-workflows-in-listed-repos](notes/work-pushes-workflows-in-listed-repos.md).
 
