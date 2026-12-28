@@ -1,0 +1,146 @@
+---
+# What the pods of ci-runner may connect to (homelab#4622): the cluster's DNS and, on 443, the hosts
+# named here. Not the LAN, the node or another pod, and the API only for the runners. A pull
+# request's code runs in the job pods. ../README.md says how to add a host and how to back out.
+#
+# Three policies, which add up, so each host is written once:
+#   egress-every-pod  every pod, so it also turns on default deny for a pod nobody thought of
+#   egress-jobs       every pod that is not a runner
+#   egress-runners    the runners (statefulset.yaml's label)
+# A host is matched by the name a pod looks up, so a CNAME behind it needs no line, but a host that
+# an HTTP redirect names does.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: egress-every-pod
+  namespace: ci-runner
+spec:
+  endpointSelector: {}
+  egress:
+  # DNS, read by Cilium's DNS proxy: from the answers it learns the addresses that the toFQDNs rules
+  # below allow. Without `rules` no name would match. Every name may be looked up.
+  - toEndpoints:
+    - matchLabels:
+        io.kubernetes.pod.namespace: kube-system
+        k8s-app: kube-dns
+    toPorts:
+    - ports:
+      - port: "53"
+        protocol: UDP
+      - port: "53"
+        protocol: TCP
+      rules:
+        dns:
+        - matchPattern: "*"
+  # What both the jobs and the runners need of GitHub.
+  - toFQDNs:
+    # Git over HTTPS, release pages, and the runner's own service.
+    - matchName: github.com
+    # The API: the actions' archives, setup-python's list of versions, the runner's registration.
+    - matchName: api.github.com
+    # Where the API sends the download of an action's or a repository's archive.
+    - matchName: codeload.github.com
+    # Where github.com sends a release download: the jobs' tools, Terraform's providers, most Helm
+    # charts, setup-python's builds and the runner's updates. GitHub has used both names.
+    - matchName: release-assets.githubusercontent.com
+    - matchName: objects.githubusercontent.com
+    # Where Actions keeps job logs, summaries, artifacts and caches. GitHub's documentation names
+    # all of *.blob.core.windows.net, which is anyone's Azure storage; these are Actions' accounts.
+    - matchPattern: productionresultssa*.blob.core.windows.net
+    # GitHub's registry and its blobs. A job: Trivy's database (its second source) and the image of
+    # Stalwart's CLI. A runner: actions published as packages.
+    - matchName: ghcr.io
+    - matchName: pkg-containers.githubusercontent.com
+    toPorts:
+    - ports:
+      - port: "443"
+        protocol: TCP
+---
+# The allowlist of the jobs on [self-hosted, silhouette]: homelab's validate.yaml and
+# stalwart-credentials.yml, and the scripts they run.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: egress-jobs
+  namespace: ci-runner
+spec:
+  # NotIn also takes a pod without the label.
+  endpointSelector:
+    matchExpressions:
+    - key: app
+      operator: NotIn
+      values:
+      - ci-runner
+  egress:
+  - toFQDNs:
+    # Velero's CRDs (kubernetes/velero), and setup-python's list of versions.
+    - matchName: raw.githubusercontent.com
+    # Actions' caches and artifacts, from an action's side.
+    - matchName: results-receiver.actions.githubusercontent.com
+    # setup-kubectl: the newest version, then the binary.
+    - matchName: dl.k8s.io
+    - matchName: cdn.dl.k8s.io
+    # setup-terraform, and HashiCorp's own providers.
+    - matchName: releases.hashicorp.com
+    # terraform init: where each provider is. The other providers' files are GitHub releases.
+    - matchName: registry.terraform.io
+    # Helm itself.
+    - matchName: get.helm.sh
+    # The Helm repositories: Validate's "Template the Helm charts", and the Applications in
+    # kubernetes/apps that check-argocd-project-kinds.py renders.
+    - matchName: helm.cilium.io
+    - matchName: argoproj.github.io
+    - matchName: prometheus-community.github.io
+    - matchName: grafana.github.io
+    - matchName: grafana-community.github.io
+    - matchName: cloudnative-pg.github.io
+    - matchName: openebs.github.io
+    - matchName: piraeus.io
+    - matchName: charts.fairwinds.com
+    # pip: the index, then the files.
+    - matchName: pypi.org
+    - matchName: files.pythonhosted.org
+    # Trivy's database, its first source, and where Google's registries keep blobs.
+    - matchName: mirror.gcr.io
+    - matchName: storage.googleapis.com
+    # Docker Hub, for the image of the Stalwart server: the registry under the name crane uses, its
+    # login, and the three places it sends a blob's download to.
+    - matchName: index.docker.io
+    - matchName: auth.docker.io
+    - matchName: production.cloudflare.docker.com
+    - matchName: production.cloudfront.docker.com
+    - matchName: docker-images-prod.6aa30f8b08e16409b46e0173d6de2f56.r2.cloudflarestorage.com
+    toPorts:
+    - ports:
+      - port: "443"
+        protocol: TCP
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: egress-runners
+  namespace: ci-runner
+spec:
+  endpointSelector:
+    matchLabels:
+      app: ci-runner
+  egress:
+  # The Kubernetes API, with which the container hooks start and drive the job pods. The port is the
+  # API server's own: Cilium checks after the Service's translation.
+  - toEntities:
+    - kube-apiserver
+    toPorts:
+    - ports:
+      - port: "6443"
+        protocol: TCP
+  - toFQDNs:
+    # Actions' service: the queue of jobs, their steps' state and logs. The names vary by region.
+    - matchPattern: "*.actions.githubusercontent.com"
+    # The runner's updates of itself, by GitHub's list for self-hosted runners.
+    - matchName: objects-origin.githubusercontent.com
+    - matchName: github-releases.githubusercontent.com
+    - matchName: github-registry-files.githubusercontent.com
+    toPorts:
+    - ports:
+      - port: "443"
+        protocol: TCP
