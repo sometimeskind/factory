@@ -17,7 +17,10 @@ spec:
   # Three runners, each registered on its own (silhouette-0 to -2), so three jobs run at once
   # (homelab#4301). Each job pod requests 2 GB and is held to 6 GB (job-template.yaml): three
   # at their limit would overcommit the node's 16 GB, accepted until the metrics stack
-  # (homelab#4162) shows the real peaks.
+  # (homelab#4162) shows the real peaks. Each also requests half a core, with no CPU limit. That
+  # assumes everything else on the 4-core node, these runner pods included, requests under 2.4
+  # cores (about 1.2 by the manifests of 2026-12-28); past that the third job waits for another to
+  # end, as it did when a job requested a whole core (homelab#4652).
   replicas: 3
   podManagementPolicy: Parallel
   selector:

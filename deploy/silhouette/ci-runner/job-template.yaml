@@ -16,8 +16,10 @@ spec:
       capabilities:
         drop: ["ALL"]
     resources:
+      # No CPU limit on purpose: a job uses whatever cores are idle. What the request assumes is
+      # at `replicas` in statefulset.yaml.
       requests:
-        cpu: "1"
+        cpu: 500m
         memory: 2Gi
       limits:
         memory: 6Gi
