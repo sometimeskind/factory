@@ -10,7 +10,7 @@ import re
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from helpers_factory import HOMELAB, FakeSchemas, result_schema
+from helpers_factory import HOMELAB, NOW, FakeBoard, FakeSchemas, result_schema
 from test_factory_dispatcher import Gates, item
 from test_factory_runner import (
     EXITED,
@@ -21,8 +21,11 @@ from test_factory_runner import (
     run_line,
     untar,
 )
+from test_factory_selfstop import CFG, CHARTS, alert, landed, merge_item
+from test_factory_tick import FakeGitHub
 
 from factory.orchestrator import config, incidents, result_check
+from factory.orchestrator.__main__ import tick
 from factory.orchestrator.dispatcher import decide
 from factory.orchestrator.runner import Run, SystemdRunner
 from factory.orchestrator.secret import Secret
@@ -30,6 +33,7 @@ from factory.orchestrator.tokens import GitHubToken, body
 
 DEFINITION = config.DEFAULT_PATH.parent
 RUN_ID = "incident-20261222T120000Z-abc123"
+RUN_TOKEN = "made-up-run-token-0123456789"
 GOLDEN = {path.stem: path for path in sorted((DEFINITION / "golden" / "incident").glob("*.md"))}
 SEVERITIES = ("P0", "P1", "P2", "P3")
 
@@ -46,12 +50,13 @@ def schema():
 
 
 class IncidentBoard(FakeRunBoard):
-    """A run's board with the incident run's own two tools. `no_fold` is the board's refusal
-    of a page that closed since the run read it."""
+    """A run's board with the incident run's own three tools. `no_fold` is the board's refusal
+    of a page that closed since the run read it; `pause` is the status `pause_for_incident`
+    answers (factory-board#106)."""
 
-    def __init__(self, *args, no_fold=False, **kwargs):
+    def __init__(self, *args, no_fold=False, pause="paused", **kwargs):
         super().__init__(*args, **kwargs)
-        self.no_fold = no_fold
+        self.no_fold, self.pause = no_fold, pause
 
     async def add_timeline_entry(self, text, kind):
         self._call("add_timeline_entry", kind, text)
@@ -62,6 +67,10 @@ class IncidentBoard(FakeRunBoard):
         if self.no_fold:
             raise RuntimeError(f"Error calling tool 'fold_page': the page {key} has no open item")
         return {"status": "folded"}
+
+    async def pause_for_incident(self, repo, number, reason):
+        self._call("pause_for_incident", repo, number, reason)
+        return {"status": self.pause, "paused": {"since": "2026-12-20T03:00:00+00:00", "by": f"run:{RUN_ID}", "reason": reason}}
 
 
 def play(tmp_path, page, result, *, others=(), schemas=None, **board):
@@ -81,14 +90,14 @@ def play(tmp_path, page, result, *, others=(), schemas=None, **board):
         state_dir=tmp_path / "state",
         runtime_dir=tmp_path / "runtime",
         definition_dir=DEFINITION,
-        open_board=lambda token: IncidentBoard(log, page, **board),
+        open_board=lambda token: IncidentBoard(log, page, **board) if token == Secret(RUN_TOKEN) else pytest.fail("wrong token"),
         sudo=sudo,
         show=lambda run_id: EXITED,
         result_schemas=schemas or FakeSchemas(),
         pipeline_items=pipeline_items,
     )
     token = GitHubToken(Secret("ghs_made-up-token-0123456789"), "2026-12-22T13:00:00Z", (HOMELAB,), {"issues": "write"})
-    asyncio.run(runner.start(Run(page, RUN_ID, Secret("made-up-run-token-0123456789"), decision.seat, token, decision.cap_minutes)))
+    asyncio.run(runner.start(Run(page, RUN_ID, Secret(RUN_TOKEN), decision.seat, token, decision.cap_minutes)))
     # The other pages, closed ones as far back as the reconciler reads.
     (since,) = asked
     assert datetime.now(UTC) - datetime.fromisoformat(since) - cfg.item_lookback < timedelta(minutes=1)
@@ -107,8 +116,8 @@ def test_the_golden_cases_are_the_three_the_issue_names():
 @pytest.mark.parametrize("name", GOLDEN)
 def test_a_golden_case_is_dispatched_and_its_result_reaches_the_board(tmp_path, name, capsys):
     """homelab#4070: the item is claimed in its seat, the kit has the page and the schema the
-    result is checked with, and the board gets the timeline first, then the folds, the work
-    item and the operator's items, and the close last."""
+    result is checked with, and the board gets the timeline first, then the folds, the pause
+    for a cause, the work item and the operator's items, and the close last."""
     (page,), (result,) = blocks(name, "item.json"), blocks(name, "result.json")
     kit, log, queue = play(tmp_path, page, result)
     assert json.loads(kit["item.json"]) == page
@@ -121,6 +130,7 @@ def test_a_golden_case_is_dispatched_and_its_result_reaches_the_board(tmp_path, 
     assert [entry["text"].split(":")[0] for entry in result["timeline"] if entry["kind"] == "severity"] == [severity]
     expected = [("add_timeline_entry", entry["kind"], entry["text"]) for entry in result["timeline"]]
     expected += [("fold_page", key) for key in result.get("folds", [])]
+    expected += [("pause_for_incident", *(result["cause"][name] for name in ("repo", "number", "why")))] if "cause" in result else []
     expected += [("write_work_item", {**result["work"], "done_when": []})] if "work" in result else []
     expected += [("create_item", "session", f"{page['key']}:operator")] if "create" in result else []
     # The close as the run wrote it: an incident's names no item.
@@ -133,6 +143,7 @@ def test_the_false_lead_is_ruled_out_and_the_fix_goes_elsewhere():
     (lead,) = page["leads"]
     assert any(f"homelab#{lead['number']} is not the cause" in entry["text"] for entry in result["timeline"])
     assert result["work"]["repo"] != lead["repo"] and result["close"]["outcome"] == "resolved"
+    assert "cause" not in result
 
 
 def test_the_folded_page_is_the_one_with_the_same_cause():
@@ -148,6 +159,9 @@ def test_the_critical_page_writes_a_work_item_from_the_urgent_seat():
     # The board writes the item urgent because the page is (factory-board, write_work_item).
     assert page["urgent"] is True and decision.seat.type == "urgent"
     assert result["work"]["issue"] == {"repo": HOMELAB, "number": 9302} and result["close"]["outcome"] == "resolved"
+    # The lead is shown to be the cause, so the result names it (homelab#4678).
+    (lead,) = page["leads"]
+    assert (result["cause"]["repo"], result["cause"]["number"]) == (lead["repo"], lead["number"])
 
 
 # --- the dispatch ---
@@ -235,6 +249,67 @@ def test_the_timeline_is_kept_when_the_board_refuses_the_close(tmp_path):
     assert queue.releases == [(page["id"], "result-refused")]
 
 
+# --- the incident's pause (homelab#4678) ---
+
+
+def test_a_page_soon_after_a_factory_merge_pauses_nothing_without_a_cause(tmp_path):
+    """The reconciler's pass records the merge as a lead and pauses nothing, and neither does
+    the submit of a result that names no cause, though the page lists the lead."""
+    manifest = tmp_path / "homelab" / "kubernetes" / "apps" / "charts.yaml"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text(CHARTS)
+    page = {**alert("monitoring", after=timedelta(minutes=30)), "assignee": "incident", "kind": "incident", "timeline": []}
+    page["fields"] = {**page["fields"], "kind": "incident"}
+    board = FakeBoard(pipeline=[merge_item(), page])
+    merge = FakeGitHub([], [landed(files=("kubernetes/apps/charts.yaml",))])
+    assert asyncio.run(tick(CFG, merge, board, NOW, tmp_path / "seen.json", checkout=tmp_path / "homelab")) == 0
+    ((item_id, lead),) = board.leads
+    assert (item_id, lead["number"]) == (page["id"], 12) and board.pauses == [] and board.calls == ["record_lead"]
+    (result,) = blocks("false-lead", "result.json")
+    _, log, _ = play(tmp_path, {**page, "leads": [lead]}, result)
+    assert log[-1] == ("close_my_item", result["close"])
+    assert "pause_for_incident" not in [call[0] for call in log]
+
+
+def test_a_cause_pauses_the_factory_once_before_the_work_item(tmp_path, capsys):
+    # `play` fails on any token but the run's.
+    (page,), (result,) = blocks("urgent-work", "item.json"), blocks("urgent-work", "result.json")
+    _, log, _ = play(tmp_path, page, {**result, "folds": ["alert:" + "1" * 16]})
+    names = [call[0] for call in log]
+    assert names.count("pause_for_incident") == 1
+    at = names.index("pause_for_incident")
+    assert log[at] == ("pause_for_incident", HOMELAB, 9301, result["cause"]["why"])
+    # After the timeline and the folds.
+    assert names[at - 1 : at + 2] == ["fold_page", "pause_for_incident", "write_work_item"]
+    lines = [line for line in capsys.readouterr().out.splitlines() if line.startswith("event=incident-pause ")]
+    assert lines == [f"event=incident-pause does=paused run={RUN_ID} merge={HOMELAB}#9301"]
+
+
+@pytest.mark.parametrize("answer", ["added", "repeat", "already-paused"])
+def test_every_answer_to_the_pause_lets_the_submit_finish(tmp_path, capsys, answer):
+    (page,), (result,) = blocks("urgent-work", "item.json"), blocks("urgent-work", "result.json")
+    _, log, queue = play(tmp_path, page, result, pause=answer)
+    assert [call[0] for call in log[-3:]] == ["pause_for_incident", "write_work_item", "close_my_item"] and queue.releases == []
+    out = capsys.readouterr().out
+    assert f"event=incident-pause does={answer} run={RUN_ID} merge={HOMELAB}#9301\n" in out and "event=error" not in out
+
+
+@pytest.mark.parametrize(
+    "board",
+    [{"refuse": "pause_for_incident", "said": "Error calling tool 'pause_for_incident': refused\nthe second line"}, {"pause": "made-up"}],
+    ids=["refused", "an-unknown-answer"],
+)
+def test_a_pause_that_fails_is_one_error_line_and_a_note_and_the_fix_is_still_written(tmp_path, capsys, board):
+    (page,), (result,) = blocks("urgent-work", "item.json"), blocks("urgent-work", "result.json")
+    _, log, queue = play(tmp_path, page, result, **board)
+    assert [call[0] for call in log[-4:]] == ["pause_for_incident", "add_timeline_entry", "write_work_item", "close_my_item"]
+    assert log[-3][1] == "note" and f"{HOMELAB}#9301" in log[-3][2] and queue.releases == []
+    out = capsys.readouterr().out
+    (line,) = [line for line in out.splitlines() if line.startswith("event=error ")]
+    assert "pause_for_incident" in line and "event=incident-pause" not in out
+    assert run_line(out)["outcome"] == "closed"
+
+
 # --- the result check ---
 
 
@@ -269,6 +344,44 @@ def test_an_incident_result_is_checked(result, said):
 def test_a_timeline_is_an_incident_run_s_alone():
     problems = result_check.check({"close": {}, "timeline": [], "folds": []}, result_schema("assess"))
     assert {"/timeline: unknown field", "/folds: unknown field"} <= set(problems)
+
+
+CAUSE = {"repo": HOMELAB, "number": 9301, "why": "Its image drops a flag the job passes."}
+
+
+@pytest.mark.parametrize(
+    ("cause", "said"),
+    [
+        ("homelab#9301", "/cause: must be object"),
+        ({"repo": HOMELAB, "number": 9301}, "/cause/why: required"),
+        ({**CAUSE, "merged_at": "x"}, "/cause/merged_at: unknown field"),
+        ({**CAUSE, "repo": "homelab"}, "/cause/repo: does not match"),
+        ({**CAUSE, "number": "9301"}, "/cause/number: must be integer"),
+        ({**CAUSE, "number": 0}, "/cause/number: more than 0"),
+        ({**CAUSE, "why": ""}, "/cause/why: at least 1"),
+        ({**CAUSE, "why": "x" * 501}, "/cause/why: at most 500"),
+        ({**CAUSE, "why": "a\nb"}, "/cause/why: control"),
+    ],
+)
+def test_a_cause_has_the_shape_the_board_takes(cause, said):
+    (problem,) = result_check.check(changed(cause=cause), schema())
+    assert problem.startswith(said)
+
+
+@pytest.mark.parametrize("outcome", ["resolved", "handed-off", "none"])
+def test_a_cause_needs_a_work_object_or_a_hand_over(outcome):
+    """homelab#4678: under the pause nothing else would fix the page, and nobody would know."""
+    (result,) = blocks("urgent-work", "result.json")
+    result = {**result, "close": {**result["close"], "outcome": outcome}}
+    assert result_check.check(result, schema()) == []
+    del result["work"]
+    problems = result_check.check(result, schema())
+    assert problems == [] if outcome == "handed-off" else [problem.split(":")[0] for problem in problems] == ["/cause"]
+
+
+@pytest.mark.parametrize("stage", ["approver", "assess", "deploy-check", "health", "plan", "review", "work"])
+def test_a_cause_is_an_incident_run_s_alone(stage):
+    assert "/cause: unknown field" in result_check.check({"close": {}, "cause": CAUSE}, result_schema(stage))
 
 
 # --- the issue script ---

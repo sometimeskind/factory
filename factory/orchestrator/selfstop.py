@@ -2,7 +2,8 @@
 a change that deploys there is recorded on the page as a lead, for the run working it. A page
 never pauses the factory: the operator can't be counted on to answer one at any hour, and a
 pause that waits for them can do more harm than the alert. The run decides, after diagnosis,
-whether the merge caused the page (work/3696-incident-stage.md, Decisions, 2026-12-09).
+whether the merge caused the page (work/3696-incident-stage.md, Decisions, 2026-12-09), and an
+incident run that names it as the cause has the runner pause the factory (homelab#4678).
 
 `decide` is pure, like the reconciler's other halves: the read's PRs, the board's items and
 the routes from the checkout's manifests in, actions out. The rule:

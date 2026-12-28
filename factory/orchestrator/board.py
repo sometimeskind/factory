@@ -323,6 +323,7 @@ class RunBoard(Protocol):
     async def write_work_item(self, work: dict[str, Any]) -> dict[str, Any]: ...
     async def add_timeline_entry(self, text: str, kind: str) -> dict[str, Any]: ...
     async def fold_page(self, key: str) -> dict[str, Any]: ...
+    async def pause_for_incident(self, repo: str, number: int, reason: str) -> dict[str, Any]: ...
     async def close_my_item(self, result: dict[str, Any]) -> dict[str, Any]: ...
     async def release_my_item(self, reason: str, not_before: str | None) -> dict[str, Any]: ...
 
@@ -364,6 +365,13 @@ class McpRunBoard(_McpClient):
         """For an incident run: fold the page under `key` (`alert:<ref>`) into its own. The
         board refuses a page whose item is closed or is not an incident's."""
         return await self._call("fold_page", {"group_key_ref": key})
+
+    async def pause_for_incident(self, repo: str, number: int, reason: str) -> dict[str, Any]:
+        """For an incident run: pause the factory for its page, naming the factory merge it
+        blames (factory-board#106, homelab#4678). It answers `paused`, `added` (to another
+        incident's pause), `repeat` (this incident is in it already) or `already-paused` (the
+        operator's or the reconciler's stands, and stays as it is)."""
+        return await self._call("pause_for_incident", {"repo": repo, "number": number, "reason": reason})
 
     async def _last_call(self, tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
         """A call that kills the run's token. The MCP client checks a tool's answer against

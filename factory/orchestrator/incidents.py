@@ -12,6 +12,9 @@ run do is spread over three places, and this module holds what the runner needs 
 - **What it may write.** `timeline` and `folds` are keys of `result.json` beside `close`,
   checked by result_check.py; the runner sends them with `add_timeline_entry` and `fold_page`.
   They are the factory's own, as a work run's `handoff` is: the board's schema has neither.
+- **What pauses the factory.** `cause`, a key of the same kind (homelab#4678): the factory
+  merge the run's diagnosis blames. With it the runner calls `pause_for_incident` before it
+  writes the `work` item, and never without it: a page's `leads` pause nothing.
 - **Its `work` item.** The board takes one from an incident run for an issue the run names
   (`write_work_item`'s `issue`), and its `result_schemas` serves no `work` for the stage
   (factory-board, `WORK_WRITERS` and `STAGE_WORK`). `schema` fills it in from the assess
@@ -28,8 +31,12 @@ OTHERS_MAX = 20
 FORMAT = (
     '; an incident run\'s has "timeline": [{"kind": "note" | "action" | "severity", "text": ...}]'
     ' and may have "folds": ["alert:<16 hex digits>"], and its `work` names its issue and gives'
-    " the close no field"
+    ' the close no field; with a `work` or the close handed-off it may have "cause":'
+    ' {"repo": ..., "number": ..., "why": ...}, the factory merge it blames, which pauses the factory'
 )
+# What the board answers when an incident's pause stands, or one of the operator's or the
+# reconciler's does (factory-board, `pause_for_incident`).
+PAUSE_ANSWERS = frozenset({"paused", "added", "repeat", "already-paused"})
 
 
 def schema(served: dict[str, Any], assess: dict[str, Any]) -> dict[str, Any]:

@@ -191,6 +191,14 @@ def test_a_call_that_leaves_the_token_alive_lists_nothing_first():
     assert board._client.requests == ["my_item", "tools/list"]
 
 
+def test_an_incident_s_pause_is_asked_with_the_merge_and_the_reason():
+    # factory-board#106's `pause_for_incident(repo, number, reason)`: the token names the item.
+    board = run_board()
+    answer = asyncio.run(board.pause_for_incident("sometimeskind/homelab", 101, "made up"))
+    assert answer["arguments"] == {"repo": "sometimeskind/homelab", "number": 101, "reason": "made up"}
+    assert board._client.requests[0] == "pause_for_incident"
+
+
 class ReconcilerCalls(McpBoard):
     """The reconciler's client with its MCP call replaced: it records each call."""
 
