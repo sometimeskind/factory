@@ -1,0 +1,45 @@
+---
+# The account pilot's dispatcher starts runs with, in this namespace only (homelab#4663). Nothing
+# uses it yet. The operator mints its token through the TokenRequest API: none is in the cluster or
+# in git, and no pod gets one by naming the account.
+# factory/orchestrator/tests/test_factory_silhouette_dispatcher_rbac.py holds all of this.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: factory-dispatcher
+  namespace: factory-runs
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: factory-dispatcher
+  namespace: factory-runs
+rules:
+# Start a run, watch it and remove it.
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["get", "list", "watch", "create", "delete"]
+# Collect what it wrote.
+- apiGroups: [""]
+  resources: ["pods/exec"]
+  verbs: ["get", "create"]
+# Hand a run its secrets and renew them, without reading any. No patch: its answer holds the whole
+# Secret. So a renewal is an update, which replaces all of the Secret's data.
+- apiGroups: [""]
+  resources: ["secrets"]
+  verbs: ["create", "update", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: factory-dispatcher
+  namespace: factory-runs
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: factory-dispatcher
+subjects:
+- kind: ServiceAccount
+  name: factory-dispatcher
+  namespace: factory-runs
