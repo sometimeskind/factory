@@ -133,6 +133,12 @@ name where you saw it in the summary.
    with `critical`, or no label, any level is open to you; with `warning`, `P2` is the
    highest. When it looks worse than you may set, set the highest and write in the
    `severity` entry which level it looks like and what shows it.
+
+   **Set `data_at_risk` to true in the close when data is being lost or at risk, or there is
+   a security breach**, whatever level the rule's label allows: the label caps `severity` and
+   never this flag, so a `warning` page can close as `P2` with it. With the flag, or at `P0`
+   or `P1`, the board itself reports the close to the operator, so write no item only to tell
+   them. The report asks nothing of them: what needs their hands is still an item of yours.
 4. **Fold a page with the same cause.** When a page in `incidents.json`'s `open` has the
    cause you found, name its `key` in `folds`: its item closes, and what it needed is now
    yours to see to. Fold on a shown cause, never on two pages being close in time. Leave
@@ -260,7 +266,7 @@ says, and stop. A page whose fix goes to the work stage:
  "work": {"issue": {"repo": "sometimeskind/homelab", "number": 1},
           "repo": "sometimeskind/music-pipeline", "files": ["path/one"],
           "pull_requests": 1, "evidence": ["…"]},
- "close": {"outcome": "resolved", "severity": "P2", "summary": "…"}}
+ "close": {"outcome": "resolved", "severity": "P2", "data_at_risk": false, "summary": "…"}}
 ```
 
 - `timeline` is the page's record, for the next run and the operator: one to ten entries, in
@@ -269,6 +275,7 @@ says, and stop. A page whose fix goes to the work stage:
   level and why. Don't repeat what the item's timeline says.
 - `summary`: what was wrong, whether it still fires, and what holds what is left (the issue,
   the item), in at most 500 characters.
+- `data_at_risk`: true or false, by step 3's rule and not by the level you set.
 - Leave `folds`, `work` and `create` out when there is none. An operator's item goes in
   `create` as `{"item": {…}}`, with no `as` and no `key`.
 - There is no release: every run closes its page.
