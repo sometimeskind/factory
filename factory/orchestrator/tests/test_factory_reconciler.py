@@ -1342,6 +1342,107 @@ def test_apply_writes_a_wake_due_at_once_with_its_facts():
     assert board.writes == [(item, None, ["waited-fact"], None)]
 
 
+# --- a wait's chunk of a parent (homelab#4675) ---
+# A `chunk-closed` fact names a parent and a number of its Order list. The chunk's issue is the
+# parent's sub-issue with the line `Chunk <n> of #<parent>.`, once it is filed.
+
+
+def chunk_fact(chunk, number=300, repo=HOMELAB):
+    return {"fact": "chunk-closed", "repo": repo, "number": number, "chunk": chunk}
+
+
+def chunk_issue(number, chunk, *, is_open=True):
+    closed_at = None if is_open else NOW - timedelta(hours=1)
+    return issue(number, is_open=is_open, closed_at=closed_at, body=f"Chunk {chunk} of #300.\n\n## Intent\n\nMade up.\n", parent=f"{HOMELAB}#300")
+
+
+def order_parent(*subs, unread=()):
+    """Issue 300 with these sub-issues, and `unread`: numbers of ones closed before the window."""
+    closed = [(f"{HOMELAB}#{one.number}", one.closed_at) for one in subs if not one.is_open]
+    closed += [(f"{HOMELAB}#{number}", NOW - timedelta(days=9)) for number in unread]
+    refs = [f"{HOMELAB}#{one.number}" for one in subs] + [f"{HOMELAB}#{number}" for number in unread]
+    return issue(300, sub_issues=refs, closed_sub_issues=closed)
+
+
+def test_a_dated_item_is_woken_when_the_chunk_it_waits_for_is_closed():
+    # Completed or not planned: the pass's read has the close and not its reason, so both wake.
+    chunk = chunk_issue(302, 2, is_open=False)
+    item = dated(101, chunk_fact(2))
+    (action,) = decide_waits([issue(101), order_parent(chunk), chunk], [], [item], [], CFG)
+    assert (action.kind, action.number, action.why, action.not_before) == ("wake", 101, ("waited-fact",), None)
+    assert action.item == {"kind": "assess", "issue": {"repo": HOMELAB, "number": 101}, "woken_by": [chunk_fact(2)]}
+
+
+@pytest.mark.parametrize("filed", [False, True], ids=["not-filed", "open"])
+def test_a_chunk_not_filed_or_open_wakes_nothing_and_asks_github_nothing(filed):
+    # Chunk 11 is closed, and is not chunk 1.
+    subs = [chunk_issue(311, 11, is_open=False), *([chunk_issue(301, 1)] if filed else [])]
+    issues = [issue(101), order_parent(*subs), *subs]
+    item = dated(101, chunk_fact(1))
+    assert decide_waits(issues, [], [item], [], CFG) == []
+    assert wait_facts_to_read(issues, [], [item], [], CFG) == []
+
+
+def test_two_chunks_of_one_parent_are_two_facts():
+    one, two = chunk_issue(301, 1, is_open=False), chunk_issue(302, 2)
+    item = dated(101, chunk_fact(1), chunk_fact(2))
+    issues = [issue(101), order_parent(one, two), one, two]
+    # One true fact of two is enough, and is the only one named.
+    assert wakes(decide_waits(issues, [], [item], [], CFG)) == [("wake", 101, ("waited-fact",), [chunk_fact(1)])]
+
+
+def test_an_item_is_woken_once_for_a_chunk():
+    one, two = chunk_issue(301, 1, is_open=False), chunk_issue(302, 2, is_open=False)
+    issues = [issue(101), order_parent(one, two), one, two]
+    once = dated(101, chunk_fact(1), woken=[chunk_fact(1)])
+    assert decide_waits(issues, [], [once], [], CFG) == []
+    assert wait_facts_to_read(issues, [], [once], [], CFG) == []
+    # The parent's other chunk is a fact of its own.
+    second = dated(101, chunk_fact(1), chunk_fact(2), woken=[chunk_fact(1)])
+    assert wakes(decide_waits(issues, [], [second], [], CFG)) == [("wake", 101, ("waited-fact",), [chunk_fact(2)])]
+
+
+def test_a_chunk_the_read_cant_settle_is_asked_for():
+    asked = ("chunk-closed", HOMELAB, 300, 2)
+    item = dated(101, chunk_fact(2))
+    # A sub-issue closed before the window may be the chunk's; a parent may be closed that long.
+    for issues in ([issue(101), order_parent(unread=[302])], [issue(101)]):
+        assert wait_facts_to_read(issues, [], [item], [], CFG) == [asked]
+        assert wakes(decide_waits(issues, [], [item], [], CFG, {asked: True})) == [("wake", 101, ("waited-fact",), [chunk_fact(2)])]
+        assert decide_waits(issues, [], [item], [], CFG, {asked: False}) == []
+        # GitHub did not answer for the parent.
+        assert decide_waits(issues, [], [item], [], CFG, {asked: None}) == []
+    # Asked for beside the other facts, each once and in order.
+    both = dated(102, chunk_fact(2), chunk_fact(1), closed_fact(140), item_id="dat00002")
+    assert wait_facts_to_read([issue(101), issue(102)], [], [item, both], [], CFG) == [
+        ("chunk-closed", HOMELAB, 300, 1), asked, ("issue-closed", HOMELAB, 140),
+    ]
+
+
+def test_a_chunks_fact_is_asked_with_its_chunk_and_a_refusal_fails_nothing():
+    calls = []
+
+    class Refusing:
+        def fact_true(self, *fact):
+            calls.append(fact)
+            raise RuntimeError("gh: HTTP 502")
+
+    fact = ("chunk-closed", HOMELAB, 300, 2)
+    assert read_wait_facts(Refusing(), [fact]) == {fact: None} and calls == [fact]
+
+
+def test_a_chunk_a_held_item_an_unread_repo_or_an_odd_shape_names_wakes_nothing():
+    chunk = chunk_issue(302, 2, is_open=False)
+    issues = [issue(101), order_parent(chunk), chunk]
+    held = dated(101, chunk_fact(2), held_by="run:assess-20261220T000000Z-abcdef")
+    elsewhere = dated(101, chunk_fact(2, repo=ELSEWHERE))
+    odd = dated(101, {"fact": "chunk-closed", "repo": HOMELAB, "number": 300}, chunk_fact("2"))
+    read = {("chunk-closed", ELSEWHERE, 300, 2): True}
+    for item in (held, elsewhere, odd):
+        assert decide_waits(issues, [], [item], [], CFG, read) == []
+        assert wait_facts_to_read(issues, [], [item], [], CFG) == []
+
+
 # --- the day's health and digest items (homelab#3975) ---
 
 DAILY = config(health_at=time(5, 30), digest_at=time(7, 0))

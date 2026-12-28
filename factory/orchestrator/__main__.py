@@ -794,9 +794,9 @@ async def tick(
     # the orphaned sweep reads them too.
     operator_items = await board.list_operator_items()
     actions += decide(issues, items, assessments, cfg, now, cut=cut, prs=prs, operator_items=operator_items)
-    # A dated assess item's wait on an issue's close or a PR's merge (homelab#4176): a fact the
-    # read does not hold is asked for on its own, off the event loop; one GitHub does not
-    # answer wakes nothing, and the item's date stays the fallback.
+    # A dated assess item's wait on an issue's close, a PR's merge (homelab#4176) or a parent's
+    # chunk (homelab#4675): a fact the read does not hold is asked for on its own, off the event
+    # loop; one GitHub does not answer wakes nothing, and the item's date stays the fallback.
     unread = wait_facts_to_read(issues, prs, items, actions, cfg)
     facts = await asyncio.to_thread(read_wait_facts, github, unread) if unread else {}
     actions += decide_waits(issues, prs, items, actions, cfg, facts)

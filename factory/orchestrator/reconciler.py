@@ -69,18 +69,27 @@ reconciler reads no answer: its close wakes assess.
 
 A wait's GitHub facts (`decide_waits`, homelab#4176): an assess run that waits names the facts
 it waits for in its `wait.on`, and the board keeps them on the dated assess item as `waits_on`.
-The board wakes `item-closed` and `pr-live` itself; `issue-closed` and `pr-merged` are on GitHub
-and so the reconciler's. Each pass looks at every open assess item no run holds and that this
-pass does not close: each of its `issue-closed` facts whose issue is closed, and each
-`pr-merged` fact whose PR is merged, that its `woken_by` does not name yet, wakes it with the
-reason `waited-fact` and the facts in the item's `woken_by` (the board's `write_stage_item`),
-due at once. The check is on state, so a fact true before the wait was written is caught on
-the next pass, and one the item's `woken_by` names already wakes nothing again. A fact is
-settled from the pass's own read when it has the issue or the PR; otherwise from one GitHub
-request of its own a pass (`wait_facts_to_read`, `read_wait_facts`): an issue closed or a PR
-merged before the read's window, an issue of a repo whose issues are not read. A fact on a
-repo the reconciler does not read, or one GitHub did not answer, wakes nothing and fails
-nothing: the item's `not_before` stays the fallback.
+The board wakes `item-closed` and `pr-live` itself; `issue-closed`, `pr-merged` and
+`chunk-closed` are on GitHub and so the reconciler's. Each pass looks at every open assess item
+no run holds and that this pass does not close: each of its `issue-closed` facts whose issue is
+closed, each `pr-merged` fact whose PR is merged, and each `chunk-closed` fact whose chunk's
+issue is closed, that its `woken_by` does not name yet, wakes it with the reason `waited-fact`
+and the facts in the item's `woken_by` (the board's `write_stage_item`), due at once. The check
+is on state, so a fact true before the wait was written is caught on the next pass, and one the
+item's `woken_by` names already wakes nothing again. A fact is settled from the pass's own read
+when it has the issue or the PR; otherwise from one GitHub request of its own a pass
+(`wait_facts_to_read`, `read_wait_facts`): an issue closed or a PR merged before the read's
+window, an issue of a repo whose issues are not read. A fact on a repo the reconciler does not
+read, or one GitHub did not answer, wakes nothing and fails nothing: the item's `not_before`
+stays the fallback.
+
+A `chunk-closed` fact (homelab#4675) names a parent issue and a `chunk`, a number of its `Order`
+list, so a run can wait for a chunk that has no issue yet. It is true when a sub-issue of the
+parent has the line `Chunk <chunk> of #<parent>.` in its body (`github.names_chunk`) and is
+closed, as completed or as not planned; a chunk not filed, or whose issue is open, is not true
+yet. The read settles it when it has the parent and the body of each closed sub-issue it needs;
+one closed before the window is not in the read, so the parent's sub-issues are then asked for,
+in one request.
 
 The day's items (`decide_daily`, homelab#3975): the board has no clock, so the reconciler
 writes one `health` item a UTC date, keyed `health:<YYYY-MM-DD>`, at or after `health_at`; and
@@ -99,7 +108,7 @@ from typing import Any
 
 from .board import Board
 from .config import Config
-from .github import Issue, PullRequest
+from .github import Issue, PullRequest, names_chunk
 from .hashing import input_hash
 
 # Why an unclaimed, non-urgent assess item on a closed issue is superseded: its run could only
@@ -137,11 +146,14 @@ ASSESSED = "assessed"
 # Why a dated assess item is woken before its date: a fact its wait names came true
 # (homelab#4176). The board takes it only with the facts in the item's `woken_by`.
 WAITED_FACT = "waited-fact"
+# The fact that a parent's chunk is closed, filed or not when the wait was written (homelab#4675).
+CHUNK_CLOSED = "chunk-closed"
 # The facts a wait may name that GitHub shows, and so the reconciler wakes. The board wakes
 # the other two (`item-closed`, `pr-live`) and refuses them from the reconciler.
-GITHUB_FACTS = frozenset({"issue-closed", "pr-merged"})
-# A wait's fact as the reconciler keys it: (fact, repo, number).
-Fact = tuple[str, str, int]
+GITHUB_FACTS = frozenset({"issue-closed", "pr-merged", CHUNK_CLOSED})
+# A wait's fact as the reconciler keys it: (fact, repo, number), and for `chunk-closed`, whose
+# number is the parent's, the chunk after them: two chunks of one parent are two facts.
+Fact = tuple[str, str, int] | tuple[str, str, int, int]
 
 
 @dataclass(frozen=True)
@@ -589,14 +601,22 @@ def _orphan_question(issue: Issue, streak: int, cfg: Config) -> dict[str, Any]:
 
 
 def _fact(raw: Any) -> Fact | None:
-    """A wait's fact the reconciler wakes, as (fact, repo, number); None for the board's own
-    facts and for anything not in the board's shape."""
+    """A wait's fact the reconciler wakes, as its `Fact`; None for the board's own facts and
+    for anything not in the board's shape."""
     if not isinstance(raw, dict) or raw.get("fact") not in GITHUB_FACTS:
         return None
     repo, number = raw.get("repo"), raw.get("number")
     if not isinstance(repo, str) or type(number) is not int:
         return None
-    return (raw["fact"], repo, number)
+    if raw["fact"] != CHUNK_CLOSED:
+        return (raw["fact"], repo, number)
+    chunk = raw.get("chunk")
+    return (CHUNK_CLOSED, repo, number, chunk) if type(chunk) is int else None
+
+
+def _woken_by(fact: Fact) -> dict[str, Any]:
+    """The fact as the board takes it in `woken_by`: the shape `_fact` read."""
+    return dict(zip(("fact", "repo", "number", "chunk"), fact, strict=False))
 
 
 def _pending_facts(item: dict[str, Any]) -> list[Fact]:
@@ -635,12 +655,32 @@ def _waiting(pipeline_items: list[dict[str, Any]], decided: Sequence[Action]) ->
 def _settled(fact: Fact, issues: dict[tuple[str, int], Issue], prs: dict[tuple[str, int], PullRequest]) -> bool | None:
     """Whether the fact is true by the pass's own read, or None when the read does not have
     its issue or PR: closed or merged before the window, or of a repo whose issues it skips."""
-    kind, repo, number = fact
+    kind, repo, number = fact[:3]
+    if kind == CHUNK_CLOSED:
+        return _chunk_settled(repo, number, fact[3], issues)
     if kind == "issue-closed":
         found = issues.get((repo, number))
         return None if found is None else not found.is_open
     pr = prs.get((repo, number))
     return None if pr is None else pr.state == "merged"
+
+
+def _chunk_settled(repo: str, number: int, chunk: int, issues: dict[tuple[str, int], Issue]) -> bool | None:
+    """Whether a closed sub-issue of the parent carries the chunk's line, by the pass's own
+    read. None when the read lacks the parent, or lacks a closed sub-issue (closed before the
+    window) while none it has carries the line: that one may be the chunk's."""
+    parent = issues.get((repo, number))
+    if parent is None:
+        return None
+    unread = False
+    for ref, _ in parent.closed_sub_issues:
+        name, _, sub = ref.rpartition("#")
+        found = issues.get((name, int(sub)))
+        if found is None:
+            unread = True
+        elif names_chunk(found.body, chunk, number):
+            return True
+    return None if unread else False
 
 
 def wait_facts_to_read(
@@ -704,7 +744,7 @@ def decide_waits(
         woken = {
             "kind": "assess",
             subject: {"repo": ticket["repo"], "number": ticket["number"]},
-            "woken_by": [{"fact": kind, "repo": repo, "number": number} for kind, repo, number in fired],
+            "woken_by": [_woken_by(fact) for fact in fired],
         }
         actions.append(Action("wake", ticket["repo"], ticket["number"], (WAITED_FACT,), subject=subject, item=woken))
     return actions
