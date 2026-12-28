@@ -168,7 +168,7 @@ The ServiceAccount `factory-runs/factory-dispatcher` is what pilot's dispatcher 
 | On | It may | For |
 |----|--------|-----|
 | Pods | `get`, `list`, `watch`, `create`, `delete` | Starting, watching and removing a run |
-| `pods/exec` | `get`, `create` | Collecting what a run wrote |
+| `pods/exec` | `get`, `create` | Handing a run its kit, and collecting what it wrote ([the verbs](../../images/factory-run/README.md#by-exec)) |
 | Secrets | `create`, `update`, `delete` | Handing a run its secrets, and renewing them |
 
 - **It may not** read a Secret through the API, read pod logs, attach, port-forward or request a
@@ -223,7 +223,7 @@ without a secret, so both packages are public:
 | Image | Holds |
 |-------|-------|
 | `ghcr.io/sometimeskind/factory-egress-proxy` | The proxy (`images/factory-egress-proxy/`), a copy of the dev box's program. `factory-runs/proxy/deployment.yaml` pins it by digest, and Dependabot bumps it |
-| `ghcr.io/sometimeskind/factory-run` | What a run needs, Claude Code, `gh` and `kubectl` included (`images/factory-run/`). Nothing uses it yet |
+| `ghcr.io/sometimeskind/factory-run` | What a run needs, Claude Code, `gh`, `kubectl` and the pod's launcher included. How a pod of it is started, given its kit and collected: [`images/factory-run/`](../../images/factory-run/README.md). Nothing uses it yet |
 
 After a sync, every proxy is ready:
 

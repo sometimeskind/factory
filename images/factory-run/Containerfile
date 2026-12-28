@@ -6,6 +6,8 @@
 # Code, gh and kubectl from its host. A pod on silhouette has no host to take them from, so they are
 # in this image, and a new version comes with a new image, never in place.
 #
+# What runs a run in the pod is in it too: README.md beside this file.
+#
 # Antigravity (agy) is not in it.
 FROM docker.io/library/debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 
@@ -41,6 +43,19 @@ RUN set -eu; \
 RUN groupadd --gid 1000 factory \
   && mkdir -p /var/home \
   && useradd --uid 1000 --gid 1000 --create-home --home-dir /var/home/factory --shell /bin/bash factory
+
+# The run's launchers and wrappers, root's, at the dev box's paths, which the kit and the programs
+# themselves name. All but factory-run-pod.sh are byte-for-byte copies of homelab's: a change is made
+# there first, then copied here (README.md).
+COPY --chmod=755 factory-run-pod.sh /usr/local/libexec/factory/factory-run-pod
+COPY --chmod=755 factory-run-unit.sh /usr/local/libexec/factory/factory-run-unit
+COPY --chmod=755 mcp-http-stdio.py /usr/local/libexec/factory/mcp-http-stdio
+COPY --chmod=755 factory-gh.sh /usr/local/libexec/factory/bin/gh
+COPY --chmod=755 factory-gateway-mcp.sh /usr/local/libexec/factory/bin/gateway-mcp
+# Where those copies look for gh and kubectl.
+RUN mkdir -p /home/linuxbrew/.linuxbrew/bin \
+  && ln -s /usr/local/bin/gh /usr/local/bin/kubectl /home/linuxbrew/.linuxbrew/bin/ \
+  && /usr/local/libexec/factory/bin/gh --version
 
 ENV DISABLE_AUTOUPDATER=1 \
     HOME=/var/home/factory \
