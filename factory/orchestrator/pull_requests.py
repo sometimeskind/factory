@@ -20,7 +20,9 @@ The rules (docs/how-it-works.md, "Rules that hold across the stages"; docs/READM
   bump whose deploy check has waited `OPERATOR_WAIT` (6 hours) on an open `decision` or
   `terraform-apply` item no longer holds the next merge (#3413), and the deploy check of
   whichever merges second names the other while the other's check is still open
-  (`alongside`). A bump under the repo's
+  (`alongside`). Under an incident's pause (homelab#4654) a digest PR that carries the fix is
+  not held by a bump the pause stops (`_stopped`), and goes before the repo's other bumps. A
+  bump under the repo's
   `session_paths`, or over 100 files, gets a `session` item once (`/dependency-upgrades <n>`)
   and nothing else. Merged while that item is open (a merge by hand, or a session's before
   its Done), it is not in flight, from the first pass (#3738): nothing of it is live until
@@ -169,7 +171,10 @@ The rules (docs/how-it-works.md, "Rules that hold across the stages"; docs/READM
   decision is superseded (`carried`) once a digest PR, open or merged, carries the merge, or
   once the merge's check is written (homelab#4140): its close wakes assess as any. Such a
   bump in the issue repo holds no merge while it waits (`_in_flight`): the digest PR is a bump
-  there too.
+  there too. A digest PR's `review` and `deploy-check` items name the merges it carries
+  (`carries`, homelab#4654), as the pass that first writes the item reads them: the board
+  lets those items through an incident's pause when one is the fix's, and never adds a name to
+  an item it has.
 - A trusted author's PR closed unmerged is a `decision` item (`closed-unmerged:<repo>:<pr>`,
   homelab#4095): re-open it to the factory or leave it closed. It is superseded when the PR
   is reopened or merged.
@@ -204,7 +209,7 @@ Not built yet: a `pr-merge` item for a PR in a repo the factory may not merge.
 import json
 import re
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol
@@ -225,6 +230,10 @@ PR_ITEM_KINDS = ("pr-approve", "pr-merge")
 # The items that, open on a dependency PR's head, put it in flight (`_in_flight`): its merge
 # is under way (#4038). A review or an operator's item before the merge holds no other bump.
 IN_FLIGHT_KINDS = ("merge", "pr-merge")
+# The items of a digest PR that name the merges it carries (`carries`, homelab#4654), and the
+# most names the board takes on one.
+CARRIES_KINDS = ("review", "deploy-check")
+MAX_CARRIES = 50
 # How much of a review's summary a dependency PR's pr-approve item carries (the review
 # role's "A dependency pull request" tells the run so; the item's summary is 500 at most).
 REVIEW_SUMMARY_SHOWN = 300
@@ -1023,6 +1032,19 @@ def _in_flight(
     return False
 
 
+def _stopped(pr: PullRequest, items: list[dict[str, Any]]) -> bool:
+    """A dependency PR in flight (`_in_flight`) that an incident's pause stops where it is,
+    when it is not the fix's (homelab#4654): open, since the merge script leaves its `merge`
+    item, or merged with a deploy check that is not written or that no run holds, since no
+    run may claim it. One whose check a run holds is being checked, and one with an open
+    assess item was found unhealthy: its repo is about to be held, and a held repo stays so."""
+    if pr.state == "open":
+        return True
+    if _open(items, "assess") is not None:
+        return False
+    return not any(item["kind"] == "deploy-check" and item.get("open") and item.get("held_by") is not None for item in items)
+
+
 def _may_start(pr: PullRequest, items: list[dict[str, Any]], cfg: Config, repo: Repo) -> bool:
     """An open dependency PR that could start now: ready, green, without a conflict, not
     one for an interactive session, and nothing settled on its head yet (a review, a carried
@@ -1082,39 +1104,71 @@ def _merge_lanes(
     held: frozenset[str] = frozenset(),
     waits: dict[tuple[str, int], list[dict[str, Any]]] | None = None,
     now: datetime | None = None,
+    incident: frozenset[tuple[str, int]] = frozenset(),
 ) -> frozenset[str]:
     """The repos whose merge lane is free (#4038, "Merge: one at a time a repo"): no
     dependency PR there is in flight (`_in_flight`), so a deploy check blames the right bump.
     A merged one whose deploy check has waited `OPERATOR_WAIT` on the operator (`waits`, by
     PR) is not in flight (#3413). No lane is free in a `held` repo: an unhealthy bump's issue
-    is open there (`dependencies.holds`)."""
+    is open there (`dependencies.holds`). With `incident`, the PRs an incident's pause lets
+    merge, the lanes are those as its digest PRs find them (homelab#4654): a bump that is
+    none of them and that the pause stops (`_stopped`) is not in flight."""
     waits = waits or {}
     names = {repo.name for repo in cfg.repos}
-    busy = {
-        pr.repo
-        for pr in prs
-        if _bot(pr, cfg)
-        and _in_flight(
-            pr, by_pr.get((pr.repo, pr.number), []), waits.get((pr.repo, pr.number), ()), now,
-            waits_for_digest=pr.repo == cfg.issue_repo and bool(chain.images(pr, cfg)),
-        )
-    }
+    busy = set()
+    for pr in prs:
+        if not _bot(pr, cfg):
+            continue
+        items = by_pr.get((pr.repo, pr.number), [])
+        waits_for_digest = pr.repo == cfg.issue_repo and bool(chain.images(pr, cfg))
+        if not _in_flight(pr, items, waits.get((pr.repo, pr.number), ()), now, waits_for_digest=waits_for_digest):
+            continue
+        if incident and (pr.repo, pr.number) not in incident and _stopped(pr, items):
+            continue
+        busy.add(pr.repo)
     return frozenset(names - busy - held)
 
 
-def _one_merge_a_repo(actions: list[Action], read: Mapping[tuple[str, int], PullRequest], cfg: Config, free: frozenset[str]) -> list[Action]:
+def _one_merge_a_repo(
+    actions: list[Action],
+    read: Mapping[tuple[str, int], PullRequest],
+    cfg: Config,
+    free: frozenset[str],
+    incident: frozenset[tuple[str, int]] = frozenset(),
+    incident_free: frozenset[str] = frozenset(),
+) -> list[Action]:
     """The actions with at most one dependency PR's `merge` write a repo (#4038): of the
     bumps `_bot_writes` found ready to merge, the oldest, and only in a repo whose merge lane
-    is free (`_merge_lanes`). Every other action, and a merge of any other PR, is kept."""
+    is free (`_merge_lanes`). Under an incident's pause the oldest of the bumps it lets merge
+    (`incident`) comes first, in a repo whose lane is free to them (`incident_free`,
+    homelab#4654): no other would merge. Every other action, and a merge of any other PR, is
+    kept."""
 
     def bump_merge(action: Action) -> bool:
         found = read.get((action.repo, action.number))
         return action.kind == "merge" and found is not None and _bot(found, cfg)
 
-    oldest: dict[str, int] = {}
+    ready: dict[str, list[int]] = {}
     for action in filter(bump_merge, actions):
-        oldest[action.repo] = min(action.number, oldest.get(action.repo, action.number))
-    return [action for action in actions if not bump_merge(action) or (action.repo in free and oldest[action.repo] == action.number)]
+        ready.setdefault(action.repo, []).append(action.number)
+    chosen: dict[str, int] = {}
+    for repo, numbers in ready.items():
+        let_through = [number for number in numbers if (repo, number) in incident]
+        if let_through and repo in incident_free:
+            chosen[repo] = min(let_through)
+        elif repo in free:
+            chosen[repo] = min(numbers)
+    return [action for action in actions if not bump_merge(action) or chosen.get(action.repo) == action.number]
+
+
+def _with_carries(action: Action, merges: Mapping[tuple[str, int], tuple[tuple[str, int], ...]]) -> Action:
+    """The write of a digest PR's `review` or `deploy-check` item with the merges the PR
+    carries in `carries` (homelab#4654), by the digest PR in `merges` (`chain.Links.merges`).
+    Every other action, and an item of a PR that carries none, as it is."""
+    carried = merges.get((action.repo, action.number), ())
+    if action.kind not in CARRIES_KINDS or action.item is None or not carried:
+        return action
+    return replace(action, item={**action.item, "carries": [{"repo": repo, "number": number} for repo, number in carried[:MAX_CARRIES]]})
 
 
 def alongside(prs: list[PullRequest], pipeline_items: list[dict[str, Any]], cfg: Config) -> dict[str, list[dict[str, Any]]]:
@@ -1702,11 +1756,14 @@ def decide(
     fixing: frozenset[tuple[str, int]] = frozenset(),
     rebased: Mapping[tuple[str, int], str] | None = None,
     links: chain.Links | None = None,
+    incident: frozenset[tuple[str, int]] | None = None,
 ) -> list[Action]:
     """`now` runs the red-CI clock of dependency PRs (its assess item and the bot's rebase),
     the operator wait of a merged bump's deploy check (`OPERATOR_WAIT`) and a chained merge's
     clocks (`BUILD_GRACE`, `digest_wait`); without it they are off. `links`: what
     `chain.read` found for the chained merges that wait (#3978); without it each waits.
+    `incident`: the PRs an incident's pause lets merge, the digest PRs that carry one among
+    them, as (repo, number); None or empty without such a pause (homelab#4654).
     `rebased`: the base SHA each dependency PR was last asked to rebase at, by
     (repo, number) (`asked_rebases`, #3539). `held`: the repos where no
     dependency PR merges (`dependencies.holds`); their bumps are still reviewed (#4038).
@@ -1721,6 +1778,8 @@ def decide(
     waits = _operator_waits(pipeline_items, operator_items or [], repos=[repo.name for repo in cfg.repos])
     starts = _starts(prs, by_pr, cfg, fixing)
     free = _merge_lanes(prs, by_pr, cfg, held, waits, now)
+    incident = incident or frozenset()
+    incident_free = _merge_lanes(prs, by_pr, cfg, held, waits, now, incident) if incident else frozenset()
     known_keys = frozenset(item["key"] for item in pipeline_items if item.get("key"))
     urgent_issues = _urgent_issues(pipeline_items, operator_items or [])
     urgent_work = [item for item in pipeline_items if item.get("kind") == "work" and item.get("urgent") is True]
@@ -1745,7 +1804,9 @@ def decide(
                 build=links.builds.get((pr.repo, pr.number)), now=now, known_keys=known_keys,
             )
     # One bump's merge a repo, in its free merge lane (#4038).
-    actions = _one_merge_a_repo(actions, read, cfg, free)
+    actions = _one_merge_a_repo(actions, read, cfg, free, incident, incident_free)
+    merges = links.merges()
+    actions = [_with_carries(action, merges) for action in actions]
     # The deploy-checks written closed go last, after every open one. The board wakes assess
     # when a closed one arrives and no open deploy-check names its issue yet, so an open one
     # written later in the same pass would come too late (#3001, 2026-11-25). The sort keeps

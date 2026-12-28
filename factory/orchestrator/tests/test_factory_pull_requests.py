@@ -1811,10 +1811,10 @@ def closed_check(outcome="unhealthy", number=30, *, item_id="chk00030", resoluti
     return item
 
 
-def chained(prs, items=(), *, carriers=None, builds=None, now=NOW, cfg=CHAINED, repo=MUSIC):
+def chained(prs, items=(), *, carriers=None, builds=None, now=NOW, cfg=CHAINED, repo=MUSIC, **more):
     """The actions on `repo`'s PRs, with `links` as `chain.read` would find them."""
     links = chain.Links(carriers=carriers or {}, builds=builds or {})
-    return [action for action in decide(list(prs), list(items), OWNERS, cfg, now=now, links=links) if action.repo == repo]
+    return [action for action in decide(list(prs), list(items), OWNERS, cfg, now=now, links=links, **more) if action.repo == repo]
 
 
 def test_a_chained_satellite_merge_writes_no_deploy_check_at_the_merge():
@@ -1995,3 +1995,115 @@ def test_a_homelab_bump_waiting_for_its_digest_pr_holds_no_turn():
     # A merged bump that deploys itself holds the merges until its own check closes, as before.
     plain = merged(40, author=RENOVATE, head_ref="renovate/a-chart", files=("kubernetes/made-up/app.yaml",))
     assert [(a.kind, a.number) for a in chained([plain, waiting], cfg=cfg, repo=HOMELAB)] == [("deploy-check", 40)]
+
+
+# --- an incident's pause and the digest PRs (homelab#4654) ---
+# `incident` has the PRs the pause lets merge, as the tick makes it: the fix's, here SOURCE, and
+# the digest PRs that carry one.
+
+CARRIES = [{"repo": MUSIC, "number": 7}, {"repo": MUSIC, "number": 8}]
+MERGING = dataclasses.replace(CHAINED, repos=tuple(dataclasses.replace(repo, merge=True) for repo in CHAINED.repos))
+
+
+@pytest.mark.parametrize("state, kind", [("open", "review"), ("merged", "deploy-check")])
+def test_a_digest_prs_review_and_deploy_check_name_the_merges_it_carries(state, kind):
+    carriers = {(MUSIC, 8): ((HOMELAB, 30),), SOURCE: ((HOMELAB, 30),)}
+    (action,) = chained([satellite(), satellite(8), digest_pr(state=state)], carriers=carriers, repo=HOMELAB)
+    assert (action.kind, action.closed_as, action.item["carries"]) == (kind, None, CARRIES)
+    # One that carries no merge has no such field.
+    (action,) = chained([satellite(), satellite(8), digest_pr(state=state)], repo=HOMELAB)
+    assert action.kind == kind and "carries" not in action.item
+
+
+def test_a_digest_prs_merge_item_names_no_merges():
+    # The board takes `carries` on a review and a deploy check only.
+    ready = digest_pr(state="open", digest_only=True, verdict="success")
+    (action,) = chained([satellite(), ready], carriers={SOURCE: ((HOMELAB, 30),)}, cfg=MERGING, repo=HOMELAB)
+    assert action.kind == "merge" and "carries" not in action.item
+
+
+def test_the_carried_merges_named_are_at_most_what_the_board_takes():
+    carriers = {(MUSIC, number): ((HOMELAB, 30),) for number in range(1, 61)}
+    (action,) = chained([digest_pr()], carriers=carriers, repo=HOMELAB)
+    assert len(action.item["carries"]) == 50
+
+
+def another_bump(state="open"):
+    """A bump of homelab that carries nothing: open and ready to merge, or merged an hour ago."""
+    made = {"author": RENOVATE, "head_ref": "renovate/a-chart", "files": ("kubernetes/made-up/app.yaml",)}
+    return pr(20, digest_only=True, verdict="success", **made) if state == "open" else merged(20, **made)
+
+
+def fix_lane(prs, items=(), *, incident=True, **more):
+    """What homelab's bumps get beside the digest PR #31, ready to merge, that carries the fix."""
+    fix = digest_pr(31, state="open", head_sha=NEW_HEAD, digest_only=True, verdict="success")
+    let_through = frozenset({SOURCE, (HOMELAB, 30), (HOMELAB, 31)}) if incident else None
+    found = chained(
+        [satellite(), fix, *prs], items, carriers={SOURCE: ((HOMELAB, 30), (HOMELAB, 31))}, cfg=MERGING, repo=HOMELAB, incident=let_through, **more
+    )
+    return [(action.kind, action.number) for action in found]
+
+
+CHECK = {"item_id": "chk00020", "merge_sha": MERGE}
+
+
+@pytest.mark.parametrize(
+    "bump, items",
+    [
+        (another_bump(), [pr_item("merge", 20, item_id="mrg00020")]),
+        (another_bump("merged"), [pr_item("deploy-check", 20, **CHECK)]),
+    ],
+    ids=["open-merge-item", "open-deploy-check"],
+)
+def test_a_bump_an_incidents_pause_stops_does_not_hold_the_fixs_digest_pr(bump, items):
+    assert fix_lane([bump], items, incident=False) == []
+    assert fix_lane([bump], items) == [("merge", 31)]
+
+
+def test_a_merged_bump_with_no_deploy_check_yet_does_not_hold_the_fixs_digest_pr():
+    assert fix_lane([another_bump("merged")], incident=False) == [("deploy-check", 20)]
+    assert fix_lane([another_bump("merged")]) == [("deploy-check", 20), ("merge", 31)]
+
+
+def test_the_fixs_digest_pr_goes_before_an_older_bump_an_incidents_pause_stops():
+    assert fix_lane([another_bump()], incident=False) == [("merge", 20)]
+    assert fix_lane([another_bump()]) == [("merge", 31)]
+
+
+UNHEALTHY = {
+    "id": "ass00020", "kind": "assess", "subject": f"pr {HOMELAB}#20", "open": True, "held_by": None,
+    "fields": {"kind": "assess", "issue": None, "pr": {"repo": HOMELAB, "number": 20}, "note": None},
+}
+
+
+@pytest.mark.parametrize(
+    "bump, items",
+    [
+        # A run is checking it, so it is not stopped.
+        (another_bump("merged"), [pr_item("deploy-check", 20, held_by=RUN, **CHECK)]),
+        # Found unhealthy: assess is about to file the issue that holds the repo.
+        (another_bump("merged"), [pr_item("deploy-check", 20, is_open=False, **CHECK), UNHEALTHY]),
+        # The fix's own earlier digest PR, whose deploy check the pause lets start.
+        (digest_pr(30), [pr_item("deploy-check", 30, item_id="chk00030", merge_sha=MERGE)]),
+    ],
+    ids=["being-checked", "unhealthy", "the-fixs-own"],
+)
+def test_a_bump_an_incidents_pause_does_not_stop_still_holds_the_lane(bump, items):
+    assert fix_lane([bump], items) == []
+
+
+def test_a_held_repo_stays_held_under_an_incidents_pause():
+    assert fix_lane([], held=frozenset({HOMELAB})) == []
+
+
+def test_an_incidents_pause_frees_the_lane_for_no_other_bump():
+    # The fix's digest PR waits for its checks: the bump beside the merged one waits as before.
+    pending = digest_pr(31, state="open", head_sha=NEW_HEAD, digest_only=True, checks="pending")
+    items = [pr_item("deploy-check", 30, item_id="chk00030", merge_sha=MERGE)]
+    merged_before = dataclasses.replace(another_bump("merged"), number=30)
+    let_through = frozenset({SOURCE, (HOMELAB, 31)})
+    found = chained(
+        [satellite(), pending, merged_before, another_bump()], items, carriers={SOURCE: ((HOMELAB, 31),)}, cfg=MERGING, repo=HOMELAB,
+        incident=let_through,
+    )
+    assert found == []

@@ -19,8 +19,8 @@ and the `closes_on` mismatches (closes_on.py, homelab#4586). In `run` mode a sta
 gets one `event=run` line in the tick that submits its result (runner.py).
 The merge script (merge.py) runs after the dispatcher's read of the pause: one `event=merge`
 line per `merge` item, every time for a merge, a refusal or an error, and the first time for
-a dry run's "would merge" and for a condition that does not hold; while the factory is
-paused, one line a tick that says so.
+a dry run's "would merge" and for a condition that does not hold; while a pause holds
+`merge` items back, one line a tick that says how many.
 Lines name issues and PRs by number only, never by title, and never show a token.
 
 `python -m factory.orchestrator wanted`: what a week's runs said they lacked, by stage and
@@ -474,14 +474,14 @@ async def dispatch(
     reconciled: bool,
     now: datetime,
     starter: Starter | None = None,
-    merges: Callable[[bool], Awaitable[int]] | None = None,
+    merges: Callable[[bool, dispatcher.LetThrough | None], Awaitable[int]] | None = None,
     alongside: dict[str, list[dict]] | None = None,
     decisions: Callable[[dict], Awaitable[dict | None]] | None = None,
     revised: dict[tuple[str, int], str] | None = None,
 ) -> int:
     """The dispatcher's part of a tick: submit the results of the runs that ended, decide and
     log, and in `run` mode start the run. Then the merge script (`merges`, called with the
-    pause this read showed): only here is the pause known, and never after a failed pass.
+    pause this read showed and what it lets through), never after a failed pass.
     `alongside` is the pass's `pull_requests.alongside`, for a deploy check's start;
     `decisions` reads the answered decision a review's start follows (#3746); `revised` is
     each issue's hash before an assess run's own revision (`reconciler.revised_from`, #3843).
@@ -538,6 +538,8 @@ async def dispatch(
             if "running" not in listing:
                 raise RuntimeError("list_claimable sent no running claims (a board from before seats)")
             paused = bool(listing.get("paused"))
+            # What an incident's pause lets through (homelab#4654), None under any other.
+            through = dispatcher.let_through(listing)
             running = listing["running"]
             if starter is not None:
                 # A claim whose run never started (a tick killed between the claim and the
@@ -546,7 +548,7 @@ async def dispatch(
 
             def decided(gates: dispatcher.Gates) -> dispatcher.Decision:
                 return dispatcher.decide(
-                    listing["items"], listing["last_claims"], running, hashes, gates, cfg, paused=paused, revised=revised
+                    listing["items"], listing["last_claims"], running, hashes, gates, cfg, paused=paused, through=through, revised=revised
                 )
 
             decision = decided(gates)
@@ -589,11 +591,26 @@ async def dispatch(
                     _line(event="error", error=json.dumps(f"shadow: {type(exc).__name__}: {str(exc)[:200]}"))
                     status = 1
             if merges is not None:
-                status |= await merges(paused)
+                status |= await merges(paused, through)
             return status
     except Exception as exc:  # noqa: BLE001 - the board's refusal is the message
         _line(event="error", error=json.dumps(f"dispatcher: {str(exc)[:200]}"))
         return 1
+
+
+async def _let_through(board: DispatcherBoard | None) -> dispatcher.LetThrough | None:
+    """What an incident's pause lets through, read before the PR side decides, which needs it
+    for the merge lane (homelab#4654). `list_claimable` is the dispatcher's tool, so its
+    connection is opened for this read alone. A read that fails is one line and lets nothing
+    through, so the lanes are as without a pause; `dispatch` reads again."""
+    if board is None:
+        return None
+    try:
+        async with board:
+            return dispatcher.let_through(await board.list_claimable())
+    except Exception as exc:  # noqa: BLE001 - the dispatcher's token must not stop the reconciler
+        _line(event="error", error=json.dumps(f"the pause was not read: {type(exc).__name__}: {str(exc)[:200]}"))
+        return None
 
 
 async def _merge(
@@ -605,19 +622,22 @@ async def _merge(
     actions: list[Action],
     seen_path: Path,
     *,
-    paused: bool,
+    only: frozenset[tuple[str, int]] | None,
 ) -> int:
-    """The merge script's part of a tick, after the dispatcher's read showed `paused`.
-    Returns the exit status: 1 when a read, a merge or the item for a refusal failed."""
+    """The merge script's part of a tick, after the dispatcher's read of the pause. `only`:
+    the PRs that pause lets merge, none of them for one that is no incident's; None when
+    nothing is paused. Returns the exit status: 1 when a read, a merge or the item for a
+    refusal failed."""
     closing = {action.item_id for action in actions if action.kind in ("supersede", "done")}
-    if paused:
-        waiting = len(merge_module.candidates(items, closing))
+    if only is not None:
+        waiting = len(merge_module.candidates(items, closing)) - len(merge_module.candidates(items, closing, only))
         if waiting and cfg.merge_mode != "off":
             _line(event="merge", mode=cfg.merge_mode, does="none", gate="paused", items=waiting)
-        return 0
+        if not only:
+            return 0
     try:
         verified = attestations.attested(seen_path.with_name(attestations.STATE_FILE))
-        outcomes, errors = await merge_module.step(cfg, github, board, items, owners, closing, verified)
+        outcomes, errors = await merge_module.step(cfg, github, board, items, owners, closing, verified, only=only)
     except Exception as exc:  # noqa: BLE001 - one line in the journal, and the tick goes on
         outcomes, errors = [], [f"merge: {type(exc).__name__}: {str(exc)[:200]}"]
     new = {outcome.key for outcome in _new_actions(outcomes, seen_path)}
@@ -777,9 +797,12 @@ async def tick(
     chained = chain.waiting(prs, items, cfg)
     links = await asyncio.to_thread(chain.read, prs, items, cfg, github, seen_path.with_name(chain.CHAIN_FILE)) if chained else chain.Links()
     read_errors += links.errors + attestation_errors
+    # Under an incident's pause the bumps it stops hold no merge lane against a digest PR that
+    # carries the fix (homelab#4654). Asked only while a digest PR carries a merge at all.
+    through = await _let_through(dispatcher_board) if links.carriers and cfg.dispatcher_mode != "off" else None
     actions += pull_requests.decide(
         prs, items, owners, cfg, now=now, held=held, operator_items=operator_items, rerunning=rerunning, answered=answered,
-        fixing=fixing, rebased=rebased, links=links,
+        fixing=fixing, rebased=rebased, links=links, incident=None if through is None else links.with_carriers(through.prs),
     )
     actions += pull_requests.hold_nudges(issues, items, cfg, now)
     if cfg.orphan_sweep:
@@ -919,8 +942,9 @@ async def tick(
             if (before := revised_from(issue, cfg.parked_label)) is not None
         }
 
-        async def merges(paused: bool) -> int:
-            return await _merge(cfg, github, board, items, owners, actions, seen_path.with_name("logged-merges.json"), paused=paused)
+        async def merges(paused: bool, through: dispatcher.LetThrough | None) -> int:
+            only = None if not paused else frozenset() if through is None else links.with_carriers(through.prs)
+            return await _merge(cfg, github, board, items, owners, actions, seen_path.with_name("logged-merges.json"), only=only)
 
         async def decisions(item: dict) -> dict | None:
             # With the reconciler's board, which the dispatcher's token does not stand in for:

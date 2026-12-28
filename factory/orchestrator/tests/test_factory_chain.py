@@ -248,6 +248,14 @@ def test_a_digest_prs_pinned_revision_carries_the_earlier_and_the_same_merge(tmp
     assert ("includes", MUSIC, EARLY, LATE) in github.asked and ("includes", MUSIC, LATE, LATE) in github.asked
 
 
+def test_the_links_by_the_digest_pr_and_the_digest_prs_that_carry_one_of_some_merges():
+    links = chain.Links(carriers={(MUSIC, 8): ((HOMELAB, 30),), (MUSIC, 7): ((HOMELAB, 30), (HOMELAB, 31))})
+    assert links.merges() == {(HOMELAB, 30): ((MUSIC, 7), (MUSIC, 8)), (HOMELAB, 31): ((MUSIC, 7),)}
+    assert links.with_carriers([(MUSIC, 8)]) == {(MUSIC, 8), (HOMELAB, 30)}
+    # One no digest PR carries is itself alone.
+    assert links.with_carriers([(HOMELAB, 12)]) == {(HOMELAB, 12)} and links.with_carriers([]) == frozenset()
+
+
 def test_a_revision_before_the_merge_does_not_carry_it_and_the_merge_has_its_build_read(tmp_path):
     early, late = source(7, EARLY, 2), source(8, LATE, 1)
     github = Reader(files={30: digest_files()}, includes={(EARLY, EARLY): True, (LATE, EARLY): False}, builds={(LATE, "CI"): BUILT})

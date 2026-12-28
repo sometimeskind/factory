@@ -163,7 +163,8 @@ observation is a dated `assess` item, not a PR state.
 - **An urgent item never stops a running run.** It takes its stage's urgent seat, and every
   gate but the usage shares holds it as it holds any other item.
 - **The reconciler runs through a pause and an infra window.** Only the dispatcher's starts
-  and the merge script stop.
+  and the merge script stop. An incident's pause lets the incident's own work start and merge
+  (homelab#4654; [README.md](README.md), the Pause row).
 - **When the board can't take a run's result**, the runner tries again each tick until the
   claim runs out, which then counts as an expiry (`runner.py`).
 - **Every tick line and run record carry the program's short SHA** (`sha=`, from
@@ -193,6 +194,12 @@ homelab#3978).
   merges. Nothing is read while no chained merge waits, and what can't change (a head's pins,
   a digest's revision, an inclusion, a build that succeeded) is kept in `chain.json` beside
   the tick's other state.
+- **What a digest PR carries, on the board** (homelab#4654). The digest PR's `review` and
+  `deploy-check` items name the merges it carries in `carries`, as the pass that first writes
+  the item reads them (at most 50; `pull_requests._with_carries`). The board lets those items
+  through an incident's pause when one of the names is the fix's. It never adds a name to an
+  item it has, so a link the pass got no answer for stays out of the item. A digest-only PR
+  gets no review, so before it merges only the tick's own link says what it carries.
 - **The wait.** A chained merge gets no deploy check at its merge, so nothing wakes assess on
   its issues then, and the orphaned sweep leaves those issues alone while it waits. Once the
   first merged digest PR that carries it has its own deploy check closed by a run with

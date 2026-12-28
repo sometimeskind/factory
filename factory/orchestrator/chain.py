@@ -242,6 +242,19 @@ class Links:
     builds: dict[tuple[str, int], str | None] = field(default_factory=dict)
     errors: list[str] = field(default_factory=list)
 
+    def merges(self) -> dict[tuple[str, int], tuple[tuple[str, int], ...]]:
+        """The same links by the digest PR: the chained merges each one carries, in order."""
+        found: dict[tuple[str, int], list[tuple[str, int]]] = {}
+        for source, carriers in sorted(self.carriers.items()):
+            for carrier in carriers:
+                found.setdefault(carrier, []).append(source)
+        return {carrier: tuple(sources) for carrier, sources in found.items()}
+
+    def with_carriers(self, prs: Iterable[tuple[str, int]]) -> frozenset[tuple[str, int]]:
+        """`prs` and the digest PRs that carry the merge of one of them."""
+        prs = frozenset(prs)
+        return prs | {carrier for source in prs for carrier in self.carriers.get(source, ())}
+
 
 def _pairs(found: object) -> bool:
     """A kept head's pins in their shape: a list of [image, digest] pairs."""

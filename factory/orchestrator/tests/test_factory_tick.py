@@ -1337,7 +1337,7 @@ def test_a_reading_that_can_t_be_stored_still_starts_logs_the_dispatch_and_merge
     runner = FakeRunner()
     starter = Starter(runner, tmp_path / "state" / "starts.json", fake_mint([]), usage_path=path, usage_probe=lambda now: windows(0.31))
 
-    async def merges(paused):
+    async def merges(paused, through):
         merged.append(paused)
         return 0
 
@@ -1928,7 +1928,7 @@ def test_a_refused_status_leaves_the_pass_the_start_and_the_merges_as_they_were(
 def test_a_refused_status_leaves_the_merges_to_run(tmp_path):
     merged = []
 
-    async def merges(paused):
+    async def merges(paused, through):
         merged.append(paused)
         return 0
 

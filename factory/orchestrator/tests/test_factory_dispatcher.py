@@ -21,8 +21,10 @@ from helpers_factory import (
 from factory.orchestrator.config import Seat, Stage
 from factory.orchestrator.dispatcher import (
     Gates,
+    LetThrough,
     decide,
     fields,
+    let_through,
     read_gates,
     record_start,
 )
@@ -61,8 +63,8 @@ def seated(seat, seat_type="normal", stage="work", *, urgent=False):
     return {"run": f"r-{seat}", "item": "held0001", "stage": stage, "seat": seat, "seat_type": seat_type, "urgent": urgent}
 
 
-def run(queue, *, last=(), running=(), gates=None, hashes=HASHES, paused=False, **changes):
-    return decide(list(queue), list(last), list(running), hashes, gates or Gates(), config(**changes), paused=paused)
+def run(queue, *, last=(), running=(), gates=None, hashes=HASHES, paused=False, through=None, **changes):
+    return decide(list(queue), list(last), list(running), hashes, gates or Gates(), config(**changes), paused=paused, through=through)
 
 
 def test_an_empty_queue_starts_nothing():
@@ -656,6 +658,62 @@ def test_the_other_gates_still_stop_a_health_item_while_paused():
 def test_a_pause_does_not_alternate_to_a_work_item():
     queue = [item("assess", "ass00001"), item("work", "wrk00001", on_issue=False)]
     assert run(queue, last=claims("assess", "assess"), paused=True).gate == "paused"
+
+
+# An incident's pause (homelab#4654): the board lists the items it lets through.
+
+
+def through(*item_ids):
+    return LetThrough(frozenset(item_ids), frozenset())
+
+
+def test_an_incidents_pause_starts_an_item_it_lets_through_and_no_other():
+    queue = [item("review", "rev00001", urgent=True), item("work", "wrk00001")]
+    decision = run(queue, paused=True, through=through("wrk00001"))
+    assert (decision.does, decision.gate, decision.item["id"]) == ("start", None, "wrk00001")
+    assert fields(decision, dry_run=True)["paused"] == "yes"
+    decision = run(queue[:1], paused=True, through=through("wrk00001"))
+    assert (decision.does, decision.gate, decision.item["id"]) == ("none", "paused", "rev00001")
+
+
+def test_an_incidents_pause_starts_a_health_item_only_when_the_board_lists_it():
+    queue = [item("health", "hlt00001", on_issue=False)]
+    assert run(queue, paused=True, through=through("hlt00001"), **WITH_HEALTH).does == "start"
+    assert run(queue, paused=True, through=through("wrk00001"), **WITH_HEALTH).gate == "paused"
+
+
+@pytest.mark.parametrize(
+    "gates, gate",
+    [
+        (Gates(usage=reading(0.5)), "usage-share"),
+        (Gates(own_points=(50, 0)), "own-share"),
+        (Gates(usage_backoff=True), "usage-backoff"),
+        (Gates(infra_window=True), "infra-window"),
+    ],
+)
+def test_the_gates_still_hold_an_item_an_incidents_pause_lets_through(gates, gate):
+    work = [item("work", "wrk00001")]
+    assert run(work, paused=True, through=through("wrk00001"), gates=gates).gate == gate
+    # A health item keeps its exemption from the usage windows, and only from those.
+    health = run([item("health", "hlt00001", on_issue=False)], paused=True, through=through("hlt00001"), gates=gates, **WITH_HEALTH)
+    assert health.gate == (None if gate in ("usage-share", "own-share") else gate)
+
+
+def test_a_taken_seat_holds_an_item_an_incidents_pause_lets_through():
+    assert run([item("work", "wrk00001")], paused=True, through=through("wrk00001"), running=[seated("oslo")]).gate == "seat"
+
+
+LISTED = {"items": ["wrk00001"], "prs": [{"repo": MUSIC, "number": 7}]}
+PAUSE = {"since": "2026-01-01T00:00:00+00:00", "by": "human:operator", "reason": "made up"}
+
+
+def test_what_an_incidents_pause_lets_through_is_read_from_the_boards_answer():
+    assert let_through({"paused": PAUSE, "let_through": LISTED}) == LetThrough(frozenset({"wrk00001"}), frozenset({(MUSIC, 7)}))
+
+
+@pytest.mark.parametrize("listing", [{}, {"paused": PAUSE}, {"paused": PAUSE, "let_through": None}, {"paused": None, "let_through": LISTED}])
+def test_no_other_pause_and_no_pause_lets_a_list_through(listing):
+    assert let_through(listing) is None
 
 
 def test_an_empty_queue_while_paused_is_empty_and_says_paused():
