@@ -56,7 +56,9 @@ for a paging alert (factory-board's README, "What the board does by itself").
 **Incident** works a page in assess's place when the board's `FACTORY_BOARD_ALERT_STAGE` says
 so (homelab#4070). It finds the cause, sets the severity, folds in pages with the same cause
 and closes `resolved`, `handed-off` (the operator's items) or `none`. A fix is an issue and
-usually a `work` item on it, so it joins the loop above. A page never pauses the factory.
+usually a `work` item on it, so it joins the loop above. A page never pauses the factory by
+itself. The run does, by naming the factory merge that its diagnosis shows to be the cause
+([decision](notes/a-run-pauses-the-factory-a-page-never-does.md)).
 
 **Approver** is outside the loop (homelab#4574). It answers another run's request at the tool
 gateway while that run waits, from a seat of its own type (README.md, "An approver run").

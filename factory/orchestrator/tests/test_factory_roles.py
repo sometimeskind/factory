@@ -793,6 +793,12 @@ def test_the_incident_role_says_the_rules_a_page_is_worked_by():
         "You push no code.",
         # homelab#4676: the flag reports a page whose severity the rule's label caps.
         "**Set `data_at_risk` to true in the close when data is being lost or at risk, or there is a security breach**, whatever level the rule's label allows",
+        # homelab#4678: when a run names a cause, and what naming one does.
+        "**Name it in `cause` when your diagnosis shows that a factory merge caused the page and its fix is not live yet.**",
+        "**Naming one pauses the factory.**",
+        "**Never from a lead alone**",
+        "**Not when the fix is live already**",
+        "**Always with the fix's `work` object, or with the close `handed-off`**",
     ):
         assert rule in text
     # The scale's four levels as the assess role has them (homelab#3711).

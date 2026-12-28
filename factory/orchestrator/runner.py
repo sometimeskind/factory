@@ -2113,6 +2113,24 @@ class SystemdRunner:
             fields["created"] = ",".join(created)
         return fields
 
+    async def _pause_for_cause(self, board: RunBoard, run_id: str, cause: dict[str, Any]) -> None:
+        """Pause the factory for the incident whose run blames the merge `cause` names
+        (homelab#4678), and log the board's answer in one line. Each answer lets the submit go
+        on, `already-paused` too: that pause is the operator's or the reconciler's and stays
+        theirs. So does a failed or refused call, one `event=error` line and a timeline note:
+        the fix is still written, as urgent work with no incident's pause."""
+        merge = f"{cause['repo']}#{cause['number']}"
+        try:
+            status = (await board.pause_for_incident(cause["repo"], cause["number"], cause["why"]))["status"]
+            if status not in incidents.PAUSE_ANSWERS:
+                raise RuntimeError(f"answered {status!r}")
+        except Exception as exc:  # noqa: BLE001 - the board's refusal is the message
+            said = self._scrub(f"{type(exc).__name__}: {exc}", run_id)[:200]
+            _line(event="error", error=json.dumps(f"run {run_id}: pause_for_incident: {said}"))
+            await board.add_timeline_entry(f"The board did not confirm a pause of the factory for {merge}, the merge this run blames.", "note")
+            return
+        _line(event="incident-pause", does=status, run=run_id, merge=merge)
+
     async def _submit(
         self, run_id: str, data: dict[str, Any], created: list[str], schema: dict[str, Any], page: str | None = None
     ) -> str:
@@ -2122,7 +2140,8 @@ class SystemdRunner:
         The work item takes the close's done-when rows (`work_rows`). On an alert-born or a
         bug-seen item (`page`, its `page_key`), an item with no ticket gets a key from it
         (`keyed_on_page`). An incident run's timeline entries and folds go first
-        (homelab#4070): they are the page's record, kept whatever the board says to the rest."""
+        (homelab#4070): they are the page's record, kept whatever the board says to the rest.
+        Then, when it names a `cause`, the incident's pause (`_pause_for_cause`)."""
         token = self._token(run_id)
         if token is None:
             raise RunnerError("the run's board token is gone (a reboot empties /run/user)")
@@ -2141,6 +2160,8 @@ class SystemdRunner:
                     # Not the end of the run: the page keeps its own item, or needs none.
                     _line(event="error", error=json.dumps(f"run {run_id}: {page_key} not folded: {self._scrub(str(exc), run_id)[:200]}"))
                     await board.add_timeline_entry(f"The board did not fold {page_key} into this incident.", "note")
+            if "cause" in data:
+                await self._pause_for_cause(board, run_id, data["cause"])
             if "work" in data and close is not None:
                 # First: when the board refuses it (a fourth fix forward), or another run's
                 # work item is open already, nothing was written for the operator yet.

@@ -21,6 +21,11 @@ and did, `[{"kind": "note" | "action" | "severity", "text": ...}]`, at least one
 of the open pages with the same cause (`alert:<16 hex digits>`). The runner puts them on the
 page's item first. Its `work` names the issue it is for, and its close has no field for the ID.
 
+`cause` is an `incident` run's too (homelab#4678): the factory merge its diagnosis blames,
+`{"repo": ..., "number": ..., "why": ...}`. The runner pauses the factory for the incident with
+it, before it writes the `work` item. It needs a `work` object or the close `handed-off`
+(`cause_rules`).
+
 `handoff` is for a `work` run (HANDOFF_STAGES, homelab#3693): its note for the ticket's next
 run, Markdown of at most HANDOFF_MAX characters. It never reaches the board: the runner keeps
 it with the ticket and puts it in a fresh continuation's kit as `handoff.md`. It rides in
@@ -95,6 +100,18 @@ TIMELINE_MAX = 10
 TIMELINE_TEXT_MAX = 500
 FOLDS_MAX = 5
 PAGE_KEY = re.compile(r"alert:[0-9a-f]{16}")
+# What the board's `pause_for_incident` takes (its `Repo`, `Number` and `Prose`): an incident
+# run's `cause` (homelab#4678).
+CAUSE = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["repo", "number", "why"],
+    "properties": {
+        "repo": {"type": "string", "maxLength": 140, "pattern": r"^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$"},
+        "number": {"type": "integer", "exclusiveMinimum": 0},
+        "why": {"type": "string", "minLength": 1, "maxLength": 500},
+    },
+}
 
 # The JSON Schema keywords the board's export uses, and the ones that only describe.
 _CHECKED = {
@@ -343,6 +360,19 @@ def fold_rules(folds: Any) -> list[str]:
     return problems
 
 
+def cause_rules(data: dict[str, Any]) -> list[str]:
+    """The problems with an incident run's `cause` (homelab#4678): its shape, and a result that
+    would pause the factory with nothing to end the pause. Under an incident's pause only the
+    work the incident wrote goes on, so a cause comes with a `work` object, or with the close
+    `handed-off`, on which the board tells the operator why the pause stands."""
+    problems = validate(data["cause"], CAUSE, CAUSE, "/cause")
+    close = data.get("close")
+    handed_off = isinstance(close, dict) and close.get("outcome") == "handed-off"
+    if not isinstance(data.get("work"), dict) and not handed_off:
+        problems.append("/cause: only with a `work` object or the close handed-off: it pauses all work but this page's own")
+    return problems
+
+
 def check(data: Any, schema: dict[str, Any]) -> list[str]:
     """The problems with a result file's content under a stage's schema file: empty when
     the runner may submit it."""
@@ -351,13 +381,15 @@ def check(data: Any, schema: dict[str, Any]) -> list[str]:
         return ["/: the result is an object"]
     known = {"close", "release", "create", "work"} | ({"handoff"} if stage in HANDOFF_STAGES else set())
     if stage == INCIDENT_STAGE:
-        known |= {"timeline", "folds"}
+        known |= {"timeline", "folds", "cause"}
     problems = [f"/{name}: unknown field" for name in sorted(set(data) - known)]
     if "handoff" in data and stage in HANDOFF_STAGES:
         problems += handoff_rules(data["handoff"])
     if stage == INCIDENT_STAGE:
         problems += timeline_rules(data.get("timeline"))
         problems += fold_rules(data.get("folds", []))
+        if "cause" in data:
+            problems += cause_rules(data)
     if ("close" in data) == ("release" in data):
         return [*problems, "/: one of close or release, not both and not neither"]
     creates = data.get("create", [])

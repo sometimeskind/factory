@@ -121,7 +121,8 @@ name where you saw it in the summary.
    its diff and say in the timeline whether that merge caused the page, and what shows it:
    the change reaches the thing that failed, and the failure began after it went live. When
    it did not, go on looking. When you can't find the cause, say so: an unproven one is a
-   guess, and is written as one.
+   guess, and is written as one. A factory merge shown to be the cause is named in the
+   result too, which [pauses the factory](#a-factory-merge-that-caused-the-page).
 3. **Set the severity**, one level, on how it stands now:
    - `P0`: data being lost or at risk, or a security breach.
    - `P1`: a household-facing service down (mail, photos, Home Assistant, network or DNS),
@@ -155,7 +156,7 @@ Take the first that fits. Each says the outcome.
   paged before, go on.
 - **It is dealt with already.** The fix is live and the alert has resolved: `resolved`. The
   fix is under way (an open issue on this cause has an open pull request, or an operator's
-  step it names): `none`.
+  step it names): `none`, unless [you name a `cause`](#a-factory-merge-that-caused-the-page).
 - **[A change in code or config](#a-change-in-code-or-config)**, the alert's own rule
   included when it fires on nothing wrong: `resolved`.
 - **[The operator's hands](#an-item-for-the-operator)** (a device, a credential, an apply, a
@@ -182,6 +183,32 @@ none of them is under `.claude/`, `work/` or `docs/_agent/`, or under `.github/w
 in a repository without `workflows = true` in `repos/factory/factory/factory.toml`. A revert
 is such a fix when a lead's merge is shown to be the cause. For an open issue that no pull
 request is on, the `work` object alone is enough.
+
+## A factory merge that caused the page
+
+**Name it in `cause` when your diagnosis shows that a factory merge caused the page and its
+fix is not live yet.** A factory merge is a merged pull request that the factory wrote or
+merged: `gh pr view <number> --repo <repo> --json author,mergedBy` has
+`app/sometimeskind-pilot`. Name the one whose diff is at fault, not a digest bump that only
+took it live.
+
+**Naming one pauses the factory.** Until the pause ends no work starts and nothing merges but
+this page's own fix, other pages' runs aside, so that nothing is built on a broken base. So:
+
+- **Never from a lead alone**, nor from a guess: the timeline says what shows the cause, by
+  step 2's test. With no cause shown, leave `cause` out, and the factory goes on.
+- **Not when the fix is live already**: there is nothing left to wait for.
+- **Always with the fix's `work` object, or with the close `handed-off`**; the result check
+  refuses it otherwise. An issue alone is not enough, since its assessment waits for the pause
+  to end. Write the `work` object also when the fix is under way, on its open issue: that makes
+  the open `work` item this page's, and the pause lets it through.
+- **Close `resolved` with the `work` object**, a fix under way included. The pause then ends by
+  itself, once the fix is live and healthy and the page has been quiet for 30 minutes. On any
+  other close it stands until the operator lifts it. So close `handed-off`, with an item for
+  them, when the fix needs their hands or can't be a `work` object: the board tells them why
+  the pause stands.
+
+A pause of the operator's own stays as it is, and you need not look for one first.
 
 ## An item for the operator
 
@@ -276,7 +303,11 @@ says, and stop. A page whose fix goes to the work stage:
 - `summary`: what was wrong, whether it still fires, and what holds what is left (the issue,
   the item), in at most 500 characters.
 - `data_at_risk`: true or false, by step 3's rule and not by the level you set.
-- Leave `folds`, `work` and `create` out when there is none. An operator's item goes in
+- `cause`, beside `close`, only for
+  [a factory merge that caused the page](#a-factory-merge-that-caused-the-page):
+  `{"repo": "<owner/repo>", "number": 1, "why": "…"}`, the pull request and what shows it, in one
+  line of at most 500 characters.
+- Leave `folds`, `cause`, `work` and `create` out when there is none. An operator's item goes in
   `create` as `{"item": {…}}`, with no `as` and no `key`.
 - There is no release: every run closes its page.
 - `kit/check/result.schema.json` has the exact fields.
