@@ -791,6 +791,8 @@ def test_the_incident_role_says_the_rules_a_page_is_worked_by():
         "Fold on a shown cause, never on two pages being close in time.",
         "**A database is metadata only.**",
         "You push no code.",
+        # homelab#4676: the flag reports a page whose severity the rule's label caps.
+        "**Set `data_at_risk` to true in the close when data is being lost or at risk, or there is a security breach**, whatever level the rule's label allows",
     ):
         assert rule in text
     # The scale's four levels as the assess role has them (homelab#3711).
@@ -802,6 +804,7 @@ def test_the_incident_role_says_the_rules_a_page_is_worked_by():
     raw = (DEFINITION / "roles" / "incident" / "AGENTS.md").read_text().split("\n## The result\n", 1)[1]
     example = json.loads(raw.split("```json\n", 1)[1].split("```", 1)[0].replace("<16 hex digits>", "0" * 16))
     assert result_check.check(example, schema) == []
+    assert result_check.check(example | {"close": example["close"] | {"severity": "P2", "data_at_risk": True}}, schema) == []
 
 
 def test_assess_takes_a_bug_seen_wake():

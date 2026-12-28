@@ -407,6 +407,10 @@ An incident run names a level in its close (`severity`) and in its timeline. The
 `severity` label is the most it may give: `critical`, or no label, leaves every level open,
 `warning` allows `P2` and below. A run that sees worse says so and stays under it: a raise
 waits for the gateway's approver (homelab#3699). The role says this and nothing checks it.
+The label does not cap the close's `data_at_risk` (homelab#4676): the run sets it true when
+data is being lost or at risk, or there is a security breach, at any level. With it, or at
+`P0` or `P1`, the board writes the operator a report of the close (factory-board's README,
+"The incident stage").
 
 ### An incident run
 
