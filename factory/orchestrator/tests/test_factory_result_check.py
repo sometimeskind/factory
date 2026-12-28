@@ -47,7 +47,7 @@ def schema(stage="deploy-check"):
 def test_every_role_s_stage_has_a_fixture_schema_with_its_source():
     files = sorted(path.stem for path in RESULTS.glob("*.json"))
     roles = sorted(path.name for path in (DEFINITION / "roles").iterdir() if path.is_dir())
-    assert files == roles == ["approver", "assess", "deploy-check", "incident", "plan", "review", "work"]
+    assert files == roles == ["approver", "assess", "deploy-check", "health", "incident", "plan", "review", "work"]
     # Each is a stage's answer, as the board serves it: the runner parses it the same way.
     for stage in files:
         assert result_check.parse_schema(json.loads((RESULTS / f"{stage}.json").read_text()), stage, stage)["stage"] == stage
@@ -203,6 +203,59 @@ def test_the_check_command_reads_the_refusals_beside_the_schema(tmp_path):
     assert run(HEALTHY).stdout == "ok\n"
     (check / "release.json").write_text(json.dumps({"refused": []}))
     assert run(NOT_LIVE).stdout == "ok\n"
+
+
+HEALTH = {"close": {"summary": "One finding.", "findings": [{"key": "restarts:widgets:press", "severity": "warn", "evidence": "kubectl get pods -n widgets"}]}}
+
+
+def test_a_health_close_carries_its_findings():
+    assert result_check.check(HEALTH, schema("health")) == []
+    assert result_check.check({"close": {"summary": "Nothing found.", "findings": []}}, schema("health")) == []
+    for change, said in (
+        ({"key": "restarts:widgets/press"}, "/close/findings/0/key"),
+        ({"severity": "P1"}, "/close/findings/0/severity"),
+        ({"evidence": ""}, "/close/findings/0/evidence"),
+    ):
+        bad = copy.deepcopy(HEALTH)
+        bad["close"]["findings"][0].update(change)
+        assert any(said in problem for problem in result_check.check(bad, schema("health")))
+    assert "/close/findings: required" in result_check.check({"close": {"summary": "x"}}, schema("health"))
+
+
+def test_a_dry_run_may_write_nothing_beside_its_close():
+    """homelab#4674: whatever the stage's schema allows, and a field that is empty too."""
+    for beside in ({"create": STUCK["create"]}, {"work": {"repo": "x"}}, {"create": []}, {"timeline": []}):
+        (name,) = beside
+        (problem,) = result_check.refused_in_dry_run(HEALTH | beside, True)
+        assert problem.startswith(f"/{name}: refused: a dry run")
+        assert result_check.refused_in_dry_run(HEALTH | beside, False) == []
+    assert result_check.refused_in_dry_run(HEALTH, True) == result_check.refused_in_dry_run(NOT_LIVE, True) == []
+
+
+def test_the_check_command_reads_the_dry_run_beside_the_schema(tmp_path):
+    # With a schema that lets the stage write an operator item: the dry run alone refuses it.
+    check = tmp_path / "check"
+    check.mkdir()
+    (check / "result.schema.json").write_text((RESULTS / "deploy-check.json").read_text())
+    result = tmp_path / "result.json"
+
+    def run(content):
+        result.write_text(json.dumps(content))
+        return subprocess.run(
+            [sys.executable, "-I", str(CHECK), str(check / "result.schema.json"), str(result)],
+            capture_output=True, text=True, check=False, cwd=tmp_path,
+        )
+
+    assert run(STUCK).stdout == "ok\n"
+    (check / "dry-run.json").write_text(json.dumps({"dry_run": True}))
+    done = run(STUCK)
+    assert done.returncode == 1 and done.stdout.startswith("/create: refused: a dry run") and len(done.stdout.splitlines()) == 1
+    assert run(HEALTHY).stdout == "ok\n"
+    (check / "dry-run.json").write_text(json.dumps({"dry_run": False}))
+    assert run(STUCK).stdout == "ok\n"
+    # A file that does not say fails the check instead of passing as no dry run.
+    (check / "dry-run.json").write_text("{}")
+    assert run(HEALTHY).returncode != 0
 
 
 def test_a_result_file_too_large_is_not_read(tmp_path):

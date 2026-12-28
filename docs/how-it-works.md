@@ -21,7 +21,7 @@ page carries what of it is still true (homelab#3899).
 | The orchestrator | The deterministic part: the reconciler, the dispatcher and the merge script, run once a minute in the tick (`factory/orchestrator/`) |
 | Reconciler | Reads GitHub and writes the items that follow from it. It keeps nothing between ticks: every tick reads again and writes only what is missing, so a lost, repeated or late tick changes nothing (`reconciler.py`) |
 | Dispatcher | Claims the next claimable stage item for a free seat and starts its run (`dispatcher.py`). No run starts on a schedule, only because an item is claimable |
-| Stage | `assess`, `work`, `review`, `deploy-check`, `plan`, `incident` or `approver`: a queue of items, its seats, its time cap, its run's GitHub token and the role its runs start with (`factory/stages/<stage>/stage.toml`). The `retro`, `health` and `digest` stages are planned (homelab#3001 build step 7) and have no `stage.toml` |
+| Stage | `assess`, `work`, `review`, `deploy-check`, `plan`, `incident`, `approver` or `health`: a queue of items, its seats, its time cap, its run's GitHub token and the role its runs start with (`factory/stages/<stage>/stage.toml`). `health` is defined and not switched on yet (homelab#4674; [README.md](README.md#a-health-run)). The `retro` and `digest` stages are planned (homelab#3001 build step 7) and have no `stage.toml` |
 | Role | What a stage's run is: `AGENTS.md`, `settings.json` and its scripts (`factory/roles/<stage>/`) |
 | Seat | A place at a stage, a capital city's name and a type, `normal`, `urgent` or, at the approver stage alone, `approver`; it shows only on a claim |
 | Claim | A run's hold on one item, until a time. It carries the run's token, which dies when the item closes |
@@ -152,8 +152,11 @@ observation is a dated `assess` item, not a PR state.
   day's `health` item is closed, or from `digest_at_utc` (07:00) on when it is still open or
   was never written, so a failed health run still gets a digest. Each is written once a day: a
   key the board lists, open or closed, is not written again. A day with no pass after the hour
-  is skipped, never caught up. Neither stage has a `stage.toml` yet, so the dispatcher passes
-  the items over (`no-stage`) and they stay open.
+  is skipped, never caught up. For the same reason an older day's `health` item that is still
+  open is closed as superseded, with the cause `past-day`, unless a run holds it
+  (homelab#4674), and the dispatcher starts no run on one (`past-day` among its skips). No run
+  starts for either item today: `health` is not switched on, and `digest` has no `stage.toml`,
+  so the dispatcher passes its items over (`no-stage`) and they stay open.
 - **No run starts a subagent** or writes into another session: every role's settings deny
   `Agent`, `Task`, `ListAgents`, `SendMessage` and `herdr`.
 - **A run's GitHub token lasts an hour** and isn't renewed, while a `work` run may take 180

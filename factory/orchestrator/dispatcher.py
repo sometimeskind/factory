@@ -25,6 +25,8 @@ The rules (docs/how-it-works.md, "The loop"; docs/README.md, "The factory's tick
     assess run's own line: then with that one, as a `work` item is (homelab#4461). One with
     any other old hash is not skipped as `stale`: the claim closes it as superseded.
   - `no-stage`: a stage with no `factory/stages/<stage>/stage.toml`, so no seat and no cap.
+  - `past-day`: a `health` item of a UTC day before the tick's (homelab#4674). The reconciler
+    closes it; this holds the one a run gave back after the reconciler's read.
 - The pause: while a pause stands on the board (`paused` in the answer of
   `list_claimable`), only a `health` or a `digest` item is considered. With none of those
   to claim the line says `gate=paused` and names the item at the head of the queue. An
@@ -112,9 +114,10 @@ The rules (docs/how-it-works.md, "The loop"; docs/README.md, "The factory's tick
 - `reconciler-failed` and `empty` are not gates of the design: the first is this package's
   choice (nothing is decided on a queue the reconciler could not refresh in this tick),
   the second is a tick with nothing to claim.
-- Neither `health` nor `digest` has a stage.toml yet (the nightly and the digest still run
-  from their own timers), so today a pause that is no incident's stops every start, and the
-  items the reconciler writes for them each day (homelab#3975) are passed over as `no-stage`.
+- `digest` has no stage.toml yet, and `health` has one and is not switched on (homelab#4674;
+  the nightly and the digest still run from their own timers). So today a pause that is no
+  incident's stops every start. Of the items the reconciler writes for them each day
+  (homelab#3975) the digest's is passed over as `no-stage`, and the health's counts under `off`.
 
 A start in `run` mode appends its time to `starts.json` once the claim succeeds
 (`record_start`), so a claim whose run then fails to start still counts against the hour. A
@@ -135,6 +138,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from . import health
 from . import usage as usage_module
 from .config import APPROVER, APPROVER_SEAT, Config, Seat, Stage
 
@@ -209,7 +213,7 @@ class Decision:
     cap_minutes: int | None = None
     # The seat the run would take, on a start.
     seat: Seat | None = None
-    # (item ID, reason) for each item passed over: stale, no-hash, no-stage, a start limit,
+    # (item ID, reason) for each item passed over: stale, no-hash, no-stage, past-day, a start limit,
     # start-backoff, seat (an approver's only).
     skipped: tuple[tuple[str, str], ...] = ()
     alternated: bool = False
@@ -449,10 +453,12 @@ def _claimable(
     hashes: dict[tuple[str, int], str],
     cfg: Config,
     revised: dict[tuple[str, int], str] | None = None,
+    now: datetime | None = None,
 ) -> tuple[list[tuple[dict[str, Any], str | None]], list[tuple[str, str]]]:
     """The queue's items a claim could be made on, each with the hash the claim carries,
     and the ones passed over with the reason. `revised` is each issue's hash before an
-    assess run's own revision, for an issue whose body ends with one (#3843)."""
+    assess run's own revision, for an issue whose body ends with one (#3843). `now` says
+    which `health` items are of an older day; without it none is."""
     revised = revised or {}
     kept, skipped = [], []
     for item in queue:
@@ -465,6 +471,8 @@ def _claimable(
         holds = kind in WRITTEN_BY_AN_ASSESSMENT and own is not None and own in (current, revised.get(issue))
         if kind not in cfg.stages:
             skipped.append((item["id"], "no-stage"))
+        elif kind == health.STAGE and now is not None and health.past(item, now):
+            skipped.append((item["id"], health.PAST_DAY))
         elif carries and current is None:
             skipped.append((item["id"], "no-hash"))
         elif kind == "work" and carries and not holds:
@@ -536,15 +544,17 @@ def decide(
     paused: bool = False,
     through: LetThrough | None = None,
     revised: dict[tuple[str, int], str] | None = None,
+    now: datetime | None = None,
 ) -> Decision:
-    """`through`: what the pause lets through, when it is an incident's (`let_through`)."""
+    """`through`: what the pause lets through, when it is an incident's (`let_through`).
+    `now`: the tick's time, by which an older day's `health` item is passed over."""
     counts: dict[str, Any] = {
         "queue": len(queue),
         "running": len(running),
         "unreadable": gates.unreadable,
         "paused": paused,
     }
-    candidates, skipped = _claimable(queue, hashes, cfg, revised)
+    candidates, skipped = _claimable(queue, hashes, cfg, revised, now)
     if not candidates:
         return Decision("none", "empty", None, **counts, skipped=tuple(skipped))
     if paused:

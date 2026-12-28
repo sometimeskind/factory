@@ -34,7 +34,7 @@ from helpers_factory import (
 from factory.orchestrator import usage
 from factory.orchestrator.__main__ import Starter, dispatch, tick
 from factory.orchestrator.board import Claimed, NoBoard, NotClaimed, TokenCache
-from factory.orchestrator.config import Chain, ChainImage, Seat
+from factory.orchestrator.config import Chain, ChainImage, Seat, Stage
 from factory.orchestrator.dispatcher import Gates, read_gates
 from factory.orchestrator.github import Branch, GitHubError, Read
 from factory.orchestrator.reconciler import issue_hash
@@ -198,6 +198,16 @@ def test_a_pass_that_lists_the_days_items_writes_none_and_goes_on_as_before(tmp_
     status, _ = run("write", board, tmp_path, prs=[pr()], orphan_sweep=True, **HOURS)
     assert status == 0 and board.keyed == [] and board.closes == []
     assert [write[0]["kind"] for write in board.writes] == ["assess", "review"]
+
+
+def test_a_pass_closes_yesterdays_open_health_item(tmp_path, capsys):
+    """homelab#4674: a missed day is not caught up."""
+    yesterday = (NOW - timedelta(days=1)).date().isoformat()
+    days = [daily_item("health", yesterday, item_id="hea00001"), daily_item("health", TODAY), daily_item("digest", TODAY, is_open=False)]
+    board = FakeBoard(pipeline=days)
+    status, _ = run("write", board, tmp_path, issues=[], **HOURS)
+    assert status == 0 and board.closes == [("hea00001", "past-day", True)] and board.writes == []
+    assert f"kind=supersede key=health:{yesterday} why=past-day" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("mode", ["log-only", "github-only"])
@@ -1049,6 +1059,15 @@ def test_a_dry_run_logs_one_line_with_the_item_and_the_hash_the_reconciler_compu
     assert "mode=dry-run" in lines[0] and "does=would-start item=ass00001 stage=assess" in lines[0]
     assert f"hash={current}" in lines[0] and "cap_minutes=40" in lines[0]
     assert "seat=lisbon seat_type=normal" in lines[0]
+
+
+def test_the_dispatcher_passes_over_a_health_item_of_the_day_before(tmp_path, capsys):
+    # homelab#4674: one a run gave back in this tick, after the reconciler's read of the board.
+    stages = {**STAGES, "health": Stage("health", 30, (Seat("geneva", "normal"),))}
+    queue = FakeQueue([daily_item("health", (NOW - timedelta(days=1)).date().isoformat(), item_id="hea00001")])
+    assert dispatched(FakeBoard(), queue, tmp_path, stages=stages, switched_on=frozenset(stages)) == 0
+    (line,) = dispatch_lines(capsys.readouterr().out)
+    assert "does=none gate=empty" in line and "skipped=hea00001:past-day" in line
 
 
 def test_a_dry_run_logs_the_boards_pause(tmp_path, capsys):

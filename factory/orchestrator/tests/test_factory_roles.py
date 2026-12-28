@@ -13,6 +13,7 @@ from factory.orchestrator import (
     claude_bg,
     config,
     egress,
+    health,
     incidents,
     result_check,
     runner,
@@ -1019,7 +1020,8 @@ def test_six_stages_may_ask_for_the_web_and_deploy_check_alone_for_an_action():
     """homelab#4576: every stage that runs an agent on work of its own may ask the gateway for
     a page or a search, and none but deploy-check gained an action by it."""
     stages = config.load().stages
-    assert set(ROLES) - set(WEB_ROLES) == {"approver"}
+    # A health run judges by the cluster alone (homelab#4674), and its stage has no gateway.
+    assert set(ROLES) - set(WEB_ROLES) == {"approver", "health"}
     for role in WEB_ROLES:
         assert stages[role].gateway is True
         permissions = settings(role)["permissions"]
@@ -1103,6 +1105,43 @@ def test_the_assess_role_sends_a_dated_check_to_the_history_and_not_to_the_journ
     section = text.split("## The factory's history\n")[1].split("\n## ")[0]
     assert "no run can read that journal" in section
     assert "`claims_more`" in section and "`items_more`" in section
+
+
+def test_the_health_role_reads_and_writes_its_result_alone():
+    """homelab#4674: the Grafana gate, the egress hooks and read-only kubectl, and no Edit
+    tool, push, merge or subagent."""
+    data, stage = settings("health"), config.load().stages["health"]
+    allow, deny = data["permissions"]["allow"], data["permissions"]["deny"]
+    bash = [rule[len("Bash("):-1] for rule in allow if rule.startswith("Bash(")]
+    assert [rule for rule in bash if rule.startswith("kubectl")] == ["kubectl get *", "kubectl describe *", "kubectl top *", "kubectl events *"]
+    assert [rule for rule in bash if rule.startswith("gh")] == ["gh pr view *", "gh pr diff *", "gh pr list *", "gh run list *", "gh run view *"]
+    assert [rule for rule in bash if not rule.startswith(("kubectl", "gh"))] == [
+        "python3 kit/check/git_read.py *", "jq *", "date *",
+        "python3 kit/check/result_check.py kit/check/result.schema.json result.json",
+    ]
+    # Claude Code asks for an Edit(...) rule before it writes a file, so the rule is there; the
+    # tool is not among the ones a run has.
+    assert [rule for rule in allow if not rule.startswith("Bash(")] == [
+        "Write(result.json)", "Edit(result.json)", "mcp__grafana__grafana_search", "mcp__grafana__grafana_execute",
+    ]
+    assert stage.tools == ("Bash", "Read", "Write") and stage.grafana and stage.kubectl
+    assert {"Agent", "Task", "ListAgents", "SendMessage", "WebSearch", "WebFetch", "NotebookEdit", "Bash(git *)"} <= set(deny)
+
+
+def test_the_health_role_s_example_checks_and_it_says_what_the_run_is_given():
+    text = (DEFINITION / "roles" / "health" / "AGENTS.md").read_text()
+    example = json.loads(text.split("\n## The result\n", 1)[1].split("```json\n", 1)[1].split("\n```", 1)[0])
+    assert result_check.check(example, result_check.load_schema(RESULTS / "health.json")) == []
+    assert result_check.refused_in_dry_run(example, True) == []
+    # The catalogue is homelab's, read from the clone and not copied here.
+    assert "`repos/homelab/.agents/skills/cluster-health/SKILL.md`" in text
+    for name in health.PRESTEP_FILES:
+        assert f"`{name}`" in text
+    for state in (health.IN_KIT, health.MISSING, health.OTHER_DAY, health.UNREADABLE, health.TOO_LARGE):
+        assert f"`{state}`" in text
+    dry = " ".join(text.split("\n## A dry run\n", 1)[1].split("\n## ", 1)[0].split())
+    assert "`[health] dry_run` in `factory/factory.toml`" in dry
+    assert "you file no issue and write no item for the operator" in dry
 
 
 @pytest.mark.parametrize("section", ["Grafana in a run", "The runner", "Severity"])

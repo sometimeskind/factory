@@ -403,7 +403,7 @@ def seat_counts(data: object) -> dict[str, object]:
 async def _seats(cfg: config_module.Config, running: list[dict], progress: Callable[[str], bytes] | None) -> list[dict] | None:
     """One entry a seat whose run is going, from the board's running claims: the seat, the run
     and its counts from `progress`. Only a run of a stage this runner starts is asked (a
-    `health` or a `digest` claim has no run of the runner's); a seat is listed once. A call
+    `digest` claim has no run of the runner's); a seat is listed once. A call
     that fails, or answers outside the board's rules, drops that seat with one `event=error`
     line. None when there is no `progress` to ask: the status then lists no seats."""
     if progress is None:
@@ -551,7 +551,7 @@ async def dispatch(
 
             def decided(gates: dispatcher.Gates) -> dispatcher.Decision:
                 return dispatcher.decide(
-                    listing["items"], listing["last_claims"], running, hashes, gates, cfg, paused=paused, through=through, revised=revised
+                    listing["items"], listing["last_claims"], running, hashes, gates, cfg, paused=paused, through=through, revised=revised, now=now
                 )
 
             decision = decided(gates)
