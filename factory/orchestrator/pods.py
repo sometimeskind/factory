@@ -84,23 +84,23 @@ class SilhouettePods:
         self._clock = clock
         self._sleep = sleep
 
-    def start(self, run_id: str, cap_minutes: int, image: str, kit: bytes, credentials: Mapping[str, Secret]) -> None:
+    def start(self, run_id: str, cap_minutes: int, image: str, kit: bytes, credentials: Mapping[str, Secret]) -> bool:
         """Start the run and wait for its setup, as a unit's start does: a setup that fails fails the
         start, so the dispatcher's start back-off counts it. One that is not over after
-        START_TIMEOUT_SECONDS, or can't be read, is left for `look`. When this raises, nothing of the
-        run is left, unless it raises NotRemoved."""
+        START_TIMEOUT_SECONDS, or can't be read, is left for `look`. Whether the run is known to be
+        past its setup. When this raises, nothing of the run is left, unless it raises NotRemoved."""
         deadline = self._clock() + START_TIMEOUT_SECONDS
         self._pods.start(PodRun(run_id, cap_minutes, image, kit, credentials))
         while True:
             try:
                 state = self._pods.read(run_id)
             except Exception:  # noqa: BLE001 - it has its kit: to raise here would lose a run that goes on
-                return
+                return False
             if state.name != SETUP or self._clock() >= deadline:
                 break
             self._sleep(SETUP_POLL_SECONDS)
         if state.name != SETUP_FAILED:
-            return
+            return state.name in (RUNNING, ENDED)
         said = f"{pod_name(run_id)}: its setup failed: {state.detail or 'no reason given'}"
         try:
             self._pods.remove(run_id)

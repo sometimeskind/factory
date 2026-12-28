@@ -123,6 +123,10 @@ moves back still has its last runs collected. What differs:
   not be cleaned up keeps it, marked as handled, and each later tick calls `remove` again. One that
   still says `starting` is a start whose tick was killed: a run that never got its kit is released as
   `start-failed` and removed.
+- **Its setup can outlast its start** (homelab#4683). The record then says `in_setup`, and the item's
+  start back-off waits for a later tick: a setup that failed counts as one failed start, under the
+  hash the claim carried, and a run that got past it clears the count. A start whose tick was killed
+  counts as neither, as a lost start.
 - **The cap** is the tick's to keep, since nothing there stops the run: each tick stops one whose
   container has run for the cap, its setup included, and a later tick collects it, as a unit that
   hit its cap.
@@ -166,7 +170,12 @@ from . import (
 from . import usage as usage_module
 from .board import DispatcherBoard, RunBoard
 from .config import SILHOUETTE, Config, Repo, Seat
-from .dispatcher import USAGE_LIMIT_FLAG
+from .dispatcher import (
+    START_FAILURES_FILE,
+    USAGE_LIMIT_FLAG,
+    clear_start_failures,
+    record_start_failure,
+)
 from .github import DEPENDENCY_AUTHORS, Merge
 from .secret import Secret
 from .tokens import GitHubToken, Mint
@@ -313,12 +322,15 @@ class Run:
     # (homelab#3991). None from a board that mints none: the run then starts without the
     # gateway, whatever its stage says.
     gateway_token: Secret | None = None
+    # The hash the claim carried, which the item's failed starts are counted under (homelab#4154).
+    input_hash: str | None = None
 
 
 class Runner(Protocol):
-    async def start(self, run: Run) -> None:
+    async def start(self, run: Run) -> bool:
         """Start the run and return once its unit has started; raise if it could not be
-        started. When this raises, the dispatcher releases the claim as `start-failed`."""
+        started. When this raises, the dispatcher releases the claim as `start-failed`. Whether the
+        run is past its setup: when it is not, `finish` counts how the setup ended (homelab#4683)."""
         ...
 
     async def finish(self, board: DispatcherBoard) -> int:
@@ -363,6 +375,11 @@ class UnitState:
         """Stopped, so unloaded by systemd: by the operator, by a shutdown, or never started."""
         return self.load == "not-found" or self.active == "inactive"
 
+    @property
+    def past_setup(self) -> bool:
+        """Its harness is known to have started: it runs, or it ended by itself."""
+        return self.active == "active" or self.result == "exit-code"
+
 
 # A unit's result at its cap (`RuntimeMaxSec`), which a run on silhouette stopped at its cap has too.
 TIMEOUT = "timeout"
@@ -373,9 +390,9 @@ POD_FAILED = "pod-failed"
 class Pods(Protocol):
     """The runs on silhouette (pods.py). Every call blocks."""
 
-    def start(self, run_id: str, cap_minutes: int, image: str, kit: bytes, credentials: Mapping[str, Secret]) -> None:
-        """Start the run and wait for its setup. When this raises, nothing of the run is left, unless
-        it raises NotRemoved."""
+    def start(self, run_id: str, cap_minutes: int, image: str, kit: bytes, credentials: Mapping[str, Secret]) -> bool:
+        """Start the run and wait for its setup, but not for ever: whether the run is known to be past
+        it. When this raises, nothing of the run is left, unless it raises NotRemoved."""
         ...
 
     def look(self, record: dict[str, Any], now: datetime) -> UnitState:
@@ -555,6 +572,20 @@ def keyed_on_page(creates: list[dict[str, Any]], page: str | None) -> list[dict[
 
 def _line(**fields: object) -> None:
     print(" ".join(f"{key}={value}" for key, value in fields.items()), flush=True)
+
+
+def count_start(path: Path, item_id: str, *, failed: bool, input_hash: str | None, now: datetime) -> None:
+    """The item's count of failed starts in a row, for its start back-off (homelab#4154), in
+    start-failures.json (`path`): one more after a start that failed, none after one that succeeded.
+    The back-off is a guard: a file that can't be written is logged, and the start's outcome
+    stands."""
+    try:
+        if failed:
+            record_start_failure(path, item_id, input_hash, now)
+        else:
+            clear_start_failures(path, item_id)
+    except OSError as exc:
+        _line(event="error", error=json.dumps(f"dispatcher: {START_FAILURES_FILE} not written: {str(exc)[:120]}"))
 
 
 def _refusal(said: str, branch: str | None) -> str:
@@ -1154,7 +1185,7 @@ class SystemdRunner:
         since = (datetime.now(UTC) - self._cfg.item_lookback).isoformat()
         return incidents.others(await self._pipeline_items(since), item)
 
-    async def start(self, run: Run) -> None:
+    async def start(self, run: Run) -> bool:
         stage = run.item["kind"]
         if not RUN_ID.fullmatch(run.run_id) or not run.run_id.startswith(f"{stage}-"):
             raise RunnerError(f"{run.run_id} is not a run ID of the {stage} stage")
@@ -1186,22 +1217,22 @@ class SystemdRunner:
         # (homelab#3693).
         if ticket is not None and ticket.get("home"):
             try:
-                await self._start_in(run, item, issue_items, role, schema, ticket)
-                return
+                return await self._start_in(run, item, issue_items, role, schema, ticket)
             except RunnerError as exc:
                 # The parked directory is gone or held (a rebuilt pilot, a start that died):
                 # the ticket begins again, and its branch comes from the remote.
                 _line(event="error", error=json.dumps(f"run {run.run_id}: not resumed, started fresh: {self._scrub(str(exc), run.run_id)[:200]}"))
                 ticket = {key: value for key, value in ticket.items() if key not in ("home", "session_id")}
                 tickets.keep(self._tickets, ticket)
-        await self._start_in(run, item, issue_items, role, schema, None if ticket is None else ticket)
+        return await self._start_in(run, item, issue_items, role, schema, None if ticket is None else ticket)
 
     async def _start_in(
         self, run: Run, item: dict[str, Any], issue_items: Any, role: Path, schema: dict[str, Any], ticket: dict[str, Any] | None
-    ) -> None:
+    ) -> bool:
         """Start the run: in its ticket's parked directory when the ticket has one, with the
         ticket's session when it has one and the ticket's arm is `resume` (homelab#3693), else
-        with a new one; or in a directory of its own with a new session."""
+        with a new one; or in a directory of its own with a new session. Whether it is past its
+        setup, as `start` answers."""
         stage = run.item["kind"]
         harness = self._stage_harness(stage)
         home = ticket.get("home") if ticket else None
@@ -1371,8 +1402,7 @@ class SystemdRunner:
             github_held = {} if run.github_token is None else {"github_token": tokens.held(run.github_token)}
             record = manifest | start | whose | reviewed | release | page | checked | github_held
             if in_pod:
-                await self._start_pod(run, record, packed, credentials)
-                return
+                return await self._start_pod(run, record, packed, credentials)
             self._keep_record(record)
             has_token = "yes" if run.github_token is not None else "no"
             if run.read_token is not None:
@@ -1380,6 +1410,8 @@ class SystemdRunner:
                 has_token = "yes+read"
             parked = [home] if home else []
             await asyncio.to_thread(self._sudo, ["start", run.run_id, str(run.cap_minutes), has_token, *parked], packed)
+            # The wrapper's start waits for the whole setup, and fails with it.
+            return True
         except NotRemoved:
             # Something of the run is still on silhouette, and its record is what `finish` goes by.
             raise
@@ -1392,28 +1424,39 @@ class SystemdRunner:
             for name in credentials:
                 (secrets / name).unlink(missing_ok=True)
 
-    async def _start_pod(self, run: Run, record: dict[str, Any], packed: bytes, credentials: Mapping[str, Secret]) -> None:
+    async def _start_pod(self, run: Run, record: dict[str, Any], packed: bytes, credentials: Mapping[str, Secret]) -> bool:
         """Start the run as a pod on silhouette (homelab#4677). Its record is kept first, as a start
         that is going on: a tick killed from here on leaves what `finish` removes the run by. It is
         kept too when the start failed and left something there, as a run with nothing to handle:
-        the dispatcher releases the claim, and `finish` only removes it."""
+        the dispatcher releases the claim, and `finish` only removes it. Whether the run is past its
+        setup. Until it is known to be, the record says `in_setup`, with the claim's hash for the
+        item's start back-off (homelab#4683)."""
         pods, image = self._silhouette(), self._cfg.run_image
         if image is None:
             raise RunnerError("a run on silhouette needs [runner] run_image")
-        record |= {"runs_on": SILHOUETTE, "starting": True}
+        record |= {"runs_on": SILHOUETTE, "starting": True, "in_setup": True, "input_hash": run.input_hash}
         self._keep_record(record)
         try:
-            await asyncio.to_thread(pods.start, run.run_id, run.cap_minutes, image, packed, credentials)
+            past_setup = await asyncio.to_thread(pods.start, run.run_id, run.cap_minutes, image, packed, credentials)
         except NotRemoved:
             # The record that is there already does too, when this one can't be written.
             with contextlib.suppress(OSError):
                 self._keep_record(record | {"handled": START_FAILED})
             raise
         del record["starting"]
+        if past_setup:
+            del record["in_setup"]
         # The run goes on, so nothing may fail the start now. With `starting` left in the record,
         # `finish` finds a run that has its kit and takes it off.
         with contextlib.suppress(OSError):
             self._keep_record(record)
+        return past_setup
+
+    def _count_setup(self, record: dict[str, Any], *, failed: bool) -> None:
+        """Count how the setup of a run on silhouette ended, when that was seen only after its start
+        had returned, in its item's start back-off (homelab#4683)."""
+        path = self._state_dir / START_FAILURES_FILE
+        count_start(path, record["item_id"], failed=failed, input_hash=record.get("input_hash"), now=datetime.now(UTC))
 
     def _keep_record(self, record: dict[str, Any]) -> None:
         _write_whole(self._records / f"{record['run_id']}.json", record)
@@ -1740,6 +1783,10 @@ class SystemdRunner:
             try:
                 # One on silhouette that was handled is only to be removed, wherever it is.
                 state = None if on_silhouette(record) and "handled" in record else await self._state(record)
+                if state is not None and state.past_setup and record.get("in_setup"):
+                    self._count_setup(record, failed=False)
+                    del record["in_setup"]
+                    self._keep_record(record)
                 if state is not None and state.busy:
                     continue
                 if state is not None and "handled" not in record:
@@ -1978,6 +2025,10 @@ class SystemdRunner:
             _line(event="error", error=json.dumps(f"run {run_id}: {state.result}: {state.detail or 'no reason given'}"[:300]))
             fields["outcome"] = START_FAILED if failed_start else "no-result"
             fields["released"] = await self._release(board, item_id, START_FAILED if failed_start else REFUSED)
+            if failed_start and "starting" not in record:
+                # A start that was never finished says nothing about the item, as a lost start's
+                # claim: its pod may never have got its kit.
+                self._count_setup(record, failed=True)
             return fields
         if state.result == TIMEOUT:
             # The stage's cap: an expiry the board counts, as it counts a crash.
