@@ -1576,6 +1576,30 @@ class GitHub:
                 unread.add(str(node["number"]))
         return kept, sorted(unread)
 
+    def read_patch_ids(self, pr: PullRequest, heads: Collection[str]) -> PullRequest:
+        """The PR with the patch IDs of `heads` it lacks, each read against its base now, one
+        REST request a head: for the heads whose reviews left the item lookback, which the
+        repo's read keeps no ID of (`verdicts.tripwire`, homelab#4634). What is read is kept in
+        the cache with the repo's read, so it is asked again only after the next full one. A
+        head GitHub did not answer for is `patch_ids_unread`, as in `read`."""
+        asked = sorted(set(heads) - set(dict(pr.patch_ids)))
+        with ThreadPoolExecutor(max_workers=DIGEST_WORKERS) as pool:
+            answers = list(pool.map(lambda sha: self._patch_id(pr.repo, pr.base_ref, sha), asked))
+        found = {sha: value for sha, (read, value) in zip(asked, answers, strict=True) if read}
+        if found:
+            with self._lock:
+                data = (self._cache.get(pr.repo) or {}).get("data")
+                if data is not None:
+                    kept = data.setdefault("patchIds", {}).setdefault(str(pr.number), {})
+                    kept.update({sha: [value, pr.base_ref] for sha, value in found.items()})
+                    self._save()
+        return replace(
+            pr,
+            patch_ids=(*pr.patch_ids, *found.items()),
+            patch_bases=(*pr.patch_bases, *((sha, pr.base_ref) for sha in found)),
+            patch_ids_unread=pr.patch_ids_unread or len(found) < len(asked),
+        )
+
     def _patch_id(self, repo: str, base: str, sha: str) -> tuple[bool, str | None]:
         """The patch ID of a head, by its SHA, and whether GitHub answered. Three dots compare
         from the merge base, as the PR's own diff does: an earlier head's diff from `base` is

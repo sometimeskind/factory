@@ -402,6 +402,19 @@ def test_an_old_success_with_no_review_on_the_board_still_pauses_the_factory(tmp
     assert (item["kind"], key, urgent) == ("decision", f"tripwire:homelab:12:{'a' * 12}", True)
 
 
+def test_an_older_read_that_fails_trips_and_fails_the_pass(tmp_path, capsys):
+    board = FakeBoard(older=[reviewed_item("pass", closed_at=LEFT_THE_READ)], refuse={"older"})
+    status, _ = run("write", board, tmp_path, issues=[], prs=[long_open()])
+    assert status == 1 and board.calls == ["pause", "write_operator_item"] and board.heartbeats == 0
+    assert "tripwire: older reviews not read" in capsys.readouterr().out
+
+
+def test_a_pr_opened_within_the_lookback_has_no_older_read(tmp_path):
+    board = FakeBoard()
+    run("write", board, tmp_path, issues=[], prs=[long_open(created_at=NOW - timedelta(days=29))])
+    assert board.calls == ["pause", "write_operator_item"] and len(board.closed_since) == 1
+
+
 def tick_with(github, board, tmp_path, mode="write"):
     return asyncio.run(tick(config(mode), github, board, NOW, tmp_path / "seen.json"))
 

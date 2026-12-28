@@ -1072,6 +1072,30 @@ def test_the_merge_scripts_read_asks_for_a_reviewed_head_the_cache_lacks(tmp_pat
     assert GitHub(tmp_path / "other.json", again).pull_request(HOMELAB, 12, HOMELAB, {HEAD}).patch_ids_unread
 
 
+def test_the_ids_of_heads_only_old_reviews_name_are_read_once_between_full_reads(tmp_path):
+    # homelab#4634: the read keeps no ID of a head whose review left the item lookback.
+    gh = user_pr(headRefOid=NEW_HEAD)
+    gh.compare[NEW_HEAD], gh.compare[HEAD] = compared(MOVED), compared(CHANGE)
+    reader = GitHub(tmp_path / "cache.json", gh)
+    found = reader.read_patch_ids(the_open_pr(reader.read(REPO, now=NOW, **KW)), {NEW_HEAD, HEAD})
+    assert dict(found.patch_ids) == {NEW_HEAD: github.patch_id(CHANGE), HEAD: github.patch_id(CHANGE)}
+    assert dict(found.patch_bases) == {NEW_HEAD: "trunk", HEAD: "trunk"} and not found.patch_ids_unread
+    assert len(compares(gh)) == 2
+    # The next tick, a new process, has it from the cache.
+    soon = GitHub(tmp_path / "cache.json", gh)
+    again = the_open_pr(soon.read(REPO, now=NOW + timedelta(minutes=1), **KW))
+    assert dict(again.patch_ids) == dict(found.patch_ids)
+    assert soon.read_patch_ids(again, {NEW_HEAD, HEAD}) == again and len(compares(gh)) == 2
+
+
+def test_an_old_reviews_head_github_does_not_answer_for_is_unread(tmp_path):
+    gh = user_pr(headRefOid=NEW_HEAD)
+    gh.compare[NEW_HEAD] = compared(MOVED)
+    reader = GitHub(tmp_path / "cache.json", gh)
+    found = reader.read_patch_ids(the_open_pr(reader.read(REPO, now=NOW, **KW)), {HEAD})
+    assert found.patch_ids_unread and HEAD not in dict(found.patch_ids)
+
+
 # --- the issues a PR references ---
 
 
