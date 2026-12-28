@@ -1,10 +1,11 @@
-# The namespace of the factory's run pods, defined here and nowhere else, and the egress proxy of
-# each stage; deploy/silhouette/README.md says what they are for.
+# The namespace of the factory's run pods, defined here and nowhere else, the egress proxy of each
+# stage, and the policies that make it a run's exit; deploy/silhouette/README.md says what they are for.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 namespace: factory-runs
 resources:
 - namespace.yaml
+- networkpolicy.yaml
 - stages/approver
 - stages/assess
 - stages/deploy-check

@@ -1,0 +1,21 @@
+---
+# A run pod of this stage may connect to this stage's proxy (homelab#4356). ../networkpolicy.yaml
+# denies the rest. Each stage's patch sets its name in both places: unpatched, this selects no
+# pod, so a stage whose patch is missing reaches nothing. An endpoint with no namespace is in the
+# policy's own, and the port is the pod's: Cilium checks after the Service's translation.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: run-egress
+spec:
+  endpointSelector:
+    matchLabels:
+      factory.prins.id/stage: set-by-the-stage
+  egress:
+  - toEndpoints:
+    - matchLabels:
+        factory.prins.id/proxy: set-by-the-stage
+    toPorts:
+    - ports:
+      - port: "3128"
+        protocol: TCP

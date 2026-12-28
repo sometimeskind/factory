@@ -17,7 +17,7 @@ Every PR here needs the operator's approval, and whatever merges here runs on th
 | `local-path/` | rancher/local-path-provisioner, the default StorageClass, on the `local-path` user volume (`/var/mnt/local-path`). One disk, no replication: only rebuildable data goes there |
 | `ci-runner/` | homelab's Validate runner, each job in its own pod (below) |
 | `factory-agent/` | The read-only account of the factory's runs (below) |
-| `factory-runs/` | The namespace of the factory's run pods, defined there and nowhere else, and each stage's egress proxy (below). No run starts in it yet (homelab#3913) |
+| `factory-runs/` | The namespace of the factory's run pods, defined there and nowhere else, each stage's egress proxy, and the policies that make the proxy a run's exit (below). No run starts in it yet (homelab#3913) |
 | `grafana-gate/` | The Grafana gate of the factory's run pods, in a namespace of its own (below) |
 | `host-stack/` | silhouette's own metrics and logs: VictoriaMetrics, VictoriaLogs and a Grafana (below) |
 
@@ -45,7 +45,7 @@ Every PR here needs the operator's approval, and whatever merges here runs on th
   - The runner's ServiceAccount may manage pods, Jobs and Secrets in `ci-runner` only.
 - **Egress is open**, as on pilot: no NetworkPolicy selects these pods. silhouette's CNI is Cilium
   ([`infra/silhouette/`](../../infra/silhouette/README.md)), which enforces one where it exists.
-  The policies of the factory's run pods are homelab#4356.
+  The factory's run pods [have them](#what-a-run-pod-can-reach-homelab4356).
 - **Cutover** is a homelab PR: Validate's `runs-on: [self-hosted, silhouette]` plus `container:`.
 
 ## The factory's read account (homelab#4349)
@@ -69,8 +69,8 @@ ClusterRole `factory-agent-read` and nothing else. The deploy check of a merge t
 
 `factory-runs/` holds the namespace `factory-runs` and one egress proxy for each stage that has an
 allowlist. The proxy is an HTTP proxy that tunnels (CONNECT) to the destinations on its stage's
-list and refuses and counts everything else. **No run starts here yet** (homelab#3913), and until
-homelab#4356 adds the policies, nothing holds a pod to its proxy: egress is open.
+list and refuses and counts everything else. [Policies](#what-a-run-pod-can-reach-homelab4356) hold a
+run's pod to it. **No run starts here yet** (homelab#3913).
 
 - **A run finds its proxy** at a fixed Service address, so it needs no DNS. The proxy resolves the
   names. The addresses are in 10.96.0.0/24, the part of the service range that Kubernetes hands
@@ -97,14 +97,49 @@ homelab#4356 adds the policies, nothing holds a pod to its proxy: egress is open
   connections.
 - **Not reachable from here yet**: the pods have IPv4 only, and some lists name the home cluster's
   API server by its IPv6 address. The first stage that runs here settles that (homelab#3913).
-- **A new stage** gets a directory under `stages/` with its list and the next free address, a line in
-  `factory-runs/kustomization.yaml` and a row above.
+- **A new stage** gets a directory under `stages/` with its list, the next free address and its name
+  in the policy's patch, a line in `factory-runs/kustomization.yaml` and a row above.
   `factory/orchestrator/tests/test_factory_silhouette_egress_proxies.py` fails when a stage has no
   list, when a list has no proxy, or when a proxy has another stage's list.
 - **A proxy pod** carries `factory.prins.id/proxy: <stage>`, never the two labels of a run. Its log
   has a line for each decision. The counts in its stats file last as long as the pod.
 
-**The images** are built here by `.github/workflows/factory-images.yml` and pulled from GHCR
+### What a run pod can reach (homelab#4356)
+
+Cilium policies in `factory-runs` hold the egress of every pod there that is not a proxy. They go by
+the pod's labels:
+
+| The pod's labels | It may connect to |
+|------------------|-------------------|
+| `factory.prins.id/stage: <stage>` | The pods of that stage's proxy, on 3128 |
+| The same, for a stage in `stages` of `grafana-gate/grafana-gate-policy.toml` | The pods of the [Grafana gate](#the-grafana-gate-homelab4464) too, on 8080 ([why](../../docs/notes/run-pods-reach-the-gate-beside-their-proxy.md)) |
+| No stage, or a stage with no proxy | Nothing |
+| `factory.prins.id/proxy: <stage>` | Anything: a proxy's allowlist is the control. So nothing but a proxy may carry this label |
+
+- **Nothing else is open to a run's pod**: not another stage's proxy, the cluster's API, the LAN, the
+  internet or a DNS resolver. It uses the two fixed addresses, and its proxy resolves the names. A
+  connection that no policy allows times out; it is not refused.
+- **The policies**: `run-egress-default-deny` and `run-egress-grafana-gate` are in
+  `factory-runs/networkpolicy.yaml`. Each stage's `run-egress-<stage>` is
+  `factory-runs/proxy/networkpolicy.yaml` with the name that `stages/<stage>/kustomization.yaml`
+  patches in. What a stage may reach through its proxy is `stages/<stage>/allowlist.txt`, not a policy.
+- **A stage added to the gate's policy** is added to `run-egress-grafana-gate` in the same PR.
+- **What starts a run** sets `factory.prins.id/stage` beside `factory.prins.id/run`
+  ([the two labels](#the-grafana-gate-homelab4464)). A pod without the stage label, an `agy` run's
+  included, has no exit at all.
+- `factory/orchestrator/tests/test_factory_silhouette_egress_policies.py` fails when a run pod may
+  reach anything more, when a pod with no stage may reach anything, or when a stage has a proxy and
+  no policy.
+
+The policies, one for each stage and the two above:
+
+```
+kubectl --kubeconfig ~/.kube/silhouette.yaml -n factory-runs get ciliumnetworkpolicies
+```
+
+### The images
+
+They are built here by `.github/workflows/factory-images.yml` and pulled from GHCR
 without a secret, so both packages are public:
 
 | Image | Holds |
@@ -178,9 +213,9 @@ holds or mounts the token.
 
 - **A run pod reaches it** at `http://10.96.0.64:8080/mcp`, the Service's fixed address, so it needs
   no DNS. No other Service here may take that address.
-- **Only pods of `factory-runs` can connect** (`networkpolicy.yaml`), and only to that port. The
-  policies that are to hold a run pod to its proxy (homelab#4356) have to allow this egress too, to
-  the pods of `grafana-gate` on 8080, or no run reaches the gate.
+- **Only pods of `factory-runs` can connect** (`networkpolicy.yaml`), and only to that port. On their
+  side, `run-egress-grafana-gate` lets out the stages the gate's policy lists
+  ([what a run pod can reach](#what-a-run-pod-can-reach-homelab4356)).
 - **No image is built for it.** The program and its policy are a ConfigMap on a stock Python image,
   and an init container copies the `mcp-grafana` binary out of upstream's image. A change to either
   file rolls the gate, which ends the open sessions: a run then gets a 404 and opens a new one.

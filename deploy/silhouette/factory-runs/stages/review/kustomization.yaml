@@ -19,3 +19,12 @@ patches:
     - op: add
       path: /spec/clusterIP
       value: 10.96.0.88
+- target:
+    kind: CiliumNetworkPolicy
+  patch: |
+    - op: replace
+      path: /spec/endpointSelector/matchLabels/factory.prins.id~1stage
+      value: review
+    - op: replace
+      path: /spec/egress/0/toEndpoints/0/matchLabels/factory.prins.id~1proxy
+      value: review

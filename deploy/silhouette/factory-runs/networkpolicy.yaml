@@ -1,0 +1,44 @@
+---
+# Egress of the run pods (homelab#4356): nothing, but for what another policy here allows. The empty
+# rule turns on default deny and allows no destination, the cluster's DNS included. It holds for
+# every pod that is not a proxy, so also for one with no stage, or with a stage that has no proxy.
+# The proxies stay open: their allowlists are the control.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: run-egress-default-deny
+spec:
+  endpointSelector:
+    matchExpressions:
+    - key: factory.prins.id/proxy
+      operator: DoesNotExist
+  egress:
+  - {}
+---
+# The Grafana gate, for the stages its policy serves (../grafana-gate/grafana-gate-policy.toml,
+# `stages`): the two lists have to be the same. Each stage's way to its own proxy is
+# proxy/networkpolicy.yaml. The port is the pod's: Cilium checks after the Service's translation.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: run-egress-grafana-gate
+spec:
+  endpointSelector:
+    matchExpressions:
+    - key: factory.prins.id/stage
+      operator: In
+      values:
+      - assess
+      - deploy-check
+      - incident
+      - review
+      - work
+  egress:
+  - toEndpoints:
+    - matchLabels:
+        io.kubernetes.pod.namespace: grafana-gate
+        app: grafana-gate
+    toPorts:
+    - ports:
+      - port: "8080"
+        protocol: TCP
