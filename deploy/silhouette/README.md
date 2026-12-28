@@ -43,10 +43,64 @@ Every PR here needs the operator's approval, and whatever merges here runs on th
   - A job pod runs as `runner`, never root, mounts only its runner's workspace volume `work-runner-<n>`, gets
     no service account token, and is held to 6 GB (`job-template.yaml`).
   - The runner's ServiceAccount may manage pods, Jobs and Secrets in `ci-runner` only.
-- **Egress is open**, as on pilot: no NetworkPolicy selects these pods. silhouette's CNI is Cilium
-  ([`infra/silhouette/`](../../infra/silhouette/README.md)), which enforces one where it exists.
-  The factory's run pods [have them](#what-a-run-pod-can-reach-homelab4356).
+- **Egress is an allowlist**: [what a CI job can reach](#what-a-ci-job-can-reach-homelab4622). The
+  factory's run pods have [policies of their own](#what-a-run-pod-can-reach-homelab4356).
 - **Cutover** is a homelab PR: Validate's `runs-on: [self-hosted, silhouette]` plus `container:`.
+
+### What a CI job can reach (homelab#4622)
+
+A job runs the code of homelab's pull requests, dependency updates included. Cilium policies in
+`ci-runner/networkpolicy.yaml` hold the egress of every pod in `ci-runner`:
+
+| Policy | Pods | They may connect to |
+|--------|------|---------------------|
+| `egress-every-pod` | Every pod | The cluster's DNS, and on 443 the GitHub hosts that jobs and runners share |
+| `egress-jobs` | Every pod without the runners' label `app: ci-runner`: the job pods, and any pod nobody thought of | On 443, the other hosts the jobs need |
+| `egress-runners` | The runners | The Kubernetes API, which the container hooks need, and on 443 the GitHub hosts only a runner needs |
+
+- **Nothing else is open**: not the LAN (the home's private gateway included), the node, another pod
+  or, for a job, the Kubernetes API. A connection that no policy allows times out; it is not refused.
+- **The allowlist is the policies' `toFQDNs` lists.** Each host is there once, with what needs it.
+  Cilium learns a host's addresses from the DNS answers a pod gets, so another host on the same
+  address is let through too, and any name can be looked up.
+- **The images** are pulled by the node, not by a pod, so no policy holds them.
+- `factory/orchestrator/tests/test_factory_silhouette_ci_runner_egress.py` fails when a pod is under
+  no policy, when a job pod may connect to the API, the node or a private address, or when a rule
+  allows a destination without naming it.
+
+**When a job needs a new host**, it hangs on the connection and fails with a timeout, and homelab's
+Validate is red:
+
+1. Find the host. The step's log usually names it. If not, the operator reads what Cilium dropped,
+   soon after the failure, since it keeps only the latest flows:
+
+   ```
+   kubectl --kubeconfig ~/.kube/silhouette.yaml -n kube-system exec ds/cilium -c cilium-agent -- hubble observe --namespace ci-runner --verdict DROPPED --last 50
+   ```
+
+   `checkpoint-api.hashicorp.com` there is Terraform's check for a newer version. It is left out on
+   purpose, and no step waits for it.
+2. Add it to `egress-jobs` in a pull request here, with a line on what needs it. A download often
+   redirects to a second host, which needs a line too (`curl -sIL <url>` shows it). A homelab pull
+   request that brings a new host stays red until the one here is merged and synced.
+
+**The way back**, when an allowlist miss blocks homelab: revert the pull request here. This repo's
+own CI runs on GitHub's runners, so these policies can't block it, and egress is as before once
+ArgoCD has synced.
+
+After a sync, the three policies are there and valid:
+
+```
+kubectl --kubeconfig ~/.kube/silhouette.yaml -n ci-runner get ciliumnetworkpolicies
+```
+
+From a pod that isn't a runner, `github.com` prints `open`, and the other two, the home's private
+gateway and a host off the allowlist, time out:
+
+```
+kubectl --kubeconfig ~/.kube/silhouette.yaml -n ci-runner run egress-check --rm -i --restart=Never --image=busybox:1.37 -- \
+  sh -c 'for host in github.com 192.168.11.21 example.com; do nc -zv -w 5 $host 443; done'
+```
 
 ## The factory's read account (homelab#4349)
 
