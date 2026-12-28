@@ -576,6 +576,14 @@ def body_refs(body: str | None, repo: str, issue_repo: str) -> list[int]:
     return list(dict.fromkeys(int(number) for found in lists.finditer(text) for number in one.findall(found.group(1))))
 
 
+def names_chunk(body: str | None, chunk: int, parent: int) -> bool:
+    """Whether an issue's body has the line `Chunk <chunk> of #<parent>.` with nothing else on
+    it: how the assess role marks the sub-issue it files for a chunk of a parent's Order list
+    (roles/assess/AGENTS.md, "A parent with an Order list")."""
+    line = f"Chunk {chunk} of #{parent}."
+    return any(one.strip() == line for one in (body or "").splitlines())
+
+
 def _referenced(body: str | None, closing: Collection[int], repo: str, issue_repo: str) -> list[int]:
     """The issues a PR references, in the order every cap and every "first issue" takes them
     (homelab#4588): those its body names after a keyword, first mention first, then those of
@@ -1213,11 +1221,14 @@ class GitHub:
         digest PR's new pins are (chain.py, #3978). None when GitHub did not answer."""
         return self._pr_files(repo, number)
 
-    def fact_true(self, fact: str, repo: str, number: int) -> bool | None:
+    def fact_true(self, fact: str, repo: str, number: int, chunk: int | None = None) -> bool | None:
         """Whether a wait's GitHub fact is true now (homelab#4176), asked for now: for
-        `issue-closed` the issue is closed, for `pr-merged` the PR is merged. One request, for
-        a fact the repo's read does not settle (reconciler.wait_facts_to_read). None when
-        GitHub did not say, and for any other fact."""
+        `issue-closed` the issue is closed, for `pr-merged` the PR is merged, for
+        `chunk-closed` the issue of the parent's `chunk` is closed (`_chunk_closed`). One
+        request, for a fact the repo's read does not settle (reconciler.wait_facts_to_read).
+        None when GitHub did not say, and for any other fact."""
+        if fact == "chunk-closed":
+            return None if chunk is None else self._chunk_closed(repo, number, chunk)
         if fact == "issue-closed":
             args, states = ["issue", "view", str(number), "--repo", repo, "--json", "state"], {"CLOSED": True, "OPEN": False}
         elif fact == "pr-merged":
@@ -1234,6 +1245,24 @@ class GitHub:
         except (ValueError, AttributeError):
             return None
         return states.get(str(state).upper())
+
+    def _chunk_closed(self, repo: str, parent: int, chunk: int) -> bool | None:
+        """Whether a sub-issue of the parent that carries the chunk's line (`names_chunk`) is
+        closed, as completed or as not planned (homelab#4675). False while the chunk is not
+        filed or its issue is open. REST lists the sub-issues with their bodies, and a parent
+        has at most a hundred: one request. None when GitHub did not answer."""
+        done = self._run(["api", f"repos/{repo}/issues/{parent}/sub_issues?per_page=100"])
+        if done.returncode != 0:
+            return None
+        try:
+            subs = json.loads(done.stdout)
+        except ValueError:
+            return None
+        with self._lock:
+            self.rest_calls += 1
+        if not isinstance(subs, list):
+            return None
+        return any(isinstance(sub, dict) and sub.get("state") == "closed" and names_chunk(sub.get("body"), chunk, parent) for sub in subs)
 
     def issue_comments(self, repo: str, number: int) -> list[Comment]:
         """An issue's comments as they are now, oldest first, whoever wrote them: the caller

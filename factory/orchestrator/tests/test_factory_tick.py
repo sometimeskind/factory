@@ -732,9 +732,9 @@ class Facts(FakeGitHub):
         super().__init__(issues)
         self.answers, self.facts = answers or {}, []
 
-    def fact_true(self, fact, repo, number):
-        self.facts.append((fact, repo, number))
-        return self.answers.get((fact, repo, number))
+    def fact_true(self, *fact):
+        self.facts.append(fact)
+        return self.answers.get(fact)
 
 
 def waiting_board(*facts):
@@ -765,6 +765,20 @@ def test_a_fact_the_read_lacks_is_asked_for_and_wakes_only_on_githubs_yes(tmp_pa
     assert silent.facts == [("pr-merged", MUSIC, 9)] and board.writes == []
     merged_now = Facts([issue(101)], answers={("pr-merged", MUSIC, 9): True})
     assert asyncio.run(tick(config("write"), merged_now, board, NOW, tmp_path / "seen.json")) == 0
+    assert board.writes == [woken(fact)]
+
+
+def test_a_chunk_the_read_lacks_is_asked_for_and_wakes_its_wait(tmp_path):
+    # homelab#4675: the parent is not in the read. A parent GitHub does not answer for wakes
+    # nothing and fails no pass.
+    fact = {"fact": "chunk-closed", "repo": HOMELAB, "number": 300, "chunk": 2}
+    asked = ("chunk-closed", HOMELAB, 300, 2)
+    board = waiting_board(fact)
+    silent = Facts([issue(101)])
+    assert asyncio.run(tick(config("write"), silent, board, NOW, tmp_path / "seen.json")) == 0
+    assert silent.facts == [asked] and board.writes == []
+    closed_now = Facts([issue(101)], answers={asked: True})
+    assert asyncio.run(tick(config("write"), closed_now, board, NOW, tmp_path / "seen.json")) == 0
     assert board.writes == [woken(fact)]
 
 

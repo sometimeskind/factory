@@ -80,11 +80,15 @@ each sub-issue's state and close time in the same query, and "began" is the asse
 newest claim (its close when the board lists none), so no state is kept for it. A parent
 never assessed gets `new`; a closed, parked or untrusted one gets nothing. A dated assess
 item whose wait named facts (`waits_on`, homelab#4176) is woken with the reason
-`waited-fact`, due at once, when an issue it names is closed (`issue-closed`) or a PR it
-names is merged (`pr-merged`), the facts in its `woken_by` (`reconciler.decide_waits`); a
+`waited-fact`, due at once, when an issue it names is closed (`issue-closed`), a PR it
+names is merged (`pr-merged`) or the issue of a parent's chunk it names is closed
+(`chunk-closed`, homelab#4675: a closed sub-issue of the parent, completed or not planned,
+with the line `Chunk <chunk> of #<parent>.` in its body; a chunk not filed yet can be
+waited for), the facts in its `woken_by` (`reconciler.decide_waits`); a
 fact its `woken_by` has wakes nothing again, an item a run holds is left alone, and the
 board wakes `pr-live` and `item-closed` itself. A fact the pass's read lacks (closed or
-merged before the window, or an issue of a repo whose issues are not read) costs one `gh`
+merged before the window, an issue of a repo whose issues are not read, or a chunk of a
+parent with a sub-issue closed before the window) costs one `gh`
 request a pass while it waits; one on a repo the reconciler does not read, or that GitHub
 does not answer, wakes nothing, and the item's date stays the fallback. A closed issue
 gets no assess item (#3750): the assess role's own rule gives it the outcome `none`. An

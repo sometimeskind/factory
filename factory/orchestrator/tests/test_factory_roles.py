@@ -852,6 +852,21 @@ def test_assess_names_the_facts_a_wait_waits_for():
     assert "with `waited-fact`, `fields.woken_by` names those that came true" in have
 
 
+def test_assess_names_a_parent_s_chunk_a_wait_waits_for():
+    """homelab#4675: a wait for a chunk of a parent's Order list, filed or not, names
+    `chunk-closed` with the parent and the chunk; a chunk closed as not planned wakes it too,
+    and the woken run judges what follows."""
+    text = (DEFINITION / "roles" / "assess" / "AGENTS.md").read_text()
+    steps = text.split("## Steps", 1)[1].split("\n## ", 1)[0]
+    waiting = " ".join(steps.split("8. **Is it only waiting?**", 1)[1].split("\n9. ", 1)[0].split())
+    assert "one of five facts" in waiting
+    assert "Name `chunk-closed` when the issue waits for a chunk of a parent, whether the chunk is filed yet or not" in waiting
+    assert "`Chunk <n> of #<parent>.` is closed, as completed or as not planned" in waiting
+    assert "After a chunk closed as not planned, what the issue waited for won't come" in waiting
+    result = " ".join(text.split("\n## The result\n", 1)[1].split())
+    assert '`{"fact": "chunk-closed", "repo": "<owner/repo>", "number": <parent>, "chunk": <n>}`' in result
+
+
 def test_a_helm_sourced_application_is_live_by_its_chart():
     """homelab#3394: a Helm-sourced Application syncs to a chart version, which the board
     refuses as a `revision`; the role names `chart` for it, in step 3 and in the close."""

@@ -2107,6 +2107,43 @@ def test_the_boards_own_facts_are_not_asked_for(tmp_path):
     assert gh.calls == []
 
 
+def sub(body, state="closed", reason="completed"):
+    """A sub-issue as REST lists it under its parent."""
+    return {"number": 9101, "state": state, "state_reason": reason if state == "closed" else None, "body": body}
+
+
+CHUNK_2 = "Chunk 2 of #9100.\n\n## Intent\n\nMade up.\n"
+
+
+@pytest.mark.parametrize(
+    ("subs", "true"),
+    [
+        ([], False),
+        ([sub("Chunk 1 of #9100.\n")], False),
+        ([sub(CHUNK_2, state="open")], False),
+        ([sub("Chunk 1 of #9100.\n"), sub(CHUNK_2)], True),
+        ([sub(CHUNK_2, reason="not_planned")], True),
+        # The line may come after another, with GitHub's line ends.
+        ([sub("Made up.\r\nChunk 2 of #9100.\r\n\r\nMore.")], True),
+        # Another chunk, another parent, and words that are not the line.
+        ([sub("Chunk 22 of #9100."), sub("Chunk 12 of #9100."), sub("Chunk 2 of #91001."), sub("Waits for Chunk 2 of #9100.")], False),
+        ([sub(None), "odd"], False),
+    ],
+    ids=["none-filed", "not-filed", "open", "completed", "not-planned", "a-later-line", "another-chunk", "no-body"],
+)
+def test_a_chunks_fact_is_read_from_the_parents_sub_issues(tmp_path, subs, true):
+    gh = OneAnswerGh(json.dumps(subs))
+    hub = GitHub(tmp_path / "cache.json", gh)
+    assert hub.fact_true("chunk-closed", HOMELAB, 9100, 2) is true
+    assert gh.calls == [["api", f"repos/{HOMELAB}/issues/9100/sub_issues?per_page=100"]]
+    assert hub.rest_calls == 1
+
+
+@pytest.mark.parametrize("gh", [OneAnswerGh(returncode=1), OneAnswerGh("not json"), OneAnswerGh('{"message": "made up"}')])
+def test_a_parent_that_cant_be_read_settles_no_chunk(tmp_path, gh):
+    assert GitHub(tmp_path / "cache.json", gh).fact_true("chunk-closed", HOMELAB, 9100, 2) is None
+
+
 # ---- the branches (homelab#4202) ----
 
 RETRY, LEFTOVER, EARLIER = "1" * 40, "2" * 40, "3" * 40
