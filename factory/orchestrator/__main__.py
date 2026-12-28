@@ -786,7 +786,11 @@ async def tick(
         actions += decide_orphans(issues, prs, items, assessments, operator_items, actions, cfg, chained=chained)
     # The day's health and digest items, by the clock (homelab#3975).
     actions += decide_daily(items, cfg, now)
-    actions += verdicts.decide_tripwire(prs, items, cfg)
+    # A success with no record in this read has its review looked for further back on the board
+    # before it trips (homelab#4634); a failed older read trips, and fails the pass.
+    tripped, trip_errors = await verdicts.tripwire(prs, items, cfg, board, github, now)
+    actions += tripped
+    read_errors += trip_errors
     # A page soon after a factory merge in its namespace gets the merge as a lead (#3475,
     # #3697), and so does one soon after the operator's apply (homelab#4571). The manifests are
     # read only once the board lists a page: until then no route is needed. A PR applied after

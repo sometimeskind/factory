@@ -59,13 +59,19 @@ several did) trips it. The reconciler then sets the board's pause and writes an 
 pause first, so a refused item still leaves the factory paused). It trips once per commit:
 while an item with that key is open, or closed within the item lookback, nothing is decided.
 It does not prevent a forged verdict; it makes one visible. A mechanical success is its own
-record: the tripwire recomputes the rule from the same read. Its limits: a success is seen at
-the next full read of the repo, up to `full_read_minutes` later; a PR that stays on one head
-past the item lookback outlives its record, and trips; and so does every recent verdict
-after the board's database is restored from before it.
+record: the tripwire recomputes the rule from the same read. A PR that stays on one head past
+the item lookback outlives its record in that read, so before the tripwire trips on a PR opened
+before the lookback, `tripwire` reads the board again from when the PR was opened, and a passing
+review found there stands behind the success (homelab#4634). That read is made in every pass
+while the PR stays so. Its limits: a success is seen at the next full read of the repo, up to
+`full_read_minutes` later; an older read that fails counts as no review found, and trips; and so
+does every recent verdict after the board's database is restored from before it.
 """
 
+import asyncio
 import re
+from collections.abc import Collection
+from datetime import datetime
 from typing import Any, Protocol
 
 from . import attestations
@@ -351,6 +357,48 @@ def decide_tripwire(prs: list[PullRequest], pipeline_items: list[dict[str, Any]]
             Action("tripwire", pr.repo, pr.number, ("unmatched-verdict",), subject="pr", head=pr.head_sha, item=item, item_key=key)
         )
     return actions
+
+
+class PastItems(Protocol):
+    async def list_pipeline_items(self, closed_since: str | None = None) -> list[dict[str, Any]]: ...
+
+
+class PatchIds(Protocol):
+    def read_patch_ids(self, pr: PullRequest, heads: Collection[str]) -> PullRequest: ...
+
+
+async def tripwire(
+    prs: list[PullRequest], pipeline_items: list[dict[str, Any]], cfg: Config, board: PastItems, github: PatchIds, now: datetime
+) -> tuple[list[Action], list[str]]:
+    """`decide_tripwire`, with a look further back before it trips (homelab#4634): a PR open on
+    one head longer than the item lookback outlives its review in the pass's read of the board.
+    Returns the actions and the errors.
+
+    The board is read again from when the oldest PR that would trip was opened: every review of
+    a PR closed after that, the one of a carried pass included. Only the reviews are taken from
+    that read: an old tripwire item does not keep a new one back. Nothing more is read while
+    nothing trips, or for a PR opened within the lookback, whose reviews the pass has. When the
+    read fails, it trips as before and the failure is an error of the pass."""
+    actions = decide_tripwire(prs, pipeline_items, cfg)
+    tripped = {(action.repo, action.number) for action in actions}
+    edge = now - cfg.item_lookback
+    older = [pr for pr in prs if (pr.repo, pr.number) in tripped and pr.created_at is not None and pr.created_at < edge]
+    if not older:
+        return actions, []
+    try:
+        past = await board.list_pipeline_items(min(pr.created_at for pr in older if pr.created_at).isoformat())
+    except Exception as exc:  # noqa: BLE001 - the board's refusal is the message
+        return actions, [f"tripwire: older reviews not read: {str(exc)[:200]}"]
+    reviews = [item for item in past if item.get("kind") == "review"]
+    backed = set()
+    for pr in older:
+        if behind(pr, reviews, cfg) is None and _pass_unread(reviews, pr):
+            # A pass a rebase kept: the read has no patch ID of a head only an old review names.
+            heads = review_heads(reviews, pr.repo).get(pr.number, set())
+            pr = await asyncio.to_thread(github.read_patch_ids, pr, heads)
+        if behind(pr, reviews, cfg) is not None:
+            backed.add((pr.repo, pr.number))
+    return [action for action in actions if (action.repo, action.number) not in backed], []
 
 
 def _same(state: str, description: str, there: tuple[str | None, str | None] | None) -> bool:

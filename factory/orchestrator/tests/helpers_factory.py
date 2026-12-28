@@ -246,7 +246,10 @@ class FakeSchemas:
 
 
 class FakeBoard:
-    def __init__(self, pipeline=(), assessments=(), operator=(), refuse=(), refuse_heartbeat=False, items=None, refuse_report=None):
+    def __init__(self, pipeline=(), assessments=(), operator=(), refuse=(), refuse_heartbeat=False, items=None, refuse_report=None, older=()):
+        # Closed items `list_pipeline_items` answers only when asked from their close or before
+        # it (homelab#4634). `older` in `refuse`: every read after the first is refused.
+        self.older = list(older)
         # The issue reports asked for, as (repos, issues) (homelab#4338); `refuse_report` is
         # the board's message when it refuses each.
         self.issue_reports, self.refuse_report = [], refuse_report
@@ -270,7 +273,11 @@ class FakeBoard:
 
     async def list_pipeline_items(self, closed_since=None):
         self.closed_since.append(closed_since)
-        return self.pipeline
+        if "older" in self.refuse and len(self.closed_since) > 1:
+            raise RuntimeError("the board refused the read")
+        return self.pipeline + [
+            item for item in self.older if datetime.fromisoformat(closed_since) <= datetime.fromisoformat(item["closed_at"])
+        ]
 
     async def get_item(self, item_id):
         self.item_reads.append(item_id)
