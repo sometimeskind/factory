@@ -12,7 +12,10 @@ would be started on and its seat, or the gate that stops it. The same pass sends
 status (`report_status`, homelab#4121): its time, the usage reading, the decision and each
 running seat's counts; a failed call is an `event=error` line and nothing more. A pass in the
 reconciler's `write` mode also sends the board every open issue with its state
-(`report_issues`, homelab#4338, issue_state.py), on the same terms. A pass that reads the board
+(`report_issues`, homelab#4338, issue_state.py), on the same terms, and last asks it to lift an
+incident's pause (`lift_incident_pause`, homelab#4673): one `event=incident-pause` line per
+incident that still waits, every pass, with its failing checks, and one when the pause was
+lifted. A pass that reads the board
 leaves `closes-on.json` in the state directory: the operator's items closed on a declared fact
 and the `closes_on` mismatches (closes_on.py, homelab#4586). In `run` mode a start adds one
 `event=start` line: the run's ID and how the claim and the start went; and a run that ended
@@ -684,6 +687,29 @@ async def _report_issues(
         _line(event="error", error=json.dumps(f"{said} ({', '.join(at[:5])})" if at else said))
 
 
+async def _lift_incident_pause(board: Board) -> None:
+    """Ask the board to lift an incident's pause (homelab#4673). The board judges the checks and
+    lifts no pause of the operator's or the reconciler's; the reconciler only logs the answer: one
+    line for each incident that waits, with its failing checks, or one for the pause that was
+    lifted. A failed or refused call is one `event=error` line and the pause stays: it is no error
+    of the pass, which would stop the dispatch and the merges the fix needs."""
+    try:
+        answer = await board.lift_incident_pause()
+        status = answer["status"]
+        if status == "waiting":
+            # An incident whose own checks all hold may wait for another one in the pause.
+            waiting = [(entry["incident"], ",".join(entry["failing"]) or "none") for entry in answer["incidents"]]
+            for incident, failing in waiting:
+                _line(event="incident-pause", does="waiting", incident=incident, failing=failing)
+        elif status == "lifted":
+            _line(event="incident-pause", does="lifted", incidents=",".join(entry["incident"] for entry in answer["was"]["incidents"]))
+        elif status not in ("not-paused", "not-an-incidents"):
+            raise RuntimeError(f"answered {status!r}")
+    except Exception as exc:  # noqa: BLE001 - the board's refusal is the message
+        first = (str(exc).splitlines() or [""])[0]
+        _line(event="error", error=json.dumps(f"incident-pause: lift_incident_pause: {type(exc).__name__}: {first[:200]}"))
+
+
 def _awaiting_approval(items: list[dict]) -> dict[str, tuple[int, ...]]:
     """The PRs with an open pr-approve item, by repo, in number order."""
     found: dict[str, set[int]] = {}
@@ -915,6 +941,11 @@ async def tick(
         except Exception as exc:  # noqa: BLE001 - the board's refusal is the message
             errors.append(f"heartbeat: {str(exc)[:200]}")
             _line(event="error", error=json.dumps(errors[-1]))
+    # After every other write of the pass, so a pause the tripwire set in it has taken over an
+    # incident's before the lift is asked. Whatever `errors` has: a pass with errors starts and
+    # merges nothing, and the next one sets a pause that failed here before it asks again.
+    if cfg.mode == "write":
+        await _lift_incident_pause(board)
     _line(
         event="tick",
         sha=os.environ.get("FACTORY_SHA", "unknown"),

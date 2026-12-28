@@ -270,6 +270,9 @@ class FakeBoard:
         # The items `get_item` answers, by ID, and the IDs it was asked for (#3746). An ID in
         # `refuse` is refused.
         self.items, self.item_reads = dict(items or {}), []
+        # What `lift_incident_pause` answers, an Exception raised; and for each call, how many
+        # writes the board had taken before it, by kind (homelab#4673).
+        self.lift, self.lifts = {"status": "not-paused"}, []
 
     async def list_pipeline_items(self, closed_since=None):
         self.closed_since.append(closed_since)
@@ -324,6 +327,19 @@ class FakeBoard:
         self.calls.append("pause")
         self.pauses.append(reason)
         return {"status": "paused"}
+
+    def written(self):
+        """How many writes of each kind the board has taken so far, the lift aside."""
+        return {
+            "stage": len(self.writes), "operator": len(self.operator_writes), "closes": len(self.closes), "pauses": len(self.pauses),
+            "reports": len(self.issue_reports), "heartbeats": self.heartbeats,
+        }
+
+    async def lift_incident_pause(self):
+        self.lifts.append(self.written())
+        if isinstance(self.lift, Exception):
+            raise self.lift
+        return self.lift
 
     async def record_lead(self, item_id, lead):
         if "lead" in self.refuse:
