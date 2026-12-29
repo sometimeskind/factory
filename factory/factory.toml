@@ -322,8 +322,10 @@ mode = "run"
 # (FACTORY_BOARD_ALERT_STAGE in homelab's kubernetes/factory-board/).
 # approver since homelab#4574. It has an item only while a row of the tool gateway's policy
 # table says `approver`.
+# postmortem since homelab#4726. The board writes its item when a run closes an incident, and
+# ranks it last in the queue.
 # health is defined and not listed yet (homelab#4674).
-switched_on = ["deploy-check", "review", "assess", "work", "plan", "incident", "approver"]
+switched_on = ["deploy-check", "review", "assess", "work", "plan", "incident", "approver", "postmortem"]
 # Nothing starts while pilot has less memory available than this.
 memory_floor_mb = 1536
 # At most this many starts in any hour, of every stage but deploy-check. Since #3240 the usage

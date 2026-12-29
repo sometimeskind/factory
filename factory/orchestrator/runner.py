@@ -32,7 +32,8 @@ and the run's record keeps the one it started with, which its end is read by.
    PR references with their trusted comments, read here with `core`'s `gh`, and for a deploy check why its release is
    refused, from the merged PR as `gh` reads it, #3657; for an assess run the probes of its
    issue's latest closed `work` item with its PR's merge time, #3680; for a health run the
-   pre-step's files of its item's day, homelab#4674) and hand it on stdin to
+   pre-step's files of its item's day, homelab#4674; for a postmortem run the incident item it
+   looks back at, read in step 1 with the run's token, homelab#4726) and hand it on stdin to
    `sudo -n /usr/local/libexec/factory/factory-run start <run> <cap> <yes|no>`, the one
    command `core` may run as root without a password (`ucore/factory/factory-run.sh`). The
    wrapper checks every argument, unpacks the kit as `factory` into
@@ -164,6 +165,7 @@ from . import (
     git_read,
     health,
     incidents,
+    postmortems,
     result_check,
     ticket_caps,
     tickets,
@@ -183,7 +185,7 @@ from .secret import Secret
 from .tokens import GitHubToken, Mint
 
 # The run ID as new_run_id makes it; the wrapper checks the same shape.
-RUN_ID = re.compile(r"(assess|work|review|deploy-check|plan|incident|approver|retro|health|digest)-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6}")
+RUN_ID = re.compile(r"(assess|work|review|deploy-check|plan|incident|approver|postmortem|retro|health|digest)-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6}")
 WRAPPER = Path("/usr/local/libexec/factory/factory-run")
 # Where a run's directory is, as the unit sees it (the wrapper's RUNS).
 FACTORY_RUNS = "/var/home/factory/runs"
@@ -944,6 +946,7 @@ def kit(
     handoff: str | None = None,
     pages: dict[str, Any] | None = None,
     prestep: dict[str, bytes] | None = None,
+    incident: dict[str, Any] | None = None,
 ) -> bytes:
     """The files a run starts from, as a tar for the wrapper's stdin. They are unpacked into
     the run's `kit/`, which the unit mounts read-only, so the agent can't change its own
@@ -961,10 +964,11 @@ def kit(
     (homelab#3693): the ticket's latest handoff note, as `handoff.md`. `pages` is for an incident run:
     the other pages, as `incidents.json` (incidents.py). `prestep` is for a health run: the
     pre-step's files of its item's day, by name, under `prestep/`, which is there even when it
-    is empty (health.py). A manifest that says whether the run is a dry run (`dry_run`) has it
-    in `check/dry-run.json` too, which the result check reads. Every kit has the
-    egress hooks' script and the critical namespaces they read (none: every read counts as
-    critical)."""
+    is empty (health.py). `incident` is for a postmortem run: the incident item it looks back
+    at, as the board answered it, as `incident.json` (postmortems.py). A manifest that says
+    whether the run is a dry run (`dry_run`) has it in `check/dry-run.json` too, which the
+    result check reads. Every kit has the egress hooks' script and the critical namespaces they
+    read (none: every read counts as critical)."""
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w") as archive:
         _add(archive, "manifest.json", json.dumps(manifest, indent=1).encode())
@@ -1011,6 +1015,8 @@ def kit(
             _add_dir(archive, health.KIT_DIR)
             for name in sorted(prestep):
                 _add(archive, f"{health.KIT_DIR}/{name}", prestep[name])
+        if incident is not None:
+            _add(archive, postmortems.KIT_FILE, json.dumps(incident, indent=1).encode())
         if issues is not None:
             _add_dir(archive, "issues")
             for name in sorted(issues):
@@ -1194,6 +1200,18 @@ class SystemdRunner:
         since = (datetime.now(UTC) - self._cfg.item_lookback).isoformat()
         return incidents.others(await self._pipeline_items(since), item)
 
+    async def _incident(self, board: RunBoard, item: dict[str, Any]) -> dict[str, Any]:
+        """The incident item a postmortem run's own item names, read with the run's token
+        (homelab#4726). Raises when the item names none or the board answers another: the run is
+        then not started, since it would audit nothing."""
+        named = postmortems.incident_of(item)
+        if named is None:
+            raise RunnerError(f"item {item.get('id')} names no incident to look back at")
+        found = await board.get_item(named)
+        if found.get("id") != named:
+            raise RunnerError(f"get_item answered {found.get('id')}, not {named}")
+        return found
+
     async def start(self, run: Run) -> bool:
         stage = run.item["kind"]
         if not RUN_ID.fullmatch(run.run_id) or not run.run_id.startswith(f"{stage}-"):
@@ -1207,6 +1225,7 @@ class SystemdRunner:
             # refuses my_issue_items for it, and its kit has no `issue-items.json` (homelab#4143).
             reads = stage in READS_ISSUE_ITEMS and run.item.get("subject") is not None
             issue_items = await board.my_issue_items() if reads else None
+            incident = await self._incident(board, item) if stage == postmortems.STAGE else None
         if item.get("id") != run.item["id"]:
             raise RunnerError(f"my_item answered {item.get('id')}, not {run.item['id']}")
         ticket = tickets.of(self._tickets, run.item)
@@ -1226,17 +1245,18 @@ class SystemdRunner:
         # (homelab#3693).
         if ticket is not None and ticket.get("home"):
             try:
-                return await self._start_in(run, item, issue_items, role, schema, ticket)
+                return await self._start_in(run, item, issue_items, role, schema, ticket, incident)
             except RunnerError as exc:
                 # The parked directory is gone or held (a rebuilt pilot, a start that died):
                 # the ticket begins again, and its branch comes from the remote.
                 _line(event="error", error=json.dumps(f"run {run.run_id}: not resumed, started fresh: {self._scrub(str(exc), run.run_id)[:200]}"))
                 ticket = {key: value for key, value in ticket.items() if key not in ("home", "session_id")}
                 tickets.keep(self._tickets, ticket)
-        return await self._start_in(run, item, issue_items, role, schema, None if ticket is None else ticket)
+        return await self._start_in(run, item, issue_items, role, schema, None if ticket is None else ticket, incident)
 
     async def _start_in(
-        self, run: Run, item: dict[str, Any], issue_items: Any, role: Path, schema: dict[str, Any], ticket: dict[str, Any] | None
+        self, run: Run, item: dict[str, Any], issue_items: Any, role: Path, schema: dict[str, Any], ticket: dict[str, Any] | None,
+        incident: dict[str, Any] | None,
     ) -> bool:
         """Start the run: in its ticket's parked directory when the ticket has one, with the
         ticket's session when it has one and the ticket's arm is `resume` (homelab#3693), else
@@ -1374,7 +1394,7 @@ class SystemdRunner:
             manifest["dry_run"] = self._cfg.health_dry_run
         packed = kit(
             manifest, item, agent, role, schema, issues, issue_items,
-            mcp, self.critical_namespaces(), refused, probes, handoff, pages, prestep,
+            mcp, self.critical_namespaces(), refused, probes, handoff, pages, prestep, incident,
         )
         secrets = self._secrets / run.run_id
         # The run's credentials by the name each has in the run, a unit's and a pod's alike. The

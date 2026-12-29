@@ -367,7 +367,7 @@ def test_a_run_has_only_the_secrets_it_has_files_for(api, pods, given, secrets):
         {"image": "ghcr.io/sometimeskind/factory-run:latest"},
         {"image": "example.com/other@sha256:" + "a" * 64},
         {"run_id": "work-1"},
-        {"run_id": "postmortem-20261228T120000Z-abc123"},
+        {"run_id": "merge-20261228T120000Z-abc123"},
         {"cap_minutes": 0},
         {"kit": b""},
         {"kit": b"x" * (runner.KIT_MAX_BYTES + 1)},

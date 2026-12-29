@@ -15,6 +15,7 @@ resources:
 - stages/health
 - stages/incident
 - stages/plan
+- stages/postmortem
 - stages/retro
 - stages/review
 - stages/work

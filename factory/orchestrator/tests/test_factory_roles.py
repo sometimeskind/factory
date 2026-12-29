@@ -1029,8 +1029,9 @@ def test_six_stages_may_ask_for_the_web_and_deploy_check_alone_for_an_action():
     """homelab#4576: every stage that runs an agent on work of its own may ask the gateway for
     a page or a search, and none but deploy-check gained an action by it."""
     stages = config.load().stages
-    # A health run judges by the cluster alone (homelab#4674), and its stage has no gateway.
-    assert set(ROLES) - set(WEB_ROLES) == {"approver", "health"}
+    # A health run judges by the cluster alone (homelab#4674) and a postmortem run judges what the
+    # gateway granted (homelab#4726): neither stage has the gateway.
+    assert set(ROLES) - set(WEB_ROLES) == {"approver", "health", "postmortem"}
     for role in WEB_ROLES:
         assert stages[role].gateway is True
         permissions = settings(role)["permissions"]

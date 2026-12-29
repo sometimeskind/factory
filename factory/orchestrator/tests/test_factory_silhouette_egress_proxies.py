@@ -99,9 +99,10 @@ def test_each_list_names_its_stage(stage):
     assert list_of(stage).startswith(f"# The {stage} stage's allowlist ")
 
 
-@pytest.mark.parametrize("stage", ["assess", "health"])
+@pytest.mark.parametrize("stage", ["assess", "health", "postmortem"])
 def test_a_stage_that_reads_the_cluster_reaches_its_api_server(stage):
-    """homelab#4674: a health run has read-only kubectl, as an assess run has."""
+    """homelab#4674, homelab#4726: a health and a postmortem run have read-only kubectl, as an
+    assess run has."""
     assert tomllib.loads((ROOT / "factory" / "stages" / stage / "stage.toml").read_text())["kubectl"] is True
     assert "[fd00:0:0:11::32]:6443" in list_of(stage).splitlines()
 

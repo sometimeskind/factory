@@ -1,0 +1,41 @@
+# The postmortem stage (homelab#4726, chunk 3 of homelab#4569; docs/README.md, "A postmortem
+# run"). Read by factory/orchestrator/config.py, which refuses a key it does not know. The stage
+# is started only while factory.toml's [dispatcher] switched_on lists it, and only on an item the
+# board wrote: one for each incident a run closed.
+# The role that does the work is factory/roles/postmortem/.
+
+# Minutes a run may take, as an incident run's: it reads the same things, after the fact. The
+# board ends the claim ten minutes after it.
+cap_minutes = 40
+
+# The run reads the cluster with factory's read-only kubeconfig (ServiceAccount
+# kube-system/factory-agent): its unit checks the kubeconfig before the agent starts.
+kubectl = true
+
+# The run reads Prometheus, alert state and Loki through the Grafana gate, an MCP
+# server (#3275, docs/README.md "Grafana in a run"): what the records say is checked there.
+grafana = true
+
+# No `gateway`: the run judges what the tool gateway granted and asks nothing of it. The stage's
+# egress allowlist leaves the gateway out too (homelab#4589).
+
+# Where a run sits while it holds its claim (see stages/assess/stage.toml). The board never makes
+# a postmortem urgent, and nothing waits on one: one normal seat.
+[[seats]]
+name = "yaounde"
+type = "normal"
+
+# The run's GitHub token, minted per run and narrowed to these. Every listed repo, since an
+# incident's cause and its fix may be in any of them. Issues write for the issue script
+# (roles/postmortem/issue.py), and no other write: a lesson is a follow-up in an issue, never a
+# commit. The same set as the incident stage's.
+[token]
+repos = "all"
+
+[token.permissions]
+issues = "write"
+contents = "read"
+pull_requests = "read"
+actions = "read"
+checks = "read"
+statuses = "read"

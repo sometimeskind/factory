@@ -1,0 +1,185 @@
+{
+  "board": {
+    "commit": "0b1f20b645ec2fa904b22a2b9f42fd0a403d5425",
+    "pydantic": "2.14.4",
+    "repo": "sometimeskind/factory-board"
+  },
+  "close": {
+    "$defs": {
+      "Capability": {
+        "description": "What a stage's role may be given and a run did not have. A fixed list, so the wants\nof many runs can be counted.",
+        "enum": [
+          "metrics",
+          "library-docs",
+          "web",
+          "run-code",
+          "render",
+          "cluster",
+          "music",
+          "other-repos",
+          "subagents",
+          "github",
+          "other"
+        ],
+        "title": "Capability",
+        "type": "string"
+      },
+      "Friction": {
+        "additionalProperties": false,
+        "description": "One thing in the code or the tooling that cost a run (homelab#3579): not a\ncapability it lacked (that is `Want`), and not the item's own task. The board stores\nit; the operator and the retro stage read the count over many runs.",
+        "properties": {
+          "cost": {
+            "$ref": "#/$defs/FrictionCost"
+          },
+          "kind": {
+            "$ref": "#/$defs/FrictionKind"
+          },
+          "where": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Where",
+            "type": "string"
+          },
+          "why": {
+            "maxLength": 300,
+            "minLength": 1,
+            "title": "Why",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "where",
+          "cost",
+          "why"
+        ],
+        "title": "Friction",
+        "type": "object"
+      },
+      "FrictionCost": {
+        "enum": [
+          "minutes",
+          "wrong-turn"
+        ],
+        "title": "FrictionCost",
+        "type": "string"
+      },
+      "FrictionKind": {
+        "enum": [
+          "slow",
+          "misleading",
+          "flaky",
+          "toil",
+          "bug-seen"
+        ],
+        "title": "FrictionKind",
+        "type": "string"
+      },
+      "Ticket": {
+        "additionalProperties": false,
+        "description": "The issue an operator item belongs to.",
+        "properties": {
+          "number": {
+            "exclusiveMinimum": 0,
+            "maximum": 2147483647,
+            "title": "Number",
+            "type": "integer"
+          },
+          "repo": {
+            "maxLength": 140,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$",
+            "title": "Repo",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo",
+          "number"
+        ],
+        "title": "Ticket",
+        "type": "object"
+      },
+      "Want": {
+        "additionalProperties": false,
+        "description": "One capability a run did not have and would have used. It grants nothing: the\noperator reads the count over many runs and decides what a role gets.",
+        "properties": {
+          "capability": {
+            "$ref": "#/$defs/Capability"
+          },
+          "effect": {
+            "$ref": "#/$defs/WantEffect"
+          },
+          "why": {
+            "maxLength": 300,
+            "minLength": 1,
+            "title": "Why",
+            "type": "string"
+          }
+        },
+        "required": [
+          "capability",
+          "effect",
+          "why"
+        ],
+        "title": "Want",
+        "type": "object"
+      },
+      "WantEffect": {
+        "enum": [
+          "blocked",
+          "slower"
+        ],
+        "title": "WantEffect",
+        "type": "string"
+      }
+    },
+    "additionalProperties": false,
+    "description": "A postmortem run's close (homelab#4700): the issue it filed. The board posts the issue's\nlink in the incident's room, built from `issue` alone\n(migrations/0053_incident_postmortem.sql).",
+    "properties": {
+      "friction": {
+        "default": [],
+        "items": {
+          "$ref": "#/$defs/Friction"
+        },
+        "maxItems": 5,
+        "title": "Friction",
+        "type": "array"
+      },
+      "issue": {
+        "$ref": "#/$defs/Ticket"
+      },
+      "kind": {
+        "const": "postmortem",
+        "default": "postmortem",
+        "title": "Kind",
+        "type": "string"
+      },
+      "summary": {
+        "maxLength": 500,
+        "minLength": 1,
+        "title": "Summary",
+        "type": "string"
+      },
+      "wanted": {
+        "default": [],
+        "items": {
+          "$ref": "#/$defs/Want"
+        },
+        "maxItems": 5,
+        "title": "Wanted",
+        "type": "array"
+      }
+    },
+    "required": [
+      "summary",
+      "issue"
+    ],
+    "title": "PostmortemResult",
+    "type": "object"
+  },
+  "creates": {},
+  "format": "result.json is {\"close\": <close>} or {\"release\": {\"reason\": ..., \"not_before\": ...}}, with an optional \"create\": [{\"item\": <one of creates>, \"key\": ..., \"as\": <close field>}] and, where work is not null, on a close an optional \"work\": <work>, whose item's ID becomes the close's `work`",
+  "releases": {},
+  "stage": "postmortem",
+  "work": null
+}

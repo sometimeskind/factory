@@ -34,9 +34,10 @@ RUN_IMAGE = re.compile(r"ghcr\.io/sometimeskind/factory-run(:[A-Za-z0-9._-]+)?@s
 # in the tick and takes no seat. A misspelt directory must not leave a stage unread. `plan`
 # (homelab#4078, the board's since factory-board#63) writes an issue's `## Order` list.
 # `incident` (homelab#4070) works a page. `approver` (homelab#4574, the board's since
-# factory-board#101) judges one request that is pending at the tool gateway.
+# factory-board#101) judges one request that is pending at the tool gateway. `postmortem`
+# (homelab#4726, the board's since factory-board#115) looks back at an incident a run closed.
 APPROVER = "approver"
-STAGE_NAMES = ("assess", "work", "review", "deploy-check", "plan", "incident", APPROVER, "retro", "health", "digest")
+STAGE_NAMES = ("assess", "work", "review", "deploy-check", "plan", "incident", APPROVER, "postmortem", "retro", "health", "digest")
 # A seat's types. The third is the approver stage's, and that stage has no other (the board's
 # rule too): the run that asked holds a normal or an urgent seat while it waits for the verdict.
 APPROVER_SEAT = "approver"
