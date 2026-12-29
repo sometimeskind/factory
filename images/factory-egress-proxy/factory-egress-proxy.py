@@ -52,7 +52,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 # The run IDs the dispatcher makes (factory-run.sh's RUN_ID_RE).
-RUN_ID_RE = re.compile(r"^(assess|incident|plan|work|review|deploy-check|retro|health|digest|approver)-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6}$")
+RUN_ID_RE = re.compile(r"^(assess|incident|plan|work|review|deploy-check|retro|health|digest|approver|postmortem)-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6}$")
 LABEL_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
 PORT_RE = re.compile(r"^[1-9][0-9]{0,4}$")
 HEAD_MAX = 8192

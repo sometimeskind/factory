@@ -232,7 +232,7 @@ def test_the_committed_definition_runs_three_stages_with_the_designs_values():
     # Phase B switches the stages on one at a time, least dangerous first.
     cfg = config.load()
     assert cfg.dispatcher_mode == "run" and cfg.dispatcher_token.startswith("op://")
-    assert cfg.switched_on == frozenset({"deploy-check", "review", "assess", "work", "plan", "incident", "approver"})
+    assert cfg.switched_on == frozenset({"deploy-check", "review", "assess", "work", "plan", "incident", "approver", "postmortem"})
     assert dict(cfg.pilot_seats) == {"normal": 1, "urgent": 1, "approver": 1}
     assert (cfg.memory_floor_mb, cfg.starts_per_hour) == (1536, 12)
     # Deploy checks have a start limit of their own (#3414).
@@ -248,15 +248,16 @@ def test_the_committed_stages_have_the_designs_caps_and_a_normal_and_an_urgent_s
     stages = config.load().stages
     assert {name: stage.cap_minutes for name, stage in stages.items()} == {
         "assess": 40, "work": 180, "review": 40, "deploy-check": 30, "plan": 60, "incident": 40,
-        "approver": 10, "health": 30,
+        "approver": 10, "health": 30, "postmortem": 40,
     }
     # A plan is never urgent (homelab#4078): one normal seat, and no urgent one. An approver sits
-    # in a seat of its own type (homelab#4574). The day's health item is never urgent (homelab#4674).
-    alone = {"plan": ["normal"], "approver": ["approver"], "health": ["normal"]}
+    # in a seat of its own type (homelab#4574). The day's health item is never urgent (homelab#4674),
+    # and neither is a postmortem (homelab#4726).
+    alone = {"plan": ["normal"], "approver": ["approver"], "health": ["normal"], "postmortem": ["normal"]}
     for name, stage in stages.items():
         assert sorted(seat.type for seat in stage.seats) == alone.get(name, ["normal", "urgent"])
     names = [seat.name for stage in stages.values() for seat in stage.seats]
-    assert len(names) == len(set(names)) == 13
+    assert len(names) == len(set(names)) == 14
 
 
 def test_the_committed_health_stage_is_defined_in_dry_run_and_not_switched_on():
@@ -310,18 +311,18 @@ def test_the_committed_approver_stage_reaches_the_tool_gateway_alone():
 
 def test_the_committed_stages_tokens_are_the_designs():
     # "The stages at a glance": no stage writes statuses, and only assess,
-    # plan, incident and health reach every repo. The approver has none.
+    # plan, incident, health and postmortem reach every repo. The approver has none.
     stages = {name: stage for name, stage in config.load().stages.items() if name != "approver"}
     # review reaches homelab, the issue repo, to read a done-when fact there (homelab#3952,
     # the operator's answer to decision sp8frvzx).
     assert {name: stage.token.repos for name, stage in stages.items()} == {
         "assess": "all", "work": "item", "review": "item-and-homelab", "deploy-check": "item-and-homelab", "plan": "all",
-        "incident": "all", "health": "all",
+        "incident": "all", "health": "all", "postmortem": "all",
     }
     # homelab#4306: only work reads its issue's repo with a second, read-only token.
     assert {name: stage.token.reads for name, stage in stages.items()} == {
         "assess": None, "work": "issue-repo", "review": None, "deploy-check": None, "plan": None,
-        "incident": None, "health": None,
+        "incident": None, "health": None, "postmortem": None,
     }
     # checks and statuses read: the role's gh pr view reads statusCheckRollup (homelab#4379).
     assert dict(stages["assess"].token.permissions) == {
@@ -359,7 +360,7 @@ def test_the_run_mode_is_accepted_now_that_the_runner_exists():
 
 def test_the_stages_that_read_the_cluster_say_so():
     cfg = config.load()
-    assert {name for name, stage in cfg.stages.items() if stage.kubectl} == {"assess", "work", "deploy-check", "plan", "incident", "health"}
+    assert {name for name, stage in cfg.stages.items() if stage.kubectl} == {"assess", "work", "deploy-check", "plan", "incident", "health", "postmortem"}
     stages = raw_stages()
     stages["review"]["kubectl"] = "yes"
     with pytest.raises(config.ConfigError, match="kubectl must be a bool"):

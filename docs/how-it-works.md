@@ -21,7 +21,7 @@ page carries what of it is still true (homelab#3899).
 | The orchestrator | The deterministic part: the reconciler, the dispatcher and the merge script, run once a minute in the tick (`factory/orchestrator/`) |
 | Reconciler | Reads GitHub and writes the items that follow from it. It keeps nothing between ticks: every tick reads again and writes only what is missing, so a lost, repeated or late tick changes nothing (`reconciler.py`) |
 | Dispatcher | Claims the next claimable stage item for a free seat and starts its run (`dispatcher.py`). No run starts on a schedule, only because an item is claimable |
-| Stage | `assess`, `work`, `review`, `deploy-check`, `plan`, `incident`, `approver` or `health`: a queue of items, its seats, its time cap, its run's GitHub token and the role its runs start with (`factory/stages/<stage>/stage.toml`). `health` is defined and not switched on yet (homelab#4674; [README.md](README.md#a-health-run)). The `retro` and `digest` stages are planned (homelab#3001 build step 7) and have no `stage.toml` |
+| Stage | `assess`, `work`, `review`, `deploy-check`, `plan`, `incident`, `approver`, `postmortem` or `health`: a queue of items, its seats, its time cap, its run's GitHub token and the role its runs start with (`factory/stages/<stage>/stage.toml`). `health` is defined and not switched on yet (homelab#4674; [README.md](README.md#a-health-run)). The `retro` and `digest` stages are planned (homelab#3001 build step 7) and have no `stage.toml` |
 | Role | What a stage's run is: `AGENTS.md`, `settings.json` and its scripts (`factory/roles/<stage>/`) |
 | Seat | A place at a stage, a capital city's name and a type, `normal`, `urgent` or, at the approver stage alone, `approver`; it shows only on a claim |
 | Claim | A run's hold on one item, until a time. It carries the run's token, which dies when the item closes |
@@ -59,6 +59,10 @@ and closes `resolved`, `handed-off` (the operator's items) or `none`. A fix is a
 usually a `work` item on it, so it joins the loop above. A page never pauses the factory by
 itself. The run does, by naming the factory merge that its diagnosis shows to be the cause
 ([decision](notes/a-run-pauses-the-factory-a-page-never-does.md)).
+
+**Postmortem** looks back at an incident a run closed (homelab#4726). It audits each action from
+the board's copy of the tool gateway's records and files an issue. One with follow-ups stays open,
+so assess takes them into the loop; one without is closed at once (README.md, "A postmortem run").
 
 **Approver** is outside the loop (homelab#4574). It answers another run's request at the tool
 gateway while that run waits, from a seat of its own type (README.md, "An approver run").

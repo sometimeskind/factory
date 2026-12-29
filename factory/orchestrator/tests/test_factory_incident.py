@@ -379,7 +379,7 @@ def test_a_cause_needs_a_work_object_or_a_hand_over(outcome):
     assert problems == [] if outcome == "handed-off" else [problem.split(":")[0] for problem in problems] == ["/cause"]
 
 
-@pytest.mark.parametrize("stage", ["approver", "assess", "deploy-check", "health", "plan", "review", "work"])
+@pytest.mark.parametrize("stage", ["approver", "assess", "deploy-check", "health", "plan", "postmortem", "review", "work"])
 def test_a_cause_is_an_incident_run_s_alone(stage):
     assert "/cause: unknown field" in result_check.check({"close": {}, "cause": CAUSE}, result_schema(stage))
 

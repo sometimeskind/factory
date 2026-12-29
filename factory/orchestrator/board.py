@@ -318,6 +318,7 @@ class RunBoard(Protocol):
     async def __aenter__(self) -> Self: ...
     async def __aexit__(self, *exc: object) -> None: ...
     async def my_item(self) -> dict[str, Any]: ...
+    async def get_item(self, item_id: str) -> dict[str, Any]: ...
     async def create_item(self, item: dict[str, Any], key: str | None) -> dict[str, Any]: ...
     async def my_issue_items(self) -> dict[str, Any]: ...
     async def write_work_item(self, work: dict[str, Any]) -> dict[str, Any]: ...
@@ -330,14 +331,23 @@ class RunBoard(Protocol):
 
 class McpRunBoard(_McpClient):
     """A run's own row of tools (factory-board#17), called by the runner with the run's token
-    for an agent that never sees the board. None takes an item ID: the token names the item.
-    A close or a release kills the token."""
+    for an agent that never sees the board. None but `get_item` takes an item ID: the token names
+    the item. A close or a release kills the token."""
 
     def __init__(self, url: str, token: Secret) -> None:
         super().__init__(url, _RunToken(token))  # type: ignore[arg-type]
 
     async def my_item(self) -> dict[str, Any]:
         return await self._call("my_item", {})
+
+    async def get_item(self, item_id: str) -> dict[str, Any]:
+        """For a postmortem run: the incident item its own item names (factory-board#115), with
+        its timeline, its result and its `claims`, each with the run's `grants` and `wanted`.
+        The board refuses any other item, and any other stage's run. The answer is taken as
+        `McpBoard.get_item` takes it."""
+        answer = await self._call("get_item", {"item_id": item_id})
+        found = answer.get("item")
+        return found if isinstance(found, dict) else answer
 
     async def create_item(self, item: dict[str, Any], key: str | None) -> dict[str, Any]:
         """An item for the operator, of a kind the run's stage may write. An item already open
