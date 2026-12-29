@@ -292,6 +292,13 @@ holds or mounts the token.
 
 - **A run pod reaches it** at `http://10.96.0.64:8080/mcp`, the Service's fixed address, so it needs
   no DNS. No other Service here may take that address.
+- **A run pod's kit** names it (homelab#4629): for a stage with `grafana = true`, the `grafana` server
+  of `kit/mcp.json` is the run image's stdio-to-HTTP bridge,
+  [`mcp-http-stdio`](../../images/factory-run/README.md), with that URL in `MCP_HTTP_URL` and no token.
+  The bridge follows the proxy variables of its environment, so the kit also sets `no_proxy` to the
+  gate's address for it: the call never goes through the stage's proxy, whose address the gate would
+  see. The address is `GRAFANA_GATE` in `factory/orchestrator/runner.py`, and
+  `factory/orchestrator/tests/test_factory_silhouette_runs.py` fails when it is not the Service's.
 - **Only pods of `factory-runs` can connect** (`networkpolicy.yaml`), and only to that port. On their
   side, `run-egress-grafana-gate` lets out the stages the gate's policy lists
   ([what a run pod can reach](#what-a-run-pod-can-reach-homelab4356)).

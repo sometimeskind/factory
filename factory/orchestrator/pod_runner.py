@@ -61,6 +61,7 @@ from .runner import (
     COLLECT_REFUSED_EXIT,
     COLLECTED,
     EGRESS_COLLECTED,
+    GRAFANA_GATE,
     KIT_MAX_BYTES,
     RUN_ID,
     CollectRefused,
@@ -79,7 +80,7 @@ LAUNCHER = "/usr/local/libexec/factory/factory-run-pod"
 CREDENTIALS_DIR = "/run/credentials/factory-run"
 WRITABLE = {"tmp": "/tmp", "home": "/var/home/factory"}
 UID = 1000
-# Each stage's egress proxy and the Grafana gate, by their Services' fixed addresses.
+# Each stage's egress proxy, by its Service's fixed address.
 PROXIES = {
     "approver": "10.96.0.80:3128",
     "assess": "10.96.0.81:3128",
@@ -92,7 +93,6 @@ PROXIES = {
     "review": "10.96.0.88:3128",
     "work": "10.96.0.89:3128",
 }
-GRAFANA_GATE = "10.96.0.64"
 
 # The credential files a caller may give. Not `claude-token`, which `factory-run login` makes.
 GITHUB_TOKEN = "github-token"
