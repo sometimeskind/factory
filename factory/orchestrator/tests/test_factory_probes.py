@@ -6,7 +6,6 @@ a cluster."""
 import importlib.util
 import json
 import os
-import socket
 import socketserver
 import subprocess
 import sys
@@ -353,7 +352,7 @@ def test_no_log_line_reaches_probe_results_json(tmp_path, monkeypatch):
     out.write_text("")
     gate = FakeGate(query_prometheus=prom_answer(1),
                     query_loki_logs=[loki_answer(50, truncated=True), (True, f"unexpected text near {LINE}")])
-    monkeypatch.setattr(probes, "Gate", lambda: type("G", (), {"execute": staticmethod(gate), "close": lambda self: None})())
+    monkeypatch.setattr(probes, "Gate", lambda mcp_path: type("G", (), {"execute": staticmethod(gate), "close": lambda self: None})())
     monkeypatch.setattr(probes, "run_kubectl", lambda args: (0, "deployment.apps/w\n", ""))
     assert probes.main(["probes.py", str(spec_file), str(out)]) == 0
     text = out.read_text()
@@ -369,7 +368,7 @@ def test_the_file_is_never_written_through_a_symlink(tmp_path, monkeypatch):
     spec_file.write_text(json.dumps({"probes": []}))
     target.write_text("someone else's")
     out.symlink_to(target)
-    monkeypatch.setattr(probes, "Gate", lambda: type("G", (), {"execute": None, "close": lambda self: None})())
+    monkeypatch.setattr(probes, "Gate", lambda mcp_path: type("G", (), {"execute": None, "close": lambda self: None})())
     with pytest.raises(OSError):
         probes.main(["probes.py", str(spec_file), str(out)])
     assert target.read_text() == "someone else's"
@@ -380,53 +379,79 @@ def test_an_unreadable_spec_writes_nothing():
     assert probes.main(["probes.py"]) == 2
 
 
-# --- the gate's socket ---
+# --- the kit's `grafana` server, as the gate's client starts it ---
+
+# Writes down each message it gets, answers those with an ID, and goes on until its stdin ends.
+SERVER = """import json, os, sys
+with open(os.environ["RECORD"], "a") as record:
+    print(json.dumps({"method": "started", "params": sys.argv[1:]}), file=record, flush=True)
+    for line in sys.stdin:
+        msg = json.loads(line)
+        print(line.strip(), file=record, flush=True)
+        if "id" in msg:
+            print("not a message", flush=True)
+            result = {"content": [{"type": "text", "text": "an answer"}]}
+            print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
+    print(json.dumps({"method": "ended"}), file=record, flush=True)
+"""
 
 
-def test_the_gate_client_speaks_mcp_to_the_socket_and_sends_the_reason():
-    seen = []
-    directory = tempfile.mkdtemp(dir="/tmp")
-    path = os.path.join(directory, "gate.sock")
-    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    server.bind(path)
-    server.listen(1)
+def mcp_json(tmp_path, server):
+    path = tmp_path / "mcp.json"
+    path.write_text(json.dumps({"mcpServers": {"grafana": server}}))
+    return path
 
-    def serve():
-        conn, _ = server.accept()
-        with conn, conn.makefile("rwb") as stream:
-            for line in stream:
-                msg = json.loads(line)
-                seen.append(msg)
-                if "id" not in msg:
-                    continue
-                if msg["method"] == "initialize":
-                    result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}}
-                else:
-                    result = {"content": [{"type": "text", "text": loki_answer(0)}]}
-                stream.write((json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}) + "\n").encode())
-                stream.flush()
 
-    thread = threading.Thread(target=serve, daemon=True)
-    thread.start()
-    gate = probes.Gate(path, timeout=5)
+def test_the_gate_client_speaks_mcp_to_one_server_and_sends_the_reason(tmp_path):
+    record = tmp_path / "record"
+    server = {"type": "stdio", "command": sys.executable, "args": ["-c", SERVER, "an-argument"], "env": {"RECORD": str(record)}}
+    gate = probes.Gate(mcp_json(tmp_path, server), timeout=30)
     try:
-        failed, text = gate.execute("query_loki_logs", {"logql": "{namespace=\"widgets\"}"}, "a reason for the read")
+        assert gate.execute("query_loki_logs", {"logql": "{namespace=\"widgets\"}"}, "a reason for the read") == (False, "an answer")
+        assert gate.execute("query_prometheus", {"expr": "up"}) == (False, "an answer")
     finally:
         gate.close()
-        thread.join(5)
-        server.close()
-        os.unlink(path)
-        os.rmdir(directory)
-    assert failed is False and json.loads(text)["data"]["resultType"] == "streams"
-    assert [msg["method"] for msg in seen] == ["initialize", "notifications/initialized", "tools/call"]
-    assert seen[2]["params"] == {"name": "grafana_execute", "arguments": {
+    seen = [json.loads(line) for line in record.read_text().splitlines()]
+    assert [msg["method"] for msg in seen] == ["started", "initialize", "notifications/initialized", "tools/call", "tools/call", "ended"]
+    assert seen[0]["params"] == ["an-argument"]
+    assert seen[3]["params"] == {"name": "grafana_execute", "arguments": {
         "tool": "query_loki_logs", "arguments": {"logql": "{namespace=\"widgets\"}"}, "reason": "a reason for the read"}}
+    assert seen[4]["params"]["arguments"] == {"tool": "query_prometheus", "arguments": {"expr": "up"}}
 
 
-def test_a_gate_that_can_t_be_reached_is_an_error_row():
-    gate = probes.Gate("/nonexistent/factory-grafana-mcp.sock", timeout=1)
+REFUSES = """import json, sys
+for line in sys.stdin:
+    print(json.dumps({"jsonrpc": "2.0", "id": json.loads(line)["id"], "error": {"code": -32000, "message": sys.argv[1]}}), flush=True)
+"""
+
+
+@pytest.mark.parametrize(
+    ("server", "cause"),
+    [
+        ({"command": "/nonexistent/bridge"}, "the kit's grafana MCP server can't be started: "),
+        ({"type": "http", "url": "http://127.0.0.1:9/mcp"}, "the kit's grafana MCP server is not one this step can start"),
+        ({"command": sys.executable, "args": ["-c", REFUSES, LINE]}, "the gate refused initialize, or can't be reached"),
+        ({"command": sys.executable, "args": ["-c", "import sys; sys.stdin.readline()"]}, "the gate closed the connection, or can't be reached"),
+        ({"command": sys.executable, "args": ["-c", "import time; time.sleep(60)"]}, "the gate did not answer initialize in 2s"),
+    ],
+    ids=["not-there", "not-stdio", "refuses", "ends", "hangs"],
+)
+def test_a_gate_that_can_t_be_reached_is_an_error_row(tmp_path, monkeypatch, server, cause):
+    monkeypatch.setattr(probes, "CLOSE_SECONDS", 0.5)
+    hangs = "time.sleep" in json.dumps(server)
+    gate = probes.Gate(mcp_json(tmp_path, server), timeout=2 if hangs else 30)
+    # The second probe starts a server again, and says the same.
+    for _ in range(2):
+        got, _, said = probes.run_probe(prom(SOME), execute=gate.execute, run=FakeKubectl(), since=None, now=NOW)
+        assert got == "error" and said.startswith(cause) and LINE not in said
+        assert gate._proc is None
+
+
+def test_an_mcp_json_that_can_t_be_read_is_an_error_row(tmp_path):
+    (tmp_path / "mcp.json").write_text("{")
+    gate = probes.Gate(tmp_path / "mcp.json")
     got, _, cause = probes.run_probe(prom(SOME), execute=gate.execute, run=FakeKubectl(), since=None, now=NOW)
-    assert got == "error" and cause.startswith("the gate's socket can't be reached")
+    assert got == "error" and cause == "the kit's mcp.json can't be read: JSONDecodeError"
 
 
 # --- the step in a run, through the `grafana` server of the run's kit (homelab#4705) ---

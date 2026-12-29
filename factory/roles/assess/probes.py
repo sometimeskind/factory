@@ -9,6 +9,11 @@ time of that item's pull request. The probes run here, in the run's own unit, wi
 kubeconfig and through the Grafana gate, so the gate logs every call under the run's ID, a
 Loki call with the probe's reason. No model is involved.
 
+The gate is reached as the run's model reaches it: through the `grafana` server that `mcp.json`
+beside `probes.json` names, started here and spoken to over stdio. On pilot that is `socat` to
+the gate's socket, in a pod on silhouette the HTTP bridge to that cluster's gate. A kit without
+that server makes each Prometheus and Loki probe an `error` row; kubectl probes need none.
+
 Each probe is one row of `probe-results.json`: the item, the probe, an outcome (`met`,
 `unmet` or `error`), what was observed and when it ran. What is observed is a count or a
 number (Prometheus: the series count and the only series' value; Loki: the line count;
@@ -24,20 +29,25 @@ reaches the limit in a piece is a lower bound (`capped`). A Prometheus probe is 
 query, run now. Standard library only: it runs under /usr/bin/python3 -I.
 """
 
+import contextlib
 import json
 import math
 import os
+import queue
 import re
-import socket
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-GATE_SOCKET = "/run/factory-grafana-mcp.sock"
+# The run's MCP servers, beside probes.json in the kit, and the one that reaches the gate. Which
+# gate that is, and how, is the runner's to say there (GRAFANA_MCP, GRAFANA_MCP_POD).
+MCP_FILE = "mcp.json"
+SERVER = "grafana"
 PROMETHEUS_UID = "prometheus"
 LOKI_UID = "P8E80F9AEF21F6940"
 LOKI_DAYS = 7
@@ -46,8 +56,11 @@ LOKI_PIECE = timedelta(hours=24)
 LOKI_LIMIT = 50
 # The gate's bounds on a reason (grafana-gate.py REASON_MIN, REASON_MAX).
 REASON_MAX = 300
-# The gate waits 120 s for mcp-grafana; a call here waits a little longer.
+# pilot's gate waits 120 s for mcp-grafana, and a pod's bridge 120 s for its gate; a call here
+# waits a little longer.
 CALL_SECONDS = 130.0
+# How long the server may take to end once its stdin has: a pod's bridge gives its goodbye 2 s.
+CLOSE_SECONDS = 5
 KUBECTL_SECONDS = 60
 # The whole step: a probe that would start after this is an `error` row, so the model starts
 # in time whatever the probes do.
@@ -84,52 +97,90 @@ def _iso(when: datetime) -> str:
 # --- The gate --------------------------------------------------------------------------------
 
 
-class Gate:
-    """An MCP client of the Grafana gate over its socket: one connection for the whole step."""
+def grafana_server(mcp_path: Path) -> tuple[list[str], dict[str, str]]:
+    """The command line of the kit's `grafana` server, and the variables it adds."""
+    try:
+        config = json.loads(mcp_path.read_text())
+    except FileNotFoundError:
+        config = {}
+    except (OSError, ValueError) as exc:
+        raise ProbeError(f"the kit's {mcp_path.name} can't be read: {type(exc).__name__}") from None
+    servers = config.get("mcpServers") if isinstance(config, dict) else None
+    server = servers.get(SERVER) if isinstance(servers, dict) else None
+    if server is None:
+        raise ProbeError(f"the run's kit has no {SERVER} MCP server")
+    command = server.get("command") if isinstance(server, dict) else None
+    if not isinstance(command, str):
+        raise ProbeError(f"the kit's {SERVER} MCP server is not one this step can start")
+    args, env = server.get("args") or [], server.get("env") or {}
+    if not isinstance(args, list) or not isinstance(env, dict):
+        raise ProbeError(f"the kit's {SERVER} MCP server is not one this step can start")
+    return [command, *map(str, args)], {name: str(value) for name, value in env.items()}
 
-    def __init__(self, path: str = GATE_SOCKET, timeout: float = CALL_SECONDS):
-        self._path = path
+
+class Gate:
+    """An MCP client of the Grafana gate, through the `grafana` server of the run's kit, as the
+    run's model reaches it: a child that speaks MCP over stdio, one for the whole step. It is
+    started by the first call, so a step without one needs no server."""
+
+    def __init__(self, mcp_path: Path, timeout: float = CALL_SECONDS):
+        self._mcp_path = mcp_path
         self._timeout = timeout
-        self._sock: socket.socket | None = None
-        self._file: Any = None
+        self._proc: subprocess.Popen[bytes] | None = None
+        # What the server writes, a line at a time, and an empty one at its end.
+        self._lines: queue.Queue[bytes] = queue.Queue()
         self._next = 1
 
     def _send(self, msg: dict[str, Any]) -> None:
-        assert self._file is not None
-        self._file.write((json.dumps(msg) + "\n").encode())
-        self._file.flush()
+        assert self._proc is not None and self._proc.stdin is not None
+        self._proc.stdin.write((json.dumps(msg) + "\n").encode())
+        self._proc.stdin.flush()
 
     def _request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         msg_id = self._next
         self._next += 1
+        deadline = time.monotonic() + self._timeout
         self._send({"jsonrpc": "2.0", "id": msg_id, "method": method, "params": params})
         while True:
-            line = self._file.readline()
+            try:
+                line = self._lines.get(timeout=max(0.0, deadline - time.monotonic()))
+            except queue.Empty:
+                raise ProbeError(f"the gate did not answer {method} in {self._timeout:.0f}s") from None
             if not line:
-                raise ProbeError("the gate closed the connection")
+                raise ProbeError("the gate closed the connection, or can't be reached")
             try:
                 msg = json.loads(line)
             except ValueError:
                 continue
             if isinstance(msg, dict) and msg.get("id") == msg_id:
                 if "error" in msg:
-                    raise ProbeError(f"the gate refused {method}")
+                    # A bridge answers so for a gate it can't reach, too.
+                    raise ProbeError(f"the gate refused {method}, or can't be reached")
                 result = msg.get("result")
                 return result if isinstance(result, dict) else {}
 
     def _connect(self) -> None:
-        if self._file is not None:
+        if self._proc is not None:
             return
+        command, env = grafana_server(self._mcp_path)
         try:
-            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            sock.settimeout(self._timeout)
-            sock.connect(self._path)
+            # Its stderr is dropped: a bridge quotes there what the gate answered.
+            proc = subprocess.Popen(command, env={**os.environ, **env}, stdin=subprocess.PIPE,
+                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         except OSError as exc:
-            raise ProbeError(f"the gate's socket can't be reached: {exc.strerror or type(exc).__name__}") from None
-        self._sock, self._file = sock, sock.makefile("rwb")
+            raise ProbeError(f"the kit's {SERVER} MCP server can't be started: {exc.strerror or type(exc).__name__}") from None
+        self._proc, self._lines = proc, queue.Queue()
+        threading.Thread(target=self._read, args=(proc.stdout, self._lines), daemon=True).start()
         self._request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
                                      "clientInfo": {"name": "factory-assess-probes", "version": "1"}})
         self._send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+    @staticmethod
+    def _read(stdout: Any, lines: queue.Queue[bytes]) -> None:
+        with stdout:
+            for line in stdout:
+                lines.put(line)
+        lines.put(b"")
 
     def execute(self, tool: str, arguments: dict[str, Any], reason: str | None = None) -> tuple[bool, str]:
         """(failed, text): the tool's answer as the gate passes it on."""
@@ -151,9 +202,18 @@ class Gate:
         return bool(result.get("isError")), "".join(text for text in texts if isinstance(text, str))
 
     def close(self) -> None:
-        sock, self._sock, self._file = self._sock, None, None
-        if sock is not None:
-            sock.close()
+        proc, self._proc = self._proc, None
+        if proc is None:
+            return
+        assert proc.stdin is not None
+        # The end of its stdin ends the server, once it has closed its session at the gate.
+        with contextlib.suppress(OSError):
+            proc.stdin.close()
+        try:
+            proc.wait(timeout=CLOSE_SECONDS)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
 
 
 # --- The three sources -----------------------------------------------------------------------
@@ -425,7 +485,7 @@ def main(argv: list[str]) -> int:
     except (OSError, ValueError, TypeError) as exc:
         print(f"probes: {spec_path} can't be read: {type(exc).__name__}", file=sys.stderr)
         return 2
-    gate = Gate()
+    gate = Gate(spec_path.with_name(MCP_FILE))
     try:
         results = run_all(spec, execute=gate.execute, run=run_kubectl)
     finally:
