@@ -50,7 +50,8 @@ The rules (docs/how-it-works.md, "The loop"; docs/README.md, "The factory's tick
   assess nor work, and a review at the shared limit holds no deploy check. With every item
   held, the first is decided on and the gate stops it.
 - Its start back-off (homelab#4154): an item whose start failed three times in a row
-  (`start-failed`, released by the tick's own start) is skipped as `start-backoff` for an
+  (`start-failed`, released by the tick's own start, or by a later tick when the setup of a run
+  on silhouette outlasted its start and failed, homelab#4683) is skipped as `start-backoff` for an
   hour after the third failure, two after the fourth, then four and so on, at most a day, and
   the first item behind it is decided on, before the start limits are. Its count is kept with
   the hash its claims carried: a claim under another hash, or a start that succeeds, starts
@@ -123,7 +124,9 @@ A start in `run` mode appends its time to `starts.json` once the claim succeeds
 (`record_start`), so a claim whose run then fails to start still counts against the hour. A
 deploy check's start goes to `deploy-check-starts.json` instead. A start that fails after
 its claim adds one to the item's count in `start-failures.json` (`record_start_failure`),
-and one that succeeds clears it (`clear_start_failures`).
+and one that succeeds clears it (`clear_start_failures`). When a start returned with the setup still
+going (a run on silhouette), the runner does either once the setup is over, and the tick reads the
+back-off again after it collected the ended runs (homelab#4683).
 The runner writes `usage-limit` (the item's ID) when a run's harness ended on the usage
 limit, at most once a day for one item (runner.py), and the gate is closed for
 `usage_backoff_minutes` from the file's time.

@@ -990,6 +990,8 @@ class FakeRunner:
         if self.fail:
             raise RuntimeError(self.fail)
         self.runs.append(run)
+        # Its setup was over when the start returned, as a unit's always is.
+        return True
 
     def has_runs(self):
         return self.pending
