@@ -7,12 +7,20 @@ import importlib.util
 import json
 import os
 import socket
+import socketserver
+import subprocess
+import sys
 import tempfile
 import threading
 from datetime import UTC, datetime, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
+from test_factory_run_image import IMAGE, Pod
+from test_factory_run_image import kit as a_kit
+
+from factory.orchestrator import runner
 
 SCRIPT = Path(__file__).resolve().parents[2] / "roles" / "assess" / "probes.py"
 spec = importlib.util.spec_from_file_location("assess_probes", SCRIPT)
@@ -419,3 +427,201 @@ def test_a_gate_that_can_t_be_reached_is_an_error_row():
     gate = probes.Gate("/nonexistent/factory-grafana-mcp.sock", timeout=1)
     got, _, cause = probes.run_probe(prom(SOME), execute=gate.execute, run=FakeKubectl(), since=None, now=NOW)
     assert got == "error" and cause.startswith("the gate's socket can't be reached")
+
+
+# --- the step in a run, through the `grafana` server of the run's kit (homelab#4705) ---
+
+
+class McpGate:
+    """What a gate answers to an MCP message, however it came. Each call is kept."""
+
+    def __init__(self):
+        self.calls = []
+
+    def answer(self, msg):
+        if msg["method"] == "initialize":
+            result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}}
+        else:
+            call = msg["params"]["arguments"]
+            self.calls.append((msg["params"]["name"], call["tool"], call.get("reason")))
+            text = {"query_prometheus": prom_answer(1), "query_loki_logs": loki_answer(2)}[call["tool"]]
+            result = {"content": [{"type": "text", "text": text}]}
+        return {"jsonrpc": "2.0", "id": msg["id"], "result": result}
+
+
+class HttpHandler(BaseHTTPRequestHandler):
+    """silhouette's gate: MCP over HTTP at /mcp, in a session that `initialize` opens."""
+
+    def reply(self, status, message=None, **headers):
+        body = b"" if message is None else json.dumps(message).encode()
+        self.send_response(status)
+        for name, value in headers.items():
+            self.send_header(name.replace("_", "-"), value)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        msg = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path != "/mcp":
+            self.reply(404)
+        elif msg["method"] == "initialize":
+            self.reply(200, self.server.gate.answer(msg), Mcp_Session_Id="a-session")
+        elif self.headers.get("Mcp-Session-Id") != "a-session":
+            self.reply(400)
+        elif "id" not in msg:
+            self.reply(202)
+        else:
+            self.reply(200, self.server.gate.answer(msg))
+
+    def do_DELETE(self):
+        self.reply(200)
+
+    def log_message(self, *args):
+        pass
+
+
+class SocketHandler(socketserver.StreamRequestHandler):
+    """pilot's gate: a JSON-RPC message a line, over its Unix socket."""
+
+    def handle(self):
+        for line in self.rfile:
+            msg = json.loads(line)
+            if "id" in msg:
+                self.wfile.write((json.dumps(self.server.gate.answer(msg)) + "\n").encode())
+
+
+class SocketServer(socketserver.ThreadingUnixStreamServer):
+    daemon_threads = True
+
+
+@pytest.fixture
+def serve():
+    """Serves a gate until the test's end."""
+    servers = []
+
+    def start(server):
+        server.gate = McpGate()
+        threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
+        servers.append(server)
+        return server
+
+    yield start
+    for server in servers:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.fixture
+def socket_path():
+    # Not under tmp_path: a Unix socket's path is at most about 100 characters.
+    with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+        yield os.path.join(directory, "gate.sock")
+
+
+# What `socat STDIO UNIX-CONNECT:<path>` does, which CI's runner may not have.
+SOCAT = """#!{python}
+import os, socket, sys, threading
+stdio, target = sys.argv[1:]
+if stdio != "STDIO" or not target.startswith("UNIX-CONNECT:"):
+    sys.exit("not the arguments of the kit")
+sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+sock.connect(target.removeprefix("UNIX-CONNECT:"))
+def back():
+    while data := sock.recv(65536):
+        os.write(1, data)
+threading.Thread(target=back, daemon=True).start()
+while data := os.read(0, 65536):
+    sock.sendall(data)
+"""
+
+
+def program(path, text):
+    path.write_text(text)
+    path.chmod(0o755)
+    return str(path)
+
+
+def spec_of_now():
+    """a_spec, merged two hours ago by the clock the step itself reads."""
+    return a_spec() | {"merged_at": (datetime.now(UTC) - timedelta(hours=2)).isoformat()}
+
+
+def step(root, mcp):
+    """The rows of the step, run as the launcher runs it in a run's directory whose kit has
+    `mcp` as its mcp.json. Its kubectl lists one deployment."""
+    (root / "bin").mkdir()
+    (root / "kit").mkdir()
+    program(root / "bin" / "kubectl", "#!/bin/sh\necho deployment.apps/widgets\n")
+    (root / "kit" / "probes.json").write_text(json.dumps(spec_of_now()))
+    if mcp is not None:
+        (root / "kit" / "mcp.json").write_text(json.dumps(mcp))
+    done = subprocess.run(
+        [sys.executable, "-I", str(SCRIPT), "kit/probes.json", "kit/probe-results.json"],
+        cwd=root, env={"PATH": f"{root / 'bin'}:/usr/bin:/bin"}, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60, check=False,
+    )
+    assert done.returncode == 0, done.stderr
+    text = (root / "kit" / "probe-results.json").read_text()
+    assert "LEAKED-LOG-LINE" not in text + done.stdout + done.stderr
+    return json.loads(text)["rows"]
+
+
+def assert_all_answered(rows, gate):
+    assert [(row["outcome"], row.get("cause")) for row in rows] == [("met", None), ("unmet", None), ("met", None)]
+    assert rows[0]["observed"] == {"series": 1, "value": 1.0} and rows[1]["observed"]["lines"] == 2
+    assert gate.calls == [
+        ("grafana_execute", "query_prometheus", None),
+        ("grafana_execute", "query_loki_logs", "check the widgets errors stopped"),
+    ]
+
+
+def test_in_a_pod_the_probes_reach_the_gate_over_http_through_the_kit_s_bridge(tmp_path, serve):
+    """The whole of a pod's run: its launcher, the kit's server and the bridge of the image."""
+    server = serve(ThreadingHTTPServer(("127.0.0.1", 0), HttpHandler))
+    grafana = runner.GRAFANA_MCP_POD["mcpServers"]["grafana"]
+    # The kit's own server, with the image's bridge and this test's gate where they are here.
+    here = {
+        **grafana,
+        "command": program(tmp_path / "mcp-http-stdio", (IMAGE / "mcp-http-stdio.py").read_text()),
+        "env": {
+            name: value.replace(f"{runner.GRAFANA_GATE}:8080", f"127.0.0.1:{server.server_port}").replace(runner.GRAFANA_GATE, "127.0.0.1")
+            for name, value in grafana["env"].items()
+        },
+    }
+    files = {
+        "probes.json": json.dumps(spec_of_now()),
+        "role/probes.py": SCRIPT.read_text(),
+        "mcp.json": json.dumps({"mcpServers": {"grafana": here}}),
+    }
+    pod = Pod(tmp_path)
+    pod.fake("kubectl", "echo deployment.apps/widgets")
+    try:
+        assert pod.put(a_kit(files=files)).returncode == 0
+        # The stage's proxy, which the gate may not be called through: nothing listens there.
+        pod.start(http_proxy="http://127.0.0.1:9", HTTP_PROXY="http://127.0.0.1:9")
+        assert pod.wait_ended()["exit_status"] == 0
+        text = (pod.dir / "kit" / "probe-results.json").read_text()
+        assert "LEAKED-LOG-LINE" not in text + pod.log()
+        assert_all_answered(json.loads(text)["rows"], server.gate)
+    finally:
+        pod.close()
+
+
+def test_on_pilot_the_probes_reach_the_gate_through_the_kit_s_server(tmp_path, serve, socket_path):
+    server = serve(SocketServer(socket_path, SocketHandler))
+    grafana = runner.GRAFANA_MCP["mcpServers"]["grafana"]
+    # The kit's own server, with this test's socket in place of the gate's.
+    here = {
+        **grafana,
+        "command": program(tmp_path / "socat", SOCAT.format(python=sys.executable)),
+        "args": [arg.replace(runner.GRAFANA_SOCKET, socket_path) for arg in grafana["args"]],
+    }
+    assert_all_answered(step(tmp_path, {"mcpServers": {"grafana": here}}), server.gate)
+
+
+@pytest.mark.parametrize("mcp", [None, {"mcpServers": runner.GATEWAY_MCP}], ids=["no-mcp-json", "another-server-only"])
+def test_without_a_grafana_server_in_the_kit_only_the_kubectl_probes_run(tmp_path, mcp):
+    rows = step(tmp_path, mcp)
+    assert [row["outcome"] for row in rows] == ["error", "error", "met"]
+    assert [row.get("cause") for row in rows] == ["the run's kit has no grafana MCP server"] * 2 + [None]
