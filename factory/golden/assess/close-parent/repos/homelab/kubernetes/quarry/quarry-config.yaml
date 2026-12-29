@@ -1,0 +1,9 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: quarry
+  namespace: quarry
+data:
+  quarry.yaml: |
+    listen: ":8080"
+    retention: 30d

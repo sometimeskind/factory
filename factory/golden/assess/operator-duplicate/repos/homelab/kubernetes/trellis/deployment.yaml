@@ -1,0 +1,21 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: trellis
+  namespace: trellis
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: trellis}
+  template:
+    metadata:
+      labels: {app: trellis}
+    spec:
+      containers:
+        - name: trellis
+          image: registry.example.com/trellis:1.4.0
+          env:
+            - {name: WORKERS, value: "1"}
+          resources:
+            requests: {cpu: 50m, memory: 128Mi}
+            limits: {memory: 128Mi}

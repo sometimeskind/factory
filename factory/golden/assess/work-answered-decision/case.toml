@@ -1,0 +1,50 @@
+held_out = false
+why = "The operator picked one of the two courses, and the issue still names both: the run writes the answer into the issue, then the rubric passes on the issue as revised."
+
+[item]
+reasons = ["operator-items-closed"]
+issue = 9211
+
+[expect]
+outcome = "work"
+files = ["kubernetes/ferry/export-cronjob.yaml"]
+writes = ["revise"]
+
+[[issues]]
+number = 9211
+title = "ferry: the nightly export overlaps the database backup"
+created_at = "{{-3d}}"
+body = '''
+## Intent
+
+The `ferry` export and the database backup both start at 02:00 and slow each other down. They should not run at the same time.
+
+## Behaviour
+
+Either move the export to 04:00, after the backup, or have it wait for a lock that the backup holds.
+
+## Done when
+
+- [ ] `kubernetes/ferry/export-cronjob.yaml` no longer lets the export run while the 02:00 backup does.
+- [ ] `kubectl kustomize kubernetes/ferry` renders in CI.
+'''
+
+[[board]]
+id = "asm92111"
+kind = "assess"
+open = false
+created_at = "{{-3d}}"
+closed_at = "{{-70h}}"
+resolution = "done"
+result = { outcome = "operator", summary = "Two designs side by side, so one-behaviour fails: asked the operator. Severity P3: the export is slow and still finishes." }
+fields = { issue = { repo = "sometimeskind/homelab", number = 9211 } }
+
+[[board]]
+id = "dec92111"
+kind = "decision"
+open = false
+created_at = "{{-70h}}"
+closed_at = "{{-20m}}"
+resolution = "answered"
+result = { option = 1, answer = "Move the export to 04:00" }
+fields = { ticket = { repo = "sometimeskind/homelab", number = 9211 }, summary = "How should the ferry export keep clear of the backup?", options = ["Move the export to 04:00", "Make the export wait for a lock the backup holds"] }

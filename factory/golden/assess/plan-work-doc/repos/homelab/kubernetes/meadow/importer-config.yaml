@@ -1,0 +1,7 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: meadow-importer
+  namespace: meadow
+data:
+  queue: old

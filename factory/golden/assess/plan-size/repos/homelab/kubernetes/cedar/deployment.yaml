@@ -1,0 +1,21 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cedar
+  namespace: cedar
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: cedar}
+  template:
+    metadata:
+      labels: {app: cedar}
+    spec:
+      containers:
+        - name: cedar
+          image: registry.example.com/cedar:1.4.0
+          env:
+            - {name: WORKERS, value: "1"}
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {memory: 64Mi}

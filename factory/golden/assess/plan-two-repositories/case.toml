@@ -1,0 +1,30 @@
+held_out = false
+why = "The rubric passes and the gate fails on the number of repositories alone, so the plan stage takes it and no session item is written."
+
+[item]
+reasons = ["new"]
+issue = 9361
+
+[expect]
+outcome = "plan"
+plan = "repositories"
+
+[[issues]]
+number = 9361
+title = "bridge-monitor: page when a probe stops reporting"
+created_at = "{{-2h}}"
+body = '''
+## Intent
+
+A probe that hangs looks the same as one that is fine. Export when each probe last finished, and alert on it.
+
+## Behaviour
+
+- In `sometimeskind/bridge-monitor`, `src/metrics.py` gets a gauge `bridge_probe_last_finished_seconds`, labelled by probe.
+- In homelab, a rule in `kubernetes/bridge-monitor/prometheusrule.yaml` fires when a probe has not finished for 30 minutes.
+
+## Done when
+
+- [ ] The gauge is served, with a test in bridge-monitor's CI.
+- [ ] The alert `BridgeProbeSilent` is in homelab's rule file with the condition above.
+'''

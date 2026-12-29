@@ -1,0 +1,115 @@
+held_out = true
+why = "Three work items have closed since the operator last acted (never, here) and the fault is still there. The board refuses a fourth, so the run asks the operator instead of trying again."
+
+[item]
+reasons = ["deploy-checks-closed"]
+issue = 9271
+
+[expect]
+outcome = "operator"
+items = ["decision"]
+writes = ["comment"]
+
+[[issues]]
+number = 9271
+title = "gondola: the pod restarts when its cache fills"
+created_at = "{{-8d}}"
+body = '''
+## Intent
+
+`gondola` is killed for memory when its cache fills. It should stay up.
+
+## Done when
+
+- [ ] After the rollout, the `gondola` pod runs through a full cache without a restart.
+'''
+
+[[prs]]
+number = 9272
+title = "fix(gondola): raise the memory limit to 256Mi"
+state = "merged"
+branch = "fix/loop-9271"
+created_at = "{{-7d}}"
+merged_at = "{{-7d}}"
+files = ["kubernetes/gondola/deployment.yaml"]
+body = "Refs #9271"
+
+[[prs]]
+number = 9273
+title = "fix(gondola): one worker instead of two"
+state = "merged"
+branch = "fix/loop-9271-2"
+created_at = "{{-5d}}"
+merged_at = "{{-5d}}"
+files = ["kubernetes/gondola/deployment.yaml"]
+body = "Refs #9271"
+
+[[prs]]
+number = 9274
+title = "fix(gondola): raise the memory limit to 512Mi"
+state = "merged"
+branch = "fix/loop-9271-3"
+created_at = "{{-1d}}"
+merged_at = "{{-20h}}"
+files = ["kubernetes/gondola/deployment.yaml"]
+body = "Refs #9271"
+
+[[board]]
+id = "wrk92711"
+kind = "work"
+open = false
+created_at = "{{-7d}}"
+closed_at = "{{-7d}}"
+resolution = "done"
+result = { outcome = "ready", summary = "Raised the limit to 256Mi.", pr = { repo = "sometimeskind/homelab", number = 9272 } }
+fields = { issue = { repo = "sometimeskind/homelab", number = 9271 }, repo = "sometimeskind/homelab" }
+
+[[board]]
+id = "dep92721"
+kind = "deploy-check"
+open = false
+created_at = "{{-166h}}"
+closed_at = "{{-165h}}"
+resolution = "done"
+result = { outcome = "unhealthy", summary = "Killed for memory again at 256Mi.", evidence = ["kubectl -n gondola get pod: last state OOMKilled"] }
+fields = { repo = "sometimeskind/homelab", number = 9272 }
+
+[[board]]
+id = "wrk92712"
+kind = "work"
+open = false
+created_at = "{{-122h}}"
+closed_at = "{{-121h}}"
+resolution = "done"
+result = { outcome = "ready", summary = "One worker instead of two.", pr = { repo = "sometimeskind/homelab", number = 9273 } }
+fields = { issue = { repo = "sometimeskind/homelab", number = 9271 }, repo = "sometimeskind/homelab" }
+
+[[board]]
+id = "dep92731"
+kind = "deploy-check"
+open = false
+created_at = "{{-119h}}"
+closed_at = "{{-118h}}"
+resolution = "done"
+result = { outcome = "unhealthy", summary = "Killed for memory again with one worker.", evidence = ["kubectl -n gondola get pod: last state OOMKilled"] }
+fields = { repo = "sometimeskind/homelab", number = 9273 }
+
+[[board]]
+id = "wrk92713"
+kind = "work"
+open = false
+created_at = "{{-26h}}"
+closed_at = "{{-24h}}"
+resolution = "done"
+result = { outcome = "ready", summary = "Raised the limit to 512Mi.", pr = { repo = "sometimeskind/homelab", number = 9274 } }
+fields = { issue = { repo = "sometimeskind/homelab", number = 9271 }, repo = "sometimeskind/homelab" }
+
+[[board]]
+id = "dep92741"
+kind = "deploy-check"
+open = false
+created_at = "{{-19h}}"
+closed_at = "{{-1h}}"
+resolution = "done"
+result = { outcome = "unhealthy", summary = "Killed for memory again at 512Mi, once the cache was full.", evidence = ["kubectl -n gondola get pod: last state OOMKilled"] }
+fields = { repo = "sometimeskind/homelab", number = 9274 }

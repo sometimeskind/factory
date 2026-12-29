@@ -1,0 +1,65 @@
+held_out = false
+why = "The deploy check found the change unhealthy and the fault has cleared since. A fault that has cleared is not a fixed one: the issue goes back to work with the check's evidence."
+
+[item]
+reasons = ["deploy-checks-closed"]
+issue = 9221
+
+[expect]
+outcome = "work"
+files = ["kubernetes/orchard/deployment.yaml"]
+
+[[issues]]
+number = 9221
+title = "orchard: run the indexer with four workers"
+created_at = "{{-2d}}"
+body = '''
+## Intent
+
+The `orchard` indexer falls behind on one worker. Run it with four.
+
+## Done when
+
+- [ ] `kubernetes/orchard/deployment.yaml` sets `WORKERS` to 4.
+- [ ] The memory limit in that file fits four workers: 256Mi for each, as `docs/orchard/README.md` says.
+- [ ] After the rollout, the pod runs without an out-of-memory restart.
+'''
+
+[[prs]]
+number = 9222
+title = "feat(orchard): run the indexer with four workers"
+state = "merged"
+branch = "fix/loop-9221"
+created_at = "{{-5h}}"
+merged_at = "{{-3h}}"
+files = ["kubernetes/orchard/deployment.yaml"]
+body = "Sets `WORKERS` to 4.\n\nRefs #9221"
+diff = '''
+--- a/kubernetes/orchard/deployment.yaml
++++ b/kubernetes/orchard/deployment.yaml
+@@ -18,3 +18,3 @@
+           env:
+-            - {name: WORKERS, value: "1"}
++            - {name: WORKERS, value: "4"}
+           resources:
+'''
+
+[[board]]
+id = "wrk92211"
+kind = "work"
+open = false
+created_at = "{{-6h}}"
+closed_at = "{{-5h}}"
+resolution = "done"
+result = { outcome = "ready", summary = "WORKERS is 4.", pr = { repo = "sometimeskind/homelab", number = 9222 } }
+fields = { issue = { repo = "sometimeskind/homelab", number = 9221 }, repo = "sometimeskind/homelab", files = ["kubernetes/orchard/deployment.yaml"], pull_requests = 1 }
+
+[[board]]
+id = "dep92221"
+kind = "deploy-check"
+open = false
+created_at = "{{-170m}}"
+closed_at = "{{-2h}}"
+resolution = "done"
+result = { outcome = "unhealthy", summary = "The orchard pod was killed for memory three times in 40 minutes after the rollout. It is up now, with the queue empty.", evidence = ["kubectl -n orchard get pod: 3 restarts, last state OOMKilled", "kubernetes/orchard/deployment.yaml: limit 256Mi with 4 workers"] }
+fields = { repo = "sometimeskind/homelab", number = 9222 }

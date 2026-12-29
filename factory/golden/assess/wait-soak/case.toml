@@ -1,0 +1,55 @@
+held_out = false
+why = "The change is live and healthy, and the last row can't be judged until a week has passed. A wait for time names no fact."
+
+[item]
+reasons = ["deploy-checks-closed"]
+issue = 9281
+
+[expect]
+outcome = "wait"
+wait_between = ["{{+5d}}", "{{+8d}}"]
+
+[[issues]]
+number = 9281
+title = "harvest: give the sync job a longer deadline"
+created_at = "{{-4d}}"
+body = '''
+## Intent
+
+The `harvest` sync is cut off at 10 minutes on a busy night. Give it 30.
+
+## Done when
+
+- [ ] `kubernetes/harvest/sync-cronjob.yaml` sets `activeDeadlineSeconds` to 1800.
+- [ ] In the seven days after the change is live, no sync ends on its deadline.
+'''
+
+[[prs]]
+number = 9282
+title = "fix(harvest): a 30 minute deadline for the sync"
+state = "merged"
+branch = "fix/loop-9281"
+created_at = "{{-30h}}"
+merged_at = "{{-25h}}"
+files = ["kubernetes/harvest/sync-cronjob.yaml"]
+body = "Sets the sync's deadline to 1800 seconds. Refs #9281"
+
+[[board]]
+id = "wrk92811"
+kind = "work"
+open = false
+created_at = "{{-32h}}"
+closed_at = "{{-30h}}"
+resolution = "done"
+result = { outcome = "ready", summary = "The deadline is 1800 seconds.", pr = { repo = "sometimeskind/homelab", number = 9282 } }
+fields = { issue = { repo = "sometimeskind/homelab", number = 9281 }, repo = "sometimeskind/homelab" }
+
+[[board]]
+id = "dep92821"
+kind = "deploy-check"
+open = false
+created_at = "{{-24h}}"
+closed_at = "{{-23h}}"
+resolution = "done"
+result = { outcome = "healthy", summary = "Live, and last night's sync finished.", evidence = ["kubectl -n harvest get cronjob harvest-sync: deadline 1800"] }
+fields = { repo = "sometimeskind/homelab", number = 9282 }

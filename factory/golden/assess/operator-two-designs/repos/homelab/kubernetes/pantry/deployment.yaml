@@ -1,0 +1,21 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pantry
+  namespace: pantry
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: pantry}
+  template:
+    metadata:
+      labels: {app: pantry}
+    spec:
+      containers:
+        - name: pantry
+          image: registry.example.com/pantry:1.4.0
+          env:
+            - {name: WORKERS, value: "1"}
+          resources:
+            requests: {cpu: 50m, memory: 128Mi}
+            limits: {memory: 128Mi}

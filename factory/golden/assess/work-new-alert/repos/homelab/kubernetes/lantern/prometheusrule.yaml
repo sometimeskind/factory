@@ -1,0 +1,15 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: lantern
+  namespace: lantern
+spec:
+  groups:
+    - name: lantern
+      rules:
+        - alert: LanternQueueStuck
+          expr: lantern_queue_oldest_seconds > 1800
+          for: 15m
+          labels: {severity: warning}
+          annotations:
+            summary: The lantern queue has not moved for half an hour.

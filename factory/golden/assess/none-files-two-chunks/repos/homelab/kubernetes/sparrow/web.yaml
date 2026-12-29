@@ -1,0 +1,20 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sparrow-web
+  namespace: sparrow
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: sparrow-web}
+  template:
+    metadata:
+      labels: {app: sparrow-web}
+    spec:
+      containers:
+        - name: web
+          image: registry.example.com/sparrow:4.0.2
+          args: [web]
+          env:
+            - {name: LOG_LEVEL, value: info}
+            - {name: CACHE_TTL, value: "300"}

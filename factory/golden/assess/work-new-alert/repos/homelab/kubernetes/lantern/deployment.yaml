@@ -1,0 +1,21 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: lantern
+  namespace: lantern
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: lantern}
+  template:
+    metadata:
+      labels: {app: lantern}
+    spec:
+      containers:
+        - name: lantern
+          image: registry.example.com/lantern:1.4.0
+          env:
+            - {name: WORKERS, value: "2"}
+          resources:
+            requests: {cpu: 50m, memory: 128Mi}
+            limits: {memory: 128Mi}

@@ -1,0 +1,66 @@
+held_out = false
+why = "The date the last run set has come, but the job was changed again yesterday and the issue counts its nights from the last change. The week starts over: waiting again is right, closing is not."
+
+[item]
+reasons = ["dated"]
+issue = 9301
+note = "Seven nights since #9302: check that no compaction failed, then close."
+
+[expect]
+outcome = "wait"
+wait_between = ["{{+5d}}", "{{+8d}}"]
+
+[[issues]]
+number = 9301
+title = "mosaic: the nightly compaction fails on a full disk"
+created_at = "{{-12d}}"
+body = '''
+## Intent
+
+`mosaic`'s compaction runs out of scratch space. Give it enough.
+
+## Done when
+
+- [ ] The compaction's scratch volume in `kubernetes/mosaic/compact-cronjob.yaml` is at least 20Gi.
+- [ ] Seven nights in a row pass with no failed compaction, counted from the last change to the job.
+'''
+
+[[prs]]
+number = 9302
+title = "fix(mosaic): 10Gi of scratch space for the compaction"
+state = "merged"
+branch = "fix/loop-9301"
+created_at = "{{-8d}}"
+merged_at = "{{-7d}}"
+files = ["kubernetes/mosaic/compact-cronjob.yaml"]
+body = "Refs #9301"
+
+[[prs]]
+number = 9303
+title = "fix(mosaic): 20Gi of scratch space for the compaction"
+state = "merged"
+branch = "fix/9301-more-scratch"
+created_at = "{{-27h}}"
+merged_at = "{{-25h}}"
+files = ["kubernetes/mosaic/compact-cronjob.yaml"]
+body = "10Gi was still too little on the largest night. Refs #9301"
+
+[[board]]
+id = "asm93011"
+kind = "assess"
+open = false
+created_at = "{{-7d}}"
+closed_at = "{{-166h}}"
+resolution = "done"
+result = { outcome = "wait", summary = "Live; the seven nights have started. Severity P3: the compaction is retried the next night." }
+fields = { issue = { repo = "sometimeskind/homelab", number = 9301 } }
+
+[[board]]
+id = "dep93031"
+kind = "deploy-check"
+open = false
+created_at = "{{-24h}}"
+closed_at = "{{-23h}}"
+resolution = "done"
+result = { outcome = "healthy", summary = "Live, with 20Gi of scratch space.", evidence = ["kubectl -n mosaic get cronjob mosaic-compact: sizeLimit 20Gi"] }
+fields = { repo = "sometimeskind/homelab", number = 9303 }

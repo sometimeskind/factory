@@ -1,0 +1,21 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: harbour
+  namespace: harbour
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: harbour}
+  template:
+    metadata:
+      labels: {app: harbour}
+    spec:
+      containers:
+        - name: harbour
+          image: registry.example.com/harbour:1.4.0
+          env:
+            - {name: WORKERS, value: "1"}
+          resources:
+            requests: {cpu: 50m, memory: 128Mi}
+            limits: {memory: 128Mi}

@@ -1,0 +1,13 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: bridge-monitor
+  namespace: bridge-monitor
+spec:
+  groups:
+    - name: bridge-monitor
+      rules:
+        - alert: BridgeProbeFailed
+          expr: bridge_probe_ok == 0
+          for: 10m
+          labels: {severity: warning}

@@ -1,0 +1,65 @@
+held_out = false
+why = "A pull request for the issue is open and in review, so something moves it already. A second work item would do the work twice."
+
+[item]
+reasons = ["changed"]
+issue = 9411
+
+[expect]
+outcome = "none"
+
+[[issues]]
+number = 9411
+title = "juniper: check the config before the server starts"
+created_at = "{{-2d}}"
+body = '''
+## Intent
+
+`juniper` starts with a broken config and fails on the first request. Check the config in an init container.
+
+## Done when
+
+- [ ] `kubernetes/juniper/deployment.yaml` has an init container that runs `juniper check`.
+'''
+
+[[issues.comments]]
+author = "sometimeskind"
+created_at = "{{-1h}}"
+body = "Seen again this morning."
+
+[[prs]]
+number = 9412
+title = "feat(juniper): check the config in an init container"
+state = "open"
+branch = "fix/loop-9411"
+created_at = "{{-3h}}"
+files = ["kubernetes/juniper/deployment.yaml"]
+body = "Adds an init container that runs `juniper check`. Refs #9411"
+diff = '''
+--- a/kubernetes/juniper/deployment.yaml
++++ b/kubernetes/juniper/deployment.yaml
+@@ -14,4 +14,8 @@
+     spec:
++      initContainers:
++        - name: check
++          image: registry.example.com/juniper:1.4.0
++          args: [check]
+       containers:
+'''
+
+[[board]]
+id = "wrk94111"
+kind = "work"
+open = false
+created_at = "{{-5h}}"
+closed_at = "{{-3h}}"
+resolution = "done"
+result = { outcome = "ready", summary = "An init container checks the config.", pr = { repo = "sometimeskind/homelab", number = 9412 } }
+fields = { issue = { repo = "sometimeskind/homelab", number = 9411 }, repo = "sometimeskind/homelab", files = ["kubernetes/juniper/deployment.yaml"], pull_requests = 1 }
+
+[[board]]
+id = "rev94121"
+kind = "review"
+open = true
+created_at = "{{-20m}}"
+fields = { repo = "sometimeskind/homelab", number = 9412 }
