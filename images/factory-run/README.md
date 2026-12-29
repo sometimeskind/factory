@@ -11,7 +11,7 @@ goes by, `factory/orchestrator/pod_runner.py`.
 | `factory-run-unit.sh` | `/usr/local/libexec/factory/factory-run-unit` | The run itself: kubeconfig check, clones, probes, harness, result files. A copy of homelab's `ucore/factory/factory-run-unit.sh` |
 | `factory-gh.sh` | `/usr/local/libexec/factory/bin/gh` | `gh` with the run's newest token, for the harness and for git. A copy of homelab's `ucore/factory/factory-gh.sh` |
 | `factory-gateway-mcp.sh` | `/usr/local/libexec/factory/bin/gateway-mcp` | The tool gateway's MCP server, as the kit names it. A copy of homelab's `ucore/factory/factory-gateway-mcp.sh` |
-| `mcp-http-stdio.py` | `/usr/local/libexec/factory/mcp-http-stdio` | The bridge that wrapper runs. A copy of homelab's `ucore/mcp-http-stdio.py` |
+| `mcp-http-stdio.py` | `/usr/local/libexec/factory/mcp-http-stdio` | The bridge that wrapper runs, and by itself the kit's `grafana` MCP server, pointed at [silhouette's gate](../../deploy/silhouette/README.md#how-it-is-deployed-homelab4603) (homelab#4629). A copy of homelab's `ucore/mcp-http-stdio.py` |
 
 **The copies are byte for byte.** A change is made in homelab first, where their tests are, then
 copied here. So their comments speak of the dev box's units.

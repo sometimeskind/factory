@@ -116,6 +116,8 @@ one, which the board answers `already-recorded`.
 tokens, checks and submit as a unit. The record says where the run is (`runs_on`), so a stage that
 moves back still has its last runs collected. What differs:
 
+- **Its Grafana server** (homelab#4629), in the kit of a stage that has one, is the run image's bridge
+  to silhouette's own gate, in place of `socat` to pilot's socket.
 - **Its credentials** are handed over as Secrets of the pod's namespace, and never written to a file
   here. The board token stays in `core`'s runtime directory, as for a unit.
 - **The record is what finds its pod and Secrets again**, since nothing can list the Secrets. It is
@@ -222,6 +224,13 @@ GRAFANA_COUNTS = Path("/run/factory-grafana")
 GRAFANA_SOCKET = "/run/factory-grafana-mcp.sock"
 GRAFANA_MCP = {"mcpServers": {"grafana": {"type": "stdio", "command": "/usr/bin/socat",
                                           "args": ["STDIO", f"UNIX-CONNECT:{GRAFANA_SOCKET}"]}}}
+# The same server for a run that is a pod on silhouette (homelab#4629): the run image's bridge to
+# silhouette's own gate, by its Service's fixed address (deploy/silhouette/grafana-gate/service.yaml).
+# The gate knows its caller by the source address, so the call may not go through the stage's proxy.
+# The bridge is Python's urllib, which takes `no_proxy` over `NO_PROXY`, and either over any proxy.
+GRAFANA_GATE = "10.96.0.64"
+GRAFANA_MCP_POD = {"mcpServers": {"grafana": {"type": "stdio", "command": "/usr/local/libexec/factory/mcp-http-stdio", "args": [],
+                                              "env": {"MCP_HTTP_URL": f"http://{GRAFANA_GATE}:8080/mcp", "no_proxy": GRAFANA_GATE}}}}
 # A stage with `gateway = true` gets the tool gateway beside it (homelab#3991): a stdio
 # bridge the bootstrap installs root-owned, which reads the run's gateway token from the
 # unit's credentials and knows the endpoint itself. Neither is in the kit.
@@ -1313,7 +1322,9 @@ class SystemdRunner:
         # The tool gateway, for a stage that has it and a claim that came with its token.
         gateway = self._cfg.stages[stage].gateway and run.gateway_token is not None
         manifest["gateway"] = gateway
-        servers = (GRAFANA_MCP["mcpServers"] if grafana else {}) | (GATEWAY_MCP if gateway else {})
+        in_pod = self._cfg.stages[stage].runs_on == SILHOUETTE
+        grafana_mcp = GRAFANA_MCP_POD if in_pod else GRAFANA_MCP
+        servers = (grafana_mcp["mcpServers"] if grafana else {}) | (GATEWAY_MCP if gateway else {})
         mcp = {"mcpServers": servers} if servers else None
         job = claude_code.AgentJob(
             run_dir=run_dir,
@@ -1366,7 +1377,6 @@ class SystemdRunner:
             mcp, self.critical_namespaces(), refused, probes, handoff, pages, prestep,
         )
         secrets = self._secrets / run.run_id
-        in_pod = self._cfg.stages[stage].runs_on == SILHOUETTE
         # The run's credentials by the name each has in the run, a unit's and a pod's alike. The
         # board token is none of them.
         credentials: dict[str, Secret] = {}

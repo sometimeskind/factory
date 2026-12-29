@@ -345,7 +345,7 @@ def test_the_proxies_are_the_services_addresses():
         (kustomized[directory.name],) = re.findall(r"10\.96\.0\.\d+", text)
     assert {stage: f"{address}:3128" for stage, address in kustomized.items()} == pod_runner.PROXIES
     (gate,) = documents(SILHOUETTE / "grafana-gate" / "service.yaml")
-    assert gate["spec"]["clusterIP"] == pod_runner.GRAFANA_GATE
+    assert gate["spec"]["clusterIP"] == runner.GRAFANA_GATE
 
 
 @pytest.mark.parametrize(

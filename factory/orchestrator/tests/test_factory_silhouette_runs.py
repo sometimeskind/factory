@@ -6,7 +6,12 @@ reached, and every token here is made up."""
 import asyncio
 import dataclasses
 import json
+import os
+import subprocess
+import sys
+import threading
 from datetime import UTC, datetime, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 from helpers_factory import HOMELAB, MUSIC, NOW, STAGES, FakeBoard, FakeSchemas, config
@@ -17,12 +22,15 @@ from test_factory_pod_runner import (
     IMAGE,
     LOGIN,
     POD,
+    SILHOUETTE,
     Clock,
     FakeApi,
     Script,
     Sudo,
+    documents,
     terminated,
 )
+from test_factory_run_image import IMAGE as RUN_IMAGE_DIR
 from test_factory_run_image import RUN
 from test_factory_runner import (
     EXITED,
@@ -93,8 +101,8 @@ class Queue(FakeQueue):
 
 
 class World:
-    def __init__(self, tmp_path, runs_on="silhouette", login="made"):
-        self.path, self.state = tmp_path, tmp_path / "state"
+    def __init__(self, tmp_path, runs_on="silhouette", login="made", grafana=False):
+        self.path, self.state, self.grafana = tmp_path, tmp_path / "state", grafana
         role = tmp_path / "factory" / "roles" / "work"
         role.mkdir(parents=True)
         (role / "AGENTS.md").write_text("You do the work.\n")
@@ -119,7 +127,7 @@ class World:
     def runs_on(self, where):
         """What the stage's config says from the next tick on."""
         token = dataclasses.replace(STAGES["work"].token, reads="issue-repo")
-        work = dataclasses.replace(STAGES["work"], runs_on=where, token=token, gateway=True)
+        work = dataclasses.replace(STAGES["work"], runs_on=where, token=token, gateway=True, grafana=self.grafana)
         self.cfg = config(dispatcher_mode="run", stages={**STAGES, "work": work}, run_image=IMAGE)
 
     def up_for(self, minutes):
@@ -263,6 +271,107 @@ def test_a_run_is_finished_where_it_started_after_its_stage_moved_back(make):
     world.ends()
     assert world.tick() == 0
     assert world.closes() == [READY["close"]] and world.gone() and world.wrapper.calls == []
+
+
+# --- Grafana in its kit (homelab#4629) --------------------------------------------------------
+
+
+def started_kit(world):
+    """The kit of the run that a tick starts, wherever the stage runs."""
+    assert world.tick() == 0
+    if world.api.pod.kit is not None:
+        return untar(world.api.pod.kit)
+    ((_, packed),) = [call for call in world.wrapper.calls if call[0][0] == "start"]
+    return untar(packed)
+
+
+def test_a_pod_s_grafana_server_is_the_bridge_to_the_gate_s_service(make):
+    kit = started_kit(make(grafana=True))
+    servers = json.loads(kit["mcp.json"])["mcpServers"]
+    assert set(servers) == {"grafana", "gateway"} and json.loads(kit["manifest.json"])["grafana"] is True
+    server = servers["grafana"]
+    assert (server["type"], server["command"], server["args"]) == ("stdio", "/usr/local/libexec/factory/mcp-http-stdio", [])
+    (service,) = documents(SILHOUETTE / "grafana-gate" / "service.yaml")
+    (port,) = service["spec"]["ports"]
+    address = service["spec"]["clusterIP"]
+    # The address and nothing secret: no token, no header.
+    assert server["env"] == {"MCP_HTTP_URL": f"http://{address}:{port['port']}/mcp", "no_proxy": address}
+    assert "socat" not in json.dumps(servers) and ".sock" not in json.dumps(servers)
+
+
+def test_a_run_on_pilot_still_has_socat_to_the_socket(make):
+    servers = json.loads(started_kit(make(runs_on="pilot", grafana=True))["mcp.json"])["mcpServers"]
+    assert servers["grafana"] == {
+        "type": "stdio", "command": "/usr/bin/socat", "args": ["STDIO", "UNIX-CONNECT:/run/factory-grafana-mcp.sock"]}
+
+
+@pytest.mark.parametrize("runs_on", ["silhouette", "pilot"])
+def test_a_stage_without_grafana_gets_no_grafana_server(make, runs_on):
+    kit = started_kit(make(runs_on=runs_on))
+    assert set(json.loads(kit["mcp.json"])["mcpServers"]) == {"gateway"}
+    assert json.loads(kit["manifest.json"])["grafana"] is False
+
+
+class Hop(BaseHTTPRequestHandler):
+    """The gate, or a proxy: it keeps each request's target, which a proxy gets as a whole URL."""
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        self.server.asked.append(self.path)
+        data = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"from": self.server.name}}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, *args):
+        pass
+
+
+@pytest.fixture
+def hops():
+    """A gate and a proxy, each on a port of its own."""
+    made = []
+    for name in ("gate", "proxy"):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Hop)
+        server.name, server.asked = name, []
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        made.append(server)
+    yield made
+    for server in made:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.parametrize("elsewhere", [{}, {"NO_PROXY": "example.com"}, {"NO_PROXY": "example.com", "no_proxy": "example.com"}])
+def test_the_bridge_calls_the_gate_past_whatever_proxy_the_pod_has(make, hops, elsewhere):
+    gate, proxy = hops
+    server = json.loads(started_kit(make(grafana=True))["mcp.json"])["mcpServers"]["grafana"]
+    # The kit's own settings, with the gate of this test at the Service's address.
+    (service,) = documents(SILHOUETTE / "grafana-gate" / "service.yaml")
+    address, port = service["spec"]["clusterIP"], service["spec"]["ports"][0]["port"]
+    here = {
+        name: value.replace(f"{address}:{port}", f"127.0.0.1:{gate.server_port}").replace(address, "127.0.0.1")
+        for name, value in server["env"].items()
+    }
+    names = ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy")
+    pod = {"PATH": os.environ["PATH"]} | dict.fromkeys(names, f"http://{RUN}:x@127.0.0.1:{proxy.server_port}") | elsewhere
+
+    def call(env):
+        done = subprocess.run(
+            [sys.executable, str(RUN_IMAGE_DIR / "mcp-http-stdio.py")],
+            env=env, input='{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n', capture_output=True, text=True, timeout=60, check=False,
+        )
+        assert (done.returncode, done.stderr) == (0, "")
+        return json.loads(done.stdout)["result"]["from"]
+
+    # A server's own variables come over those of the harness that starts it.
+    assert call(pod | here) == "gate"
+    assert (gate.asked, proxy.asked) == (["/mcp"], [])
+    # Without the kit's setting the same call does go to the proxy, so the test can tell.
+    assert call(pod | {"MCP_HTTP_URL": here["MCP_HTTP_URL"]}) == "proxy"
+    assert (gate.asked, proxy.asked) == (["/mcp"], [here["MCP_HTTP_URL"]])
 
 
 # --- Its end, however it comes ----------------------------------------------------------------

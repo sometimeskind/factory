@@ -511,7 +511,7 @@ def test_the_image_has_each_program_where_the_kit_and_the_others_name_it():
     assert copied == {
         "factory-run-pod.sh": f"{libexec}/factory-run-pod",
         "factory-run-unit.sh": f"{libexec}/factory-run-unit",
-        "mcp-http-stdio.py": f"{libexec}/mcp-http-stdio",
+        "mcp-http-stdio.py": runner.GRAFANA_MCP_POD["mcpServers"]["grafana"]["command"],
         "factory-gh.sh": f"{libexec}/bin/gh",
         "factory-gateway-mcp.sh": runner.GATEWAY_MCP["gateway"]["command"],
     }
