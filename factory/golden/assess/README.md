@@ -2,8 +2,16 @@
 
 Issues with a known right outcome, to compare two variants of the assess stage (model, effort,
 role text, harness) on the same work (homelab#3107). `factory/orchestrator/golden.py` reads and
-checks a case. The replay that runs one and scores the result is the next step and isn't here
-yet.
+checks a case, and `factory/orchestrator/replay.py` runs it and scores the result:
+
+```
+python -m factory.orchestrator replay --max-cost-usd 20 --repeats 3 \
+    --variant model=claude-sonnet-5-6,effort=high --variant model=claude-opus-5-6,effort=high
+```
+
+**That runs models**, on the subscription whose token is in `CLAUDE_CODE_OAUTH_TOKEN`: the number
+of cases times the repeats times the variants. `--case <name>` picks cases. The module's text says
+how a replayed run differs from a real one and how the score is made.
 
 **Every case is synthetic.** It is written from scratch and never adapted from a real issue:
 this repository is public, and a case may go to a model outside Anthropic. Services, numbers

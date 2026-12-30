@@ -72,6 +72,7 @@ from . import (
     invariants,
     issue_state,
     pull_requests,
+    replay,
     selfstop,
     ticket_caps,
     tickets,
@@ -1200,8 +1201,20 @@ def main() -> int:
     scanned = sub.add_parser("done-scan", help="which of the operator's open items look done already; closes nothing")
     scanned.add_argument("--config", type=Path, default=config_module.DEFAULT_PATH)
     scanned.add_argument("--report", type=Path, required=True, help="write the JSON report here")
+    replayed = sub.add_parser("replay", help="run the assess stage over its golden set and score it; runs models")
+    replayed.add_argument("--config", type=Path, default=config_module.DEFAULT_PATH)
+    replayed.add_argument("--max-cost-usd", type=float, required=True, help="start no run once the runs before it cost this")
+    replayed.add_argument("--variant", action="append", help="model=…,effort=…,role=<directory>, each the role's own when left out; repeat to compare")
+    replayed.add_argument("--case", action="append", help="this case alone; repeat for more")
+    replayed.add_argument("--repeats", type=int, default=1, help="runs of each case under each variant")
+    replayed.add_argument("--jobs", type=int, default=2, help="runs at a time")
+    replayed.add_argument("--schema", type=Path, help="the assess stage's result schema as the running board serves it")
+    replayed.add_argument("--out", type=Path, help="a directory that isn't there yet, for the report and each run's files")
     args = parser.parse_args()
     try:
+        if args.command == "replay":
+            cap = config_module.load(args.config).stages[replay.STAGE].cap_minutes
+            return replay.main(args, cap_minutes=cap, out=args.out or _state_dir() / "replay" / f"{datetime.now(UTC):%Y%m%dT%H%M%SZ}")
         if args.command == "wanted":
             return asyncio.run(_wanted(args))
         if args.command == "invariants":
