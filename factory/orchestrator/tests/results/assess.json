@@ -1,6 +1,6 @@
 {
   "board": {
-    "commit": "57a52149cc148c3cfdd49b185383d8c02eee50b0",
+    "commit": "48d7cdcf4c15f761993ef189b2e9c6eb46fba92e",
     "pydantic": "2.14.4",
     "repo": "sometimeskind/factory-board"
   },
@@ -45,6 +45,43 @@
         ],
         "title": "CheckOutcome",
         "type": "string"
+      },
+      "ChunkClosedFact": {
+        "additionalProperties": false,
+        "description": "The issue of a chunk in a parent issue's `## Order` list is closed (homelab#4662). The\nchunk may have no issue yet when the wait names it. GitHub shows it: the reconciler\nwakes the wait.",
+        "properties": {
+          "chunk": {
+            "exclusiveMinimum": 0,
+            "maximum": 2147483647,
+            "title": "Chunk",
+            "type": "integer"
+          },
+          "fact": {
+            "const": "chunk-closed",
+            "title": "Fact",
+            "type": "string"
+          },
+          "number": {
+            "exclusiveMinimum": 0,
+            "maximum": 2147483647,
+            "title": "Number",
+            "type": "integer"
+          },
+          "repo": {
+            "maxLength": 140,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$",
+            "title": "Repo",
+            "type": "string"
+          }
+        },
+        "required": [
+          "fact",
+          "repo",
+          "number",
+          "chunk"
+        ],
+        "title": "ChunkClosedFact",
+        "type": "object"
       },
       "CompareOp": {
         "enum": [
@@ -279,6 +316,58 @@
         "title": "FrictionKind",
         "type": "string"
       },
+      "IssueClosedFact": {
+        "additionalProperties": false,
+        "description": "The issue is closed. GitHub shows it: the reconciler wakes the wait.",
+        "properties": {
+          "fact": {
+            "const": "issue-closed",
+            "title": "Fact",
+            "type": "string"
+          },
+          "number": {
+            "exclusiveMinimum": 0,
+            "maximum": 2147483647,
+            "title": "Number",
+            "type": "integer"
+          },
+          "repo": {
+            "maxLength": 140,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$",
+            "title": "Repo",
+            "type": "string"
+          }
+        },
+        "required": [
+          "fact",
+          "repo",
+          "number"
+        ],
+        "title": "IssueClosedFact",
+        "type": "object"
+      },
+      "ItemClosedFact": {
+        "additionalProperties": false,
+        "description": "The board's item closed, however it closed. The board sees it.",
+        "properties": {
+          "fact": {
+            "const": "item-closed",
+            "title": "Fact",
+            "type": "string"
+          },
+          "id": {
+            "pattern": "^[a-z0-9]{8}$",
+            "title": "Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "fact",
+          "id"
+        ],
+        "title": "ItemClosedFact",
+        "type": "object"
+      },
       "KubectlProbe": {
         "additionalProperties": false,
         "description": "A read-only `kubectl get <resource> [<name>] -n <namespace>`, with `-o name`, or with\n`-o jsonpath=<jsonpath>` when one is given.",
@@ -471,6 +560,66 @@
         "title": "Planning",
         "type": "object"
       },
+      "PrLiveFact": {
+        "additionalProperties": false,
+        "description": "The PR's change is live and healthy: the last open `deploy-check` of the PR closed\n`healthy`. The board sees it.",
+        "properties": {
+          "fact": {
+            "const": "pr-live",
+            "title": "Fact",
+            "type": "string"
+          },
+          "number": {
+            "exclusiveMinimum": 0,
+            "maximum": 2147483647,
+            "title": "Number",
+            "type": "integer"
+          },
+          "repo": {
+            "maxLength": 140,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$",
+            "title": "Repo",
+            "type": "string"
+          }
+        },
+        "required": [
+          "fact",
+          "repo",
+          "number"
+        ],
+        "title": "PrLiveFact",
+        "type": "object"
+      },
+      "PrMergedFact": {
+        "additionalProperties": false,
+        "description": "The PR is merged. GitHub shows it: the reconciler wakes the wait.",
+        "properties": {
+          "fact": {
+            "const": "pr-merged",
+            "title": "Fact",
+            "type": "string"
+          },
+          "number": {
+            "exclusiveMinimum": 0,
+            "maximum": 2147483647,
+            "title": "Number",
+            "type": "integer"
+          },
+          "repo": {
+            "maxLength": 140,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$",
+            "title": "Repo",
+            "type": "string"
+          }
+        },
+        "required": [
+          "fact",
+          "repo",
+          "number"
+        ],
+        "title": "PrMergedFact",
+        "type": "object"
+      },
       "PrometheusProbe": {
         "additionalProperties": false,
         "description": "An instant PromQL query.",
@@ -566,7 +715,7 @@
       },
       "Wait": {
         "additionalProperties": false,
-        "description": "When to assess the issue again, and what to check then.",
+        "description": "When to assess the issue again, and what to check then. `on` names the facts the\nissue waits for (homelab#4115): the board keeps them on the dated item as `waits_on`,\nand a fact that comes true wakes it before `not_before`, which stays the fallback.",
         "properties": {
           "not_before": {
             "format": "date-time",
@@ -578,6 +727,49 @@
             "minLength": 1,
             "title": "Note",
             "type": "string"
+          },
+          "on": {
+            "anyOf": [
+              {
+                "items": {
+                  "discriminator": {
+                    "mapping": {
+                      "chunk-closed": "#/$defs/ChunkClosedFact",
+                      "issue-closed": "#/$defs/IssueClosedFact",
+                      "item-closed": "#/$defs/ItemClosedFact",
+                      "pr-live": "#/$defs/PrLiveFact",
+                      "pr-merged": "#/$defs/PrMergedFact"
+                    },
+                    "propertyName": "fact"
+                  },
+                  "oneOf": [
+                    {
+                      "$ref": "#/$defs/IssueClosedFact"
+                    },
+                    {
+                      "$ref": "#/$defs/PrMergedFact"
+                    },
+                    {
+                      "$ref": "#/$defs/PrLiveFact"
+                    },
+                    {
+                      "$ref": "#/$defs/ItemClosedFact"
+                    },
+                    {
+                      "$ref": "#/$defs/ChunkClosedFact"
+                    }
+                  ]
+                },
+                "maxItems": 10,
+                "minItems": 1,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "On"
           }
         },
         "required": [
@@ -754,6 +946,38 @@
       "rubric"
     ],
     "title": "AssessResult",
+    "type": "object"
+  },
+  "continuation": {
+    "$defs": {
+      "ContinuationCause": {
+        "description": "The fact on an open PR that sends it back to work.",
+        "enum": [
+          "conflict",
+          "failed-check",
+          "review-block"
+        ],
+        "title": "ContinuationCause",
+        "type": "string"
+      }
+    },
+    "additionalProperties": false,
+    "description": "A continuation item: work goes on, on the same branch and PR. The reconciler writes it,\nand so does an assess run on that PR, with write_continuation_item (homelab#3662). An\nissue's `work` item is `IssueWork`.",
+    "properties": {
+      "cause": {
+        "$ref": "#/$defs/ContinuationCause"
+      },
+      "head_sha": {
+        "pattern": "^[0-9a-f]{40}$",
+        "title": "Head Sha",
+        "type": "string"
+      }
+    },
+    "required": [
+      "head_sha",
+      "cause"
+    ],
+    "title": "Work",
     "type": "object"
   },
   "creates": {
@@ -1303,7 +1527,7 @@
       }
     },
     "additionalProperties": false,
-    "description": "The `work` item of an issue: its next PR, in one repo. It is no member of StageItem.\nAn assess run writes the first, with write_work_item. When a PR whose work run said\n`more` is live and healthy, the board writes the next from the one before (`follows`),\nso one agent takes the issue from its first PR to its last. The continuation item\n(`Work`), for a PR that goes back to work, stays the reconciler's.",
+    "description": "The `work` item of an issue: its next PR, in one repo. It is no member of StageItem.\nAn assess run writes the first, with write_work_item. When a PR whose work run said\n`more` is live and healthy, the board writes the next from the one before (`follows`),\nso one agent takes the issue from its first PR to its last. A PR that goes back to work\nhas a continuation item (`Work`) instead.",
     "properties": {
       "evidence": {
         "default": [],

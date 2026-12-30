@@ -734,6 +734,28 @@ def test_assess_hands_an_issue_too_large_for_work_to_the_plan_stage():
     assert "Wrong: a `session` item, or any created item" in " ".join(expected_section.split())
 
 
+def test_assess_answers_a_pull_request_that_nothing_moves():
+    """homelab#3662: on a branch of the factory's an `orphaned` assessment may send the pull
+    request back to work; on any other it writes an item for the operator, on the issue the
+    pull request references or under a key. The golden case has each, and its results check."""
+    text = (DEFINITION / "roles" / "assess" / "AGENTS.md").read_text()
+    section = " ".join(text.split("\n## An item about a pull request\n", 1)[1].split("\n## ", 1)[0].split())
+    schema = result_check.load_schema(RESULTS / "assess.json")
+    assert "On a branch that is not `fix/loop-<number>` never write a `continuation`" in section
+    assert all(f"(`{cause}`)" in section for cause in schema["continuation"]["$defs"]["ContinuationCause"]["enum"])
+    golden = (DEFINITION / "golden" / "assess" / "orphaned-pull-request.md").read_text()
+    back, session, decision = golden_results(golden)
+    assert [result_check.check(result, schema) for result in (back, session, decision)] == [[], [], []]
+    assert back["close"]["outcome"] == "work" and "work" not in back and "create" not in back
+    for result, kind in ((session, "session"), (decision, "decision")):
+        assert result["close"]["outcome"] == "operator" and "continuation" not in result
+        [entry] = result["create"]
+        assert entry["item"]["kind"] == kind and entry["as"] == "items"
+        # The board takes an item with a ticket or a key.
+        assert ("ticket" in entry["item"]) != ("key" in entry)
+    assert re.fullmatch(r"orphaned:[A-Za-z0-9._-]+:[0-9]+", decision["create"][0]["key"])
+
+
 def test_no_role_sends_work_an_issue_whose_files_its_script_withholds():
     """homelab#4441: git_work.py refuses every path under WITHHELD, so a `work` item whose fix
     needs one can't be finished. Assess's gate and both its lists of what goes to a session

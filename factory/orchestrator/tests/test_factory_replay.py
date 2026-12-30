@@ -21,10 +21,10 @@ HOMELAB = golden.ISSUE_REPO
 MODEL = "claude-test-1"
 
 
-def with_facts(schema):
-    """The schema as the board has it since a wait can name facts (homelab's role, step 8)."""
+def without_facts(schema):
+    """The schema as the board had it before a wait could name facts (homelab's role, step 8)."""
     out = copy.deepcopy(schema)
-    out["close"]["$defs"]["Wait"]["properties"]["on"] = {"type": "array", "items": {"type": "object"}}
+    del out["close"]["$defs"]["Wait"]["properties"]["on"]
     return out
 
 
@@ -75,7 +75,7 @@ def right(case):
     if want.wait_between:
         close["wait"] = {"not_before": (want.wait_between[0] + timedelta(hours=1)).isoformat(), "note": "Made up."}
         if want.wait_on:
-            close["wait"]["on"] = [{"fact": fact, "repo": HOMELAB, "number": 9000} for fact in want.wait_on]
+            close["wait"]["on"] = [{"fact": fact, "repo": HOMELAB, "number": 9000} | ({"chunk": 1} if fact == "chunk-closed" else {}) for fact in want.wait_on]
     ticket = {"repo": HOMELAB, "number": 9000}
     made = {
         "decision": {"kind": "decision", "ticket": ticket, "summary": "Made up.", "options": list(want.options or ("This", "That"))},
@@ -109,7 +109,7 @@ def variants(*efforts):
 def run(tmp_path, harness, names, answers, *, efforts=("high",), repeats=1, jobs=1, cost=100.0, schema=None, cap=1):
     # The label's times are the replay's now, not the module's.
     made = replay.Replay(
-        out=tmp_path / "out", schema=schema or with_facts(SCHEMA), token="made-up", cap_minutes=cap, max_cost_usd=cost, binary=harness(answers)
+        out=tmp_path / "out", schema=schema or SCHEMA, token="made-up", cap_minutes=cap, max_cost_usd=cost, binary=harness(answers)
     )
     return made, made.all([golden.ROOT / name for name in names], variants(*efforts), repeats, jobs)
 
@@ -257,7 +257,7 @@ def test_an_older_schema_leaves_the_facts_out_of_the_score(tmp_path, harness, fr
     case = fresh["wait-chunk"]
     answer = right(case)
     del answer["result"]["close"]["wait"]["on"]
-    made, done = run(tmp_path, harness, [case.name], {number(case): answer}, schema=SCHEMA)
+    made, done = run(tmp_path, harness, [case.name], {number(case): answer}, schema=without_facts(SCHEMA))
     assert made.runs[0]["whole"] and "wait_on" not in made.runs[0]["checks"] and done["set"]["waits_on_facts"] is False
 
 

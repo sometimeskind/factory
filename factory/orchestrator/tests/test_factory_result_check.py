@@ -124,7 +124,7 @@ def test_as_fills_a_field_of_the_close_and_only_of_a_close():
     # The close may not carry the field itself: it is the created item's ID.
     both = copy.deepcopy(STUCK)
     both["close"]["decision"] = "abcd1234"
-    assert any("filled from `work` or create's `as`" in p for p in result_check.check(both, schema()))
+    assert any("filled from `work`, `continuation` or create's `as`" in p for p in result_check.check(both, schema()))
     release = {"release": NOT_LIVE["release"], "create": copy.deepcopy(STUCK["create"])}
     assert any("only a close takes" in p for p in result_check.check(release, schema()))
     # Without `as`, a stuck close has no decision: the shape allows it, the board refuses it.
@@ -398,6 +398,35 @@ def test_a_work_item_is_for_a_close_of_a_stage_that_writes_one_and_fills_its_fie
     filled = (({"issue": TICKET}, "/work/issue: unknown field"), ({"done_when": []}, "/work/done_when: unknown field"))
     for change, said in (({"files": []}, "/work/files: at least 1 entries"), *filled):
         assert said in result_check.check({**assess_close("work"), "work": {**WORK, **change}}, schema("assess"))
+
+
+CONTINUATION = {"head_sha": "a" * 40, "cause": "conflict"}
+
+
+def test_a_continuation_stands_in_for_the_work_object_of_a_close():
+    """homelab#3662: an assess run on a pull request sends it back to work."""
+    result = {**assess_close("work"), "continuation": CONTINUATION}
+    assert result_check.check(result, schema("assess")) == []
+    both = result_check.check({**result, "work": WORK}, schema("assess"))
+    assert any(p.startswith("/: one of work or continuation") for p in both)
+    named = {**assess_close("work", work="abcd1234"), "continuation": CONTINUATION}
+    assert any("/close/work: filled from" in p for p in result_check.check(named, schema("assess")))
+    for change, at in (({"cause": "bored"}, "cause"), ({"head_sha": "abc"}, "head_sha"), ({"number": 7}, "number")):
+        problems = result_check.check({**result, "continuation": {**CONTINUATION, **change}}, schema("assess"))
+        assert any(p.startswith(f"/continuation/{at}") for p in problems)
+    released = {"release": {"reason": "not-live"}, "continuation": CONTINUATION}
+    assert "/continuation: only a close names a work item" in result_check.check(released, schema("assess"))
+
+
+def test_a_board_that_serves_no_continuation_takes_none():
+    older = schema("assess")
+    del older["continuation"]
+    result = {**assess_close("work"), "continuation": CONTINUATION}
+    assert "/continuation: a assess run writes no continuation of a pull request" in result_check.check(result, older)
+    refused = result_check.check({**HEALTHY, "continuation": CONTINUATION}, schema())
+    assert "/continuation: a deploy-check run writes no continuation of a pull request" in refused
+    with pytest.raises(result_check.SchemaError):
+        result_check.parse_schema({**older, "continuation": {"type": "object", "unheard-of": 1}}, "the board", "assess")
 
 
 def test_an_assess_run_writes_no_item_with_a_command_and_does_not_release():

@@ -2217,7 +2217,8 @@ class SystemdRunner:
     ) -> str:
         """Write the result's work item, create its items, then close or release, with the
         run's token. A close that names a created item (a stuck deploy-check's decision, an
-        assess close's `items`) gets its ID, and a close with a `work` item gets that one's.
+        assess close's `items`) gets its ID, and a close with a `work` item gets that one's,
+        an issue's (`work`) or a pull request's (`continuation`, homelab#3662).
         The work item takes the close's done-when rows (`work_rows`). On an alert-born or a
         bug-seen item (`page`, its `page_key`), an item with no ticket gets a key from it
         (`keyed_on_page`). An incident run's timeline entries and folds go first
@@ -2243,6 +2244,14 @@ class SystemdRunner:
                     await board.add_timeline_entry(f"The board did not fold {page_key} into this incident.", "note")
             if "cause" in data:
                 await self._pause_for_cause(board, run_id, data["cause"])
+            if "continuation" in data and close is not None:
+                # As below, and about a pull request: it has no done-when rows of its own.
+                answer = await board.write_continuation_item(data["continuation"])
+                made = str((answer.get("item") or {}).get("id"))
+                if answer.get("note"):
+                    raise RunnerError(f"work item {made} is open for the pull request already, and is not this run's")
+                created.append(made)
+                close["work"] = made
             if "work" in data and close is not None:
                 # First: when the board refuses it (a fourth fix forward), or another run's
                 # work item is open already, nothing was written for the operator yet.
