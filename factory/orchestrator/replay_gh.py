@@ -189,6 +189,8 @@ def view(state: dict[str, Any], kind: str, given: list[str], flags: dict[str, st
 def matches(entry: dict[str, Any], query: str) -> bool:
     """GitHub's search, as far as the role uses it: words and quoted phrases, all of which the
     title, body or comments hold, and the qualifiers of state and place."""
+    if re.search(r"\b(OR|NOT)\b|[()]", re.sub(r'"[^"]*"', "", query)):
+        raise Gap("no OR, NOT or brackets in a search here")
     places, words, states = set(), [], set()
     for term in re.findall(r'-?[a-z-]+:"[^"]*"|"[^"]*"|\S+', query):
         name, colon, value = term.partition(":")
@@ -217,7 +219,7 @@ def matches(entry: dict[str, Any], query: str) -> bool:
         return False
     texts = {"title": entry["title"], "body": entry["body"], "comments": "\n".join(c["body"] for c in entry["comments"])}
     text = "\n".join(value for name, value in texts.items() if not places or name in places).casefold()
-    return all(re.search(rf"(?<!\w){re.escape(word.strip('#.,'))}(?!\w)", text) for word in words if word.strip("#.,") and word not in ("or", "and"))
+    return all(re.search(rf"(?<!\w){re.escape(word.strip('#.,'))}(?!\w)", text) for word in words if word.strip("#.,") and word != "and")
 
 
 def listed(state: dict[str, Any], kind: str, given: list[str], flags: dict[str, str]) -> str:

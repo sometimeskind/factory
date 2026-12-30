@@ -6,7 +6,9 @@ variant, and each run's result is scored against the case's label, with what it 
         --variant model=claude-sonnet-5-6,effort=high --variant model=claude-opus-5-6,effort=high
 
 **It runs models**, on the subscription whose token is in CLAUDE_CODE_OAUTH_TOKEN. No run
-starts once the runs before it cost `--max-cost-usd`; those under way go on to their end.
+starts once the runs before it cost `--max-cost-usd`; those under way go on to their end. A run
+that never said its cost, such as one killed at the time cap, counts there as the dearest run so
+far; while no run has said one, it ends the replay.
 
 A variant is the assess role as it stands with another model, effort or role directory
 (`role=<path>`), all three optional. The runs of a repeat go case by case and variant by
@@ -34,7 +36,8 @@ out of the score and counted as `lost`. A usage limit or a refused login ends th
 
 **The report**, under `--out`: `report.json`, and a directory per run with its `run.json`,
 `result.json`, `calls.jsonl` (what it asked `gh`) and `harness.out`. Look at `gaps` first: calls
-real `gh` would have answered and this one could not.
+real `gh` would have answered and this one could not. `cost_usd` is what the runs said they cost,
+and `unpriced` how many said nothing: with any, the variant cost more than the report shows.
 """
 
 import hashlib
@@ -286,9 +289,19 @@ def score(expected: golden.Expected, result: Any, problems: Sequence[str], wrote
     return checks
 
 
+def spent(runs: Sequence[dict[str, Any]]) -> float | None:
+    """What the runs cost, for the limit: one with no known cost counts as the dearest known.
+    None when there are only such runs, which nothing can be guessed from."""
+    known = [run["cost_usd"] for run in runs if run["cost_usd"] is not None]
+    if runs and not known:
+        return None
+    return sum(known) + (len(runs) - len(known)) * max(known, default=0)
+
+
 def summed(runs: list[dict[str, Any]]) -> dict[str, Any]:
     """A variant's score and cost over some of its runs."""
     scored = [run for run in runs if run["checks"] is not None]
+    priced = [run for run in runs if run["cost_usd"] is not None]
 
     def total(name: str) -> float:
         return sum(run[name] or 0 for run in runs)
@@ -304,7 +317,8 @@ def summed(runs: list[dict[str, Any]]) -> dict[str, Any]:
         "missed": dict(Counter(name for run in scored for name, held in run["checks"].items() if not held).most_common()),
         "gaps": sum(run["gaps"] for run in runs),
         "cost_usd": round(total("cost_usd"), 4),
-        "cost_usd_per_run": round(total("cost_usd") / len(runs), 4) if runs else None,
+        "cost_usd_per_run": round(total("cost_usd") / len(priced), 4) if priced else None,
+        "unpriced": len(runs) - len(priced),
         "minutes_per_run": round(total("minutes") / len(runs), 2) if runs else None,
         **{name: total(name) for name in claude_code.TOKENS},
         "tool_calls": total("tool_calls"),
@@ -344,6 +358,7 @@ def table(done: dict[str, Any]) -> str:
         ("Runs (lost)", lambda a: f"{a['runs']} ({a['lost']})"),
         ("Cost a run", lambda a: "-" if a["cost_usd_per_run"] is None else f"${a['cost_usd_per_run']:.2f}"),
         ("Cost", lambda a: f"${a['cost_usd']:.2f}"),
+        ("Runs of unknown cost", lambda a: str(a["unpriced"])),
         ("Minutes a run", lambda a: "-" if a["minutes_per_run"] is None else str(a["minutes_per_run"])),
         ("Tokens out", lambda a: f"{a['tokens_out']:,}"),
         ("Tool calls", lambda a: str(a["tool_calls"])),
@@ -395,9 +410,11 @@ class Replay:
 
     def one(self, case_dir: Path, chosen: Variant, number: int, own: Path) -> None:
         with self._lock:
-            spent = sum(run["cost_usd"] or 0 for run in self.runs)
-            if self.stopped is None and spent >= self.max_cost_usd:
-                self.stopped = f"the runs cost ${spent:.2f}, of at most ${self.max_cost_usd:.2f}"
+            cost = spent(self.runs)
+            if self.stopped is None and cost is None:
+                self.stopped = "no run so far said what it cost, so the limit can't be kept"
+            elif self.stopped is None and cost >= self.max_cost_usd:
+                self.stopped = f"the runs cost ${cost:.2f}, of at most ${self.max_cost_usd:.2f}"
             if self.stopped is not None:
                 return
         now = datetime.now(UTC)
@@ -442,7 +459,7 @@ class Replay:
             if end.outcome == "usage-limit" or end.detail == "login":
                 self.stopped = self.stopped or f"a run ended on {run['ended']}"
         said = "lost" if checks is None else "whole" if run["whole"] else "right" if run["right"] else "wrong"
-        print(f"{said:5} {case.name} {chosen.model} {chosen.effort} #{number}: {run['got']}, {run['ended']}, ${end.cost_usd or 0:.2f}", flush=True)
+        print(f"{said:5} {case.name} {chosen.model} {chosen.effort} #{number}: {run['got']}, {run['ended']}, {'cost unknown' if end.cost_usd is None else f'${end.cost_usd:.2f}'}", flush=True)
 
     @property
     def waits_on_facts(self) -> bool:

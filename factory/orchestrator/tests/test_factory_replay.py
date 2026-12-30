@@ -227,6 +227,24 @@ def test_no_run_starts_past_the_cost_and_variants_take_turns(tmp_path, harness, 
     assert "of at most $0.60" in done["stopped"] and done["set"]["planned"] == 8
 
 
+def test_a_run_of_unknown_cost_counts_as_the_dearest_known_one():
+    assert replay.spent([]) == 0
+    assert replay.spent([{"cost_usd": None}]) is None
+    assert replay.spent([{"cost_usd": 0.2}, {"cost_usd": None}, {"cost_usd": 0.5}, {"cost_usd": None}]) == pytest.approx(1.7)
+
+
+def test_a_first_run_of_unknown_cost_ends_the_replay_and_lowers_no_average(tmp_path, harness, fresh):
+    names = ["none-parked", "work-new-alert"]
+    silent = {"type": "result", "subtype": "success", "is_error": False}
+    answers = {number(fresh[n]): right(fresh[n]) for n in names}
+    answers[number(fresh["none-parked"])]["end"] = silent
+    made, done = run(tmp_path, harness, names, answers)
+    assert [r["cost_usd"] for r in made.runs] == [None] and "can't be kept" in done["stopped"]
+    total = replay.summed([*made.runs, made.runs[0] | {"cost_usd": 0.25}])
+    assert (total["cost_usd"], total["cost_usd_per_run"], total["unpriced"]) == (0.25, 0.25, 1)
+    assert "| Runs of unknown cost | 1 |" in replay.table(done)
+
+
 @pytest.mark.parametrize("said", ["You've hit your limit", "OAuth token has expired: authentication failed"])
 def test_a_limit_or_a_refused_login_ends_the_replay(tmp_path, harness, fresh, said):
     end = {"type": "result", "is_error": True, "result": said}
@@ -317,9 +335,10 @@ def test_gh_fails_as_gh_does_and_says_what_it_lacks(gh):
     call = gh("work-claimed-done")
     status, out, err = call("issue", "view", "4", "--repo", HOMELAB)
     assert (status, out) == (1, "") and "Could not resolve" in err
-    for asked in (("api", "user"), ("issue", "view", "9231", "--repo", HOMELAB, "--web"), ("issue", "view", "9231", "--repo", HOMELAB, "--json", "reactionGroups")):
+    for asked in (("api", "user"), ("issue", "view", "9231", "--repo", HOMELAB, "--web"), ("issue", "view", "9231", "--repo", HOMELAB, "--json", "reactionGroups"),
+                  ("pr", "list", "--repo", HOMELAB, "--state", "all", "--search", "9231 OR beacon")):
         assert call(*asked)[0] == 1
-    assert [entry["gap"] for entry in call.log()] == [False, True, True, True]
+    assert [entry["gap"] for entry in call.log()] == [False, True, True, True, True]
 
 
 def test_a_write_is_there_at_the_next_read(gh, tmp_path):
