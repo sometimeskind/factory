@@ -95,7 +95,10 @@ since. It gets one when its hash differs from its last assessment's by more than
 wrote itself: its `Intent revised` line (below), and the chunks it filed, which are the
 sub-issues the App opened between the run's claim and its close. An open operator item or a
 covering PR still holds the parent, and an issue with a sub-issue open and no such list stays
-held. **An issue outside the parent that a chunk waits for**, or a chunk of another parent:
+held. For this and for `sub-issue-closed`, the last assessment is the last one that ran
+(`reconciler._last_runs`, homelab#4755): an assess item superseded later, before a run claimed
+it, doesn't hide it, unless that run closed longer ago than `item_lookback_days` (30).
+**An issue outside the parent that a chunk waits for**, or a chunk of another parent:
 `sub-issue-closed` covers the parent's own sub-issues alone, so the assess run closes the
 parent as `wait`, a sub-issue open or not, and names each as an `issue-closed` or
 `chunk-closed` fact, with a date as the fallback. A dated assess
