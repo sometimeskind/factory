@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 from helpers_factory import HEAD, HOMELAB, MERGE, MUSIC, NEW_HEAD, NOW, config
 
-from factory.orchestrator import github
+from factory.orchestrator import github, verdicts
 from factory.orchestrator.github import (
     CACHE_VERSION,
     PR_FRAGMENTS,
@@ -537,27 +537,64 @@ def dismissals(*events):
 
 def test_an_approval_its_author_dismissed_on_the_head_is_withdrawn(tmp_path):
     # #3372: latestOpinionatedReviews drops a dismissed review; GitHub's ReviewDismissedEvent
-    # keeps what it was, whose it was, the commit it was on, and who dismissed it.
+    # keeps what it was, whose it was and the commit it was on.
     found = open_pr(tmp_path, **dismissals(dismissal()))
     assert found.approval_withdrawn_by == {"sometimeskind"} and found.approved_by == frozenset()
+
+
+@pytest.mark.parametrize("actor", ["sometimeskind-pilot", "someone-else", None], ids=["the-app-on-a-base-change", "another-person", "a-deleted-account"])
+def test_an_approval_of_the_head_is_withdrawn_whoever_dismissed_it(tmp_path, actor):
+    # homelab#4737: GitHub dismisses the approval of a stacked PR when the PR below it merges
+    # and its base changes, with whoever merged that one as the actor.
+    event = dismissal() | {"actor": actor and {"login": actor}}
+    assert open_pr(tmp_path, **dismissals(event)).approval_withdrawn_by == {"sometimeskind"}
 
 
 @pytest.mark.parametrize(
     "event",
     [
         dismissal(previous="CHANGES_REQUESTED"),
-        dismissal(actor="someone-else"),
-        dismissal(actor="renovate"),
         dismissal(commit=OLD_HEAD),
+        dismissal(actor="renovate", commit=OLD_HEAD),
+        dismissal() | {"review": None},
     ],
-    ids=["changes-requested", "dismissed-by-another", "dismissed-by-a-push", "another-commit"],
+    ids=["changes-requested", "another-commit", "dismissed-by-a-push", "no-review"],
 )
-def test_a_dismissal_that_is_not_its_authors_withdrawal_of_this_heads_approval_counts_for_nothing(tmp_path, event):
+def test_a_dismissal_of_anything_but_an_approval_of_this_head_counts_for_nothing(tmp_path, event):
     assert open_pr(tmp_path, **dismissals(event)).approval_withdrawn_by == frozenset()
 
 
 def test_no_dismissal_is_no_one(tmp_path):
     assert open_pr(tmp_path).approval_withdrawn_by == frozenset()
+
+
+def approved_then(tmp_path, *events):
+    """What the tripwire and the verdict writer decide in one pass, with no review on the board,
+    for a head whose newest status is the approval's success and whose reviews were dismissed so."""
+    success = status("SUCCESS", context="pipeline/review", description=verdicts.approval_description(HEAD))
+    found = open_pr(tmp_path, **checks(check(), success), **dismissals(*events))
+    return [action.kind for action in verdicts.decide_tripwire([found], [], config())], [
+        (action.why, action.head) for action in verdicts.decide([found], [], config())
+    ]
+
+
+def test_an_approval_dismissed_by_a_base_change_does_not_trip_and_its_success_is_replaced(tmp_path):
+    # homelab#4737: a stacked PR, whose approval GitHub dismisses in the App's name.
+    assert approved_then(tmp_path, dismissal(actor="sometimeskind-pilot")) == ([], [(("error", "approval-dismissed"), HEAD)])
+
+
+@pytest.mark.parametrize(
+    "events",
+    [
+        (),
+        (dismissal(actor="sometimeskind-pilot", commit=OLD_HEAD),),
+        (dismissal(actor="sometimeskind-pilot", previous="CHANGES_REQUESTED"),),
+        (dismissal(actor="sometimeskind-pilot", author="someone-else"),),
+    ],
+    ids=["never-approved", "another-commit", "not-an-approval", "not-the-operators"],
+)
+def test_the_approvals_success_with_no_dismissed_approval_of_the_operators_on_the_head_trips(tmp_path, events):
+    assert approved_then(tmp_path, *events) == (["tripwire"], [])
 
 
 def test_each_approver_of_the_head_is_named(tmp_path):
