@@ -179,7 +179,8 @@ What has to hold first:
 ## Delivery
 
 `bootstrap.tf` puts four things in the machine config as inline manifests, which Talos creates
-once and never updates (a chart bump goes through `talosctl upgrade-k8s`):
+once and never updates (a change to one needs [a sync](#syncing-the-inline-manifests) after the
+apply):
 
 - **Cilium** (`cilium-values.yaml`), without which no other pod gets a network. Its CRDs come from
   its operator.
@@ -193,6 +194,26 @@ once and never updates (a chart bump goes through `talosctl upgrade-k8s`):
   repo from trunk, with auto-sync, prune and self-heal. The repo is public, so it needs no deploy
   key. Every PR here needs the operator's approval, and what merges under `deploy/` runs on the
   factory host.
+
+### Syncing the inline manifests
+
+After an apply that changes one of the four (a chart version, a values file, `root-app.yaml`), the
+objects already on the cluster are still the old ones. `talosctl upgrade-k8s` to the Kubernetes
+version the node already runs updates them. The operator runs it on the workstation, once the apply
+is done, first as a dry run:
+
+```
+export KUBECONFIG=~/.kube/silhouette.yaml TALOSCONFIG=~/.talos/silhouette.yaml
+k8s=$(kubectl version -o json | jq -r .serverVersion.gitVersion)
+talosctl -n 192.168.11.35 upgrade-k8s --to "$k8s" --dry-run
+talosctl -n 192.168.11.35 upgrade-k8s --to "$k8s"
+```
+
+**The sync also deletes**: every object that has left the inline manifests goes, even one that
+something in the cluster manages by now. The dry run lists those as pruned, so read it before the
+second command. Afterwards, look at the object the change was about: it has the new values.
+
+Homelab's `/sync-manifests` skill is not for this: it names a home cluster node.
 
 ## Credentials
 
@@ -240,7 +261,9 @@ kubectl delete namespace netpol-check
 Dependabot bumps the providers. The Talos, Kubernetes and chart versions in `variables.tf` are
 bumped by hand: nothing reads variable defaults. The installer only takes effect at install, so a
 Talos upgrade is `talosctl upgrade --image $(just tf output -raw talos_installer)` on the one
-node, which reboots it. A Kubernetes or bootstrap-chart bump is `talosctl upgrade-k8s`.
+node, which reboots it. A Kubernetes or bootstrap-chart bump is an apply, then `talosctl upgrade-k8s`:
+to the new version for Kubernetes, and to the running one for a chart
+([the sync](#syncing-the-inline-manifests)).
 
 A Kubernetes minor waits for a Cilium release whose compatibility matrix lists it, as on the home
 cluster: Cilium 1.20 stops at Kubernetes 1.36.

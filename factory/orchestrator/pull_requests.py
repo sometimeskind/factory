@@ -269,6 +269,15 @@ TALOS_SYNC = (
     "If the change alters an inline manifest, run /sync-manifests after the apply and before marking this Done: "
     "the apply alone leaves existing objects as they are."
 )
+# The same for the `silhouette` item (homelab#4762): its own sync, since homelab's skill names a
+# home node.
+SILHOUETTE_SYNC = (
+    "If the change alters an inline manifest, run `talosctl upgrade-k8s` against silhouette after the apply and before "
+    "marking this Done (the command is in infra/silhouette/README.md, \"Syncing the inline manifests\"): "
+    "the apply alone leaves existing objects as they are."
+)
+# The manifest sync an apply item's summary names, by module; no other module's names one.
+MANIFEST_SYNCS = {"talos": TALOS_SYNC, "silhouette": SILHOUETTE_SYNC}
 # The operator's `session` item for a bump an interactive session merges (`_session_item`): it
 # names its PR by its key alone. Open on a merged bump, the change is not rolled out yet
 # (#3738): the bump holds no turn, and its deploy check waits on the item.
@@ -936,8 +945,8 @@ def _apply_items(
     module touched only past that, and its deploy-check polls as before. A Markdown file
     (`*.md`) does not count: Terraform reads none, so a PR whose files under a prefix are all
     Markdown has nothing to apply there (#3389). Every other file counts, since a module can
-    read any file through `templatefile` or `file`. The `talos` item's summary also names the
-    manifest sync (`TALOS_SYNC`, homelab#4636)."""
+    read any file through `templatefile` or `file`. The `talos` and `silhouette` items' summaries
+    also name their cluster's manifest sync (`MANIFEST_SYNCS`, homelab#4636, homelab#4762)."""
     touched: dict[str, list[str]] = {}
     for prefix, module in applied:
         if any(path.startswith(prefix) and not path.endswith(".md") for path in pr.files):
@@ -947,7 +956,7 @@ def _apply_items(
     applies = []
     for module, prefixes in sorted(touched.items()):
         under = ", ".join(prefixes)
-        sync = f" {TALOS_SYNC}" if module == "talos" else ""
+        sync = f" {MANIFEST_SYNCS[module]}" if module in MANIFEST_SYNCS else ""
         applies.append((
             f"apply:{name}:{pr.number}:{module}",
             {
