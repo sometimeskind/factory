@@ -56,6 +56,12 @@ The rules (docs/how-it-works.md, "The loop"):
   times come from the same query as the parent, so nothing new is kept. A parent never
   assessed gets `new` instead; a closed, parked or untrusted parent gets nothing; a
   reopened sub-issue is open again and wakes nothing.
+- For those two, an edited parent and a closed sub-issue, the last assessment is the last one
+  that ran (`_last_runs`, homelab#4755). The board's last assessments list an issue's last
+  closed assess item, which may be one superseded before a run claimed it; the run before it
+  is then found among the pipeline's closed items, for as long as the item lookback reaches.
+  Everywhere else such an item is the issue's last: once nothing holds the issue it is `new`,
+  and the orphaned sweep passes it over.
 - A write carries a `not_before` one quiet period from now. The board keeps the earlier
   date when it merges into an open item, and the reconciler writes again only for a reason
   the item does not have yet, so a run of edits is assessed once, a quiet period after the
@@ -291,6 +297,19 @@ def _by_issue(items: list[dict[str, Any]], repo: str, *, want_open: bool) -> dic
     return found
 
 
+def _last_runs(pipeline_items: list[dict[str, Any]], assessments: list[dict[str, Any]], repo: str) -> dict[int, dict[str, Any]]:
+    """Each issue's newest closed assess item that a run was on (it has a hash), by issue
+    number (homelab#4755). The board's last assessments list an issue's last closed item,
+    which may be one dropped without a run; the assessment before it is then among the
+    pipeline's closed items, as far back as the item lookback."""
+    ran = [
+        item for item in [*pipeline_items, *assessments]
+        if item.get("kind") == "assess" and not item.get("open") and item.get("input_hash") is not None
+    ]
+    # `_by_issue` keeps the last item of an issue it meets.
+    return _by_issue(sorted(ran, key=lambda item: _time(item["closed_at"])), repo, want_open=False)
+
+
 def _time(text: str | None) -> datetime | None:
     return None if text is None else datetime.fromisoformat(text)
 
@@ -431,6 +450,7 @@ def decide(
     repos = {issue.repo for issue in issues}
     open_items = {repo: _by_issue(pipeline_items, repo, want_open=True) for repo in repos}
     last_closed = {repo: _by_issue(assessments, repo, want_open=False) for repo in repos}
+    last_runs = {repo: _last_runs(pipeline_items, assessments, repo) for repo in repos}
     # Held by an operator item or a PR: with no issues given, no open sub-issue counts.
     asked = operator_holds([], list(prs), list(operator_items), pipeline_items, cfg)
     by_ref = {f"{issue.repo}#{issue.number}": issue for issue in issues}
@@ -456,18 +476,20 @@ def decide(
                 actions.append(Action("supersede", issue.repo, issue.number, (CLOSED,), item_id=item["id"]))
             continue
         last = last_closed[issue.repo].get(issue.number)
+        # An item dropped since without a run hides nothing from these two (homelab#4755).
+        ran = last_runs[issue.repo].get(issue.number)
         has = set(item.get("reasons") or []) if item is not None else set()
-        woken = _sub_issue_closed(issue, last) and SUB_ISSUE_CLOSED not in has
+        woken = _sub_issue_closed(issue, ran) and SUB_ISSUE_CLOSED not in has
         why: list[str] = []
         key = (issue.repo, issue.number)
         # An open sub-issue alone does not hold an edited parent with an Order list (homelab#4736).
-        edited = key not in asked and _edited_parent(issue, last, by_ref, cfg.parked_label)
+        edited = key not in asked and _edited_parent(issue, ran, by_ref, cfg.parked_label)
         if issue.is_open and key in holding and not edited:
             # A sub-issue's wake merges into the open item instead.
             if not woken and item is not None and has and has <= HELD_REASONS and not item.get("urgent"):
                 actions.append(Action("supersede", issue.repo, issue.number, (HELD,), item_id=item["id"]))
         else:
-            reason = _reason(issue, last, cfg.parked_label)
+            reason = _reason(issue, ran if edited else last, cfg.parked_label)
             if reason is not None and reason not in has:
                 why.append(reason)
         if woken:

@@ -466,6 +466,62 @@ def test_a_chunk_the_last_assessment_filed_is_no_edit_of_its_parent():
         assert why(edited_parent(before, after, chunk=chunk, **ran)) == [("assess", 101, ("changed",))]
 
 
+# --- a parent whose last assess item was dropped without a run (homelab#4755) ---
+# The board's last closed assess item of an issue may be one no run closed: it has no hash and
+# no claim. The assessment before it is among the pipeline's closed items.
+
+
+def dropped(hours_ago=1):
+    """A wake on parent 101 that was superseded as `held` before a run claimed it."""
+    item = assess_item(item_id="drop0001", is_open=False, reasons=["operator-items-closed"], closed_at=NOW - timedelta(hours=hours_ago))
+    return item | {"resolution": "superseded"}
+
+
+def after_a_drop(after, *runs, items=(), chunk=102, **covers):
+    """The pass on parent 101 as `after`, with sub-issue `chunk` open and assessed: the board
+    lists the dropped item as the parent's last, and `runs`, its assessments, as closed ones."""
+    last = [dropped(), assessed(issue(chunk))]
+    return held_decide([after, issue(chunk)], [*items, *runs, *last], last, **covers)
+
+
+def test_an_edited_parent_is_changed_although_its_last_item_was_dropped_without_a_run():
+    before, after = parent(body=ORDER), parent(body=ORDER + "3. Three.\n")
+    ran = assessed_at(before, 5)
+    assert why(after_a_drop(after, ran)) == [("assess", 101, ("changed",))]
+    # The item it gets is neither written again nor superseded as `held`.
+    assert after_a_drop(after, ran, items=[assess_item(reasons=["changed"])]) == []
+    # An operator's item or a PR holds it as before.
+    for cover in ({"operator": [operator_item()]}, {"prs": [pr(issues=(101,))]}):
+        assert after_a_drop(after, ran, **cover) == []
+
+
+def test_an_unedited_parent_whose_last_item_was_dropped_stays_held():
+    before = parent(body=ORDER)
+    assert after_a_drop(before, assessed_at(before, 5)) == []
+    # The newest assessment counts, in whatever order the board lists them.
+    runs = [assessed_at(before, 5), assessed_at(parent(body="old"), 9)]
+    assert after_a_drop(before, *runs) == after_a_drop(before, *reversed(runs)) == []
+
+
+def test_a_sub_issues_close_wakes_a_parent_whose_last_item_was_dropped():
+    subs = (SUB, f"{HOMELAB}#103")
+    before = parent(subs=subs, body=ORDER)
+    assert why(after_a_drop(parent(2, subs=subs, body=ORDER), assessed_at(before, 5), chunk=103)) == [("assess", 101, ("sub-issue-closed",))]
+    # Closed before that assessment began: it saw the sub-issue closed.
+    assert after_a_drop(parent(6, subs=subs, body=ORDER), assessed_at(before, 4, claimed_hours_ago=5), chunk=103) == []
+
+
+def test_a_parent_whose_only_items_were_dropped_was_never_assessed():
+    # Held by its open sub-issue, and `new` once nothing holds it, as before.
+    assert after_a_drop(parent(body=ORDER)) == []
+    assert why(held_decide([parent(1, body=ORDER)], [dropped()], [dropped()])) == [("assess", 101, ("new",))]
+
+
+def test_an_issue_without_a_list_is_new_after_a_drop_once_nothing_holds_it():
+    # Its hash is its last assessment's, but the dropped wake never ran: as before, `new`.
+    assert why(held_decide([issue()], [assessed_at(issue(), 5), dropped()], [dropped()])) == [("assess", 101, ("new",))]
+
+
 # --- the author rule and parked ---
 
 
