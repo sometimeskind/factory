@@ -40,6 +40,13 @@ The rules (docs/how-it-works.md, "The loop"):
   orphaned sweep's, and an operator item's close wakes it again. Kept: an urgent item (an
   unhealthy deploy check's wake, a page), and any item with a `dated`, `sub-issue-closed`,
   `orphaned` or `closed-elsewhere` reason.
+- An open sub-issue alone does not hold an edited parent with an `## Order` list
+  (`has_order_list`, homelab#4736): it gets its `changed` item (`reopened` when it was
+  reopened since) when its hash differs from its last assessment's, since the edit may have
+  freed a chunk that assess can file. Such an item is not superseded as `held`. A chunk that
+  assessment filed itself is in the hash and is no edit (`_edited_parent`), or every filing
+  would cost a second run. An operator's item or a PR holds the parent as before, and an
+  unedited parent, one never assessed and an issue without a list are held as any other.
 - An open parent whose sub-issue closed (as completed or as not planned) after its last
   assessment began is assessed again (`sub-issue-closed`, #3480), whether or not the
   operator holds it: an open sibling holds it from the reasons above, not from this one, so
@@ -141,6 +148,10 @@ FACTORY_BRANCH = re.compile(r"fix/loop-(\d+)")
 # The line `issue.py revise` appends to the body as it was: a blank line, the dated line, a
 # newline. Its text is one line with no control character, which the script checks.
 _REVISED = re.compile(r"(?:\r?\n){2}Intent revised [0-9]{4}-[0-9]{2}-[0-9]{2}: [^\r\n]*(?:\r?\n)?\Z")
+# A parent's list of chunks: the heading as the assess role reads it and roles/plan/order.py
+# writes it, and a numbered line, struck through or not.
+_ORDER = re.compile(r"^#{2,3}[ \t]+Order[ \t]*\r?$", re.MULTILINE)
+_CHUNK = re.compile(r"^[ \t]*(?:~~[ \t]*)?[0-9]{1,4}[.)][ \t]", re.MULTILINE)
 # The orphaned sweep's decision at its limit (homelab#4095), under its key
 # `orphaned-limit:<repo>:<issue>` (the board's keys take no `#` or `/`), and why it is
 # superseded once an assess run closed on the issue after it was written.
@@ -316,6 +327,34 @@ def _sub_issue_closed(issue: Issue, last: dict[str, Any] | None) -> bool:
     return issue.is_open and since is not None and any(at > since for _, at in issue.closed_sub_issues)
 
 
+def has_order_list(body: str) -> bool:
+    """Whether an issue's body has an `## Order` (or `### Order`) heading with a numbered line
+    after it: what makes it a parent whose chunks assess files (roles/assess/AGENTS.md, "A
+    parent with an Order list")."""
+    heading = _ORDER.search(body)
+    return heading is not None and _CHUNK.search(body, heading.end()) is not None
+
+
+def _edited_parent(issue: Issue, last: dict[str, Any] | None, by_ref: dict[str, Issue], parked_label: str) -> bool:
+    """The issue has an Order list and changed since its last assessment (homelab#4736), by
+    more than that assessment's own writes: its `Intent revised` line (`assessed_as`) and the
+    chunks it filed, the sub-issues the App opened between its claim and its close. `by_ref` is
+    the pass's issues, by `owner/repo#number`; a sub-issue it lacks counts as an edit."""
+    since = _assessed_from(last)
+    if since is None or not has_order_list(issue.body):
+        return False
+    until = _time(last.get("closed_at"))
+
+    def filed(ref: str) -> bool:
+        sub = by_ref.get(ref)
+        if sub is None or sub.author != FACTORY_APP or sub.created_at is None or until is None:
+            return False
+        return since <= sub.created_at <= until
+
+    before = replace(issue, sub_issues=tuple(ref for ref in issue.sub_issues if not filed(ref)))
+    return not any(assessed_as(seen, last["input_hash"], parked_label) for seen in (issue, before))
+
+
 def _left_behind(pr: PullRequest, pipeline_items: list[dict[str, Any]], cfg: Config) -> bool:
     """The PR is a draft a stopped work run left (homelab#4378): the factory's own
     (`FACTORY_BRANCH`, by `FACTORY_APP`), with no `work` item open on the branch's issue or, as
@@ -385,6 +424,9 @@ def decide(
     repos = {issue.repo for issue in issues}
     open_items = {repo: _by_issue(pipeline_items, repo, want_open=True) for repo in repos}
     last_closed = {repo: _by_issue(assessments, repo, want_open=False) for repo in repos}
+    # Held by an operator item or a PR: with no issues given, no open sub-issue counts.
+    asked = operator_holds([], list(prs), list(operator_items), pipeline_items, cfg)
+    by_ref = {f"{issue.repo}#{issue.number}": issue for issue in issues}
     for issue in sorted(issues, key=lambda i: (i.repo, i.number)):
         item = open_items[issue.repo].get(issue.number)
         held = item is not None and item.get("held_by") is not None
@@ -410,7 +452,10 @@ def decide(
         has = set(item.get("reasons") or []) if item is not None else set()
         woken = _sub_issue_closed(issue, last) and SUB_ISSUE_CLOSED not in has
         why: list[str] = []
-        if issue.is_open and (issue.repo, issue.number) in holding:
+        key = (issue.repo, issue.number)
+        # An open sub-issue alone does not hold an edited parent with an Order list (homelab#4736).
+        edited = key not in asked and _edited_parent(issue, last, by_ref, cfg.parked_label)
+        if issue.is_open and key in holding and not edited:
             # A sub-issue's wake merges into the open item instead.
             if not woken and item is not None and has and has <= HELD_REASONS and not item.get("urgent"):
                 actions.append(Action("supersede", issue.repo, issue.number, (HELD,), item_id=item["id"]))
