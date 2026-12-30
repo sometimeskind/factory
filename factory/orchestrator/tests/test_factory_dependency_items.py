@@ -214,6 +214,13 @@ def test_a_major_gets_no_pr_approve_item_before_its_review():
     assert what([bump(labels=("update:major",))]) == [("review", 12, ("dependency",))]
 
 
+def test_a_bump_that_starts_to_conflict_has_its_pr_approve_item_superseded():
+    # homelab#4774: the bot's rebase moves the head, so an approval of this one is wasted.
+    asked = pr_item("pr-approve", 12, item_id="apr00012", held_by=RECONCILER)
+    assert what([major(12, conflicting=True)], [passes(12), asked]) == [("supersede", 12, ("conflict",))]
+    assert what([major(12, conflict_unknown=True)], [passes(12), asked]) == []
+
+
 def test_a_blocked_patch_merges_on_the_approval_of_its_merge_anyway():
     found = bump(verdict="failure")
     block = reviewed_item("block", item_id="rev00012", summary="The notes change a default our values set.")
