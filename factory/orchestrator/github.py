@@ -71,8 +71,8 @@ from .config import Repo
 # and read again under `patch_id`'s rule of #3541; 12: an issue's `editor`, #3843; 13: the
 # base's tip and the check runs' starts, #3539; 14: the branches, homelab#4202; 15: when a
 # PR was opened, homelab#4104; 16: every repo's branches and an issue's parent,
-# homelab#4338), so an older cache is read again in full.
-CACHE_VERSION = 16
+# homelab#4338; 17: when a head was committed, homelab#3662), so an older cache is read again in full.
+CACHE_VERSION = 17
 # The orchestrator's own verdict (build step 4) is not a CI check.
 VERDICT_CONTEXT = "pipeline/review"
 # GitHub's limit on a commit status's description.
@@ -143,7 +143,7 @@ fragment head on PullRequest {
   dismissals: timelineItems(last: 10, itemTypes: [REVIEW_DISMISSED_EVENT]) {
     nodes { ... on ReviewDismissedEvent { actor { login } previousReviewState review { author { login } commit { oid } } } }
   }
-  commits(last: 1) { nodes { commit { statusCheckRollup {
+  commits(last: 1) { nodes { commit { committedDate statusCheckRollup {
     contexts(first: 50) {
       totalCount
       nodes {
@@ -376,6 +376,9 @@ class PullRequest:
     unverified_since: datetime | None = None
     # When the PR was opened. None when GitHub gave no time.
     created_at: datetime | None = None
+    # When the head was committed, which is not when it was pushed: the orphaned sweep's
+    # clock (orphan_prs.py). An open PR's only, and None when GitHub gave no time.
+    head_committed_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -690,6 +693,11 @@ def _withdrawn(dismissals: list[dict], head: str) -> set[str]:
     return found
 
 
+def _head_committed(node: dict) -> datetime | None:
+    commits = (node.get("commits") or {}).get("nodes") or []
+    return _time((commits[-1].get("commit") or {}).get("committedDate")) if commits else None
+
+
 def _pr(repo: str, node: dict, issue_repo: str) -> PullRequest:
     head = node["headRefOid"]
     closing = [
@@ -738,6 +746,7 @@ def _pr(repo: str, node: dict, issue_repo: str) -> PullRequest:
         base_sha=((node.get("baseRef") or {}).get("target") or {}).get("oid"),
         base_moved=_base_moved(node),
         created_at=_time(node.get("createdAt")),
+        head_committed_at=_head_committed(node),
     )
 
 

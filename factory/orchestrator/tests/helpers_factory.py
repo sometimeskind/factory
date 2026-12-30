@@ -65,6 +65,7 @@ def config(mode="write", **changes):
         ticket_points=30,
         orphan_sweep=False,
         orphan_limit=2,
+        pr_orphan_after=timedelta(hours=24),
         dispatcher_mode="off",
         switched_on=frozenset(STAGES),
         pilot_seats={"normal": 1, "urgent": 1, "approver": 1},
@@ -103,7 +104,7 @@ def pr(number=12, *, repo=HOMELAB, state="open", is_draft=False, author="sometim
        head_sha=HEAD, conflicting=False, checks="green", approved_by=(), files=("docs/a-note.md",), files_complete=True, issues=(),
        merged_at=None, closed_at=None, merge_sha=None, verdict=None, conflict_unknown=False, files_moved=False,
        verdict_description=None, digest_only=False, title="", labels=(), failed_since=None, reverted_by=None, approval_withdrawn_by=(), head_unsettled=False,
-       patch_ids=(), patch_ids_unread=False, base_ref="trunk", patch_bases=None, base_sha=None, base_moved=False, created_at=None):
+       patch_ids=(), patch_ids_unread=False, base_ref="trunk", patch_bases=None, base_sha=None, base_moved=False, created_at=None, head_committed_at=None):
     """An open, ready PR with green checks that touches nothing special, unless told otherwise.
     Every patch ID was read against `base_ref` unless `patch_bases` says otherwise (#3541)."""
     patch_bases = {sha: base_ref for sha in dict(patch_ids)} if patch_bases is None else patch_bases
@@ -116,7 +117,7 @@ def pr(number=12, *, repo=HOMELAB, state="open", is_draft=False, author="sometim
         approval_withdrawn_by=frozenset(approval_withdrawn_by),
         head_unsettled=head_unsettled, patch_ids=tuple(dict(patch_ids).items()), patch_ids_unread=patch_ids_unread,
         base_ref=base_ref, patch_bases=tuple(dict(patch_bases).items()), base_sha=base_sha, base_moved=base_moved,
-        created_at=created_at,
+        created_at=created_at, head_committed_at=head_committed_at,
     )
 
 
@@ -217,6 +218,8 @@ SUPERSEDE_CAUSES = (
     (re.compile(r"chain-build:[^:/#]+:[0-9]+"), ("carried",)),
     (re.compile(r"chain-digest:[^:/#]+:[0-9]+"), ("carried",)),
     (re.compile(r"orphaned-limit:[^:/#]+:[0-9]+"), ("closed", "assessed")),
+    # Not on the board at that commit: sent there first (homelab#3662).
+    (re.compile(r"orphaned-pr-limit:[^:/#]+:[0-9]+:[0-9a-f]{12}"), ("head-moved", "merged", "closed")),
 )
 
 

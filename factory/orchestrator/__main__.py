@@ -71,6 +71,7 @@ from . import (
     done_scan,
     invariants,
     issue_state,
+    orphan_prs,
     pull_requests,
     replay,
     selfstop,
@@ -797,13 +798,6 @@ async def tick(
     # and an urgent one on an issue makes the items of a PR that references it urgent (#3460);
     # the orphaned sweep reads them too.
     operator_items = await board.list_operator_items()
-    actions += decide(issues, items, assessments, cfg, now, cut=cut, prs=prs, operator_items=operator_items)
-    # A dated assess item's wait on an issue's close, a PR's merge (homelab#4176) or a parent's
-    # chunk (homelab#4675): a fact the read does not hold is asked for on its own, off the event
-    # loop; one GitHub does not answer wakes nothing, and the item's date stays the fallback.
-    unread = wait_facts_to_read(issues, prs, items, actions, cfg)
-    facts = await asyncio.to_thread(read_wait_facts, github, unread) if unread else {}
-    actions += decide_waits(issues, prs, items, actions, cfg, facts)
     held = frozenset(dependencies.holds(issues, cfg.trusted_authors))
     # The open bumps whose fix's issue is open get no new review or block decision (#3458).
     fixing = frozenset(dependencies.fixing(issues, cfg.trusted_authors))
@@ -834,9 +828,26 @@ async def tick(
         prs, items, owners, cfg, now=now, held=held, operator_items=operator_items, rerunning=rerunning, answered=answered,
         fixing=fixing, rebased=rebased, links=links, incident=None if through is None else links.with_carriers(through.prs),
     )
+    # The open PRs nothing moves (homelab#3662), once the PR side has decided. The issue side
+    # comes after it, since such a PR holds no issue; its writes still go first.
+    orphans = (
+        orphan_prs.find(prs, items, operator_items, [*actions, *reruns], owners, cfg, now, held=held, fixing=fixing)
+        if cfg.orphan_sweep else []
+    )
+    actions += orphan_prs.decide(orphans, items, cfg)
+    stuck = orphan_prs.stuck(orphans, items, cfg) if cfg.orphan_sweep else frozenset()
+    pr_side = actions
+    actions = decide(issues, items, assessments, cfg, now, cut=cut, prs=prs, operator_items=operator_items, stuck=stuck)
+    # A dated assess item's wait on an issue's close, a PR's merge (homelab#4176) or a parent's
+    # chunk (homelab#4675): a fact the read does not hold is asked for on its own, off the event
+    # loop; one GitHub does not answer wakes nothing, and the item's date stays the fallback.
+    unread = wait_facts_to_read(issues, prs, items, actions, cfg)
+    facts = await asyncio.to_thread(read_wait_facts, github, unread) if unread else {}
+    actions += decide_waits(issues, prs, items, actions, cfg, facts)
+    actions += pr_side
     actions += pull_requests.hold_nudges(issues, items, cfg, now)
     if cfg.orphan_sweep:
-        actions += decide_orphans(issues, prs, items, assessments, operator_items, actions, cfg, chained=chained)
+        actions += decide_orphans(issues, prs, items, assessments, operator_items, actions, cfg, chained=chained, stuck=stuck)
     # The day's health and digest items, by the clock (homelab#3975).
     actions += decide_daily(items, cfg, now)
     # A success with no record in this read has its review looked for further back on the board

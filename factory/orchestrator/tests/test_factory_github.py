@@ -1887,6 +1887,16 @@ def test_a_prs_creation_time_is_read_and_is_none_when_github_gives_none(tmp_path
     assert "createdAt" in PR_FRAGMENTS.split("fragment head")[0]
 
 
+def test_when_an_open_prs_head_was_committed_is_read_and_is_none_when_github_gives_none(tmp_path):
+    def committed(found):
+        found["openPrs"]["nodes"][0]["commits"]["nodes"][0]["commit"]["committedDate"] = "2026-11-20T08:00:00Z"
+
+    gh = FakeGh(answer(committed))
+    assert the_open_pr(GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW, **KW)).head_committed_at == datetime(2026, 11, 20, 8, tzinfo=UTC)
+    assert the_open_pr(GitHub(tmp_path / "older.json", FakeGh()).read(REPO, now=NOW, **KW)).head_committed_at is None
+    assert "commit { committedDate" in PR_FRAGMENTS.split("fragment head")[1]
+
+
 def test_who_edited_an_issues_body_last_is_read_as_its_author_is(tmp_path):
     """#3843: an assess run's own `Intent revised` line is the App's edit, spelled app/<login>."""
     nodes = {"Bot": {"__typename": "Bot", "login": "sometimeskind-pilot"}, "User": {"__typename": "User", "login": "sometimeskind"}}

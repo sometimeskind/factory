@@ -73,7 +73,14 @@ it, the next pass writes the item with its usual reason; an issue assessed under
 current hash has nothing open then, so the orphaned sweep assesses it again (a PR cover
 whose merge woke nothing), and an operator item's close is a wake of its own. The board's
 own wakes are written as before (it holds back a healthy deploy check's on an issue an open
-operator item holds, [the board](https://github.com/sometimeskind/homelab/blob/d9a0e4a09dd8c77501e333dbc9c929eb311bc5de/docs/pilot/README.md#the-board)); the reconciler decides on its next pass, since only it reads the PR and sub-issue half of the cover. An open parent whose sub-issue closed (as completed or as not planned)
+operator item holds, [the board](https://github.com/sometimeskind/homelab/blob/d9a0e4a09dd8c77501e333dbc9c929eb311bc5de/docs/pilot/README.md#the-board)); the reconciler decides on its next pass, since only it reads the PR and sub-issue half of the cover. **An open pull request that nothing moves** (homelab#3662, `factory/orchestrator/orphan_prs.py`) is
+the sweep's other half: a ready one, by a trusted author other than the operator or by a
+dependency bot, with no open item on it or on an issue it references, no action on it in this
+pass and no turn it waits for, `pr_orphan_after_hours` (24) after its last commit or item. It gets
+an `assess` item with the reason `orphaned` and holds its issue no longer; the run sends it
+back to work, asks the operator or waits for a date (the assess role, "An item about a pull
+request"). After `orphan_limit` such assessments of one head the operator gets a `decision`
+instead (`orphaned-pr-limit:<repo>:<pr>:<head>`). An open parent whose sub-issue closed (as completed or as not planned)
 after its last assessment began gets an assess item with the reason `sub-issue-closed`
 (#3480), held or not, so assess can file its next sub-issues (the `Order` list in its body,
 with `issue.py file --parent`, the assess role's "A parent with an Order list", #3481) or
