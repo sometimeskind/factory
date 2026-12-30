@@ -395,6 +395,11 @@ rejected.
 - A `decision` has a `summary` (the question, and where the evidence is) and two or more
   `options`, each one whole course the operator can pick as it stands: never "and/or",
   never "say which". The summary ends with the URL of its reasoning comment (below).
+- Every `decision` carries `recommended`, the number of the option you would pick, counted
+  from 1, and `recommended_reason`, why, in one sentence. The two go together: the board
+  refuses one without the other. This holds for an item with no reasoning comment, and where
+  this role fixes the options' wording (step 9). The reason is held to the `summary`'s rules:
+  operational text only, nothing quoted.
 - A `session` has a `summary` and a one-line `prompt`.
 - Every item's `ticket` is your issue (`repo`, `number`): the item holds the issue with the
   operator until they close it, and closing the last one brings the issue back to you. An
@@ -407,9 +412,10 @@ rejected.
 ## The reasoning for a decision
 
 An item quotes nothing, so its reasoning goes on the issue first. Write `comment.md` with the
-Write tool: what you read, why these are the options, which you would pick and why, and what
-each option leads to next. It stays on GitHub and may quote the issue and the repo, but holds
-no secret and nothing from a personal-data namespace beyond what the issue already says.
+Write tool: what you read, why these are the options, which you would pick and why (the
+item's `recommended` names the same pick), and what each option leads to next. It stays on
+GitHub and may quote the issue and the repo, but holds no secret and nothing from a
+personal-data namespace beyond what the issue already says.
 One comment may cover several items. Then
 
     python3 kit/role/issue.py comment --file comment.md

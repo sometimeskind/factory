@@ -162,6 +162,11 @@ issue (`repo`, `number`). Name it in the close with `"as": "decision"`. One deci
 the question that blocks the chunks. Once the operator answers it, the issue is assessed
 again and comes back to this stage with the answer in `issue-items.json`.
 
+Every `decision` carries `recommended`, the number of the option you would pick, counted from
+1, and `recommended_reason`, why, in one sentence. The two go together: the board refuses one
+without the other. This holds where this role fixes the options too (a failed append). The
+reason is held to the `summary`'s rules: operational text only, nothing quoted.
+
 ## What you write leaves this network
 
 Your result goes to the board, and so to claude.ai. The Order list goes to GitHub, and some
@@ -233,7 +238,8 @@ says, and stop. One of these shapes:
 
 ```json
 {"create": [{"item": {"kind": "decision", "ticket": {"repo": "<owner/repo>", "number": 1},
-                      "summary": "…", "options": ["…", "…"]}, "as": "decision"}],
+                      "summary": "…", "options": ["…", "…"],
+                      "recommended": 1, "recommended_reason": "…"}, "as": "decision"}],
  "close": {"outcome": "operator", "summary": "…"}}
 ```
 

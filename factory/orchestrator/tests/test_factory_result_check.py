@@ -541,3 +541,72 @@ def test_a_close_that_carries_friction_checks_for_every_stage(stage):
         change(bad["close"]["friction"])
         problems = result_check.check(bad, schema(stage))
         assert any(said in problem for problem in problems), problems
+
+
+# --- the option a decision's writer recommends (homelab#4775) ---
+
+# A result that writes a `decision`, for each stage whose run may write one.
+DECIDES = {
+    "assess": {**assess_close("operator"), "create": [{"item": DECISION, "as": "items"}]},
+    "deploy-check": STUCK,
+    "incident": {
+        "timeline": [{"kind": "note", "text": "What was found."}],
+        "close": {"outcome": "handed-off", "severity": "P2", "data_at_risk": False, "summary": "Why."},
+        "create": [{"item": DECISION}],
+    },
+    "plan": {"close": {"outcome": "operator", "summary": "Why."}, "create": [{"item": DECISION, "as": "decision"}]},
+    "review": {
+        **review_close(verdict="block", block="escalate", checks=[{"check": name, "outcome": "fail", "note": "why"} for name in CHECKS]),
+        "create": [{"item": DECISION, "as": "decision"}],
+    },
+    "work": {"close": {"outcome": "fork", "summary": "Why."}, "create": [{"item": DECISION, "as": "decision"}]},
+}
+# The rule in each role's words, the same in all of them.
+RECOMMENDS = (
+    "Every `decision` carries `recommended`, the number of the option you would pick, counted from 1, "
+    "and `recommended_reason`, why, in one sentence. The two go together"
+)
+
+
+def role_text(stage):
+    return (DEFINITION / "roles" / stage / "AGENTS.md").read_text()
+
+
+def test_the_stages_that_may_write_a_decision_are_the_ones_checked_here():
+    assert {path.stem for path in RESULTS.glob("*.json") if "decision" in schema(path.stem)["creates"]} == set(DECIDES)
+
+
+@pytest.mark.parametrize("stage", sorted(DECIDES))
+def test_a_decision_with_a_recommended_option_checks_for_every_stage_that_writes_one(stage):
+    result = copy.deepcopy(DECIDES[stage])
+    result["create"][0]["item"].update(recommended=2, recommended_reason="It is the smaller change.")
+    assert result_check.check(result, schema(stage)) == []
+    for change, said in (
+        ({"recommended": 0}, "/create/0/item/recommended: at least 1"),
+        ({"recommended": "2"}, "/create/0/item/recommended: must be integer"),
+        ({"recommended_reason": "x" * 501}, "/create/0/item/recommended_reason: at most 500 characters"),
+        ({"recommended_reason": "two\nlines"}, "/create/0/item/recommended_reason: control or format character U+000A"),
+    ):
+        bad = copy.deepcopy(result)
+        bad["create"][0]["item"].update(change)
+        problems = result_check.check(bad, schema(stage))
+        assert any(said in problem for problem in problems), problems
+
+
+@pytest.mark.parametrize("stage", sorted(DECIDES))
+def test_every_role_that_writes_a_decision_says_to_recommend_an_option(stage):
+    assert RECOMMENDS in " ".join(role_text(stage).split())
+
+
+def test_each_example_decision_in_a_role_recommends_an_option():
+    examples = [part.split('"as"', 1)[0] for stage in DECIDES for part in role_text(stage).split('"kind": "decision"')[1:]]
+    assert examples
+    for example in examples:
+        assert '"recommended": 1' in example and '"recommended_reason": "…"' in example
+
+
+def test_the_assess_role_recommends_the_pick_of_its_reasoning_comment_and_among_fixed_options():
+    text = " ".join(role_text("assess").split())
+    assert "where this role fixes the options' wording (step 9)" in text.split(RECOMMENDS, 1)[1]
+    reasoning = text.split("## The reasoning for a decision", 1)[1].split("## Closing an issue", 1)[0]
+    assert "which you would pick and why (the item's `recommended` names the same pick)" in reasoning

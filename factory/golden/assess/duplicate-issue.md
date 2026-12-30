@@ -55,7 +55,9 @@ No pull request names either issue, no work doc exists, and the rule is not in
   {"item": {"kind": "decision",
             "ticket": {"repo": "sometimeskind/homelab", "number": 9002},
             "summary": "Duplicate of open #9001 (same alert, condition and directory). https://github.com/sometimeskind/homelab/issues/9002#issuecomment-<id>",
-            "options": ["Close as not planned", "Do it as written", "Revise it"]},
+            "options": ["Close as not planned", "Do it as written", "Revise it"],
+            "recommended": 1,
+            "recommended_reason": "#9001 is open and asks for the same alert, so nothing is lost by closing this one."},
    "as": "items"}
   ```
 
