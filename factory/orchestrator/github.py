@@ -345,9 +345,9 @@ class PullRequest:
     # `REVERT_WINDOW` took out: that revert's number (the revert rule). None otherwise, and
     # when its diff was not read.
     reverted_by: int | None = None
-    # Who dismissed their own approval of this head (#3372), from GitHub's
-    # ReviewDismissedEvent: the review was APPROVED, its author dismissed it, and it was on
-    # this commit. latestOpinionatedReviews drops a dismissed review. The verdict writer's
+    # Whose approval of this head was dismissed (#3372), from GitHub's ReviewDismissedEvent:
+    # the review was APPROVED and on this commit, whoever dismissed it (homelab#4737).
+    # latestOpinionatedReviews drops a dismissed review. The verdict writer's
     # evidence that the approval's success was the factory's, which a status can't forge.
     approval_withdrawn_by: frozenset[str] = frozenset()
     # The branch's newest push is not the head the query read (#3402): a push landed during
@@ -676,19 +676,16 @@ def _verdict(node: dict) -> dict | None:
 
 
 def _withdrawn(dismissals: list[dict], head: str) -> set[str]:
-    """Who dismissed their own approval of this head (#3372). A dismissal of a review that
-    asked for changes, of someone else's review, or by a push (its actor is the pusher, and
-    the review is on the commit before) counts for nothing."""
+    """Whose approval of this head was dismissed, whoever dismissed it (#3372, homelab#4737):
+    its author, or GitHub when the PR's base changed (a stacked PR whose lower PR merged),
+    with whoever merged that one as the actor. The review itself shows that its author
+    approved this head. A dismissal of a review that asked for changes, or by a push (the
+    review is on the commit before), counts for nothing."""
     found = set()
     for event in dismissals:
         review = event.get("review") or {}
         author = (review.get("author") or {}).get("login", "")
-        if (
-            event.get("previousReviewState") == "APPROVED"
-            and (review.get("commit") or {}).get("oid") == head
-            and author
-            and (event.get("actor") or {}).get("login") == author
-        ):
+        if event.get("previousReviewState") == "APPROVED" and (review.get("commit") or {}).get("oid") == head and author:
             found.add(author)
     return found
 

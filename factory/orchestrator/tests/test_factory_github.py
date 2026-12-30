@@ -537,7 +537,7 @@ def dismissals(*events):
 
 def test_an_approval_its_author_dismissed_on_the_head_is_withdrawn(tmp_path):
     # #3372: latestOpinionatedReviews drops a dismissed review; GitHub's ReviewDismissedEvent
-    # keeps what it was, whose it was, the commit it was on, and who dismissed it.
+    # keeps what it was, whose it was and the commit it was on.
     found = open_pr(tmp_path, **dismissals(dismissal()))
     assert found.approval_withdrawn_by == {"sometimeskind"} and found.approved_by == frozenset()
 

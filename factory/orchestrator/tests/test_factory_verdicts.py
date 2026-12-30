@@ -606,8 +606,8 @@ APPROVED = f"The operator approved {HEAD[:12]}: no review run is needed."
 
 def stale(**fields):
     """A head whose newest status is the approval's success, and whose approval the read no
-    longer shows: the operator dismissed their own approval of this head, which the read
-    keeps from GitHub's ReviewDismissedEvent."""
+    longer shows: the operator's approval of this head was dismissed, which the read keeps
+    from GitHub's ReviewDismissedEvent."""
     return pr(**({"verdict": "success", "verdict_description": APPROVED, "approval_withdrawn_by": ("sometimeskind",)} | fields))
 
 
@@ -664,8 +664,8 @@ def test_any_other_success_with_no_record_still_trips(description):
     ids=["no-withdrawn-approval", "someone-elses-withdrawn-approval"],
 )
 def test_the_approvals_text_with_no_withdrawn_approval_of_the_operators_still_trips(approval_withdrawn_by):
-    # A status forged with the approval's exact description: without GitHub's record that the
-    # operator dismissed their own approval of this head, nothing says the factory wrote it.
+    # A status forged with the approval's exact description: without GitHub's record that an
+    # approval of this head by the operator was dismissed, nothing says the factory wrote it.
     forged = stale(approval_withdrawn_by=approval_withdrawn_by)
     assert [a.kind for a in verdicts.decide_tripwire([forged], [], CFG)] == ["tripwire"]
     assert before([forged], []) == []

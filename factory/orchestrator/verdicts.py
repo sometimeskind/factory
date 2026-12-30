@@ -142,12 +142,14 @@ def approval_description(head: str) -> str:
 
 def withdrawn_approval(pr: PullRequest, cfg: Config) -> bool:
     """The head's newest status is the success the operator's approval was written as, the
-    read no longer shows that approval, and GitHub records that the operator dismissed their
-    own approval of this head (#3372). GitHub keeps the status, and no rule holds behind it.
+    read no longer shows that approval, and GitHub records that an approval of this head by
+    the operator was dismissed (#3372), by them or by a change of the PR's base
+    (homelab#4737). GitHub keeps the status, and no rule holds behind it.
     The tripwire leaves the head alone and `decide` replaces the status in the same pass, so
     the factory's own success never pauses it and never outlives the approval. The
     description alone is not enough: anything running as `core` can write it, but not the
-    operator's approval and its dismissal by them, so a forged copy still trips."""
+    operator's approval of this head, so a forged copy on a head they never approved still
+    trips."""
     return (
         pr.state == "open"
         and pr.verdict == "success"
