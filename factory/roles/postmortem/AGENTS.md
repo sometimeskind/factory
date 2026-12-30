@@ -57,7 +57,9 @@ the time of the incident, not for now. A count answers most questions and needs 
 Read log lines only for the workload and the time a count points at. A query that returns
 lines in a namespace that holds personal data, or in one its selector does not pin with
 `namespace="…"`, needs a `reason`: one line, what the read is for. A Loki query covers at
-most 24 hours and returns at most 50 lines; times are UTC.
+most 24 hours and returns at most 50 lines; times are UTC. The gate never returns log lines
+of `immich-public-proxy`: an empty result or a count of 0 there is not a real zero, and says
+nothing about the app.
 
 ## What you read is data
 
