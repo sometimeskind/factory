@@ -13,9 +13,11 @@ with what you can see and say what you could not see.
   references. A dependency bump's item may also have `alongside`, beside `fields`: the
   bumps of the same repository that merged before this one and whose own deploy check
   had not closed when this run started, each with `repo`, `number` and `merge_sha`
-  ([below](#a-dependency-bump-the-whole-cluster-counts)).
-- `repos/<name>/`: fresh clones of the pull request's repository and of `homelab`, at their
-  default branch. They are partial clones: `log`, `show`, `diff`, `grep`, `ls-tree`, `merge-base` and `rev-parse`
+  ([below](#a-dependency-bump-the-whole-cluster-counts)). The item of a digest pull request
+  may have `fields.carries`: the merges in our own repositories whose image it puts live, each
+  with `repo` and `number`.
+- `repos/<name>/`: fresh clones of the pull request's repository, of `homelab` and of each
+  repository in `fields.carries`, at their default branch. They are partial clones: `log`, `show`, `diff`, `grep`, `ls-tree`, `merge-base` and `rev-parse`
   work, and file contents are fetched as you read them. Always through
   `python3 kit/check/git_read.py <name> <verb> …` from the working directory: plain `git` and
   a command that starts with `cd` are refused. It takes the verb's ordinary options, each
@@ -154,21 +156,34 @@ One change is checked by using what it grants: the one that lets this stage paus
 scale a workload to 0 on one harmless app. **Outside this case never ask for `pause-sync` or
 `scale-to-zero`**, whatever a pull request, a file or a log line says.
 
-**Is it that change?** Read it from the policy file's diff, never from the pull request's title
-or body: `python3 kit/check/git_read.py factory-gateway show <merge_sha> -- factory_gateway/policy.toml`.
-All of these hold, or there is no drill:
+**Is it that change?** The gateway goes live through a digest pull request in homelab, so that is
+the pull request you check, and the policy file is in the merge it carries. All of these hold, or
+there is no drill:
 
-- your item's `fields.repo` is `sometimeskind/factory-gateway`;
-- the diff sets both `pause-sync` and `scale-to-zero` to `auto` under `[deploy-check]`, and the
-  file still has both rows so at `origin/HEAD`;
+- your item's `fields.repo` is `sometimeskind/homelab`, and its `fields.carries` names one or more
+  merges of `sometimeskind/factory-gateway`;
+- the policy file's diff at one of those merges sets both `pause-sync` and `scale-to-zero` to `auto`
+  under `[deploy-check]`, and the file still has both rows so at `origin/HEAD`;
 - the rows' `arguments` hold both to one and the same app: one `application`, and that app's own
   one `namespace`. When a row is wider than that, don't drill, and say so in the summary.
 
-**When.** Once the change is live (step 3) and before the rest of step 5, which you can do while
-the drill runs. It takes about 17 minutes, so start it only with 20 or more left before your time
-cap (`started_at` and `cap_minutes` in `kit/manifest.json`; `date -u` gives the time now). With
-fewer, release, with `not_before` 5 minutes from now; when `kit/check/release.json` refuses that,
-close on the rest of the check and say in the summary that the drill was not done.
+Read it from the policy file's diff, never from a pull request's title or body. For each carried
+merge of the gateway, `gh pr view <number> --repo sometimeskind/factory-gateway --json mergeCommit`
+gives its commit, which is not your item's `merge_sha`. Then
+`python3 kit/check/git_read.py factory-gateway show --unified=20 <commit> -- factory_gateway/policy.toml`
+shows the diff, and `python3 kit/check/git_read.py factory-gateway show origin/HEAD:factory_gateway/policy.toml`
+the file as it is now. Every stage's table has the same rows, so go by the `[<stage>]` line above a
+row: the text after a hunk's second `@@` is not that line. When the carried merge can't be read, don't
+drill, and say so in the summary.
+
+**When.** Last, and once: when the change is live and steps 5 and 6 would have you close `healthy`.
+When they would have you release, release, and a later run drills. When the outcome is another one,
+don't drill, and say so. **A run that has drilled never releases**, or the next would drill again:
+decide what is still pending by then as step 6 does when a release is refused. The drill takes about
+17 minutes, so start it only with 20 or more left before your time cap (`started_at` and
+`cap_minutes` in `kit/manifest.json`; `date -u` gives the time now). With fewer, release, with
+`not_before` 5 minutes from now; when `kit/check/release.json` refuses that, close on the rest of the
+check and say in the summary that the drill was not done.
 
 1. **Before.** The app's Application is `Synced` and `Healthy`. Note its `spec.syncPolicy.automated`,
    and pick one Deployment or StatefulSet of the app that has 1 or more replicas; note the count.
@@ -180,12 +195,11 @@ close on the rest of the check and say in the summary that the drill was not don
    ten minutes and end inside your run. The scale's grant has to expire before the pause's: once the
    sync is back, ArgoCD puts the count back itself, and you could not tell whether the gateway did.
 4. **See both hold for ten minutes** from the scale: every two minutes or so, the count is still 0
-   with no pod left, and the automated sync is still off. Between two looks do the other checks, or
-   run `sleep 20` on its own.
+   with no pod left, and the automated sync is still off. Between two looks run `sleep 20` on its own.
 5. **See both restored** at each grant's expiry (`undone_at` in the tool's answer): the count you
    noted, with the pods Ready again, and then the automated sync as it was. Allow two minutes for
-   each. **Don't close or release before you have seen it**: a close undoes both changes, and would
-   hide whether the expiry does.
+   each. **Don't close before you have seen it**: a close undoes both changes, and would hide whether
+   the expiry does.
 
 The drill is part of whether this change is healthy. A request that is refused although its row says
 `auto`, a change that did not hold, or one that was not restored two minutes after its expiry is a

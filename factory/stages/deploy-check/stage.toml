@@ -40,9 +40,10 @@ type = "normal"
 name = "addis-ababa"
 type = "urgent"
 
-# Read only: the PR's repo, and homelab, where its change deploys.
+# Read only: the PR's repo, homelab, where its change deploys, and, for a digest PR that puts
+# merges of our own repos live, those repos: that is where the change is (homelab#4787).
 [token]
-repos = "item-and-homelab"
+repos = "item-homelab-and-carried"
 
 [token.permissions]
 contents = "read"

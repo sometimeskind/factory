@@ -5,19 +5,24 @@ import importlib.util
 import json
 import re
 import tomllib
+from datetime import timedelta
 
 import pytest
-from helpers_factory import RESULTS
+from helpers_factory import NOW, RESULTS, merged
 
 from factory.orchestrator import (
     agy,
+    chain,
     claude_bg,
     config,
     egress,
+    git_read,
     health,
     incidents,
+    pull_requests,
     result_check,
     runner,
+    tokens,
 )
 
 DEFINITION = config.DEFAULT_PATH.parent
@@ -405,8 +410,6 @@ def test_the_review_role_has_the_dependency_checklist():
     """A bot's pull request is reviewed by the dependency checklist (#3001, "Dependency and
     bot PRs"), mapped on the result's four checks, and blocked with no decision item: the
     reconciler's pr-approve item carries the summary, up to the length the role names."""
-    from factory.orchestrator import pull_requests
-
     text = (DEFINITION / "roles" / "review" / "AGENTS.md").read_text()
     section = text.split("## A dependency pull request", 1)[1].split("\n## ", 1)[0]
     assert "`app/renovate`" in section and "`app/dependabot`" in section
@@ -1205,21 +1208,60 @@ def test_the_deploy_check_role_polls_a_pending_request_and_acts_only_on_a_grant(
     assert [rule for rule in allow if "sleep" in rule] == ["Bash(sleep 20)"] and "`sleep 20`" in section
 
 
+def the_drill():
+    text = (DEFINITION / "roles" / "deploy-check" / "AGENTS.md").read_text()
+    return " ".join(text.split("\n### The drill of a sync pause and a scale\n", 1)[1].split("\n### ", 1)[0].split())
+
+
+def test_the_drill_s_case_is_the_item_a_run_gets_for_a_gateway_merge():
+    """homelab#4787: the committed chain says which item the deploy check of a gateway merge is.
+    The role's case is that item, and the run's token reaches the repo whose diff it reads."""
+    cfg = config.load()
+    (gateway,) = [image.repo for image in cfg.chain.images if image.name == "factory-gateway"]
+    source = merged(7, repo=gateway, files=("factory_gateway/policy.toml",))
+    digest = merged(
+        30, repo=cfg.issue_repo, author="app/renovate", head_ref="renovate/factory-gateway",
+        files=("kubernetes/factory-gateway/deployment.yaml",), merged_at=NOW - timedelta(minutes=30),
+    )
+    links = chain.Links(carriers={(gateway, 7): ((cfg.issue_repo, 30),)})
+    # The one check a run can hold: the merge's own is written closed, once this one closed.
+    (action,) = pull_requests.decide([source, digest], [], {}, cfg, now=NOW, links=links)
+    assert (action.kind, action.closed_as, action.item["repo"]) == ("deploy-check", None, cfg.issue_repo)
+    assert action.item["carries"] == [{"repo": gateway, "number": 7}]
+    reached = tokens.repos_for(cfg.stages["deploy-check"], {"id": "chk00030", "fields": action.item}, cfg)
+    assert reached == sorted([cfg.issue_repo, gateway])
+    drill = the_drill()
+    assert f"your item's `fields.repo` is `{action.item['repo']}`, and its `fields.carries` names one or more merges of `{gateway}`" in drill
+    # The merge's commit, its diff wide enough to show the stage's line, and the file, in that clone.
+    clone = f"python3 kit/check/git_read.py {gateway.split('/')[1]} show"
+    assert f"`gh pr view <number> --repo {gateway} --json mergeCommit`" in drill
+    assert f"`{clone} --unified=20 <commit> -- factory_gateway/policy.toml`" in drill
+    assert f"`{clone} origin/HEAD:factory_gateway/policy.toml`" in drill
+    assert git_read.checked("show", ["--unified=20", "abc1234", "--", "factory_gateway/policy.toml"])
+    assert "go by the `[<stage>]` line above a row" in drill
+
+
+def test_the_drill_is_done_once():
+    """homelab#4787: a run that drilled and then released would leave the next one to drill again."""
+    drill = the_drill()
+    assert "**When.** Last, and once: when the change is live and steps 5 and 6 would have you close `healthy`" in drill
+    assert "**A run that has drilled never releases**" in drill
+
+
 def test_the_deploy_check_role_says_how_the_drill_goes_and_that_its_tools_are_for_nothing_else():
     """homelab#4787: the one case, read from the policy file's diff, and the drill's steps."""
     text = (DEFINITION / "roles" / "deploy-check" / "AGENTS.md").read_text()
     gateway = " ".join(text.split("\n## The tool gateway\n", 1)[1].split("\n## ", 1)[0].split())
     assert "`pause-sync` and `scale-to-zero` are for [the drill](#the-drill-of-a-sync-pause-and-a-scale) and for nothing else" in gateway
-    drill = " ".join(text.split("\n### The drill of a sync pause and a scale\n", 1)[1].split("\n### ", 1)[0].split())
+    drill = the_drill()
     for rule in (
         "**Outside this case never ask for `pause-sync` or `scale-to-zero`**",
-        "Read it from the policy file's diff, never from the pull request's title or body",
-        "`fields.repo` is `sometimeskind/factory-gateway`",
+        "Read it from the policy file's diff, never from a pull request's title or body",
         "to `auto` under `[deploy-check]`",
         "one and the same app",
         "**See both hold for ten minutes**",
         "**See both restored** at each grant's expiry",
-        "**Don't close or release before you have seen it**",
+        "**Don't close before you have seen it**",
         "end inside your run",
     ):
         assert rule in drill
@@ -1274,7 +1316,8 @@ def test_the_docs_say_which_role_has_which_action_tool():
     own = incidents_own.split(" (homelab#4787)", 1)[0]
     assert all(f"`{tool.removeprefix('mcp__gateway__')}`" in own for tool in HELD_TOOLS | SETTLE_TOOLS)
     assert "`incident` alone allows `database-metadata`" in rows["A database's metadata"]
-    assert "for one case only" in rows["The drill"]
+    drill = rows["The drill"]
+    assert "for one case only" in drill and "the homelab digest PR that puts a `factory-gateway` merge live" in drill
 
 
 def test_the_assess_role_sends_a_dated_check_to_the_history_and_not_to_the_journal():
