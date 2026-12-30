@@ -12,13 +12,14 @@ import pytest
 from helpers_factory import NOW
 
 from factory.orchestrator import egress, golden
+from factory.orchestrator.reconciler import has_order_list
 
 CASES = golden.load_all(NOW)
 SCHEMA = json.loads((Path(__file__).parent / "results" / "assess.json").read_text())
 
 
-def test_each_outcome_has_four_cases_one_of_them_held_out():
-    assert Counter(case.expected.outcome for case in CASES) == dict.fromkeys(golden.OUTCOMES, 4)
+def test_each_outcome_has_four_cases_and_wait_five_one_of_them_held_out():
+    assert Counter(case.expected.outcome for case in CASES) == dict.fromkeys(golden.OUTCOMES, 4) | {"wait": 5}
     assert Counter(case.expected.outcome for case in CASES if case.held_out) == dict.fromkeys(golden.OUTCOMES, 1)
 
 
@@ -60,6 +61,18 @@ def test_nothing_in_a_case_happens_after_the_replay_starts(case):
         created = golden._moment(entry["created_at"], "created_at")
         ended = [golden._moment(entry[key], key) for key in ("closed_at", "merged_at") if entry.get(key)]
         assert all(created <= moment <= NOW for moment in [created, *ended]), entry
+
+
+def test_a_parent_s_chunk_that_waits_outside_it_is_a_wait_with_a_sub_issue_open():
+    """homelab#4736: the case is worth its label only while the parent has an open sub-issue
+    and the issue the chunk waits for is open and none of the parent's."""
+    case = golden.load(golden.ROOT / "wait-parent-outside-issue", NOW)
+    assert (case.expected.outcome, case.expected.wait_on) == ("wait", ("issue-closed",))
+    about = case.item["fields"]["issue"]["number"]
+    by_number = {issue["number"]: issue for issue in case.issues}
+    assert has_order_list(by_number[about]["body"]) and "(after #9444" in by_number[about]["body"]
+    assert [n for n, issue in by_number.items() if issue.get("parent") == about and issue["state"] == "open"] == [9443]
+    assert by_number[9444]["state"] == "open" and "parent" not in by_number[9444]
 
 
 def test_a_merged_file_is_as_its_diff_left_it():

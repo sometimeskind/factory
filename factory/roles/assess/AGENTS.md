@@ -452,7 +452,9 @@ renumbers. Each chunk becomes a sub-issue once it can start, and you file it (#3
 convention is in `repos/homelab/docs/_agent/README.md` ("Large work: a parent and its
 sub-issues"). A parent with a work doc follows its list too, the work doc being context. An
 issue without an `Order` list is no parent here, whatever sub-issues it has: it goes on at
-step 7 as any other. A parent's item often has the reason `sub-issue-closed`.
+step 7 as any other. A parent's item often has the reason `sub-issue-closed`; it has `changed`
+when its list was edited, with a sub-issue open too, and `waited-fact` when something outside
+it that a chunk waited for has closed (step 5 below).
 
 Steps 1 to 6 hold for a parent as for any issue: its severity, its done-when rows, the
 operator's answers, and `none` when something open already covers it. Then:
@@ -467,7 +469,12 @@ operator's answers, and `none` when something open already covers it. Then:
 2. **Which chunks are ready.** A chunk is done when its issue is closed, and a struck line is
    no chunk: it is never filed, and a chunk that waits for it waits for nothing. A chunk is
    ready when it is not filed and every chunk it waits for is done. By default that is the
-   one before it, and chunk 1 waits for nothing.
+   one before it, and chunk 1 waits for nothing. A line may also name something **outside the
+   parent** that its chunk waits for: an issue, or a chunk of another parent. The chunk is not
+   ready until that issue is closed, or that chunk's issue is. A line that names what it waits
+   for, in the parent or outside it, waits for what it names and not for the one before it.
+   Read each outside issue's state now. One closed as not planned won't bring what the chunk
+   waited for: judge the chunk without it, as step 8 above does for a chunk.
 3. **File each ready chunk**, unless it can't be written yet (step 4). Write a loop-ready
    issue from the chunk's line and what you read (the parent, its work doc, the code): the
    title in `title.txt`, one line; the text in `issue.md`, whose first line is
@@ -497,14 +504,26 @@ operator's answers, and `none` when something open already covers it. Then:
    ([Handing an issue to the plan stage](#handing-an-issue-to-the-plan-stage)).
 5. **The outcome.** A parent with an open sub-issue never gets a `work` item, and every
    rubric check is `not-applicable`.
-   - A chunk filed, and no item written and no chunk handed to the plan stage: `none`. The
-     summary names each sub-issue filed, as `#<number> (chunk <n>)`.
+   - **An unfiled chunk still waits for something outside the parent**, and no item was written
+     and no chunk handed to the plan stage: `wait`, whether or not a sub-issue is open or a
+     chunk was filed in this run. Nothing else wakes the parent when an outside issue closes, so
+     `none` would leave the chunk unfiled. The wait's `on` names every such issue not closed yet
+     as `issue-closed`, and every such chunk of another parent as `chunk-closed` (step 8 above);
+     `not_before` is the fallback date, and the `note` names the chunks to file then. The
+     `cannot-judge` row a `wait` needs is the done-when row the waiting chunk is to meet: it
+     can't be judged before what the chunk waits for is closed. When no row is, add one whose
+     `item` is `Chunk <n>`. Its `evidence` names the chunk and what it waits for. The other
+     rows stay as you judged them. The summary names each sub-issue filed and each one open.
+   - A chunk filed, none waiting for something outside the parent, and no item written and no
+     chunk handed to the plan stage: `none`. The summary names each sub-issue filed, as
+     `#<number> (chunk <n>)`.
    - An item written: `operator` with a `decision` among them. Otherwise, with a chunk too
      large or too unclear, a refused link's `session` item, or both: `plan`, with the `plan`
      field for the chunk and the `session` items for the links. The summary still names each
-     sub-issue filed.
-   - Nothing filed and nothing to ask, with a sub-issue open: `none`. The summary names the
-     open sub-issues and the chunks that wait for them.
+     sub-issue filed, and each chunk that waits for something outside the parent.
+   - Nothing filed, nothing to ask and no chunk waiting for something outside the parent, with
+     a sub-issue open: `none`. The summary names the open sub-issues and the chunks that wait
+     for them.
    - Every chunk done: this section no longer decides (step 6). The parent's own done-when
      goes through steps 7 and 8 as any issue's: `close` when every row is `met`, `wait` when
      the unmet rows are all `cannot-judge` (a soak, a dated check) or a dated note says to

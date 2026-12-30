@@ -126,9 +126,9 @@ def test_a_right_run_of_every_case_scores_whole(tmp_path, harness, fresh):
     made, done = run(tmp_path, harness, list(fresh), {number(c): right(c) for c in fresh.values()}, jobs=4)
     assert [(r["case"], r["checks"], r["problems"]) for r in made.runs if not r["whole"]] == []
     [variant] = done["variants"]
-    assert (variant["all"]["runs"], variant["all"]["right"], variant["all"]["whole"], variant["all"]["lost"]) == (24, 1.0, 1.0, 0)
-    assert (variant["tuned"]["runs"], variant["held_out"]["runs"]) == (18, 6)
-    assert variant["all"]["cost_usd"] == 6.0 and variant["all"]["tokens_out"] == 480
+    assert (variant["all"]["runs"], variant["all"]["right"], variant["all"]["whole"], variant["all"]["lost"]) == (25, 1.0, 1.0, 0)
+    assert (variant["tuned"]["runs"], variant["held_out"]["runs"]) == (19, 6)
+    assert variant["all"]["cost_usd"] == 6.25 and variant["all"]["tokens_out"] == 500
     assert variant["right_by_outcome"] == dict.fromkeys(golden.OUTCOMES, 1.0)
     assert done["stopped"] is None and variant["all"]["gaps"] == 0
 

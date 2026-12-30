@@ -1,0 +1,22 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kestrel
+  namespace: kestrel
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: kestrel}
+  template:
+    metadata:
+      labels: {app: kestrel}
+    spec:
+      containers:
+        - name: kestrel
+          image: registry.example.com/kestrel:2.3.0
+          env:
+            - {name: FEED_WRITE_QUEUES, value: "kestrel-feed,shared"}
+            - {name: FEED_READ_QUEUE, value: "kestrel-feed"}
+          resources:
+            requests: {cpu: 50m, memory: 128Mi}
+            limits: {memory: 128Mi}

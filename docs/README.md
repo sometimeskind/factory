@@ -55,7 +55,8 @@ operator's items, which every pass now reads) and `pull_requests.py` (a PR); wha
 `dispatcher.py`. Both are tested rule by rule in
 `factory/orchestrator/tests/`. An open issue the operator holds (an open operator item
 that holds it, an open PR that references it by a trusted author and not from a fork, an
-open sub-issue) gets no `new`, `changed` or `reopened` assess item (#3499). A draft the
+open sub-issue) gets no `new`, `changed` or `reopened` assess item (#3499), but for an edited
+parent with an `Order` list, below. A draft the
 factory's App opened on `fix/loop-<N>` holds its issue only while a `work` item is open on
 that issue or on the PR (homelab#4378): a run that gave up or forked leaves its PR a draft,
 which gets no review, merge or continuation, so assess decides what follows. Any other
@@ -79,7 +80,18 @@ with `issue.py file --parent`, the assess role's "A parent with an Order list", 
 close it: the read asks for
 each sub-issue's state and close time in the same query, and "began" is the assessment's
 newest claim (its close when the board lists none), so no state is kept for it. A parent
-never assessed gets `new`; a closed, parked or untrusted one gets nothing. A dated assess
+never assessed gets `new`; a closed, parked or untrusted one gets nothing. Two more things can
+free a parent's chunk while a sub-issue is open (homelab#4736). **An edit of the parent**: an
+open sub-issue alone doesn't hold an open parent whose body has an `## Order` (or `### Order`)
+list (`reconciler.has_order_list`) from its `changed` item, or `reopened` when it was reopened
+since. It gets one when its hash differs from its last assessment's by more than what that run
+wrote itself: its `Intent revised` line (below), and the chunks it filed, which are the
+sub-issues the App opened between the run's claim and its close. An open operator item or a
+covering PR still holds the parent, and an issue with a sub-issue open and no such list stays
+held. **An issue outside the parent that a chunk waits for**, or a chunk of another parent:
+`sub-issue-closed` covers the parent's own sub-issues alone, so the assess run closes the
+parent as `wait`, a sub-issue open or not, and names each as an `issue-closed` or
+`chunk-closed` fact, with a date as the fallback. A dated assess
 item whose wait named facts (`waits_on`, homelab#4176) is woken with the reason
 `waited-fact`, due at once, when an issue it names is closed (`issue-closed`), a PR it
 names is merged (`pr-merged`) or the issue of a parent's chunk it names is closed
