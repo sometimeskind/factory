@@ -65,7 +65,10 @@ non-urgent one whose reasons are drawn from those and the board's `operator-item
 and `deploy-checks-closed` wakes is superseded as `held`, whoever wrote it (#3910): its run
 could only conclude that the issue is covered, and a wake the board wrote before the cover
 appeared (the operator closes the last holding item, then a session writes the next one or
-opens a PR) is no different. An urgent item (an unhealthy deploy check's wake, a page) is
+opens a PR) is no different. One exception (homelab#4757): on a parent with an `Order` list,
+edited or not, that only an open sub-issue holds, an item with the reason
+`operator-items-closed` is kept, since its run takes the operator's answer in and files the
+chunk it freed. An urgent item (an unhealthy deploy check's wake, a page) is
 kept, and so is any item with a `dated`, `sub-issue-closed`, `orphaned` or
 `closed-elsewhere` reason. The orphaned sweep uses the same test, so a stranger's PR (two of the
 factory's repos are public) covers an issue for neither. Once nothing holds

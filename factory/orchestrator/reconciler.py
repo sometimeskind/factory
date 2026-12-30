@@ -48,6 +48,11 @@ The rules (docs/how-it-works.md, "The loop"):
   assessment filed itself is in the hash and is no edit (`_edited_parent`), or every filing
   would cost a second run. An operator's item or a PR holds the parent as before, and an
   unedited parent, one never assessed and an issue without a list are held as any other.
+- Nor does an open sub-issue alone drop the wake after an operator's answer on a parent with
+  such a list, edited or not (homelab#4757): an item with the reason `operator-items-closed`
+  is not superseded as `held` there. It is an exception to #3910, since its run has work to
+  do: it takes the answer in and files the chunk the answer freed. An operator's item or a PR
+  that holds the parent drops the wake as before.
 - An open parent whose sub-issue closed (as completed or as not planned) after its last
   assessment began is assessed again (`sub-issue-closed`, #3480), whether or not the
   operator holds it: an open sibling holds it from the reasons above, not from this one, so
@@ -134,9 +139,12 @@ from .hashing import input_hash
 CLOSED = "closed"
 # The reasons the reconciler writes for an open issue, as against the board's own wakes.
 OWN_REASONS = frozenset({"new", "changed", "reopened"})
+# The board's wake once an issue's last operator item closed: a parent with an Order list keeps
+# it while only a sub-issue is open (homelab#4757).
+OPERATOR_ITEMS_CLOSED = "operator-items-closed"
 # The reasons an unclaimed, non-urgent assess item may have and still be superseded while the
 # operator holds the issue: its own, and the board's wakes a cover can arrive after (#3910).
-HELD_REASONS = OWN_REASONS | {"operator-items-closed", "deploy-checks-closed"}
+HELD_REASONS = OWN_REASONS | {OPERATOR_ITEMS_CLOSED, "deploy-checks-closed"}
 # Why such an item is superseded while the operator holds the issue.
 HELD = "held"
 # Why an open parent is assessed again: a sub-issue closed since its last assessment began
@@ -452,7 +460,7 @@ def decide(
     last_closed = {repo: _by_issue(assessments, repo, want_open=False) for repo in repos}
     last_runs = {repo: _last_runs(pipeline_items, assessments, repo) for repo in repos}
     # Held by an operator item or a PR: with no issues given, no open sub-issue counts.
-    asked = operator_holds([], list(prs), list(operator_items), pipeline_items, cfg)
+    asked = operator_holds([], list(prs), list(operator_items), pipeline_items, cfg, stuck)
     by_ref = {f"{issue.repo}#{issue.number}": issue for issue in issues}
     for issue in sorted(issues, key=lambda i: (i.repo, i.number)):
         item = open_items[issue.repo].get(issue.number)
@@ -484,9 +492,11 @@ def decide(
         key = (issue.repo, issue.number)
         # An open sub-issue alone does not hold an edited parent with an Order list (homelab#4736).
         edited = key not in asked and _edited_parent(issue, ran, by_ref, cfg.parked_label)
+        # Nor does it drop the wake after an operator's answer on such a parent (homelab#4757).
+        answered = OPERATOR_ITEMS_CLOSED in has and key not in asked and has_order_list(issue.body)
         if issue.is_open and key in holding and not edited:
             # A sub-issue's wake merges into the open item instead.
-            if not woken and item is not None and has and has <= HELD_REASONS and not item.get("urgent"):
+            if not woken and not answered and item is not None and has and has <= HELD_REASONS and not item.get("urgent"):
                 actions.append(Action("supersede", issue.repo, issue.number, (HELD,), item_id=item["id"]))
         else:
             reason = _reason(issue, ran if edited else last, cfg.parked_label)

@@ -443,8 +443,8 @@ def test_an_edited_parents_own_item_is_kept_and_not_written_again():
     # It merges into a wait's dated item, and into a wake of the board's.
     for reason in ("dated", "operator-items-closed"):
         assert why(edited_parent(before, after, [assess_item(reasons=[reason])])) == [("assess", 101, ("changed",))]
-    # Not edited, the sub-issue holds it from the board's wake as it holds any issue.
-    assert why(edited_parent(before, before, [assess_item(reasons=["operator-items-closed"])])) == [("supersede", 101, ("held",))]
+    # Not edited, it keeps the wake of an operator item's close all the same (homelab#4757).
+    assert edited_parent(before, before, [assess_item(reasons=["operator-items-closed"])]) == []
 
 
 def test_a_chunk_the_last_assessment_filed_is_no_edit_of_its_parent():
@@ -464,6 +464,52 @@ def test_a_chunk_the_last_assessment_filed_is_no_edit_of_its_parent():
         (parent(body=ORDER + "3. Three.\n"), filed(2.5)), (parent(body=ORDER), filed(2.5, "sometimeskind")), (parent(body=ORDER), filed(1)),
     ):
         assert why(edited_parent(before, after, chunk=chunk, **ran)) == [("assess", 101, ("changed",))]
+
+
+# --- the wake after an operator item's close on a parent with an Order list (homelab#4757) ---
+# The answer may free a chunk, and only an assess run takes it in and files the chunk, so an
+# open sub-issue alone does not drop the wake, the parent edited or not.
+
+ANSWERED = (["operator-items-closed"], ["operator-items-closed", "deploy-checks-closed"], ["changed", "operator-items-closed"])
+
+
+def test_an_answers_wake_on_an_unedited_parent_is_kept_although_a_sub_issue_is_open():
+    before = parent(body=ORDER)
+    for reasons in ANSWERED:
+        assert edited_parent(before, before, [assess_item(reasons=reasons)]) == [], reasons
+    # Its last assess item was dropped without a run: kept too, and no `new` beside it.
+    waiting = assess_item(reasons=["operator-items-closed"])
+    assert after_a_drop(before, assessed_at(before, 5), items=[waiting]) == []
+    assert after_a_drop(before, items=[waiting]) == []
+
+
+def test_an_operator_item_or_a_pr_still_drops_an_answers_wake_on_a_parent():
+    before = parent(body=ORDER)
+    for reasons in ANSWERED:
+        for cover in ({"operator": [operator_item()]}, {"prs": [pr(issues=(101,))]}):
+            (action,) = edited_parent(before, before, [assess_item(reasons=reasons)], **cover)
+            assert (action.kind, action.number, action.why, action.item_id) == ("supersede", 101, ("held",), "item0001"), (reasons, cover)
+
+
+def test_a_pr_that_nothing_moves_does_not_drop_an_answers_wake_on_a_parent():
+    # Such a PR holds no issue (homelab#3662), so the open sub-issue is the only hold.
+    before, orphan = parent(body=ORDER), pr(issues=(101,))
+    items, last = [assess_item(reasons=["operator-items-closed"])], [assessed_at(before, 2), assessed(issue(102))]
+    stuck = frozenset({(orphan.repo, orphan.number)})
+    assert decide([before, issue(102)], items, last, CFG, NOW, prs=[orphan], stuck=stuck) == []
+
+
+def test_an_answers_wake_on_an_issue_without_an_order_list_is_dropped_while_a_sub_issue_is_open():
+    before = parent(body="Intent.\n")
+    for reasons in ANSWERED:
+        (action,) = edited_parent(before, before, [assess_item(reasons=reasons)])
+        assert (action.kind, action.number, action.why, action.item_id) == ("supersede", 101, ("held",), "item0001"), reasons
+
+
+def test_an_unedited_parents_item_without_an_answers_wake_is_dropped_while_a_sub_issue_is_open():
+    before = parent(body=ORDER)
+    for reasons in (["deploy-checks-closed"], ["changed"], ["new"]):
+        assert why(edited_parent(before, before, [assess_item(reasons=reasons)])) == [("supersede", 101, ("held",))], reasons
 
 
 # --- a parent whose last assess item was dropped without a run (homelab#4755) ---
