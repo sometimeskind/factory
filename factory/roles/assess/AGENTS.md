@@ -586,6 +586,43 @@ summary names the issue you filed. A change that is healthy now still gets the i
 script ends the issue with a line that holds the repository's other bumps while it is open,
 so write its done-when to let it close as soon as the fix is live.
 
+**Open: nothing moves it (`reasons` has `orphaned`).** No run, no item of the operator's and no
+bot is due to act on the pull request, and that has lasted a day. `fields.note` names the head
+and what the pull request last had. Answer one question: what has to happen for it to merge or
+to close? Read the pull request (`gh pr view <number> --repo <repo> --json
+author,body,headRefName,headRefOid,isDraft,mergeable,state,statusCheckRollup,comments`), its
+last review comment, its failing runs as above, and the issue it references. Then the first of
+these that fits:
+
+- **It is closed, merged or a draft, the head has moved, or something moves it again**:
+  `none`, and say which.
+- **It only has to wait for something with a date** (an upstream release, a soak): `wait`,
+  with a `cannot-judge` row for what it waits for.
+- **A run can go on with it**: its branch is `fix/loop-<number>`, its author is the factory's
+  App, and what stands in its way is a conflict (`conflict`), a failed check (`failed-check`)
+  or a review's `fixable` block on this head (`review-block`). The outcome is `work`, with a
+  `continuation` object in place of `work`:
+
+      {"continuation": {"head_sha": "<the full head SHA>", "cause": "conflict"},
+       "close": {"outcome": "work", …}}
+
+  When a run already gave up on this head for this cause, first find what stopped it, in its
+  close and through `factory_history`. Send it back only if that is gone (a fault in the
+  factory since fixed, an outage that is over), and say in the summary what changed. If it
+  would stop there again, go on to the next point.
+- **Anything else is the operator's**: `operator`. On a branch that is not `fix/loop-<number>`
+  never write a `continuation`: no run pushes there. Work that is clear is one `session` item
+  whose `prompt` names the pull request, its branch and what to fix. A choice is one
+  `decision` item with the courses open to it, closing the pull request among them; a step
+  only the operator can do goes in the option it belongs to. There is no reasoning comment:
+  the `summary` names the pull request and points at the evidence.
+
+  The item's `ticket` is the open issue the pull request references, which holds both with the
+  operator. If it references none that is open, leave `ticket` out and give the entry in
+  `create` the `"key"` `orphaned:<repository name>:<number>`, such as `orphaned:homelab:9500`.
+
+`done_when` is empty, but for the row of a `wait`, and every rubric check is `not-applicable`.
+
 ## An item about a page
 
 A paging alert wrote your item (`reasons` has `alert`): `fields.alert` has the group's
@@ -724,8 +761,10 @@ when the outcome was decided before step 10. A `work` close:
   one, unless `"not_planned"` names the decision item the operator answered
   `Close as not planned` ([Closing as not planned](#closing-as-not-planned)).
 - `none` creates no item.
-- Leave `work` and `items` out of the close: the runner fills them from the `work` object
-  and from each created item's `"as": "items"`.
+- `continuation` is for a `work` close on a pull request, in place of the `work` object
+  ([An item about a pull request](#an-item-about-a-pull-request)).
+- Leave `work` and `items` out of the close: the runner fills them from the `work` or
+  `continuation` object and from each created item's `"as": "items"`.
 - Every text field is one line, at most 500 characters (a session's `prompt` 2000).
 - On an issue's item that is open and not parked, the `summary` ends with the severity
   sentence (step 2). An item about a pull request, a page or a bug seen in passing has no

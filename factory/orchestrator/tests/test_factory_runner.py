@@ -174,6 +174,10 @@ class FakeRunBoard:
         self._call("write_work_item", work)
         return {"status": "created", "item": {"id": "wrk00001"}, **({"note": self.work_note} if self.work_note else {})}
 
+    async def write_continuation_item(self, continuation):
+        self._call("write_continuation_item", continuation)
+        return {"status": "created", "item": {"id": "wrk00001"}, **({"note": self.work_note} if self.work_note else {})}
+
     async def close_my_item(self, result):
         self._call("close_my_item", result)
         return {"status": "closed"}
@@ -1537,6 +1541,33 @@ def test_the_work_item_is_written_first_and_the_close_names_it(tmp_path, definit
     assert log[2:] == [("write_work_item", {**WORK, "done_when": rows}), ("close_my_item", {**result["close"], "work": "wrk00001"})]
     fields = run_line(capsys.readouterr().out)
     assert (fields["outcome"], fields["created"]) == ("closed", "wrk00001") and queue.releases == []
+
+
+# A pull request that nothing moves (homelab#3662).
+ORPHANED_ITEM = {
+    "id": "ass00001",
+    "kind": "assess",
+    "urgent": False,
+    "subject": f"pr {HOMELAB}#3561",
+    "reasons": ["orphaned"],
+    "fields": {"kind": "assess", "issue": None, "pr": {"repo": HOMELAB, "number": 3561}, "note": "Nothing moves it."},
+}
+CONTINUATION = {"head_sha": "a" * 40, "cause": "conflict"}
+
+
+def test_a_continuation_is_written_before_the_close_that_names_it(tmp_path, definition, capsys):
+    result = {"close": {**ASSESS_CLOSE, "done_when": [], "outcome": "work"}, "continuation": CONTINUATION}
+    _, log, queue = assess(tmp_path, definition, {"result.json": result}, item=ORPHANED_ITEM)
+    assert log[-2:] == [("write_continuation_item", CONTINUATION), ("close_my_item", {**result["close"], "work": "wrk00001"})]
+    fields = run_line(capsys.readouterr().out)
+    assert (fields["outcome"], fields["created"]) == ("closed", "wrk00001") and queue.releases == []
+
+
+def test_an_open_continuation_of_another_s_ends_the_run_before_the_close(tmp_path, definition, capsys):
+    result = {"close": {**ASSESS_CLOSE, "done_when": [], "outcome": "work"}, "continuation": CONTINUATION}
+    _, log, queue = assess(tmp_path, definition, {"result.json": result}, item=ORPHANED_ITEM, work_note="A work item is open for this PR already.")
+    assert log[-1][0] == "write_continuation_item" and queue.releases == [("ass00001", "result-refused")]
+    assert "is open for the pull request already" in capsys.readouterr().out
 
 
 def test_the_work_item_carries_each_done_when_item_s_kind_and_probe(tmp_path, definition):

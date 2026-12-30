@@ -16,6 +16,11 @@ them first, in order, then closes or releases.
 `work` item, `{"repo": ..., "files": [...], "evidence": [...]}`. The runner writes it before
 anything else (the board's `write_work_item`) and puts its ID into the close's `work`.
 
+`continuation` is for a stage whose schema file has one (assess), on a close only, in place of
+`work`: it sends the pull request the run assesses back to work (homelab#3662),
+`{"head_sha": ..., "cause": ...}`. The runner writes it with the board's
+`write_continuation_item` and puts its ID into the close's `work`.
+
 `timeline` and `folds` are for an `incident` run (INCIDENT_STAGE, homelab#4070): what it found
 and did, `[{"kind": "note" | "action" | "severity", "text": ...}]`, at least one, and the keys
 of the open pages with the same cause (`alert:<16 hex digits>`). The runner puts them on the
@@ -265,6 +270,8 @@ def parse_schema(data: Any, where: str, stage: str | None = None) -> dict[str, A
         _keywords(schema, f"creates/{kind}")
     if data.get("work") is not None:
         _keywords(data["work"], "work")
+    if data.get("continuation") is not None:
+        _keywords(data["continuation"], "continuation")
     return data
 
 
@@ -379,7 +386,7 @@ def check(data: Any, schema: dict[str, Any]) -> list[str]:
     stage = schema["stage"]
     if not isinstance(data, dict):
         return ["/: the result is an object"]
-    known = {"close", "release", "create", "work"} | ({"handoff"} if stage in HANDOFF_STAGES else set())
+    known = {"close", "release", "create", "work", "continuation"} | ({"handoff"} if stage in HANDOFF_STAGES else set())
     if stage == INCIDENT_STAGE:
         known |= {"timeline", "folds", "cause"}
     problems = [f"/{name}: unknown field" for name in sorted(set(data) - known)]
@@ -396,13 +403,17 @@ def check(data: Any, schema: dict[str, Any]) -> list[str]:
     # What the runner fills in the close: a field's one ID, or a list field's IDs.
     filled: dict[str, Any] = {}
     lists = list_fields(schema)
-    if "work" in data:
-        if schema.get("work") is None:
-            problems.append(f"/work: a {stage} run writes no work item")
+    if "work" in data and "continuation" in data:
+        problems.append("/: one of work or continuation: the first is an issue's, the other a pull request's")
+    for name in ("work", "continuation"):
+        if name not in data:
+            continue
+        if schema.get(name) is None:
+            problems.append(f"/{name}: a {stage} run writes no {'work item' if name == 'work' else 'continuation of a pull request'}")
         elif "close" not in data:
-            problems.append("/work: only a close names a work item")
+            problems.append(f"/{name}: only a close names a work item")
         else:
-            problems += validate(data["work"], schema["work"], schema["work"], "/work")
+            problems += validate(data[name], schema[name], schema[name], f"/{name}")
             if "work" in ((schema.get("close") or {}).get("properties") or {}):
                 filled["work"] = PLACEHOLDER_ID
     if not isinstance(creates, list):
@@ -444,7 +455,7 @@ def check(data: Any, schema: dict[str, Any]) -> list[str]:
         close = data["close"]
         if isinstance(close, dict):
             clash = sorted(set(filled) & set(close))
-            problems += [f"/close/{name}: filled from `work` or create's `as`; leave it out" for name in clash]
+            problems += [f"/close/{name}: filled from `work`, `continuation` or create's `as`; leave it out" for name in clash]
             close = {**close, **filled}
         problems += validate(close, schema["close"], schema["close"], "/close")
         problems += done_when_rules(close)

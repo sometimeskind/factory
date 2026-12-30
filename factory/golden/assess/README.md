@@ -33,8 +33,8 @@ the four held out.
 A case's label is what the role's text asks for. When the role changes on purpose, change the
 label in the same pull request.
 
-The three `.md` files here are older and are not in the set: `parent-order.md` and
-`two-repositories.md` are fixtures of `test_factory_roles.py`, and all three describe several
+The four `.md` files here are not in the set: `parent-order.md`, `two-repositories.md` and
+`orphaned-pull-request.md` are fixtures of `test_factory_roles.py`, and all four describe several
 runs in prose, which nothing can replay.
 
 ## A case
