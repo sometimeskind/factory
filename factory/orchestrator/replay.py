@@ -63,7 +63,7 @@ from pathlib import Path
 from typing import Any
 
 from . import claude_code, golden, replay_gh, result_check
-from .runner import kit, prompt
+from .runner import kit, prompt, role_sha
 
 STAGE = "assess"
 REPOSITORY = Path(__file__).resolve().parents[2]
@@ -97,12 +97,8 @@ class Variant:
 
     @property
     def role_sha(self) -> str:
-        """The role's text and scripts, without the settings a variant changes."""
-        found = hashlib.sha256()
-        for path in sorted(self.role.rglob("*")):
-            if path.is_file() and path.name != claude_code.ROLE_SETTINGS and "__pycache__" not in path.parts:
-                found.update(f"{path.relative_to(self.role)}\0".encode() + path.read_bytes() + b"\0")
-        return found.hexdigest()[:12]
+        """As a real run's record has it, so the two can be matched."""
+        return role_sha(self.role)
 
     @property
     def label(self) -> str:
