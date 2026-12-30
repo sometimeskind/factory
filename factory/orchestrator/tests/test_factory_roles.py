@@ -4,6 +4,7 @@ settings keep the limits every stage starts with."""
 import importlib.util
 import json
 import re
+import tomllib
 
 import pytest
 from helpers_factory import RESULTS
@@ -136,6 +137,32 @@ def test_a_role_has_grafana_and_the_egress_hooks(role):
         {"matcher": "Bash|mcp__grafana__grafana_execute", "hooks": [{"type": "command", "command": f"{EGRESS} record"}]}
     ]
     assert "## What you write leaves this network" in text and "kit/check/egress.py" in text
+
+
+def gate_filtered_namespace():
+    """The namespace the gate's policy keeps out of every Loki read."""
+    policy = tomllib.loads((DEFINITION.parent / "deploy" / "silhouette" / "grafana-gate" / "grafana-gate-policy.toml").read_text())
+    args = policy["upstream_args"]
+    return re.fullmatch(r'namespace!="([a-z0-9-]+)"', args[args.index("--loki-enforced-matchers") + 1]).group(1)
+
+
+@pytest.mark.parametrize("role", sorted(set(ROLES) - NO_GRAFANA))
+def test_a_role_with_grafana_names_the_namespace_the_gate_filters_out(role):
+    """homelab#4780: the gate withholds one namespace's log lines, so a run that is not told so
+    reads the empty result as a quiet app or a log that was never shipped."""
+    text = (DEFINITION / "roles" / role / "AGENTS.md").read_text()
+    section = " ".join(text.split("\n## Grafana\n", 1)[1].split("\n## ", 1)[0].split())
+    assert f"The gate never returns log lines of `{gate_filtered_namespace()}`" in section
+    assert "an empty result or a count of 0 there is not a real zero, and says nothing about the app" in section
+
+
+def test_deploy_check_judges_the_filtered_namespace_without_its_log():
+    """homelab#4780: the check of a change there goes on without the pods' log, and its summary
+    gives the gate's filter as the reason, not an empty Loki."""
+    text = (DEFINITION / "roles" / "deploy-check" / "AGENTS.md").read_text()
+    step = " ".join(text.split("5. **Is it healthy.**", 1)[1].split("\n6. ", 1)[0].split())
+    assert f"Judge a change in `{gate_filtered_namespace()}` without its pods' log" in step
+    assert "give the gate's filter as the reason in the summary" in step
 
 
 def test_deploy_check_s_own_commands_only_read():
