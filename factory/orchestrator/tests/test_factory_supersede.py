@@ -57,6 +57,7 @@ def carried():
 
 BLOCK = f"dependency-block:homelab:12:{HEAD[:12]}"
 REVERTED = "reverted-version:homelab:12:1762"
+STUCK = f"orphaned-pr-limit:homelab:12:{HEAD[:12]}"
 ONE = issue()
 # (the decision's key, the cause it is closed with, the pass in which its fact is gone).
 CASES = [
@@ -80,6 +81,9 @@ CASES = [
     (images.KEY, "closed", on_pr(images.bump(images.MEALS, **GONE), images.CFG)),
     ("chain-build:music-pipeline:7", "carried", carried()),
     ("chain-digest:music-pipeline:7", "carried", carried()),
+    (STUCK, "head-moved", on_pr(pulls.loop_pr(head_sha=NEW_HEAD))),
+    (STUCK, "merged", on_pr(merged(author=APP))),
+    (STUCK, "closed", on_pr(pulls.loop_pr(**GONE))),
     ("orphaned-limit:homelab:101", "closed", on_issue(issue(is_open=False, closed_at=NOW - timedelta(hours=1)))),
     ("orphaned-limit:homelab:101", "assessed", on_issue(ONE, issues.assessed(ONE, closed_at=NOW - timedelta(hours=1)))),
 ]

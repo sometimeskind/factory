@@ -323,8 +323,13 @@ REVERTED_VERSION = "reverted-version"
 # A digest-only bump pins an image of ours whose attestation has not verified for
 # `attestations.WAIT` (homelab#3152): once a head, whose first 12 characters end its key.
 UNVERIFIED_IMAGE = "unverified-image"
+# The orphaned sweep's limit on a PR (orphan_prs.py, homelab#3662): once a head, as above.
+ORPHANED_LIMIT = "orphaned-pr-limit"
+# The key an assess run gives its item for the operator about an orphaned PR that references
+# no open issue (roles/assess/AGENTS.md).
+ORPHANED_KEY = re.compile(r"orphaned:([^:/#]+):(\d+)")
 PR_DECISION = "pr-decision"
-PR_DECISION_KEY = re.compile(r"(continuation-limit|fixable-limit|closed-unmerged|reverted-version|unverified-image):([^:/#]+):(\d+)(?::[0-9a-f]+)?")
+PR_DECISION_KEY = re.compile(r"(continuation-limit|fixable-limit|closed-unmerged|reverted-version|unverified-image|orphaned-pr-limit):([^:/#]+):(\d+)(?::[0-9a-f]+)?")
 TAKE_OVER = (
     "Take it over: finish the PR by hand or in a session on its branch. Once it is ready and green, the factory "
     "reviews and merges it as any other; it sends it back to work no more."
@@ -366,7 +371,7 @@ def _by_pr(items: list[dict[str, Any]], repos: Sequence[str] = ()) -> dict[tuple
 
 def _pr_decision_key(pr: PullRequest, why: str) -> str:
     key = f"{why}:{pr.repo.split('/')[-1]}:{pr.number}"
-    if why == UNVERIFIED_IMAGE:
+    if why in (UNVERIFIED_IMAGE, ORPHANED_LIMIT):
         return f"{key}:{pr.head_sha[:12]}"
     return f"{key}:{pr.reverted_by}" if why == REVERTED_VERSION else key
 
@@ -414,6 +419,12 @@ def _pr_question(
             "Re-open it to the factory: reopen the PR on GitHub. The factory takes it up again from its head, as any open PR.",
             "Leave it closed: closing this item wakes assess on the issue, which decides whether it still needs work.",
         ]
+    elif why == ORPHANED_LIMIT:
+        summary = (
+            f"{name} was assessed {rounds} times at {head} because nothing moved it, and nothing moves it now: no run, no item "
+            "of yours and no bot. The factory looks at this head no more."
+        )
+        options = [TAKE_OVER, CLOSE_IT]
     elif why == UNVERIFIED_IMAGE:
         summary = (
             f"{name} pins a digest whose build is not proven at {head}: {', '.join(images)}. No attestation of ours verified for "
@@ -1457,6 +1468,9 @@ def _decide_open(
         actions.append(act("supersede", "reopened", item_id=asked["id"]))
     for asked in _pr_decisions(items, REVERTED_VERSION) if approved else ():
         actions.append(act("supersede", "approved", item_id=asked["id"]))
+    for asked in _pr_decisions(items, ORPHANED_LIMIT):
+        if asked.get("key") != _pr_decision_key(pr, ORPHANED_LIMIT):
+            actions.append(act("supersede", "head-moved", item_id=asked["id"]))
     for asked in _pr_decisions(items, UNVERIFIED_IMAGE):
         gone = (
             "head-moved" if asked.get("key") != _pr_decision_key(pr, UNVERIFIED_IMAGE)
@@ -1699,7 +1713,7 @@ def _decide_done(
             actions.append(act("supersede", pr.state, item_id=item["id"]))
     # The decisions of homelab#4095 about an open PR go with its merge or close; the one
     # about its close goes with the merge only.
-    gone = (CONTINUATION_LIMIT, FIXABLE_LIMIT, REVERTED_VERSION, UNVERIFIED_IMAGE) + ((CLOSED_UNMERGED,) if pr.state == "merged" else ())
+    gone = (CONTINUATION_LIMIT, FIXABLE_LIMIT, REVERTED_VERSION, UNVERIFIED_IMAGE, ORPHANED_LIMIT) + ((CLOSED_UNMERGED,) if pr.state == "merged" else ())
     for asked in _pr_decisions(items, *gone):
         actions.append(act("supersede", pr.state, item_id=asked["id"]))
     if pr.state == "closed":

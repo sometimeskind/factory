@@ -607,6 +607,26 @@ def test_the_orphaned_limit_decision_is_written_under_its_key(tmp_path, capsys):
     assert status == 0 and board.operator_writes == [] and board.closes == []
 
 
+def test_an_open_pr_nothing_moves_is_assessed_and_holds_its_issue_no_longer(tmp_path, capsys):
+    """homelab#3662, on homelab#3561's facts: a continuation gave up on the head, and nothing followed."""
+    old = NOW - timedelta(days=3)
+    stuck = pr(author="app/sometimeskind-pilot", head_ref="fix/loop-101", issues=(101,), conflicting=True, created_at=old, head_committed_at=old)
+    gave_up = pr_item("work", item_id="wrk00012", is_open=False, cause="conflict") | {"closed_at": (NOW - timedelta(hours=25)).isoformat(), "result": {"outcome": "gave-up"}}
+    edited = assess_item(101, is_open=False, input_hash="0" * 64)
+    facts = {"issues": [issue(101)], "prs": [stuck]}
+    board = FakeBoard(pipeline=[gave_up, edited], assessments=[edited])
+    status, _ = run("write", board, tmp_path, orphan_sweep=True, **facts)
+    assert status == 0 and board.operator_writes == []
+    about_issue, about_pr = board.writes
+    assert about_issue[0]["issue"]["number"] == 101 and about_issue[2] == ["changed"]
+    assert about_pr[0]["pr"] == {"repo": HOMELAB, "number": 12} and about_pr[1:3] == (None, ["orphaned"])
+    assert f"kind=assess-pr pr={HOMELAB}#12 head={HEAD[:12]} why=orphaned" in capsys.readouterr().out
+    # Switched off, the PR hides its issue as before.
+    board = FakeBoard(pipeline=[gave_up, edited], assessments=[edited])
+    run("write", board, tmp_path / "off", **facts)
+    assert board.writes == []
+
+
 def test_a_pr_from_a_fork_is_not_even_logged(tmp_path, capsys):
     # homelab#3940: a fork's PR gets no item and no run, a decision included.
     board = FakeBoard()

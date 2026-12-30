@@ -294,6 +294,9 @@ ticket_points = 30
 orphan_sweep = true
 # After this many assessments in a row woken only by the sweep, the next is a decision item.
 orphan_limit = 2
+# An open pull request that nothing has moved for this long is assessed too, with the same
+# reason, limit and switch (orphan_prs.py, homelab#3662).
+pr_orphan_after_hours = 24
 # The day's items (homelab#3975), written once a UTC date, since the board has no clock. Both
 # are times of day in UTC, HH:MM, the digest's after the health's.
 # The `health` item is written from this time on; a day with no pass after it is skipped, and

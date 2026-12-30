@@ -31,7 +31,8 @@ The rules (docs/how-it-works.md, "The loop"):
   an open PR of a trusted author that references it, an open sub-issue) gets no `new`, `changed` or `reopened`
   item (#3499). One PR is no such hold: a draft on the factory's own branch by its App with
   no `work` item open on its issue or on the PR, which a run that stopped left
-  (`_left_behind`, homelab#4378): no stage takes it up, so assess decides. An unclaimed,
+  (`_left_behind`, homelab#4378): no stage takes it up, so assess decides. Nor is a PR that
+  nothing has moved for a day (orphan_prs.py, homelab#3662). An unclaimed,
   non-urgent item whose reasons are drawn from those and the board's `operator-items-closed` and `deploy-checks-closed` wakes (`HELD_REASONS`) is
   superseded as `held`, whoever wrote it (#3910): the run could only say the issue is
   covered, and a wake the board wrote before the cover appeared is no different. Once
@@ -104,7 +105,7 @@ and no PR. A run starts on a `health` item only while the stage is switched on, 
 """
 
 import re
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any
@@ -145,6 +146,8 @@ _REVISED = re.compile(r"(?:\r?\n){2}Intent revised [0-9]{4}-[0-9]{2}-[0-9]{2}: [
 # `orphaned-limit:<repo>:<issue>` (the board's keys take no `#` or `/`), and why it is
 # superseded once an assess run closed on the issue after it was written.
 ORPHANED_LIMIT = "orphaned-limit"
+# The sweep's own reason, on an issue's item or a PR's (orphan_prs.py, homelab#3662).
+ORPHANED = "orphaned"
 ORPHAN_KEY = re.compile(r"orphaned-limit:([^:/#]+):(\d+)")
 ASSESSED = "assessed"
 # Why a dated assess item is woken before its date: a fact its wait names came true
@@ -168,7 +171,8 @@ class Action:
     # head, under its `item_key`, #3458), "chain-decision" (the operator's `decision` on a
     # chained merge whose build failed or that no digest PR carries in time, under its
     # `item_key`, #3978), "assess-pr" (an assess item on a dependency PR red
-    # for a day, or answered Fix first on its block) or
+    # for a day, or answered Fix first on its block, or on any PR that nothing moves,
+    # orphan_prs.py) or
     # "hold-nudge" (an urgent item: a repo's bumps held for a week, under its `item_key`). A close: "supersede" (the fact went away) or "done" (it came about: a
     # pr-approve, pr-merge or merge item).
     # "verdict": a commit status on a PR's head, written to GitHub by verdicts.py, not here.
@@ -341,12 +345,14 @@ def operator_holds(
     operator_items: list[dict[str, Any]],
     pipeline_items: list[dict[str, Any]],
     cfg: Config,
+    stuck: Collection[tuple[str, int]] = (),
 ) -> set[tuple[str, int]]:
     """The issues the operator holds: named by an open operator item that holds (an item
     written with `holds: false` doesn't), referenced by an open PR of a trusted author and
     not from a fork, or with an open sub-issue. Stage items are not counted: the reconciler
     writes some of them itself. They only say whether a run is still on the factory's own
-    draft: one a stopped run left holds nothing (`_left_behind`). A PR by anyone else holds
+    draft: one a stopped run left holds nothing (`_left_behind`). Nor does a PR of `stuck`,
+    those that nothing moves, as (repo, number) (orphan_prs.py, homelab#3662). A PR by anyone else holds
     nothing: two of the factory's repos are public, and a stranger's `Refs #<n>` must not keep
     an issue from being assessed."""
     pr_issues = {(pr.repo, pr.number): {(cfg.issue_repo, number) for number in pr.issues} for pr in prs}
@@ -356,7 +362,7 @@ def operator_holds(
             found |= _tickets(item, {})
     for pr in prs:
         trusted = pr.author in cfg.trusted_authors and not pr.from_fork
-        if pr.state == "open" and trusted and not _left_behind(pr, pipeline_items, cfg):
+        if pr.state == "open" and trusted and (pr.repo, pr.number) not in stuck and not _left_behind(pr, pipeline_items, cfg):
             found |= pr_issues[(pr.repo, pr.number)]
     open_refs = {f"{issue.repo}#{issue.number}" for issue in issues if issue.is_open}
     for issue in issues:
@@ -375,13 +381,14 @@ def decide(
     *,
     prs: list[PullRequest] = (),
     operator_items: list[dict[str, Any]] = (),
+    stuck: Collection[tuple[str, int]] = (),
 ) -> list[Action]:
     """`cut` names the repos whose read of closed issues left the oldest out (over 100 in
     the window): an issue missing from such a read may still be inside the window. `prs`
     and `operator_items` say which issues the operator holds (`operator_holds`), the open
     `work` items among `pipeline_items` whether a run is still on a factory draft."""
     actions = []
-    holding = operator_holds(issues, list(prs), list(operator_items), pipeline_items, cfg)
+    holding = operator_holds(issues, list(prs), list(operator_items), pipeline_items, cfg, stuck)
     repos = {issue.repo for issue in issues}
     open_items = {repo: _by_issue(pipeline_items, repo, want_open=True) for repo in repos}
     last_closed = {repo: _by_issue(assessments, repo, want_open=False) for repo in repos}
@@ -525,12 +532,13 @@ def decide_orphans(
     cfg: Config,
     *,
     chained: Sequence[PullRequest] = (),
+    stuck: Collection[tuple[str, int]] = (),
 ) -> list[Action]:
     """`chained`: the chained merges whose deploy check waits for a digest PR (`chain.waiting`,
     #3978). The issues they reference are covered: their deploy check wakes assess once the
     image is live, so the sweep must not wake it before."""
     pr_issues = {(pr.repo, pr.number): {(cfg.issue_repo, number) for number in pr.issues} for pr in prs}
-    covered = operator_holds(issues, prs, operator_items, pipeline_items, cfg)
+    covered = operator_holds(issues, prs, operator_items, pipeline_items, cfg, stuck)
     for pr in chained:
         covered |= pr_issues.get((pr.repo, pr.number), set())
     for item in pipeline_items:
@@ -564,7 +572,7 @@ def decide_orphans(
         )
         streak = 0
         for item in closed:
-            if item.get("reasons") != ["orphaned"]:
+            if item.get("reasons") != [ORPHANED]:
                 break
             streak += 1
         if streak >= cfg.orphan_limit:
@@ -575,7 +583,7 @@ def decide_orphans(
                 item = _orphan_question(issue, streak, cfg)
                 actions.append(Action("orphan-decision", issue.repo, issue.number, (ORPHANED_LIMIT,), item=item, item_key=key))
         else:
-            actions.append(Action("assess", issue.repo, issue.number, ("orphaned",)))
+            actions.append(Action("assess", issue.repo, issue.number, (ORPHANED,)))
     return actions
 
 
@@ -825,9 +833,9 @@ async def apply(actions: list[Action], board: Board, *, write: bool, taken: list
                 # Urgent, and holding nothing: the issue's fix stays the agents' to make.
                 await board.write_operator_item(action.item, key=action.item_key, urgent=True, holds=False)
             elif action.kind == "assess-pr":
-                # An assess item about a PR, with no reasons: the board's reasons are an
-                # issue's, and the item's note says why.
-                await board.write_stage_item(action.item, None, [])
+                # An assess item about a PR. The board's reasons are an issue's, but for
+                # `orphaned` (factory-board#116): the item's note says why.
+                await board.write_stage_item(action.item, None, [why for why in action.why if why == ORPHANED])
             elif action.kind == "tripwire":
                 # The pause first: it is kept when it already stands, and a refused item
                 # then still leaves the factory paused. The next tick writes the item.

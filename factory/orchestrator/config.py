@@ -282,6 +282,7 @@ class Config:
     ticket_points: int
     orphan_sweep: bool
     orphan_limit: int
+    pr_orphan_after: timedelta
     dispatcher_mode: str
     # The stages a run may be started for. A defined stage that is not listed starts nothing.
     switched_on: frozenset[str]
@@ -590,6 +591,7 @@ def parse(data: dict, stages: dict[str, dict]) -> Config:
             "ticket_points": int,
             "orphan_sweep": bool,
             "orphan_limit": int,
+            "pr_orphan_after_hours": int,
             "health_at_utc": str,
             "digest_at_utc": str,
         },
@@ -745,6 +747,7 @@ def parse(data: dict, stages: dict[str, dict]) -> Config:
         ticket_points=rec["ticket_points"],
         orphan_sweep=rec["orphan_sweep"],
         orphan_limit=rec["orphan_limit"],
+        pr_orphan_after=timedelta(hours=rec["pr_orphan_after_hours"]),
         dispatcher_mode=disp["mode"],
         switched_on=frozenset(disp["switched_on"]),
         pilot_seats=MappingProxyType(dict(pilot)),
