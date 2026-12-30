@@ -144,7 +144,7 @@ in `issue-items.json` answers it.
 - The run appends nothing and writes one `decision`:
 
   ```result.json
-  {"create": [{"item": {"kind": "decision", "ticket": {"repo": "sometimeskind/homelab", "number": 9200}, "summary": "Which signal should #9200's alert page on? The chunks of kubernetes/music/ alert rules differ by it.", "options": ["Page when the depth stays above 100 for an hour", "Page when the depth grows for an hour"]}, "as": "decision"}], "close": {"outcome": "operator", "summary": "No Order list appended: the alert's signal is the operator's choice (decision written)."}}
+  {"create": [{"item": {"kind": "decision", "ticket": {"repo": "sometimeskind/homelab", "number": 9200}, "summary": "Which signal should #9200's alert page on? The chunks of kubernetes/music/ alert rules differ by it.", "options": ["Page when the depth stays above 100 for an hour", "Page when the depth grows for an hour"], "recommended": 1, "recommended_reason": "A fixed depth is one rule on the gauge itself, and a short burst of imports does not trip it."}, "as": "decision"}], "close": {"outcome": "operator", "summary": "No Order list appended: the alert's signal is the operator's choice (decision written)."}}
   ```
 
 Wrong: a list appended with one of the two guessed; an option that says "either"; a close

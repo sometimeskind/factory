@@ -221,6 +221,11 @@ write one `decision` item with two or more options. The operator answers by pick
 each option is one whole course that can be followed as it stands: never "and/or", never
 "say which". The outcome is `fork`.
 
+Every `decision` carries `recommended`, the number of the option you would pick, counted from
+1, and `recommended_reason`, why, in one sentence. The two go together: the board refuses one
+without the other. The reason is held to the `summary`'s rules: operational text only,
+nothing quoted.
+
 ## Giving up
 
 When you can't make the change work (CI fails for a reason you can't find, the cause is not
@@ -326,7 +331,8 @@ says, and stop. One of these shapes:
 
 ```json
 {"create": [{"item": {"kind": "decision", "ticket": {"repo": "<owner/repo>", "number": 1},
-                      "summary": "…", "options": ["…", "…"]}, "as": "decision"}],
+                      "summary": "…", "options": ["…", "…"],
+                      "recommended": 1, "recommended_reason": "…"}, "as": "decision"}],
  "close": {"outcome": "fork", "summary": "…"},
  "handoff": "…"}
 ```

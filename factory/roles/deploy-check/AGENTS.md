@@ -459,7 +459,8 @@ shell redirect or heredoc is refused), check it as your prompt says, and stop. O
 
 ```json
 {"create": [{"item": {"kind": "decision", "ticket": {"repo": "<owner/repo>", "number": 1},
-                      "summary": "…", "options": ["…", "…"]}, "as": "decision"}],
+                      "summary": "…", "options": ["…", "…"],
+                      "recommended": 1, "recommended_reason": "…"}, "as": "decision"}],
  "close": {"outcome": "stuck", "summary": "…", "evidence": ["…"]}}
 ```
 
@@ -476,6 +477,10 @@ shell redirect or heredoc is refused), check it as your prompt says, and stop. O
   `stuck`.
 - The `ticket` of a `decision` item is the first of `fields.issues`; leave it out when there
   is none.
+- Every `decision` carries `recommended`, the number of the option you would pick, counted
+  from 1, and `recommended_reason`, why, in one sentence. The two go together: the board
+  refuses one without the other. The reason is held to the `summary`'s rules: operational
+  text only, nothing quoted.
 - `summary`: one or two sentences, at most 500 characters. What is live where, and what you
   found.
 - `evidence`: 1 to 10 lines, each a pointer a person can follow: the query or command you

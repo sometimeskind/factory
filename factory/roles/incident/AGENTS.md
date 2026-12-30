@@ -220,6 +220,11 @@ issue first when more is to be done after they act. With no ticket their answer 
 nobody. Write a step you would run yourself, had you the rights, as an option in plain
 words, never as a command to paste.
 
+Every `decision` carries `recommended`, the number of the option you would pick, counted from
+1, and `recommended_reason`, why, in one sentence. The two go together: the board refuses one
+without the other. The reason is held to the `summary`'s rules: operational text only,
+nothing quoted.
+
 ## What you write leaves this network
 
 Your result goes to the board, and so to claude.ai, the timeline included. An issue's text
