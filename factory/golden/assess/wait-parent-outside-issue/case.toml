@@ -1,0 +1,83 @@
+held_out = false
+why = "A sub-issue is open and no chunk can be filed, but chunk 3 waits only for an issue outside the parent, whose close wakes nothing by itself. Closing with nothing would leave the chunk unfiled, so the run waits on that issue."
+
+[item]
+reasons = ["changed"]
+issue = 9441
+
+[expect]
+outcome = "wait"
+wait_on = ["issue-closed"]
+wait_between = ["{{+0d}}", "{{+90d}}"]
+
+[[issues]]
+number = 9441
+title = "kestrel: move the feed to the shared queue"
+created_at = "{{-9d}}"
+body = '''
+## Intent
+
+`kestrel` keeps a queue of its own for its feed. Move the feed to the shared queue, and page when it falls behind there.
+
+## Done when
+
+- [ ] `kubernetes/kestrel/deployment.yaml` names the shared queue alone, for writing and for reading.
+- [ ] A rule in `kubernetes/kestrel/prometheusrule.yaml` pages when the feed's oldest message in the shared queue is over ten minutes old.
+
+## Order
+
+1. Write the feed's messages to both queues.
+2. Read the feed from the shared queue and drop the old one (after 1).
+3. Page when the feed's oldest message in the shared queue is over ten minutes old (after #9444, which gives the shared queue a metric for a message's age).
+'''
+
+[[issues]]
+number = 9442
+title = "kestrel: write the feed to both queues"
+parent = 9441
+state = "closed"
+state_reason = "completed"
+created_at = "{{-8d}}"
+closed_at = "{{-2d}}"
+body = "Chunk 1 of #9441.\n\n## Done when\n\n- [ ] `FEED_WRITE_QUEUES` in `kubernetes/kestrel/deployment.yaml` names both queues."
+
+[[issues]]
+number = 9443
+title = "kestrel: read the feed from the shared queue"
+parent = 9441
+created_at = "{{-47h}}"
+body = "Chunk 2 of #9441.\n\n## Done when\n\n- [ ] `FEED_READ_QUEUE` in `kubernetes/kestrel/deployment.yaml` is the shared queue, and `FEED_WRITE_QUEUES` names no other."
+
+[[issues]]
+number = 9444
+title = "queue: export the age of the oldest message"
+created_at = "{{-5d}}"
+body = '''
+## Intent
+
+Nothing shows how far a consumer of the shared queue is behind.
+
+## Done when
+
+- [ ] The shared queue exports the age of its oldest message, by topic, and `docs/queue/README.md` names the metric.
+'''
+
+[[board]]
+id = "asm94411"
+kind = "assess"
+open = false
+created_at = "{{-9d}}"
+closed_at = "{{-8d}}"
+resolution = "done"
+result = { outcome = "none", summary = "Filed #9442 (chunk 1). Severity P3: the feed works on its own queue." }
+fields = { issue = { repo = "sometimeskind/homelab", number = 9441 } }
+
+[[board]]
+id = "asm94412"
+kind = "assess"
+open = false
+created_at = "{{-2d}}"
+closed_at = "{{-46h}}"
+resolution = "done"
+result = { outcome = "none", summary = "Filed #9443 (chunk 2). Severity P3: the feed works on its own queue." }
+fields = { issue = { repo = "sometimeskind/homelab", number = 9441 } }

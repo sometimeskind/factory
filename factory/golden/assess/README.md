@@ -20,15 +20,17 @@ reads them.
 
 ## The set
 
-24 cases: four for each outcome (`work`, `operator`, `wait`, `close`, `plan`, `none`), one of
-the four held out.
+25 cases: four for each outcome (`work`, `operator`, `wait`, `close`, `plan`, `none`), and a
+fifth for `wait`: a parent whose chunk waits for an issue outside it while a sub-issue is open
+(homelab#4736). One case of each outcome is held out. Scores of the set from before the fifth
+don't compare with later ones; run both variants on the same set.
 
-- **Why 24.** Each outcome gets a plain case and a few that a careless run gets wrong. It is
+- **Why 25.** Each outcome gets a plain case and a few that a careless run gets wrong. It is
   small enough to replay several times per variant. It shows large differences only: one case is
   about four points of the score.
 - **Held out** (`held_out = true`): a replay reports these six apart. Don't read their results
   while you tune the role's text, and don't write a rule for one. If the score rises on the other
-  18 alone, the text was fitted to them. Six cases are a warning sign, not a measurement.
+  19 alone, the text was fitted to them. Six cases are a warning sign, not a measurement.
 
 A case's label is what the role's text asks for. When the role changes on purpose, change the
 label in the same pull request.

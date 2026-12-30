@@ -49,7 +49,8 @@ without the `parked` label is assessed. A closed issue gets no item, and an uncl
 item on one is superseded unless it is urgent (`reconciler.py`, homelab#3750).
 
 **What wakes assess.** The reconciler writes an `assess` item for a new issue, a changed one
-and a reopened one. The board writes one itself when the operator's last holding item on the
+and a reopened one, unless the operator holds it, and for a parent whose sub-issue closed
+(README.md, "The factory's tick", has the rules). The board writes one itself when the operator's last holding item on the
 issue closes, when the last open deploy check that names it closes, on a `wait`'s date, and
 for a paging alert (factory-board's README, "What the board does by itself").
 

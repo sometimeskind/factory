@@ -679,6 +679,25 @@ def test_assess_files_a_parent_s_ready_chunks_as_its_sub_issues():
     assert "Wrong: a `session` item to plan more chunks, an outcome `plan`" in done
 
 
+def test_assess_waits_for_what_a_parent_s_chunk_waits_for_outside_it():
+    """homelab#4736: nothing wakes a parent when an issue outside it closes, so while an
+    unfiled chunk waits for one the parent closes `wait` with the fact, a sub-issue open or
+    not. The role says which row is the `cannot-judge` one the board wants."""
+    text = (DEFINITION / "roles" / "assess" / "AGENTS.md").read_text()
+    section = " ".join(text.split("## A parent with an Order list", 1)[1].split("\n## ", 1)[0].split())
+    ready = section.split("2. **Which chunks are ready.**", 1)[1].split("3. **File each ready chunk**", 1)[0]
+    assert "**outside the parent** that its chunk waits for: an issue, or a chunk of another parent" in ready
+    outcome = section.split("5. **The outcome.**", 1)[1]
+    waits = outcome.split("- **An unfiled chunk still waits for something outside the parent**", 1)[1].split(" - A chunk filed", 1)[0]
+    assert "`wait`, whether or not a sub-issue is open or a chunk was filed in this run" in waits
+    assert "as `issue-closed`" in waits and "as `chunk-closed`" in waits and "`not_before` is the fallback date" in waits
+    assert "The `cannot-judge` row a `wait` needs is the done-when row the waiting chunk is to meet" in waits
+    assert "When no row is, add one whose `item` is `Chunk <n>`" in waits
+    # Both ways to `none` leave such a chunk out.
+    assert "A chunk filed, none waiting for something outside the parent" in outcome
+    assert "Nothing filed, nothing to ask and no chunk waiting for something outside the parent" in outcome
+
+
 def golden_results(section):
     """The `result.json` blocks of a golden case's section, parsed (a block may be indented)."""
     return [json.loads(block.split("```", 1)[0]) for block in section.split("```result.json\n")[1:]]

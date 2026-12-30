@@ -398,6 +398,74 @@ def test_a_parent_never_assessed_is_new_and_nothing_more():
     assert why(held_decide([parent(1)], assessments=[assess_item(is_open=False)])) == [("assess", 101, ("new",))]
 
 
+# --- a parent with an Order list, edited while a sub-issue is open (homelab#4736) ---
+# An open sub-issue holds an issue from `changed` (#3499), but not a parent with an Order list:
+# an edit may add a chunk that can start, or take away what one waits for.
+
+ORDER = "Intent.\n\n## Order\n\n1. One.\n2. Two.\n"
+
+
+def edited_parent(before, after, items=(), *, chunk=None, hours_ago=2, claimed_hours_ago=None, **covers):
+    """The pass on parent 101, assessed as `before` and now `after`, with sub-issue 102 open
+    and itself assessed."""
+    chunk = chunk or issue(102)
+    last = [assessed_at(before, hours_ago, claimed_hours_ago=claimed_hours_ago), assessed(chunk)]
+    return held_decide([after, chunk], items, last, **covers)
+
+
+def test_an_edited_parent_with_an_order_list_is_changed_although_a_sub_issue_is_open():
+    (action,) = edited_parent(parent(body=ORDER), parent(body=ORDER + "3. Three.\n"))
+    assert (action.kind, action.repo, action.number, action.why) == ("assess", HOMELAB, 101, ("changed",))
+    assert action.not_before == NOW + timedelta(minutes=10)
+    # The heading may be one level down, the body GitHub's own newlines, the last line struck.
+    for body in (ORDER.replace("## Order", "### Order"), ORDER.replace("\n", "\r\n"), "## Order\n\n~~1. One.~~\n"):
+        assert why(edited_parent(parent(body=body), parent(body=body + "An edit.\n"))) == [("assess", 101, ("changed",))], body
+    # Not edited, it gets none.
+    assert edited_parent(parent(body=ORDER), parent(body=ORDER)) == []
+
+
+def test_an_edited_issue_without_an_order_list_stays_held_by_its_open_sub_issue():
+    for body in ("Intent.\n", "## Order\n\nNot planned yet.\n", "Steps:\n\n1. One.\n", "## Order of work\n\n1. One.\n"):
+        assert edited_parent(parent(body=body), parent(body=body + "An edit.\n")) == [], body
+
+
+def test_an_operator_item_or_a_pr_still_holds_an_edited_parent():
+    before, after = parent(body=ORDER), parent(body=ORDER + "3. Three.\n")
+    for cover in ({"operator": [operator_item()]}, {"prs": [pr(issues=(101,))]}):
+        assert edited_parent(before, after, **cover) == []
+        (action,) = edited_parent(before, after, [assess_item(reasons=["changed"])], **cover)
+        assert (action.kind, action.number, action.why) == ("supersede", 101, ("held",))
+
+
+def test_an_edited_parents_own_item_is_kept_and_not_written_again():
+    before, after = parent(body=ORDER), parent(body=ORDER + "3. Three.\n")
+    assert edited_parent(before, after, [assess_item(reasons=["changed"])]) == []
+    # It merges into a wait's dated item, and into a wake of the board's.
+    for reason in ("dated", "operator-items-closed"):
+        assert why(edited_parent(before, after, [assess_item(reasons=[reason])])) == [("assess", 101, ("changed",))]
+    # Not edited, the sub-issue holds it from the board's wake as it holds any issue.
+    assert why(edited_parent(before, before, [assess_item(reasons=["operator-items-closed"])])) == [("supersede", 101, ("held",))]
+
+
+def test_a_chunk_the_last_assessment_filed_is_no_edit_of_its_parent():
+    # The sub-issues are in the hash, so without this each filing would cost a second run.
+    before = parent(subs=(), body=ORDER)
+    ran = {"hours_ago": 2, "claimed_hours_ago": 3}
+
+    def filed(hours_ago, author=APP):
+        return issue(102, author=author, created_at=NOW - timedelta(hours=hours_ago))
+
+    assert edited_parent(before, parent(body=ORDER), chunk=filed(2.5), **ran) == []
+    # The same run took an operator's answer in (#3843).
+    revised = parent(body=ORDER + "\n\nIntent revised 2026-11-24: Made up.\n", editor=APP)
+    assert edited_parent(before, revised, chunk=filed(2.5), **ran) == []
+    # An edit beside it is one, and so is a sub-issue someone else filed, or filed since.
+    for after, chunk in (
+        (parent(body=ORDER + "3. Three.\n"), filed(2.5)), (parent(body=ORDER), filed(2.5, "sometimeskind")), (parent(body=ORDER), filed(1)),
+    ):
+        assert why(edited_parent(before, after, chunk=chunk, **ran)) == [("assess", 101, ("changed",))]
+
+
 # --- the author rule and parked ---
 
 
