@@ -994,6 +994,17 @@ def test_a_merge_of_silhouettes_terraform_gets_its_apply_item_and_a_deploy_check
     assert "hand_applied" not in action.item
 
 
+@pytest.mark.parametrize("path", ["infra/silhouette/cilium-values.yaml", "infra/silhouette/bootstrap.tf"])
+def test_the_silhouette_apply_item_names_its_own_manifest_sync_between_the_apply_and_done(path):
+    # Its inline manifests need a sync too, and homelab's skill names a home node (homelab#4762).
+    ((_, apply),) = one([merged(repo=FACTORY, files=(path,))], cfg=COMMITTED).after_items
+    summary = apply["summary"]
+    assert "inline manifest" in summary and "infra/silhouette/README.md" in summary
+    assert 0 <= summary.find("apply silhouette") < summary.find("talosctl upgrade-k8s") < summary.find("Done")
+    assert "/sync-manifests" not in str(apply)
+    assert len(summary) <= 500
+
+
 @pytest.mark.parametrize("path", ["factory/orchestrator/config.py", "docs/README.md", "images/homelab-ci/Containerfile", "deploy/made-up.yaml"])
 def test_a_factory_merge_that_changes_nothing_on_silhouette_closes_as_nothing_to_deploy(path):
     action = one([merged(repo=FACTORY, files=(path,))], cfg=COMMITTED)
