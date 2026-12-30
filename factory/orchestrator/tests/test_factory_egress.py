@@ -309,6 +309,39 @@ def test_a_request_that_cant_be_read_is_refused(deploy_check):
     assert hook(deploy_check, "check", event).returncode == 2
 
 
+# What an incident run may ask for beside the web (homelab#4787), each with a target of its shape.
+INCIDENT_ASKS = [
+    ("scale-to-zero", "music/deployment/navidrome"),
+    ("suspend-cronjob", "music/scan"),
+    ("pause-sync", "argocd/music"),
+    ("database-metadata", "music"),
+]
+
+
+@pytest.fixture
+def incident(run_dir):
+    """A run directory with the committed incident settings, whose hook covers a request."""
+    settings = config.DEFAULT_PATH.parent / "roles" / "incident" / "settings.json"
+    (run_dir / "kit" / "role" / "settings.json").write_bytes(settings.read_bytes())
+    (entry,) = json.loads(settings.read_text())["hooks"]["PreToolUse"]
+    assert re.fullmatch(entry["matcher"], egress.REQUEST_TOOL)
+    assert [command["command"] for command in entry["hooks"]] == ['python3 -I "$CLAUDE_PROJECT_DIR/kit/check/egress.py" check']
+    return run_dir
+
+
+@pytest.mark.parametrize(("capability", "target"), INCIDENT_ASKS)
+def test_an_incident_run_s_request_is_checked_before_it_leaves(incident, capability, target):
+    read_logs(incident, "kubectl describe pod -n music navidrome")
+    ask = {"capability": capability, "target": target}
+    done = request(incident, **ask, justification="Each run of it overwrites good data, and the fix is not live yet.")
+    assert done.returncode == 0, done.stderr
+    for field in ("justification", "target"):
+        refused = request(incident, **ask | {field: COPY})
+        assert refused.returncode == 2 and "this request can't be sent: it copies a log line" in refused.stderr
+        refused = request(incident, **ask | {field: "mail for someone@prins.id waits"})
+        assert refused.returncode == 2 and "an email address" in refused.stderr
+
+
 # --- The web, through the tool gateway (homelab#4576) -----------------------------------------
 
 

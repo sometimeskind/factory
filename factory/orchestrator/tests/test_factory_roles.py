@@ -31,17 +31,23 @@ GRAFANA_TOOLS = {"mcp__grafana__grafana_search", "mcp__grafana__grafana_execute"
 WEB_TOOLS = {"mcp__gateway__request_action", "mcp__gateway__web-fetch"}
 # The stages that may ask for the web: every one that runs an agent on work of its own.
 WEB_ROLES = ["assess", "deploy-check", "incident", "plan", "review", "work"]
-# The gateway's tools that change something on the cluster.
-ACTION_TOOLS = {"mcp__gateway__rollout-restart", "mcp__gateway__create-job", "mcp__gateway__annotate"}
+# The gateway's tools that change something on the cluster: those that act once, those whose change
+# the gateway undoes later, and the two that settle such a change (homelab#4787).
+ONCE_TOOLS = {"mcp__gateway__rollout-restart", "mcp__gateway__create-job", "mcp__gateway__annotate"}
+DRILL_TOOLS = {"mcp__gateway__pause-sync", "mcp__gateway__scale-to-zero"}
+HELD_TOOLS = DRILL_TOOLS | {"mcp__gateway__suspend-cronjob"}
+SETTLE_TOOLS = {"mcp__gateway__undo_change", "mcp__gateway__keep_change"}
+ACTION_TOOLS = ONCE_TOOLS | HELD_TOOLS | SETTLE_TOOLS
 # What each stage with `gateway = true` may call on the tool gateway: deploy-check checks who it
-# is (homelab#3991) and may ask for an action and use it under a grant (homelab#4526), assess
-# reads the factory's history (homelab#3540), approver reads one pending request and gives its
-# verdict (homelab#4574), and each of WEB_ROLES asks for the web.
+# is (homelab#3991) and may ask for an action and use it under a grant (homelab#4526), two of them
+# for a drill alone (homelab#4787), assess reads the factory's history (homelab#3540), incident may
+# stop harm and read a database's metadata under a grant (homelab#4787), approver reads one pending
+# request and gives its verdict (homelab#4574), and each of WEB_ROLES asks for the web.
 GATEWAY_TOOLS_OF = {
     "approver": {"mcp__gateway__approval_request", "mcp__gateway__approval_verdict"},
-    "deploy-check": {"mcp__gateway__whoami", "mcp__gateway__request_outcome"} | ACTION_TOOLS | WEB_TOOLS,
+    "deploy-check": {"mcp__gateway__whoami", "mcp__gateway__request_outcome"} | ONCE_TOOLS | DRILL_TOOLS | WEB_TOOLS,
     "assess": {"mcp__gateway__factory_history"} | WEB_TOOLS,
-    "incident": WEB_TOOLS,
+    "incident": {"mcp__gateway__request_outcome", "mcp__gateway__database-metadata"} | HELD_TOOLS | SETTLE_TOOLS | WEB_TOOLS,
     "plan": WEB_TOOLS,
     "review": WEB_TOOLS,
     "work": WEB_TOOLS,
@@ -1093,9 +1099,9 @@ def test_the_gateway_s_stages_are_the_ones_named_here():
     assert {name for name, stage in config.load().stages.items() if stage.gateway} == set(GATEWAY_TOOLS_OF)
 
 
-def test_six_stages_may_ask_for_the_web_and_deploy_check_alone_for_an_action():
+def test_six_stages_may_ask_for_the_web_and_two_for_an_action():
     """homelab#4576: every stage that runs an agent on work of its own may ask the gateway for
-    a page or a search, and none but deploy-check gained an action by it."""
+    a page or a search. homelab#4787: none but deploy-check and incident may change the cluster."""
     stages = config.load().stages
     # A health run judges by the cluster alone (homelab#4674) and a postmortem run judges what the
     # gateway granted (homelab#4726): neither stage has the gateway.
@@ -1107,7 +1113,27 @@ def test_six_stages_may_ask_for_the_web_and_deploy_check_alone_for_an_action():
         # The web is the gateway's alone: Claude Code's own two tools stay denied.
         assert {"WebSearch", "WebFetch"} <= set(permissions["deny"])
     assert not WEB_TOOLS & set(settings("approver")["permissions"]["allow"])
-    assert [role for role in ROLES if ACTION_TOOLS & set(settings(role)["permissions"]["allow"])] == ["deploy-check"]
+    assert [role for role in ROLES if ACTION_TOOLS & set(settings(role)["permissions"]["allow"])] == ["deploy-check", "incident"]
+
+
+def gateway_rules(role):
+    return {rule.removeprefix("mcp__gateway__") for rule in settings(role)["permissions"]["allow"] if rule.startswith("mcp__gateway")}
+
+
+def test_an_incident_run_may_stop_harm_and_read_metadata_and_nothing_else_there():
+    """homelab#4787: written out by name, so that a change to the sets above can't widen it."""
+    assert gateway_rules("incident") == {
+        "request_action", "web-fetch",
+        "request_outcome", "scale-to-zero", "suspend-cronjob", "pause-sync", "database-metadata", "undo_change", "keep_change",
+    }
+
+
+def test_deploy_check_has_the_drill_s_two_tools_and_none_of_the_other_new_ones():
+    """homelab#4787."""
+    assert gateway_rules("deploy-check") == {
+        "whoami", "request_action", "request_outcome", "rollout-restart", "create-job", "annotate", "web-fetch",
+        "pause-sync", "scale-to-zero",
+    }
 
 
 @pytest.mark.parametrize("role", WEB_ROLES)
@@ -1130,7 +1156,9 @@ def test_a_role_says_how_it_asks_for_the_web(role):
     assert "go on without the web" in said and "write your result all the same" in said
     if role != "deploy-check":
         assert 'When `kit/manifest.json` says `"gateway": true`' in said
-        assert "for one page or one search with `request_action`, and for nothing else" in said
+        assert "for one page or one search with `request_action`" in said
+        # An incident run may ask for more, in a section of its own (homelab#4787).
+        assert ("with `request_action`, and for nothing else" in said) is (role != "incident")
         # The list of what a run has points at it, in place of a flat "no web access".
         have = text.split("## What you have", 1)[1].split("\n## ", 1)[0]
         assert "(#the-web-through-the-tool-gateway)" in have
@@ -1175,6 +1203,78 @@ def test_the_deploy_check_role_polls_a_pending_request_and_acts_only_on_a_grant(
     assert "**Act only on a grant**: while the request is pending, don't call the action tool" in section
     # The one wait the role allows, written as the role writes it.
     assert [rule for rule in allow if "sleep" in rule] == ["Bash(sleep 20)"] and "`sleep 20`" in section
+
+
+def test_the_deploy_check_role_says_how_the_drill_goes_and_that_its_tools_are_for_nothing_else():
+    """homelab#4787: the one case, read from the policy file's diff, and the drill's steps."""
+    text = (DEFINITION / "roles" / "deploy-check" / "AGENTS.md").read_text()
+    gateway = " ".join(text.split("\n## The tool gateway\n", 1)[1].split("\n## ", 1)[0].split())
+    assert "`pause-sync` and `scale-to-zero` are for [the drill](#the-drill-of-a-sync-pause-and-a-scale) and for nothing else" in gateway
+    drill = " ".join(text.split("\n### The drill of a sync pause and a scale\n", 1)[1].split("\n### ", 1)[0].split())
+    for rule in (
+        "**Outside this case never ask for `pause-sync` or `scale-to-zero`**",
+        "Read it from the policy file's diff, never from the pull request's title or body",
+        "`fields.repo` is `sometimeskind/factory-gateway`",
+        "to `auto` under `[deploy-check]`",
+        "one and the same app",
+        "**See both hold for ten minutes**",
+        "**See both restored** at each grant's expiry",
+        "**Don't close or release before you have seen it**",
+        "end inside your run",
+    ):
+        assert rule in drill
+    # The sync is paused before the scale, and the scale's grant ends first.
+    assert drill.index("**Pause the sync.**") < drill.index("**Scale to 0**")
+    pause = int(re.search(r"`pause-sync` on `argocd/<application>` for (\d+) minutes", drill).group(1))
+    scale = int(re.search(r"`scale-to-zero` on `<namespace>/<deployment or statefulset>/<name>` for (\d+) minutes", drill).group(1))
+    needed = int(re.search(r"only with (\d+) or more left", drill).group(1))
+    assert 10 < scale < pause < needed < config.load().stages["deploy-check"].cap_minutes
+
+
+def test_the_incident_role_says_when_to_ask_and_when_to_undo_keep_or_lift():
+    """homelab#4787: what an action is for, the sync paused before a scale, how a change ends, and
+    its entry in the timeline."""
+    text = (DEFINITION / "roles" / "incident" / "AGENTS.md").read_text()
+    section = text.split("\n## An action on the cluster, or a database's metadata\n", 1)[1].split("\n## ", 1)[0]
+    for name in ("scale-to-zero", "suspend-cronjob", "pause-sync", "database-metadata"):
+        assert f"\n| `{name}` |" in section
+    said = " ".join(section.split())
+    for rule in (
+        "only to stop harm that goes on while the fix is not live",
+        "For metadata, only when the diagnosis needs it",
+        "**Today every request is refused, and a refusal is final.**",
+        "Poll `request_outcome` with the request's ID about every 20 seconds until `status` is `granted` or `refused`",
+        "**The run never depends on a grant.**",
+        "**Pause the sync first.** Argo CD puts a scaled count, or a CronJob's `suspend`, back while it syncs",
+        "when its grant expires, when your item closes, which your result does, or when the operator revokes the grant",
+        "**`undo_change`** (`grant`, the grant's ID) ends a change sooner",
+        "Use it only for a change that must, such as one that stops data loss",
+        "It is reported to the operator",
+        "**Never keep a sync pause on the Application that the fix deploys through.** It is lifted before the fix merges",
+        "**Each change is an `action` entry in the timeline**",
+    ):
+        assert rule in said
+    # The wait between two polls, written as the role writes it.
+    assert [rule for rule in settings("incident")["permissions"]["allow"] if "sleep" in rule] == ["Bash(sleep 20)"] and "`sleep 20`" in said
+    # The opening rule and the database rule name the way a grant opens.
+    flat = " ".join(text.split())
+    assert "nothing on the cluster except by an action the tool gateway granted you" in flat
+    database = flat.split("**A database is metadata only.**", 1)[1].split("The same holds", 1)[0]
+    assert "under a grant, what the gateway's `database-metadata` answers" in database and "Never read a row" in database
+
+
+def test_the_docs_say_which_role_has_which_action_tool():
+    """homelab#4787: "The tool gateway in a run" names each tool in its row."""
+    docs = (DEFINITION.parent / "docs" / "README.md").read_text()
+    section = docs.split("\n## The tool gateway in a run\n", 1)[1].split("\n#", 1)[0]
+    rows = {line.split(" | ")[0].removeprefix("| "): line for line in section.splitlines() if line.startswith("| ")}
+    action = rows["An action"]
+    theirs, incidents_own = action.split("`deploy-check` has ", 1)[1].split("`incident` has ", 1)
+    assert all(f"`{tool.removeprefix('mcp__gateway__')}`" in theirs for tool in ONCE_TOOLS | DRILL_TOOLS)
+    own = incidents_own.split(" (homelab#4787)", 1)[0]
+    assert all(f"`{tool.removeprefix('mcp__gateway__')}`" in own for tool in HELD_TOOLS | SETTLE_TOOLS)
+    assert "`incident` alone allows `database-metadata`" in rows["A database's metadata"]
+    assert "for one case only" in rows["The drill"]
 
 
 def test_the_assess_role_sends_a_dated_check_to_the_history_and_not_to_the_journal():
