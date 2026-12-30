@@ -774,6 +774,46 @@ def test_with_every_pr_approved_the_pr_approve_item_waits_for_the_pass_too():
     assert what([plain], [passes()], EVERY_PR) == [("pr-approve", 12, ("every-pr",))]
 
 
+# An approval of a head that conflicts leads to no merge, and the rebase moves the head (homelab#4774).
+
+
+def test_a_conflicting_head_gets_no_pr_approve_item():
+    assert what([pr(files=OWNED, conflicting=True)], [passes()]) == []
+    assert what([pr(files=OWNED)], [passes()]) == [("pr-approve", 12, ("code-owned",))]
+    plain = pr(files=("kubernetes/made-up/app.yaml",), conflicting=True)
+    assert what([plain], [passes()], EVERY_PR) == []
+
+
+def test_a_conflict_supersedes_the_reconcilers_pr_approve_item():
+    assert what([pr(files=OWNED, conflicting=True)], [passes(), approve_item()]) == [("supersede", 12, ("conflict",))]
+    # A session's own item is left alone, as on every other cause.
+    assert what([pr(files=OWNED, conflicting=True)], [passes(), approve_item(held_by=SESSION)]) == []
+
+
+def test_a_conflict_on_the_factorys_pr_supersedes_the_pr_approve_item_and_sends_it_back_to_work():
+    found = what([loop_pr(files=OWNED, conflicting=True)], [passes(), approve_item()])
+    assert found == [("supersede", 12, ("conflict",)), ("work", 12, ("conflict",))]
+
+
+def test_a_conflict_github_has_not_computed_leaves_the_open_pr_approve_item_alone():
+    # #3497: UNKNOWN is "don't know", so it takes nothing back.
+    assert what([pr(files=OWNED, conflict_unknown=True)], [passes(), approve_item()]) == []
+
+
+def test_a_pr_approve_item_a_conflict_took_back_is_written_again_only_on_a_decided_read():
+    # Each trunk push makes the head read UNKNOWN for a pass or two: written then, the item
+    # would come and go while the conflict stays.
+    gone = approve_item(is_open=False, resolution="superseded")
+    assert what([pr(files=OWNED, conflict_unknown=True)], [passes(), gone]) == []
+    assert what([pr(files=OWNED)], [passes(), gone]) == [("pr-approve", 12, ("code-owned",))]
+
+
+def test_a_new_head_without_the_conflict_is_asked_about_again():
+    moved = pr(files=OWNED, head_sha=NEW_HEAD)
+    gone = approve_item(is_open=False, resolution="superseded")
+    assert what([moved], [gone, passes(head_sha=NEW_HEAD)]) == [("pr-approve", 12, ("code-owned",))]
+
+
 # --- deploy-check ---
 
 
