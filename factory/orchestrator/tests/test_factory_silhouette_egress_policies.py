@@ -145,6 +145,14 @@ def test_the_exits_are_the_proxies_and_the_gate(rendered):
     ] == [(GATE, {8080})]
 
 
+def test_a_health_run_pod_reaches_the_gate(rendered):
+    """homelab#4782: by name, since the checks above take the stages from the gate's policy and
+    would hold as well with `health` in neither list."""
+    spec = policy(rendered, "run-egress-grafana-gate")["spec"]
+    assert "health" in GATE_STAGES
+    assert "health" in stages_selected(spec["endpointSelector"]) and TO_GATE in spec["egress"]
+
+
 # --- The check itself -------------------------------------------------------------------------
 
 

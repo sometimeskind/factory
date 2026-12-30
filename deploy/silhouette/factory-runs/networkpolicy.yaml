@@ -30,6 +30,7 @@ spec:
       values:
       - assess
       - deploy-check
+      - health
       - incident
       - postmortem
       - review

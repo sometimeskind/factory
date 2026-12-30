@@ -1,7 +1,7 @@
 # The health stage (homelab#4674; docs/README.md, "A health run"). Read by
 # factory/orchestrator/config.py, which refuses a key it does not know. The stage is started
-# only while factory.toml's [dispatcher] switched_on lists it, which it does not yet. What a run
-# may write is held by factory.toml's [health] dry_run.
+# only while factory.toml's [dispatcher] switched_on lists it, as it does since homelab#4782. What
+# a run may write is held by factory.toml's [health] dry_run.
 # The role that does the work is factory/roles/health/.
 
 # Minutes a run may take. The board ends the claim ten minutes after it. The catalogue's
