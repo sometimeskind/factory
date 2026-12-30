@@ -107,10 +107,14 @@ The rules (docs/how-it-works.md, "Rules that hold across the stages"; docs/READM
   once the head has a passing verdict (`_passed`, homelab#4168): the review the board closed
   last on it passed (or a rebase carried a pass to it, `verdicts.carried`), or, where no review
   closed there, a mechanical success covers it (`verdicts.mechanical`). No item while the
-  review is queued or running, nor after it blocked. The reconciler holds the item: it closes
-  it as done on the approval or the merge, and as superseded when the head moves, the PR
-  goes back to draft or is closed, or a review blocks the head it is on (`review-block`; a
-  dependency bot's, written on a block after Merge anyway, stays). An item someone else wrote (a session's, held by the
+  review is queued or running, nor after it blocked, nor while the head conflicts with its
+  base (homelab#4774: resolving the conflict moves the head, so the approval would be
+  wasted) or GitHub has not computed whether it does (`UNKNOWN`). The reconciler holds the
+  item: it closes it as done on the approval or the merge, and as superseded when the head
+  moves, the PR goes back to draft or is closed, a review blocks the head it is on
+  (`review-block`; a dependency bot's, written on a block after Merge anyway, stays), or
+  that head conflicts (`conflict`, a dependency bot's too; an `UNKNOWN` read leaves it,
+  #3497). An item someone else wrote (a session's, held by the
   operator) is left alone here, and stands in the new one's place: closes_on.py closes it on
   the approval or the merge (homelab#4104). One the operator rejected is
   not written again for the same head. With each one written, the operator is asked for a
@@ -1487,6 +1491,11 @@ def _decide_open(
             # for can't lead to a merge. A bot's item after Merge anyway asks on a block on purpose.
             actions.append(act("supersede", "review-block", item_id=approve["id"]))
             approve = None
+        elif approve["kind"] == "pr-approve" and pr.conflicting:
+            # Nor can an approval of a head that conflicts, a bot's too (homelab#4774): resolving
+            # the conflict moves the head. An UNKNOWN read is no conflict and leaves it (#3497).
+            actions.append(act("supersede", "conflict", item_id=approve["id"]))
+            approve = None
     for asked in filter(takes_back, _block_decisions(items)):
         # A block's decision (#3458), taken back when the head moves (homelab#4181), so a PR has
         # one open, and on the approval of its head, which overrides the block. Superseded then
@@ -1575,8 +1584,11 @@ def _decide_open(
             else:
                 actions.append(act("work", cause, item={"kind": "work", **stage, "cause": cause}))
 
-    # The operator is asked only once the head has a passing verdict (homelab#4168).
-    if pr.checks == "green" and not approved and approve is None and _passed(items, pr, cfg):
+    # The operator is asked only once the head has a passing verdict (homelab#4168), and only on a
+    # read that says it does not conflict (homelab#4774). Not on UNKNOWN either: a conflicting
+    # head reads that after each trunk push, so its item would come and go at every one.
+    mergeable = not pr.conflicting and not pr.conflict_unknown
+    if pr.checks == "green" and mergeable and not approved and approve is None and _passed(items, pr, cfg):
         patterns = _code_owned(pr, owners)
         rejected = any(
             item["kind"] == "pr-approve" and item.get("resolution") == "rejected" and item["fields"]["head_sha"] == pr.head_sha
