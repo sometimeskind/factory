@@ -38,7 +38,7 @@ The rules (docs/how-it-works.md, "The loop"; docs/README.md, "The factory's tick
   incident's own work. Every other rule and gate here holds them as it does without a pause.
 - Switched on: only an item of a stage that `[dispatcher] switched_on` lists is
   considered, and `off` counts the items passed over for it. Stages are switched on one at
-  a time, least dangerous first; trunk lists all four. While no listed item's stage is
+  a time, least dangerous first; trunk lists every defined one. While no listed item's stage is
   switched on, the decision is still made on the whole queue, by every rule below, and a
   start becomes `gate=stage-off` with the item and the seat it would have taken: so the
   dry run keeps showing what the order and the seats would do. A gate below that is closed
@@ -115,10 +115,10 @@ The rules (docs/how-it-works.md, "The loop"; docs/README.md, "The factory's tick
 - `reconciler-failed` and `empty` are not gates of the design: the first is this package's
   choice (nothing is decided on a queue the reconciler could not refresh in this tick),
   the second is a tick with nothing to claim.
-- `digest` has no stage.toml yet, and `health` has one and is not switched on (homelab#4674;
-  the nightly and the digest still run from their own timers). So today a pause that is no
-  incident's stops every start. Of the items the reconciler writes for them each day
-  (homelab#3975) the digest's is passed over as `no-stage`, and the health's counts under `off`.
+- `health` is switched on, as a dry run (homelab#4782), and `digest` has no stage.toml yet (the
+  nightly and the digest still run from their own timers). So today a pause that is no
+  incident's stops every start but the day's `health` run. Of the items the reconciler writes
+  for the two each day (homelab#3975) the digest's is passed over as `no-stage`.
 
 A start in `run` mode appends its time to `starts.json` once the claim succeeds
 (`record_start`), so a claim whose run then fails to start still counts against the hour. A

@@ -327,8 +327,9 @@ mode = "run"
 # table says `approver`.
 # postmortem since homelab#4726. The board writes its item when a run closes an incident, and
 # ranks it last in the queue.
-# health is defined and not listed yet (homelab#4674).
-switched_on = ["deploy-check", "review", "assess", "work", "plan", "incident", "approver", "postmortem"]
+# health since homelab#4782, as a dry run ([health] below): one item a day, which starts under a
+# pause too.
+switched_on = ["deploy-check", "review", "assess", "work", "plan", "incident", "approver", "postmortem", "health"]
 # Nothing starts while pilot has less memory available than this.
 memory_floor_mb = 1536
 # At most this many starts in any hour, of every stage but deploy-check. Since #3240 the usage
@@ -413,5 +414,6 @@ continuation = "split"
 #        a result that files an issue or writes an item for the operator is refused.
 # false: that refusal is off. What a run may write is then the board's schema for the stage and
 #        its role, which today give it nothing beside its close.
-# homelab's pre-step is to read this key too, as health.dry_run: keep its name and its place.
+# homelab's pre-step reads this key too, as health.dry_run, and deletes nothing while it is true
+# (homelab#4679): keep its name and its place.
 dry_run = true

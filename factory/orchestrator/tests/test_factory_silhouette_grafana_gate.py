@@ -41,9 +41,10 @@ ADDRESS, OTHER_ADDRESS, STRANGER = "127.0.0.11", "127.0.0.12", "127.0.0.13"
 LINES = {"datasourceUid": "loki", "logql": '{namespace="paperless"} |= "error"'}
 METRIC = {"datasourceUid": "prometheus", "expr": "ALERTS"}
 
-# What homelab's policy held on 2026-12-25 (trunk, as this copy was made), and `postmortem`, which
-# it lists since homelab#4589 and this copy since homelab#4726.
-STAGES = {"assess", "incident", "work", "review", "deploy-check", "postmortem"}
+# What homelab's policy held on 2026-12-25 (trunk, as this copy was made), and two stages it lists
+# since: `postmortem` (homelab#4589, this copy since homelab#4726) and `health` (this copy since
+# homelab#4782).
+STAGES = {"assess", "incident", "work", "review", "deploy-check", "postmortem", "health"}
 UPSTREAM_ARGS = (
     "--disable-write", "--disable-api", "--disable-rendering",
     "--enabled-tools", "prometheus,loki,alerting,datasource,search,dashboard,annotations",

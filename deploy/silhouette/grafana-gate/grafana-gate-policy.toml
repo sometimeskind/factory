@@ -8,7 +8,7 @@ grafana_url = "https://grafana.prins.id"
 
 # The stages whose runs are served. Another stage's run (or anything that is not a run) is
 # refused before mcp-grafana starts.
-stages = ["assess", "incident", "work", "review", "deploy-check", "postmortem"]
+stages = ["assess", "incident", "work", "review", "deploy-check", "postmortem", "health"]
 
 # mcp-grafana's own flags. The token is never one: the gate passes it in the child's
 # environment only. --disable-api closes grafana_api_request, which reaches Loki around the

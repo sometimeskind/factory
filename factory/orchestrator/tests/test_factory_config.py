@@ -232,7 +232,7 @@ def test_the_committed_definition_runs_three_stages_with_the_designs_values():
     # Phase B switches the stages on one at a time, least dangerous first.
     cfg = config.load()
     assert cfg.dispatcher_mode == "run" and cfg.dispatcher_token.startswith("op://")
-    assert cfg.switched_on == frozenset({"deploy-check", "review", "assess", "work", "plan", "incident", "approver", "postmortem"})
+    assert cfg.switched_on == frozenset({"deploy-check", "review", "assess", "work", "plan", "incident", "approver", "postmortem", "health"})
     assert dict(cfg.pilot_seats) == {"normal": 1, "urgent": 1, "approver": 1}
     assert (cfg.memory_floor_mb, cfg.starts_per_hour) == (1536, 12)
     # Deploy checks have a start limit of their own (#3414).
@@ -260,12 +260,12 @@ def test_the_committed_stages_have_the_designs_caps_and_a_normal_and_an_urgent_s
     assert len(names) == len(set(names)) == 14
 
 
-def test_the_committed_health_stage_is_defined_in_dry_run_and_not_switched_on():
+def test_the_committed_health_stage_is_switched_on_in_dry_run():
     """homelab#4674: the stage reads the cluster and Grafana, has no tool gateway and no Edit
-    tool, and its token only reads. The dry run is on."""
+    tool, and its token only reads. homelab#4782 switches it on with the dry run on."""
     cfg = config.load()
     health = cfg.stages["health"]
-    assert "health" not in cfg.switched_on and "health" in config.STAGE_NAMES
+    assert "health" in cfg.switched_on and "health" in config.STAGE_NAMES
     assert raw()["health"] == {"dry_run": True} and cfg.health_dry_run is True
     assert (health.kubectl, health.grafana, health.gateway, health.harness) == (True, True, False, "claude")
     assert health.tools == ("Bash", "Read", "Write")
