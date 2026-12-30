@@ -191,7 +191,8 @@ The rules (docs/how-it-works.md, "Rules that hold across the stages"; docs/READM
   `dependency-block` on `head-moved`, `approved`, `merged`, `closed`; `continuation-limit`
   and `fixable-limit` on `merged`, `closed`; `closed-unmerged` on `reopened`, `merged`;
   `reverted-version` on `approved`, `merged`, `closed`; `unverified-image` on `head-moved`,
-  `approved`, `verified`, `merged`, `closed`; `chain-build` and `chain-digest` on `carried`.
+  `approved`, `verified`, `merged`, `closed`; `chain-build` and `chain-digest` on `carried`;
+  `orphaned-pr-limit` on `head-moved`, `merged`, `closed`.
 - **Urgent** (#3460): a PR's `review`, `merge` and `deploy-check` items are written urgent
   when the PR references an issue that an open urgent item on the board is about (its
   `issue`, `ticket` or `issues`), or when it came from an urgent `work` item: one whose run
@@ -224,7 +225,14 @@ from .github import (
     Issue,
     PullRequest,
 )
-from .reconciler import FACTORY_BRANCH, RECONCILER, Action, _tickets, takes_back
+from .reconciler import (
+    FACTORY_BRANCH,
+    ORPHANED,
+    RECONCILER,
+    Action,
+    _tickets,
+    takes_back,
+)
 
 PR_ITEM_KINDS = ("pr-approve", "pr-merge")
 # The items that, open on a dependency PR's head, put it in flight (`_in_flight`): its merge
@@ -541,9 +549,16 @@ def _rebase(pr: PullRequest, now: datetime | None, rebased: Mapping[tuple[str, i
 
 def _assessed_head(items: list[dict[str, Any]], head: str) -> bool:
     """An assess item on the PR, open or closed, names this head in its note (its first 12
-    characters, as a word): one a head, the red-CI clock's or a block's Fix first."""
+    characters, as a word): one a head, the red-CI clock's or a block's Fix first. The
+    orphaned sweep's (homelab#3662) counts only while it is open: it files no fix, so once it
+    closed the head still gets the item of its own."""
     marker = f" {head[:12]} "
-    return any(item["kind"] == "assess" and marker in f" {(item.get('fields') or {}).get('note') or ''} " for item in items)
+    return any(
+        item["kind"] == "assess"
+        and (item.get("open") or item.get("reasons") != [ORPHANED])
+        and marker in f" {(item.get('fields') or {}).get('note') or ''} "
+        for item in items
+    )
 
 
 def _blocked(items: list[dict[str, Any]], pr: PullRequest) -> dict[str, Any] | None:

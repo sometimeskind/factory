@@ -126,7 +126,7 @@ observation is a dated `assess` item, not a PR state.
   author's PR closed unmerged (`closed-unmerged:<repo>:<pr>`), the continuation and fixable
   limits (`continuation-limit:<repo>:<pr>`, `fixable-limit:<repo>:<pr>`), a bump that puts
   back a reverted version (`reverted-version:<repo>:<pr>:<revert>`) and the orphaned sweep's
-  limit (`orphaned-limit:<repo>:<issue>`) are `decision` items for the operator, once a key,
+  limits (`orphaned-limit:<repo>:<issue>`, `orphaned-pr-limit:<repo>:<pr>:<head>`) are `decision` items for the operator, once a key,
   with the PR's first referenced issue (or the issue) as their ticket, beside the block
   decision on a bot PR, the chain's decisions, the tripwire's, `pr-approve`, `pr-merge`,
   `terraform-apply` and the ticket cap. The reconciler reads no answer: the item's close wakes
@@ -151,6 +151,7 @@ observation is a dated `assess` item, not a PR state.
   | `unverified-image:<repo>:<pr>:<head>` | The head moved, the operator approved it, the digest verified, the PR merged or closed | `head-moved`, `approved`, `verified`, `merged`, `closed` |
   | `chain-build:<repo>:<pr>`, `chain-digest:<repo>:<pr>` | A digest PR carries the merge, or the merge's deploy check is written | `carried` |
   | `orphaned-limit:<repo>:<issue>` | The issue closed, or an assess run closed on it after the decision was written | `closed`, `assessed` |
+  | `orphaned-pr-limit:<repo>:<pr>:<head>` | The head moved, the PR merged or closed | `head-moved`, `merged`, `closed` |
 
 - **The reconciler writes the day's items** (homelab#3975), since the board has no clock
   (`reconciler.decide_daily`). A `health` item, keyed `health:<YYYY-MM-DD>` by the UTC date,

@@ -621,6 +621,15 @@ def test_an_open_pr_nothing_moves_is_assessed_and_holds_its_issue_no_longer(tmp_
     assert about_issue[0]["issue"]["number"] == 101 and about_issue[2] == ["changed"]
     assert about_pr[0]["pr"] == {"repo": HOMELAB, "number": 12} and about_pr[1:3] == (None, ["orphaned"])
     assert f"kind=assess-pr pr={HOMELAB}#12 head={HEAD[:12]} why=orphaned" in capsys.readouterr().out
+    # The next pass, with both open: neither is written again, and the issue's is not taken
+    # back as held by the PR.
+    written = [
+        assess_item(101, item_id="ass00101") | {"reasons": ["changed"]},
+        pr_assess_item(12, item_id="ass00012") | {"reasons": ["orphaned"], "urgent": False, "fields": {"issue": None, **about_pr[0]}},
+    ]
+    board = FakeBoard(pipeline=[gave_up, edited, *written], assessments=[edited, written[0]])
+    status, _ = run("write", board, tmp_path / "next", orphan_sweep=True, **facts)
+    assert status == 0 and board.writes == [] and board.closes == [] and board.operator_writes == []
     # Switched off, the PR hides its issue as before.
     board = FakeBoard(pipeline=[gave_up, edited], assessments=[edited])
     run("write", board, tmp_path / "off", **facts)

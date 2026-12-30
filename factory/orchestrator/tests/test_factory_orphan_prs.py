@@ -162,6 +162,38 @@ def test_a_bump_that_waits_for_its_turn_is_no_orphan():
     assert numbers([bump(conflicting=True)], fixing=frozenset({(HOMELAB, 12)})) == []
 
 
+def test_a_red_bump_is_the_red_ci_clock_s_until_it_runs_out():
+    # Committed over a day ago, red for just under one: the clock's item is still to come.
+    red = bump(checks="failed", failed_since=NOW - timedelta(hours=23, minutes=50))
+    assert pull_requests.decide([red], [], {}, CFG, now=NOW) == [] and numbers([red]) == []
+    # The pass it runs out in writes that item, which moves the PR.
+    due = bump(checks="failed", failed_since=NOW - timedelta(hours=24))
+    decided = pull_requests.decide([due], [], {}, CFG, now=NOW)
+    assert [(action.kind, action.why) for action in decided] == [("assess-pr", ("red-ci",))]
+    assert numbers([due], decided=decided) == []
+    # Nothing came of it for a day: an orphan.
+    seen = pr_assess_item(12, is_open=False, closed_at=NOW - timedelta(hours=25)) | {"reasons": []}
+    seen["fields"] = seen["fields"] | {"note": decided[0].item["note"]}
+    assert pull_requests.decide([due], [seen], {}, CFG, now=NOW) == [] and numbers([due], [seen]) == [12]
+
+
+def test_an_orphaned_assessment_of_a_head_takes_no_other_item_s_place():
+    conflicting = bump(conflicting=True)
+    [action] = orphan_prs.decide(find([conflicting]), [], CFG)
+    closed = orphaned_assessment(0.5, item_id="ass00001")
+    closed["fields"] = closed["fields"] | {"note": action.item["note"]}
+    assert f" {HEAD[:12]} " in action.item["note"]
+    red = bump(checks="failed", failed_since=NOW - timedelta(hours=25))
+    assert [found.why for found in pull_requests.decide([red], [closed], {}, CFG, now=NOW)] == [("red-ci",)]
+    # The operator's Fix first on that head is due as well, once the open assessment closed.
+    answer = {"id": "dec00012", "kind": "decision", "open": False, "resolution": "answered", "key": f"dependency-block:homelab:12:{HEAD[:12]}",
+              "closed_at": NOW.isoformat(), "result": {"answer": pull_requests.FIX_FIRST}, "fields": {"kind": "decision"}}
+    assert pull_requests._fix_first_due([closed, answer]) == answer
+    still = closed | {"open": True}
+    assert pull_requests._fix_first_due([still, answer]) is None
+    assert pull_requests.decide([red], [still], {}, CFG, now=NOW) == []
+
+
 def test_a_head_assessed_to_the_limit_gets_a_decision_once():
     once, twice = orphaned_assessment(2, item_id="ass00001"), orphaned_assessment(1.5, item_id="ass00002")
     [action] = orphan_prs.decide(find([stuck()], [once]), [once], CFG)

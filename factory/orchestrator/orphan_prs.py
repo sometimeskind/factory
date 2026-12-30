@@ -9,7 +9,8 @@ none of these could take it to a merge or a close:
 - an open item about an issue it references: a stage's, or one of the operator's that holds it;
 - an action on it that this pass decided, a re-run of its checks included;
 - for a dependency PR, a turn it waits for: its repo is held, it is ready for the merge lane,
-  its fix is in flight, or the operator answered Close on its block.
+  its fix is in flight, its head is red and the red-CI clock (`pull_requests.RED_CI`) still
+  runs, or the operator answered Close on its block.
 
 The clock runs from the latest of when the PR was opened, its head was committed, and the last
 of its items closed. A head committed long before it was pushed counts as older than it is:
@@ -21,7 +22,7 @@ is a `decision` item (`pull_requests.ORPHANED_LIMIT`, once a head): a continuati
 on the head in between is nothing new, so a PR can't go round for ever.
 
 The issue side counts no orphaned PR as holding the issue it references
-(`reconciler.operator_holds`)."""
+(`reconciler.operator_holds`), nor one whose orphaned assessment is still open (`stuck`)."""
 
 from collections.abc import Collection
 from dataclasses import dataclass
@@ -80,7 +81,7 @@ def find(
             continue
         if any((cfg.issue_repo, number) in covered for number in pr.issues):
             continue
-        if bot and _has_its_turn_ahead(pr, items, owners.get(pr.repo, ""), cfg, held, fixing):
+        if bot and _has_its_turn_ahead(pr, items, owners.get(pr.repo, ""), cfg, now, held, fixing):
             continue
         times = [pr.created_at, pr.head_committed_at, *(_aware(item.get("closed_at")) for item in items)]
         known = [at for at in times if at is not None]
@@ -88,6 +89,15 @@ def find(
         if known and now - max(known) >= cfg.pr_orphan_after:
             found.append(Orphan(pr, max(known), tuple(items)))
     return found
+
+
+def stuck(orphans: list[Orphan], pipeline_items: list[dict[str, Any]], cfg: Config) -> frozenset[tuple[str, int]]:
+    """The PRs that hold no issue, as (repo, number): this pass's orphans, and those whose
+    orphaned assessment is open. Without the second, the pass after would find the PR held by
+    that item and take the issue's own back before a run had it."""
+    by_pr = pull_requests._by_pr(pipeline_items, [repo.name for repo in cfg.repos])
+    waiting = {about for about, items in by_pr.items() if any(item["kind"] == "assess" and item.get("open") and item.get("reasons") == [ORPHANED] for item in items)}
+    return frozenset({(orphan.pr.repo, orphan.pr.number) for orphan in orphans} | waiting)
 
 
 def _names(item: dict[str, Any], repos: list[str]) -> set[tuple[str, int]]:
@@ -109,13 +119,21 @@ def _names(item: dict[str, Any], repos: list[str]) -> set[tuple[str, int]]:
 
 
 def _has_its_turn_ahead(
-    pr: PullRequest, items: list[dict[str, Any]], owners: str, cfg: Config, held: Collection[str], fixing: frozenset[tuple[str, int]]
+    pr: PullRequest,
+    items: list[dict[str, Any]],
+    owners: str,
+    cfg: Config,
+    now: datetime,
+    held: Collection[str],
+    fixing: frozenset[tuple[str, int]],
 ) -> bool:
     """A dependency PR that something else has to finish before, or that the operator is to
-    close: its repo's bumps are held, its fix is in flight, or only the lane keeps its merge."""
+    close: its repo's bumps are held, its fix is in flight, the red-CI clock of its
+    head runs (it writes an assess item of its own), or only the lane keeps its merge."""
     return (
         pr.repo in held
         or pull_requests._fixing(pr, items, fixing)
+        or (pr.checks == "failed" and pr.failed_since is not None and now - pr.failed_since < pull_requests.RED_CI)
         or bool(pull_requests._answered_for_the_pr(items, pull_requests.CLOSE))
         or pull_requests.merge_block(pr, items, owners, cfg) is None
     )

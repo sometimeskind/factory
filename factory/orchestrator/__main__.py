@@ -835,7 +835,7 @@ async def tick(
         if cfg.orphan_sweep else []
     )
     actions += orphan_prs.decide(orphans, items, cfg)
-    stuck = frozenset((orphan.pr.repo, orphan.pr.number) for orphan in orphans)
+    stuck = orphan_prs.stuck(orphans, items, cfg) if cfg.orphan_sweep else frozenset()
     pr_side = actions
     actions = decide(issues, items, assessments, cfg, now, cut=cut, prs=prs, operator_items=operator_items, stuck=stuck)
     # A dated assess item's wait on an issue's close, a PR's merge (homelab#4176) or a parent's
