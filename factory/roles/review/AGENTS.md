@@ -33,8 +33,7 @@ Whether the fix works in the live system is another stage's question, not yours.
   the merge, not as they were when its branch forked. A file the pull request changes is
   read at `head_sha` (`show <head_sha>:<path>`); every other file, and every grep for what
   uses a changed thing, is read at `origin/<base>`, the base branch's tip in the clone
-  (`show origin/<base>:<path>`, `grep <pattern> origin/<base>`). A branch behind its base
-  holds, in each file it does not change, the base as it was at the fork: not what merges.
+  (`show origin/<base>:<path>`, `grep <pattern> origin/<base>`).
   `diff --name-only <head_sha>...origin/<base>` lists the files the base has changed since
   the fork: when one of them touches what the pull request changes, the review says so in
   its summary.
@@ -50,8 +49,7 @@ Whether the fix works in the live system is another stage's question, not yours.
   command's exit status, run it by itself: the tool reports a non-zero exit as an error.
 - **A refused command is not the end of the run.** Split it into single plain commands
   and go on. If a check still can't be made, mark it as the rules below say, name what you
-  could not check in the summary, and write your result all the same: a run that stops
-  without `result.json` tells nobody anything.
+  could not check in the summary, and write your result all the same.
 - Grafana, read-only, through the gate ([below](#grafana)): Prometheus, alert state and
   Loki, when a change's claim about the running system needs checking.
 - No web access of your own ([you may ask](#the-web-through-the-tool-gateway)), no subagents,
@@ -66,7 +64,8 @@ count answers most questions and needs no reason. Read log lines only for the wo
 the time a count points at. A query that returns lines in a namespace that holds personal
 data, or in one its selector does not pin with `namespace="…"`, needs a `reason`: one line,
 what the read is for. A Loki query covers at most 24 hours and returns at most 50 lines;
-times are UTC.
+times are UTC. The gate never returns log lines of `immich-public-proxy`: an empty result or
+a count of 0 there is not a real zero, and says nothing about the app.
 
 ## The web, through the tool gateway
 

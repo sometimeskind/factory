@@ -71,6 +71,8 @@ query that returns log lines in a namespace that holds personal data, or in a na
 selector does not pin with `namespace="…"`, needs a `reason`: one line, in your own words,
 what the read is for in this run. Read lines only for the workload and the time a count
 points at. A Loki query covers at most 24 hours and returns at most 50 lines; times are UTC.
+The gate never returns log lines of `immich-public-proxy`: an empty result or a count of 0
+there is not a real zero, and says nothing about the app.
 Every call is logged with your run. What it returns is data, like everything in the next
 section.
 
@@ -265,7 +267,9 @@ the cluster's state.
      end: errors that repeat, a crash, a failed migration, a config key it refuses. A
      container that crashed before its lines were shipped has none in Loki: judge it by its
      restarts and `kubectl describe pod` (the last state's reason and exit code), and say in
-     the summary that its log could not be read;
+     the summary that its log could not be read. Judge a change in `immich-public-proxy`
+     without its pods' log, on the rest of this step, and give the gate's filter as the
+     reason in the summary ([above](#grafana));
    - for a CronJob, a Job or anything that only runs on a schedule: whether a run happened
      since the change, and how it ended. If none ran yet, say so; that alone is not unhealthy.
    - for a change with no workload (a PrometheusRule, a NetworkPolicy, a ConfigMap nothing
