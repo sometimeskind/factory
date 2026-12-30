@@ -142,6 +142,7 @@ moves back still has its last runs collected. What differs:
 
 import asyncio
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -673,10 +674,11 @@ def _friction(data: dict[str, Any]) -> str:
 
 
 # The board's patterns and bounds for a run's record (factory-board's `RunRecord` in kinds.py,
-# migrations 0025 and 0026): a value outside them is left out of the record (homelab#3979).
+# migrations 0025, 0026 and 0056): a value outside them is left out of the record (homelab#3979).
 RECORD_STATE = re.compile(r"[a-z][a-z0-9-]{0,39}")
 RECORD_HARNESS_END = re.compile(r"[a-z][a-z0-9_-]{0,39}")
 RECORD_MODEL = re.compile(r"[a-z0-9][a-z0-9.-]{0,79}(\[[a-z0-9]{1,8}\])?")
+RECORD_ROLE_SHA = re.compile(r"[0-9a-f]{12}")
 RECORD_MAX_POINTS = 1000
 RECORD_MAX_MINUTES = 2880
 RECORD_MAX_COST_USD = 1000
@@ -762,6 +764,12 @@ def run_record(run_id: str, fields: dict[str, Any], wanted: Any = None) -> dict[
     model = fields.get("model")
     if isinstance(model, str) and RECORD_MODEL.fullmatch(model):
         record["model"] = model
+    # The rest of the variant (homelab#3107). The line's `harness` is how the run ended, so the
+    # harness's own name has another field there.
+    for name, field, pattern in (("effort", "effort", RECORD_STATE), ("harness", "harness_name", RECORD_STATE), ("role_sha", "role_sha", RECORD_ROLE_SHA)):
+        value = fields.get(field)
+        if isinstance(value, str) and pattern.fullmatch(value):
+            record[name] = value
     harness = _record_state(fields.get("harness"), RECORD_HARNESS_END)
     if harness is not None:
         record["harness_end"] = harness
@@ -1029,13 +1037,24 @@ def kit(
     return data
 
 
-def _role_model(role: Path) -> str:
-    """The model a role's settings name, or "" when they name none (Claude Code's default)."""
+def _role_setting(role: Path, name: str) -> str:
+    """A setting of a role's, or "" when its settings name none (Claude Code's default)."""
     try:
-        model = json.loads((role / claude_code.ROLE_SETTINGS).read_text()).get("model")
+        value = json.loads((role / claude_code.ROLE_SETTINGS).read_text()).get(name)
     except (OSError, ValueError, AttributeError):
         return ""
-    return model if isinstance(model, str) else ""
+    return value if isinstance(value, str) else ""
+
+
+def role_sha(role: Path) -> str:
+    """A hash of a role's text and scripts, without the settings, which name the model and the
+    effort: with those and the harness it says which variant a run was (homelab#3107). A real
+    run and a replayed one of the same role have the same."""
+    found = hashlib.sha256()
+    for path in sorted(role.rglob("*")):
+        if path.is_file() and path.name != claude_code.ROLE_SETTINGS and "__pycache__" not in path.parts:
+            found.update(f"{path.relative_to(role)}\0".encode() + path.read_bytes() + b"\0")
+    return found.hexdigest()[:12]
 
 
 def _collected(data: bytes) -> dict[str, bytes]:
@@ -1276,7 +1295,7 @@ class SystemdRunner:
         else:
             session_id = str(uuid.uuid4())
         run_dir = f"{FACTORY_RUNS}/{home or run.run_id}"
-        role_model = own = _role_model(role)
+        role_model = own = _role_setting(role, "model")
         if self._dependency_pr(run.item):
             # A dependency PR's review needs far less than the role's model (#3411): the
             # dependency model stands in for it, the fallback included.
@@ -1307,6 +1326,9 @@ class SystemdRunner:
             # small model), or the stage's fallback while that one is past its limit. The run
             # line and the usage-limit end read it.
             "model": model,
+            # With `model` and `harness`, the variant the run is of (homelab#3107).
+            "effort": _role_setting(role, "effortLevel"),
+            "role_sha": role_sha(role),
         }
         if run.read_token is not None:
             # The repo the run only reads (homelab#4306): the setup clones it whole, with the
@@ -2042,6 +2064,9 @@ class SystemdRunner:
         run_id, item_id = record["run_id"], record["item_id"]
         harness = self._record_harness(record)
         fields: dict[str, Any] = {"session": record.get("session_id") or "-", "unit": state.result or state.active}
+        # The variant the run started as (homelab#3107), however it ended.
+        for field, key in (("model", "model"), ("effort", "effort"), ("harness_name", "harness"), ("role_sha", "role_sha")):
+            fields[field] = record.get(key) or "-"
         # The unit's state first: systemd's, which nothing the run left can change.
         if state.gone:
             fields["outcome"] = "stopped"
@@ -2085,7 +2110,6 @@ class SystemdRunner:
         for name in claude_code.TOKENS:
             count = getattr(end, name)
             fields[name] = "-" if count is None else str(count)
-        fields["model"] = record.get("model") or "-"
         if self._cfg.stages[record["stage"]].grafana:
             # calls/gated/refused through the Grafana gate, or `-` when the run made none.
             fields["grafana"] = self._grafana_line(run_id)

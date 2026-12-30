@@ -26,8 +26,8 @@ from test_factory_runner import (
     run_line,
 )
 
-from factory.orchestrator import usage
-from factory.orchestrator.runner import SystemdRunner, run_record
+from factory.orchestrator import replay, usage
+from factory.orchestrator.runner import SystemdRunner, role_sha, run_record
 from factory.orchestrator.secret import Secret
 
 FIVE_HOUR_RESETS = datetime(2099, 1, 1, 12, 0, tzinfo=UTC)
@@ -39,7 +39,7 @@ WANTS = [
 # What a record may hold: the board's `RunRecord` (factory-board kinds.py).
 RECORD_FIELDS = {
     "run", "outcome", "minutes", "cost_usd", "w5_start", "w5_end", "w7_start", "w7_end",
-    "model", "harness_end", "grafana", "egress", "wanted",
+    "model", "effort", "harness", "role_sha", "harness_end", "grafana", "egress", "wanted",
 }
 
 
@@ -50,7 +50,7 @@ def definition(tmp_path):
     role = root / "roles" / "deploy-check"
     role.mkdir(parents=True)
     (role / "AGENTS.md").write_text("You check that a merged change is live and healthy.\n")
-    (role / "settings.json").write_text(json.dumps({"model": "sonnet", "permissions": {"deny": ["WebFetch"]}}))
+    (role / "settings.json").write_text(json.dumps({"model": "sonnet", "effortLevel": "high", "permissions": {"deny": ["WebFetch"]}}))
     return root
 
 
@@ -92,6 +92,11 @@ def errors(out):
 # --- the record of a submitted run ---
 
 
+def variant(definition):
+    """The variant a run of the fixture role is of, as its record has it."""
+    return {"model": "sonnet", "effort": "high", "harness": "claude", "role_sha": role_sha(definition / "roles" / "deploy-check")}
+
+
 def test_a_submitted_run_is_reported_with_what_its_run_line_shows(tmp_path, definition, capsys):
     result = {"close": HEALTHY["close"] | {"wanted": WANTS}}
     files = {"result.json": result, "harness.tail": harness_tail(), "egress/full": b"x"}
@@ -112,7 +117,7 @@ def test_a_submitted_run_is_reported_with_what_its_run_line_shows(tmp_path, defi
         "w5_end": 36,
         "w7_start": 30,
         "w7_end": 31,
-        "model": "sonnet",
+        **variant(definition),
         "harness_end": "finished",
         "grafana": {"calls": 5, "gated": 1, "refused": 0},
         "egress": {"full": 1},
@@ -157,11 +162,12 @@ def test_a_stopped_run_is_reported_without_what_its_line_lacks(tmp_path, definit
     line = run_line(capsys.readouterr().out)
     assert status == 0 and queue.releases == [("dck00001", "stopped")]
     (record,) = queue.reports
-    # A stopped run's line has no harness, cost, model, Grafana or egress: nor has its record.
+    # A stopped run's line has no harness end, cost, Grafana or egress: nor has its record. The
+    # variant is known from its start.
     assert "harness" not in line and "cost_usd" not in line
     assert record == {
         "run": RUN_ID, "outcome": "stopped", "minutes": int(line["minutes"]),
-        "w5_start": 33, "w5_end": 36, "w7_start": 30, "w7_end": 31,
+        "w5_start": 33, "w5_end": 36, "w7_start": 30, "w7_end": 31, **variant(definition),
     }
 
 
@@ -171,6 +177,18 @@ def test_a_run_at_its_cap_is_reported(tmp_path, definition, capsys):
     assert run_line(capsys.readouterr().out)["outcome"] == "cap"
     (record,) = queue.reports
     assert record["outcome"] == "cap" and "harness_end" not in record
+    assert variant(definition).items() <= record.items()
+
+
+def test_a_role_s_hash_is_of_its_text_and_not_of_its_settings(tmp_path, definition):
+    role = definition / "roles" / "deploy-check"
+    before = role_sha(role)
+    (role / "settings.json").write_text(json.dumps({"model": "opus", "effortLevel": "low"}))
+    (role / "__pycache__").mkdir()
+    (role / "__pycache__" / "x.pyc").write_bytes(b"x")
+    assert role_sha(role) == before and replay.Variant("claude-x", "low", role).role_sha == before
+    (role / "AGENTS.md").write_text("Another text.\n")
+    assert role_sha(role) != before
 
 
 LOST_RUN = "work-20261126T120000Z-def456"
@@ -297,7 +315,7 @@ def test_a_value_outside_the_board_s_bounds_is_left_out_and_the_rest_sent():
     fields = {
         "outcome": "closed", "minutes": "12", "released": "no", "session": "s-1", "unit": "success",
         "cost_usd": "1e9", "w5_start": "-3", "w5_end": "40", "w7_start": "nan", "w7_end": "12",
-        "model": "claude opus", "harness": "Error with spaces", "grafana": "1/x/0", "egress": "maybe",
+        "model": "claude opus", "harness": "Error with spaces", "effort": "High", "harness_name": "-", "role_sha": "0" * 64, "grafana": "1/x/0", "egress": "maybe",
         "created": "dec00001", "tokens_in": "120", "ticket": "o/r#1", "wanted": "web:slower",
     }
     wanted = [{"capability": "web", "effect": "slower", "why": "w" * 301}]
