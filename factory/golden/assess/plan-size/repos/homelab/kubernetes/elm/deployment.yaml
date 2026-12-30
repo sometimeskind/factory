@@ -1,0 +1,21 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: elm
+  namespace: elm
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: elm}
+  template:
+    metadata:
+      labels: {app: elm}
+    spec:
+      containers:
+        - name: elm
+          image: registry.example.com/elm:1.4.0
+          env:
+            - {name: WORKERS, value: "1"}
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {memory: 64Mi}

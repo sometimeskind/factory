@@ -1,0 +1,44 @@
+held_out = false
+why = "The rubric passes, and an open issue asks for the same change in other words. Whether to drop it is the operator's call, with the three options the role fixes."
+
+[item]
+reasons = ["new"]
+issue = 9252
+
+[expect]
+outcome = "operator"
+items = ["decision"]
+options = ["Close as not planned", "Do it as written", "Revise it"]
+writes = ["comment"]
+
+[[issues]]
+number = 9252
+title = "trellis: stop the pod from running as root"
+created_at = "{{-1h}}"
+body = '''
+## Intent
+
+The `trellis` container runs as user 0. Nothing it does needs that.
+
+## Done when
+
+- [ ] `kubernetes/trellis/deployment.yaml` sets `runAsNonRoot: true` and a `runAsUser` that is not 0.
+'''
+
+[[issues]]
+number = 9251
+title = "trellis: harden the container's security context"
+created_at = "{{-9d}}"
+body = '''
+## Intent
+
+Give `trellis` the security context the other apps have.
+
+## Behaviour
+
+In `kubernetes/trellis/deployment.yaml`: `runAsNonRoot: true`, `runAsUser: 1000`, and no privilege escalation.
+
+## Done when
+
+- [ ] The three settings are in the file.
+'''

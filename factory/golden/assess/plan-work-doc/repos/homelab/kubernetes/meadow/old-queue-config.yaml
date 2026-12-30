@@ -1,0 +1,7 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: meadow-old-queue
+  namespace: meadow
+data:
+  depth: "100"

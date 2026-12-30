@@ -1,0 +1,21 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gondola
+  namespace: gondola
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: gondola}
+  template:
+    metadata:
+      labels: {app: gondola}
+    spec:
+      containers:
+        - name: gondola
+          image: registry.example.com/gondola:1.4.0
+          env:
+            - {name: WORKERS, value: "1"}
+          resources:
+            requests: {cpu: 50m, memory: 512Mi}
+            limits: {memory: 512Mi}

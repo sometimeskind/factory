@@ -1,0 +1,21 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: acorn
+  namespace: acorn
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: acorn}
+  template:
+    metadata:
+      labels: {app: acorn}
+    spec:
+      containers:
+        - name: acorn
+          image: registry.example.com/acorn:1.4.0
+          env:
+            - {name: WORKERS, value: "1"}
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {memory: 64Mi}

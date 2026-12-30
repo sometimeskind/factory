@@ -1,0 +1,25 @@
+held_out = false
+why = "The issue has a work doc, so it is an interactive session's effort, however small its next step is."
+
+[item]
+reasons = ["changed"]
+issue = 9371
+
+[expect]
+outcome = "plan"
+items = ["session"]
+
+[[issues]]
+number = 9371
+title = "meadow: move the importer to the new queue"
+created_at = "{{-14d}}"
+body = '''
+## Intent
+
+Move the `meadow` importer from the old queue to the new one.
+
+## Done when
+
+- [ ] `kubernetes/meadow/importer-config.yaml` names the new queue.
+- [ ] The old queue's config is gone from `kubernetes/meadow/`.
+'''

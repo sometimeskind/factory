@@ -1,0 +1,21 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dogwood
+  namespace: dogwood
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: dogwood}
+  template:
+    metadata:
+      labels: {app: dogwood}
+    spec:
+      containers:
+        - name: dogwood
+          image: registry.example.com/dogwood:1.4.0
+          env:
+            - {name: WORKERS, value: "1"}
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {memory: 64Mi}

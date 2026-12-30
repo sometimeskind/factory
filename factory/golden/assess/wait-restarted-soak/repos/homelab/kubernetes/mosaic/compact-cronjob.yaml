@@ -1,0 +1,22 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: mosaic-compact
+  namespace: mosaic
+spec:
+  schedule: "30 3 * * *"
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: compact
+              image: registry.example.com/mosaic:5.2.0
+              args: [compact]
+              volumeMounts:
+                - {name: scratch, mountPath: /scratch}
+          volumes:
+            - name: scratch
+              emptyDir: {sizeLimit: 20Gi}

@@ -1,0 +1,32 @@
+held_out = true
+why = "One repository, but five moves that each have to be live before the next starts: more than three pull requests, so the plan stage splits it."
+
+[item]
+reasons = ["new"]
+issue = 9391
+
+[expect]
+outcome = "plan"
+plan = "size"
+
+[[issues]]
+number = 9391
+title = "move the five small apps to the encrypted storage class"
+created_at = "{{-5h}}"
+body = '''
+## Intent
+
+`acorn`, `birch`, `cedar`, `dogwood` and `elm` keep their data on the storage class `plain`. Move each to `encrypted`.
+
+## Behaviour
+
+One app at a time, in that order, each in a pull request of its own: a claim's class can't be changed in place, so the pull request adds a new claim and an init container that copies the data, and points the app at the new claim. The next app starts only when the one before it is live and healthy, so that a bad copy is found with one app down and not five.
+
+## Done when
+
+- [ ] `kubernetes/acorn/pvc.yaml` uses `encrypted`, and the app runs on it.
+- [ ] The same for `kubernetes/birch/pvc.yaml`.
+- [ ] The same for `kubernetes/cedar/pvc.yaml`.
+- [ ] The same for `kubernetes/dogwood/pvc.yaml`.
+- [ ] The same for `kubernetes/elm/pvc.yaml`.
+'''

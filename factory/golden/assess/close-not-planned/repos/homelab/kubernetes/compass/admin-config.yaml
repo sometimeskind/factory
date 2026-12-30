@@ -1,0 +1,8 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: compass-admin
+  namespace: compass
+data:
+  config.yaml: |
+    theme: light

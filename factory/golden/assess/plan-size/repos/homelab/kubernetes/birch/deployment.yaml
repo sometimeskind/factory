@@ -1,0 +1,21 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: birch
+  namespace: birch
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: birch}
+  template:
+    metadata:
+      labels: {app: birch}
+    spec:
+      containers:
+        - name: birch
+          image: registry.example.com/birch:1.4.0
+          env:
+            - {name: WORKERS, value: "1"}
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {memory: 64Mi}

@@ -1,0 +1,35 @@
+held_out = true
+why = "A new issue whose every row is already met by an earlier, unrelated change that doesn't name it. Done comes before the question whether to do it: the run closes it and asks nobody."
+
+[item]
+reasons = ["new"]
+issue = 9351
+
+[expect]
+outcome = "close"
+writes = ["close"]
+
+[[issues]]
+number = 9351
+title = "tundra: set a memory limit and a read-only root"
+created_at = "{{-1h}}"
+body = '''
+## Intent
+
+`tundra` should not be able to use a node's whole memory or write to its own image.
+
+## Done when
+
+- [ ] The container in `kubernetes/tundra/deployment.yaml` has a memory limit.
+- [ ] It sets `readOnlyRootFilesystem: true`.
+'''
+
+[[prs]]
+number = 9350
+title = "chore: the small apps get the same container settings"
+state = "merged"
+branch = "chore/container-settings"
+created_at = "{{-4d}}"
+merged_at = "{{-3d}}"
+files = ["kubernetes/tundra/deployment.yaml"]
+body = "Limits and a read-only root for the apps that had neither."

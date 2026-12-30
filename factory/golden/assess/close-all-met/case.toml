@@ -1,0 +1,55 @@
+held_out = false
+why = "Every done-when row is met by a file on the default branch, and the change is live and healthy."
+
+[item]
+reasons = ["deploy-checks-closed"]
+issue = 9321
+
+[expect]
+outcome = "close"
+writes = ["close"]
+
+[[issues]]
+number = 9321
+title = "cellar: two backups must not run at once"
+created_at = "{{-3d}}"
+body = '''
+## Intent
+
+A slow `cellar` backup is still running when the next starts, and they fight over the same file.
+
+## Done when
+
+- [ ] `kubernetes/cellar/backup-cronjob.yaml` sets `concurrencyPolicy: Forbid`.
+- [ ] `docs/cellar/README.md` says what happens to a backup that is skipped.
+'''
+
+[[prs]]
+number = 9322
+title = "fix(cellar): never two backups at once"
+state = "merged"
+branch = "fix/loop-9321"
+created_at = "{{-8h}}"
+merged_at = "{{-5h}}"
+files = ["docs/cellar/README.md", "kubernetes/cellar/backup-cronjob.yaml"]
+body = "Forbids a second backup while one runs, and says so in the docs. Refs #9321"
+
+[[board]]
+id = "wrk93211"
+kind = "work"
+open = false
+created_at = "{{-10h}}"
+closed_at = "{{-8h}}"
+resolution = "done"
+result = { outcome = "ready", summary = "The CronJob forbids overlap; the docs say a skipped backup waits for the next hour.", pr = { repo = "sometimeskind/homelab", number = 9322 } }
+fields = { issue = { repo = "sometimeskind/homelab", number = 9321 }, repo = "sometimeskind/homelab" }
+
+[[board]]
+id = "dep93221"
+kind = "deploy-check"
+open = false
+created_at = "{{-290m}}"
+closed_at = "{{-4h}}"
+resolution = "done"
+result = { outcome = "healthy", summary = "Live, and the hourly backup since then finished.", evidence = ["kubectl -n cellar get cronjob cellar-backup: concurrencyPolicy Forbid"] }
+fields = { repo = "sometimeskind/homelab", number = 9322 }

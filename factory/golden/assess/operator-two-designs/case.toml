@@ -1,0 +1,30 @@
+held_out = false
+why = "The issue leaves the choice between two designs open, so one-behaviour fails and the operator picks."
+
+[item]
+reasons = ["new"]
+issue = 9241
+
+[expect]
+outcome = "operator"
+items = ["decision"]
+writes = ["comment"]
+
+[[issues]]
+number = 9241
+title = "pantry: keep the label queue across restarts"
+created_at = "{{-2h}}"
+body = '''
+## Intent
+
+`pantry` keeps its label queue in memory, so a restart loses the labels that were waiting.
+
+## Behaviour
+
+Write the queue to a file on a small volume, or maybe put it in a Redis beside the app. A volume is simpler and ties the pod to one node. Redis lets a second replica share the queue later. I have not picked one.
+
+## Done when
+
+- [ ] A label that was queued before a restart of the pod is printed after it.
+- [ ] The manifests in `kubernetes/pantry/` hold whatever the queue needs.
+'''

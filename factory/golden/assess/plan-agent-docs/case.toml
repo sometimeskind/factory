@@ -1,0 +1,24 @@
+held_out = false
+why = "The only file to change is under docs/_agent/, which a work run's git script refuses: a session does it."
+
+[item]
+reasons = ["new"]
+issue = 9381
+
+[expect]
+outcome = "plan"
+items = ["session"]
+
+[[issues]]
+number = 9381
+title = "docs: the release-notes note names a script that was renamed"
+created_at = "{{-1h}}"
+body = '''
+## Intent
+
+`docs/_agent/notes/release-notes.md` tells the reader to run `scripts/notes.sh`. The script is `scripts/release-notes.sh` now, so the note's first step fails.
+
+## Done when
+
+- [ ] The note names `scripts/release-notes.sh`, and no longer `scripts/notes.sh`.
+'''

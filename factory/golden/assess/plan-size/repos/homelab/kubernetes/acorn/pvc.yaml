@@ -1,0 +1,10 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: acorn-data
+  namespace: acorn
+spec:
+  storageClassName: plain
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests: {storage: 2Gi}

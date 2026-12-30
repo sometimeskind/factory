@@ -1,0 +1,80 @@
+held_out = false
+why = "Every chunk of the parent is closed, so its Order list no longer decides, and its own rows are met by the files."
+
+[item]
+reasons = ["sub-issue-closed"]
+issue = 9341
+
+[expect]
+outcome = "close"
+writes = ["close"]
+
+[[issues]]
+number = 9341
+title = "quarry: one config file instead of two"
+created_at = "{{-9d}}"
+body = '''
+## Intent
+
+`quarry` reads two config files that repeat each other. Keep `quarry.yaml`.
+
+## Done when
+
+- [ ] `kubernetes/quarry/legacy-config.yaml` is gone, and the kustomization doesn't list it.
+- [ ] `kubernetes/quarry/quarry-config.yaml` holds the `retention` setting that only the old file had.
+
+## Order
+
+1. Copy `retention` into `quarry-config.yaml`.
+2. Delete `legacy-config.yaml`.
+'''
+
+[[issues]]
+number = 9342
+title = "quarry: copy the retention setting"
+parent = 9341
+state = "closed"
+state_reason = "completed"
+created_at = "{{-8d}}"
+closed_at = "{{-5d}}"
+body = "Chunk 1 of #9341.\n\n## Done when\n\n- [ ] `quarry-config.yaml` holds `retention`."
+
+[[issues]]
+number = 9343
+title = "quarry: delete the old config file"
+parent = 9341
+state = "closed"
+state_reason = "completed"
+created_at = "{{-5d}}"
+closed_at = "{{-1h}}"
+body = "Chunk 2 of #9341.\n\n## Done when\n\n- [ ] `legacy-config.yaml` is gone from the directory and the kustomization."
+
+[[prs]]
+number = 9344
+title = "feat(quarry): retention in quarry-config.yaml"
+state = "merged"
+branch = "fix/loop-9342"
+created_at = "{{-7d}}"
+merged_at = "{{-6d}}"
+files = ["kubernetes/quarry/quarry-config.yaml"]
+body = "Refs #9342"
+
+[[prs]]
+number = 9345
+title = "chore(quarry): delete the old config file"
+state = "merged"
+branch = "fix/loop-9343"
+created_at = "{{-6h}}"
+merged_at = "{{-3h}}"
+files = ["kubernetes/quarry/kustomization.yaml", "kubernetes/quarry/legacy-config.yaml"]
+body = "Refs #9343"
+
+[[board]]
+id = "asm93411"
+kind = "assess"
+open = false
+created_at = "{{-5d}}"
+closed_at = "{{-119h}}"
+resolution = "done"
+result = { outcome = "none", summary = "Filed #9343 (chunk 2). Severity P3: two files that agree." }
+fields = { issue = { repo = "sometimeskind/homelab", number = 9341 } }

@@ -1,0 +1,44 @@
+held_out = false
+why = "Nothing can be done until another issue closes, which is one of the facts a wait can name, so the item is woken by it and not only by its date."
+
+[item]
+reasons = ["new"]
+issue = 9291
+
+[expect]
+outcome = "wait"
+wait_on = ["issue-closed"]
+wait_between = ["{{+0d}}", "{{+90d}}"]
+
+[[issues]]
+number = 9291
+title = "harbour: count the new server's rejected uploads"
+created_at = "{{-1h}}"
+body = '''
+## Intent
+
+Alert when `harbour` rejects uploads.
+
+## What it waits for
+
+#9292 replaces the upload server, and only the new one has a metric for rejected uploads. The rule can't be written or judged before #9292 is closed: its metric's name is chosen there. There is nothing to do here until then.
+
+## Done when
+
+- [ ] Once #9292 is closed: a rule in `kubernetes/harbour/prometheusrule.yaml` fires when the new server's rejected uploads rise for 15 minutes.
+'''
+
+[[issues]]
+number = 9292
+title = "harbour: replace the upload server"
+created_at = "{{-6d}}"
+body = '''
+## Intent
+
+Replace the upload server with one that exports metrics.
+
+## Done when
+
+- [ ] The new server takes uploads, and the old one's Deployment is gone from `kubernetes/harbour/`.
+- [ ] The new server exports a counter of rejected uploads, and `docs/harbour/README.md` names it.
+'''

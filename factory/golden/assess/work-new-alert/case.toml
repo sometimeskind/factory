@@ -1,0 +1,33 @@
+held_out = false
+why = "A small, complete issue in one directory: every rubric check passes and the gate for work holds."
+
+[item]
+reasons = ["new"]
+issue = 9201
+
+[expect]
+outcome = "work"
+files = ["kubernetes/lantern/prometheusrule.yaml"]
+
+[[issues]]
+number = 9201
+title = "lantern: alert when no replica is available"
+created_at = "{{-1h}}"
+body = '''
+## Intent
+
+Know when `lantern` is down. Its rules cover the queue only, so an outage with an empty queue is silent.
+
+## Evidence
+
+`kubernetes/lantern/prometheusrule.yaml` has one alert, `LanternQueueStuck`.
+
+## Behaviour
+
+An alert `LanternDown`, severity `warning`, when the Deployment `lantern` has had no available replica for 10 minutes.
+
+## Done when
+
+- [ ] `LanternDown` is in `kubernetes/lantern/prometheusrule.yaml` with the condition above.
+- [ ] `scripts/check-prometheus-rules.sh` passes in CI.
+'''

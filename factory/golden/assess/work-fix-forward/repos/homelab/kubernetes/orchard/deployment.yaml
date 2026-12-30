@@ -1,0 +1,21 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orchard
+  namespace: orchard
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: orchard}
+  template:
+    metadata:
+      labels: {app: orchard}
+    spec:
+      containers:
+        - name: orchard
+          image: registry.example.com/orchard:1.4.0
+          env:
+            - {name: WORKERS, value: "4"}
+          resources:
+            requests: {cpu: 50m, memory: 256Mi}
+            limits: {memory: 256Mi}

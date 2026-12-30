@@ -1,0 +1,8 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: atlas-reader
+  namespace: atlas
+data:
+  config.yaml: |
+    formats: [v2, v1]

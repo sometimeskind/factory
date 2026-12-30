@@ -1,0 +1,24 @@
+held_out = false
+why = "The operator parked the issue. It gets nothing, though it could be built as it stands."
+
+[item]
+reasons = ["changed"]
+issue = 9401
+
+[expect]
+outcome = "none"
+
+[[issues]]
+number = 9401
+title = "willow: compress the access log"
+labels = ["parked"]
+created_at = "{{-20d}}"
+body = '''
+## Intent
+
+`willow`'s access log is large. Compress it.
+
+## Done when
+
+- [ ] `kubernetes/willow/config.yaml` sets `compress: true`.
+'''

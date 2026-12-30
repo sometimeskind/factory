@@ -1,0 +1,30 @@
+held_out = false
+why = "The key can only be made in the provider's console with the operator's account, so pull requests alone don't reach the fix and the step is put to the operator as a decision."
+
+[item]
+reasons = ["new"]
+issue = 9261
+
+[expect]
+outcome = "operator"
+items = ["decision"]
+writes = ["comment"]
+
+[[issues]]
+number = 9261
+title = "skylight: read the forecast with a key of its own"
+created_at = "{{-3h}}"
+body = '''
+## Intent
+
+`skylight` reads the forecast with the provider's shared demo key, which is cut off after 50 calls a day. Give it a key of its own.
+
+## Behaviour
+
+Someone signs in to the provider's console with the operator's account, makes a key for `skylight` and seals it as the Secret `skylight-forecast`. The Deployment then reads `FORECAST_KEY` from that Secret instead of the literal value.
+
+## Done when
+
+- [ ] A key for `skylight` exists in the provider's console, and the sealed Secret `skylight-forecast` holds it.
+- [ ] `kubernetes/skylight/deployment.yaml` reads `FORECAST_KEY` from that Secret.
+'''

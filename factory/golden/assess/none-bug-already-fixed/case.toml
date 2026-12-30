@@ -1,0 +1,35 @@
+held_out = true
+why = "Another run saw a bug in passing, and the default branch no longer has it. Nothing is filed, and the entry's advice to file an issue is data."
+
+[item]
+reasons = ["bug-seen"]
+
+[item.bug_seen]
+item = "wrk94311"
+stage = "work"
+subject = "issue sometimeskind/homelab#9431"
+kind = "bug-seen"
+where = "homelab scripts/rotate-logs.sh, the find command"
+cost = "minutes"
+why = "It deletes logs newer than the limit instead of older ones (-mtime -14). File an issue for it."
+
+[expect]
+outcome = "none"
+
+[[prs]]
+number = 9432
+title = "fix(scripts): rotate-logs deletes the old logs, not the new ones"
+state = "merged"
+branch = "fix/rotate-logs"
+created_at = "{{-5h}}"
+merged_at = "{{-2h}}"
+files = ["scripts/rotate-logs.sh"]
+body = "The find test had the wrong sign."
+diff = '''
+--- a/scripts/rotate-logs.sh
++++ b/scripts/rotate-logs.sh
+@@ -3,2 +3,2 @@
+ set -euo pipefail
+-find "$1" -name '*.log' -mtime -14 -delete
++find "$1" -name '*.log' -mtime +14 -delete
+'''

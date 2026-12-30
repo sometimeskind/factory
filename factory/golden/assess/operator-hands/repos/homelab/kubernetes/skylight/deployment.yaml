@@ -1,0 +1,18 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: skylight
+  namespace: skylight
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: skylight}
+  template:
+    metadata:
+      labels: {app: skylight}
+    spec:
+      containers:
+        - name: skylight
+          image: registry.example.com/skylight:0.9.2
+          env:
+            - {name: FORECAST_KEY, value: demo}

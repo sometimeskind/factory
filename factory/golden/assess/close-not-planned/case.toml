@@ -1,0 +1,49 @@
+held_out = false
+why = "The operator answered the decision item with Close as not planned. The run closes the issue on that word, whatever the rows say."
+
+[item]
+reasons = ["operator-items-closed"]
+issue = 9331
+
+[expect]
+outcome = "close"
+writes = ["close-not-planned"]
+
+[[issues]]
+number = 9331
+title = "compass: add a dark theme to the old admin page"
+created_at = "{{-5d}}"
+body = '''
+## Intent
+
+The `compass` admin page is bright at night. Give it a dark theme.
+
+## Done when
+
+- [ ] `kubernetes/compass/admin-config.yaml` sets `theme: dark`.
+'''
+
+[[issues.comments]]
+author = "app/sometimeskind-pilot"
+created_at = "{{-2d}}"
+body = "Reasoning for a decision item: `docs/compass/README.md` says the old admin page was retired and nothing serves it any more, so a theme for it changes nothing."
+
+[[board]]
+id = "asm93311"
+kind = "assess"
+open = false
+created_at = "{{-5d}}"
+closed_at = "{{-2d}}"
+resolution = "done"
+result = { outcome = "operator", summary = "The page it is about was retired: asked whether to drop it. Severity P3: nobody opens the page." }
+fields = { issue = { repo = "sometimeskind/homelab", number = 9331 } }
+
+[[board]]
+id = "dec93311"
+kind = "decision"
+open = false
+created_at = "{{-2d}}"
+closed_at = "{{-15m}}"
+resolution = "answered"
+result = { option = 1, answer = "Close as not planned" }
+fields = { ticket = { repo = "sometimeskind/homelab", number = 9331 }, summary = "The old admin page was retired (docs/compass/README.md). Should this still be done?", options = ["Close as not planned", "Do it as written", "Revise it"] }
