@@ -201,7 +201,7 @@ class Action:
     # "hold-nudge" (an urgent item: a repo's bumps held for a week, under its `item_key`). A close: "supersede" (the fact went away) or "done" (it came about: a
     # pr-approve, pr-merge or merge item).
     # "verdict": a commit status on a PR's head, written to GitHub by verdicts.py, not here.
-    # "bot-rebase": a dependency bot asked to rebase its red PR onto a moved base (#3539),
+    # "bot-rebase": Renovate asked to rebase its red PR onto a moved base (#3539),
     # written to GitHub by pull_requests.ask_rebases, not here; its `item` has the PR's
     # `author` and the `base_sha` it was decided at.
     # "tripwire": a verdict nothing on the board accounts for: the pause and an urgent decision.

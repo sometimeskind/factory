@@ -2,8 +2,8 @@
 and writes five things there: the verdict, a commit status (`write_verdict`, for verdicts.py),
 the operator's review request on a PR that gets a `pr-approve` item (`request_review`, for
 pull_requests.py), a re-run of a failed workflow run's failed jobs (`rerun_failed_jobs`, for
-pull_requests.py, #3416: the App needs actions: write), a dependency bot's rebase asked for
-on its red PR (`ask_rebase`, for pull_requests.py, #3539: pull requests write), and a
+pull_requests.py, #3416: the App needs actions: write), Renovate's rebase asked for on its
+red PR (`ask_rebase`, for pull_requests.py, #3539: pull requests write), and a
 merge (`merge`, for merge.py, which reads the one PR again first: `pull_request`).
 
 A full read of a repo is one GraphQL query a page, which costs rate-limit points. So between
@@ -187,11 +187,10 @@ MERGED_PAGES = 10
 # theirs have their diff read for the digest-only rule (verdicts.mechanical).
 RENOVATE, DEPENDABOT = "app/renovate", "app/dependabot"
 DEPENDENCY_AUTHORS = frozenset({RENOVATE, DEPENDABOT})
-# How each bot is asked to rebase its PR (`ask_rebase`, #3539): Renovate's rebase box
-# in its PR body, ticked; Dependabot's command, as a comment.
+# How Renovate is asked to rebase its PR (`ask_rebase`, #3539): the rebase box in its PR
+# body, ticked.
 _REBASE_BOX = re.compile(r"\[ \](\s*<!-- rebase-check -->)")
 _REBASE_TICKED = re.compile(r"\[[xX]\]\s*<!-- rebase-check -->")
-DEPENDABOT_REBASE = "@dependabot rebase"
 # An image digest pinned on a reference, the one value a digest-only line may change.
 _DIGEST = re.compile(r"@sha256:[0-9a-f]{64}")
 # The same with the reference it is pinned on: what stands before the `@` in a manifest.
@@ -1355,16 +1354,13 @@ class GitHub:
             self.rest_calls += 1
 
     def ask_rebase(self, repo: str, number: int, author: str) -> bool:
-        """Ask the bot that opened the PR to rebase it, as whoever `gh` is (on pilot the App,
-        with pull requests write; #3539). Dependabot: the comment `@dependabot rebase`.
-        Renovate: the rebase box in the PR body ticked, in the body as GitHub has it now, so
-        nothing Renovate wrote since the read is lost; a box already ticked is left as it is
-        (Renovate has not acted on it yet). False when Renovate's body has no box to tick;
-        raises with GitHub's message when a request fails, or for another author."""
-        if author == DEPENDABOT:
-            args = ["api", "-X", "POST", f"repos/{repo}/issues/{number}/comments", "-f", f"body={DEPENDABOT_REBASE}"]
-            self._rest(args, f"{repo}#{number} rebase comment")
-            return True
+        """Ask Renovate to rebase its PR, as whoever `gh` is (on pilot the App, with pull
+        requests write; #3539): the rebase box in the PR body ticked, in the body as GitHub
+        has it now, so nothing Renovate wrote since the read is lost; a box already ticked is
+        left as it is (Renovate has not acted on it yet). False when the body has no box to
+        tick; raises with GitHub's message when a request fails, and with no request sent for
+        any other author. Dependabot is one of those: it takes its rebase command only from
+        someone with push access, and answers the App's with a refusal (homelab#4773)."""
         if author != RENOVATE:
             raise GitHubError(f"{repo}#{number} rebase: no way to ask {author or 'no author'}")
         done = self._rest(["api", f"repos/{repo}/pulls/{number}"], f"{repo}#{number} body")

@@ -52,13 +52,15 @@ The rules (docs/how-it-works.md, "Rules that hold across the stages"; docs/READM
   review's block. No continuation item: no stage owns the bot's branch. A head red for
   `RED_CI` (24 hours, from the earliest failure on it now) gets one `assess` item on the PR,
   its note naming the head; a new head starts the clock again. **The rebase** (#3539): such
-  a head, without a conflict (`CONFLICTING` or `UNKNOWN`), whose base moved since its
-  failing checks began (`PullRequest.base_moved`: a fix that landed since is in none of
-  them, and a bot rebases only on a conflict), gets a `bot-rebase` action once a base SHA:
-  `ask_rebases` ticks Renovate's rebase box or comments `@dependabot rebase`, and keeps the
-  base it asked at by PR in `REBASES_FILE` (`asked_rebases`, passed back as `rebased`). No
-  item and no run; the assess item and its clock are as before, and the rebase's new head
-  starts the clock again. **The hold**: no bump merges
+  a head of Renovate's, without a conflict (`CONFLICTING` or `UNKNOWN`), whose base moved
+  since its failing checks began (`PullRequest.base_moved`: a fix that landed since is in
+  none of them, and a bot rebases only on a conflict), gets a `bot-rebase` action once a base
+  SHA: `ask_rebases` ticks Renovate's rebase box, and keeps the base it asked at by PR in
+  `REBASES_FILE` (`asked_rebases`, passed back as `rebased`). No item and no run; the assess
+  item and its clock are as before, and the rebase's new head starts the clock again.
+  Dependabot is not asked (homelab#4773): it takes the command only from someone with push
+  access, which the App has not, so its PR's red-CI note says that the factory cannot ask
+  (`_red_ci_note`). **The hold**: no bump merges
   in a repo while the issue assess filed for an unhealthy bump there is open, unless it
   carries `hold-lifted` (`dependencies.holds`), nor while a merged bump's assess item is open;
   its bumps are still reviewed (#4038).
@@ -220,8 +222,10 @@ from .config import ChainImage, Config, Repo
 from .github import (
     BUILD_FAILED,
     BUILT,
+    DEPENDABOT,
     DEPENDENCY_AUTHORS,
     NO_BUILD,
+    RENOVATE,
     Issue,
     PullRequest,
 )
@@ -250,8 +254,8 @@ SETTLED = ("done", "rejected")
 # A dependency PR whose head stays red this long gets an assess item on the PR (#3001,
 # "Dependency and bot PRs"): the clock is per head, so a rebase starts it again.
 RED_CI = timedelta(hours=24)
-# The action that asks a dependency bot to rebase its red PR onto a moved base (#3539), and
-# the state file beside the tick's others that keeps the base SHA each PR was asked at.
+# The action that asks Renovate to rebase its red PR onto a moved base (#3539), and the state
+# file beside the tick's others that keeps the base SHA each PR was asked at.
 BOT_REBASE = "bot-rebase"
 REBASES_FILE = "bot-rebases.json"
 # A repo's hold after an unhealthy bump: once its issue has been open this long, the operator
@@ -522,9 +526,13 @@ def _urgent(pr: PullRequest, urgent_issues: frozenset[tuple[str, int]], urgent_w
 
 def _red_ci_note(pr: PullRequest) -> str:
     """The red-CI assess item's note: the head it is about, and since when it is red. The
-    head's first 12 characters in it settle that head: one item a head."""
+    head's first 12 characters in it settle that head: one item a head. A Dependabot PR's
+    also says that no rebase is coming from the factory (`_rebase`, homelab#4773)."""
     assert pr.failed_since is not None
-    return f"Red CI on {pr.head_sha[:12]} since {pr.failed_since:%Y-%m-%d %H:%M} UTC: read the failing checks."
+    note = f"Red CI on {pr.head_sha[:12]} since {pr.failed_since:%Y-%m-%d %H:%M} UTC: read the failing checks."
+    if pr.author == DEPENDABOT:
+        note += " Dependabot takes a rebase command only from someone with push access, so the factory cannot ask Dependabot to rebase it."
+    return note
 
 
 def _red_for_a_day(pr: PullRequest, now: datetime | None) -> bool:
@@ -543,11 +551,13 @@ def _red_ci(pr: PullRequest, items: list[dict[str, Any]], now: datetime | None) 
 
 
 def _rebase(pr: PullRequest, now: datetime | None, rebased: Mapping[tuple[str, int], str]) -> bool:
-    """A ready dependency PR is asked to rebase (#3539): red for `RED_CI`, no conflict nor
+    """A ready Renovate PR is asked to rebase (#3539): red for `RED_CI`, no conflict nor
     one GitHub has not computed yet, its base moved since its failing checks began, and not
-    asked before at the base's tip now (`rebased`, the base SHA each PR was asked at)."""
+    asked before at the base's tip now (`rebased`, the base SHA each PR was asked at). Never
+    Dependabot's: it refuses the App's command (homelab#4773)."""
     return (
-        _red_for_a_day(pr, now)
+        pr.author == RENOVATE
+        and _red_for_a_day(pr, now)
         and not pr.conflicting
         and not pr.conflict_unknown
         and pr.base_moved
@@ -1314,7 +1324,7 @@ def _bot_writes(
     once for a bump an interactive session merges; else nothing while it conflicts (the bot
     rebases it); a `decision` (`reverted-version`, once a revert) and nothing else while
     it puts back a version a recent revert took out and the operator hasn't approved it; a
-    `bot-rebase` action when a red head's base moved (`_rebase`, #3539), beside the rest; a `review` item when it may start and is neither digest-only nor
+    `bot-rebase` action when a red Renovate head's base moved (`_rebase`, #3539), beside the rest; a `review` item when it may start and is neither digest-only nor
     approved by the operator on its head (#3737); a `pr-approve`
     item when its head needs the operator (`_bot_approval`), as soon as a review closed on it
     or, digest-only, when it may start (#4038: no lane), except that a head the review
@@ -1420,7 +1430,7 @@ def _decide_open(
     and merge items are written urgent (`_urgent`). `rerunning`: the heads this pass runs
     again (`reruns`), whose failed check gets no continuation yet. `answered`: the decisions
     this pass read (`read_decisions`), by ID. `fixing`: the PRs whose fix's issue is open
-    (`dependencies.fixing`, #3458). `rebased`: the base SHA each dependency PR was last asked
+    (`dependencies.fixing`, #3458). `rebased`: the base SHA each Renovate PR was last asked
     to rebase at (`asked_rebases`)."""
     answered = answered or {}
 
@@ -1884,7 +1894,7 @@ def asked_rebases(path: Path) -> dict[tuple[str, int], str]:
     """The base SHA each dependency PR was last asked to rebase at (#3539), from the tick's
     state file `REBASES_FILE`, `{"<repo>#<number>": "<base SHA>"}`. A file that is missing or
     can't be read is none: a PR may then be asked once more at the same base, which a ticked
-    box answers by itself and Dependabot by rebasing again."""
+    box answers by itself."""
     try:
         found = json.loads(path.read_text())
     except (OSError, ValueError):
@@ -1905,8 +1915,8 @@ def ask_rebases(
     *,
     write: bool,
 ) -> tuple[int, list[str]]:
-    """Ask the bot of each PR this pass decided a `bot-rebase` for to rebase it (#3539):
-    `ask_rebase`, as the App. Returns how many were asked and the errors; one refused request
+    """Ask the bot of each PR this pass decided a `bot-rebase` for to rebase it (#3539;
+    Renovate alone, `_rebase`): `ask_rebase`, as the App. Returns how many were asked and the errors; one refused request
     does not stop the rest. Each one tried is kept in `path` at the base SHA it was decided
     at, refused or not, so a request GitHub refuses is not sent again every tick: the next
     move of the base asks again. Renovate's body with no box to tick is an error once, for
