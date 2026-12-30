@@ -607,6 +607,19 @@ def test_the_orphaned_limit_decision_is_written_under_its_key(tmp_path, capsys):
     assert status == 0 and board.operator_writes == [] and board.closes == []
 
 
+def test_an_edited_parent_is_assessed_past_an_item_dropped_without_a_run(tmp_path):
+    """homelab#4755: `list_assessments` answers the dropped item, `list_pipeline_items` the run before it too."""
+    before = issue(101, body="## Order\n\n1. One.\n", sub_issues=[f"{HOMELAB}#102"])
+    after = dataclasses.replace(before, body=before.body + "2. Two.\n")
+    ran = assess_item(101, is_open=False, input_hash=issue_hash(before, "parked"), closed_at=NOW - timedelta(days=6))
+    dropped = assess_item(101, item_id="drop0001", is_open=False, reasons=["operator-items-closed"]) | {"resolution": "superseded"}
+    chunk = assess_item(102, item_id="ass00102", is_open=False, input_hash=issue_hash(issue(102), "parked"))
+    for found, reasons in ((after, [["changed"]]), (before, [])):
+        board = FakeBoard(pipeline=[ran, dropped, chunk], assessments=[dropped, chunk])
+        status, _ = run("write", board, tmp_path, issues=[found, issue(102)])
+        assert status == 0 and [write[2] for write in board.writes] == reasons
+
+
 def test_an_open_pr_nothing_moves_is_assessed_and_holds_its_issue_no_longer(tmp_path, capsys):
     """homelab#3662, on homelab#3561's facts: a continuation gave up on the head, and nothing followed."""
     old = NOW - timedelta(days=3)
