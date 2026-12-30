@@ -687,9 +687,27 @@ def test_a_red_renovate_bump_whose_base_moved_is_asked_to_rebase_beside_its_asse
     assert found[0].item == {"author": "app/renovate", "base_sha": BASE} and found[0].head == HEAD
 
 
-def test_a_red_dependabot_bump_whose_base_moved_is_asked_too():
-    (action,) = rebases([red_bump(author="app/dependabot", head_ref="dependabot/made-up-1.2.4")], cfg=BOTH_BOTS)
-    assert action.item == {"author": "app/dependabot", "base_sha": BASE}
+def test_a_red_dependabot_bump_whose_base_moved_is_not_asked_and_the_same_renovate_one_is():
+    # homelab#4773: Dependabot refuses the App's command, so the factory has no way to ask it.
+    assert rebases([red_bump(author="app/dependabot", head_ref="dependabot/made-up-1.2.4")], cfg=BOTH_BOTS) == []
+    (action,) = rebases([red_bump()], cfg=BOTH_BOTS)
+    assert action.item == {"author": "app/renovate", "base_sha": BASE}
+
+
+def test_a_red_dependabot_bumps_note_says_the_factory_cannot_ask_for_its_rebase():
+    said = "the factory cannot ask Dependabot to rebase it"
+    dependabot = red_bump(author="app/dependabot", head_ref="dependabot/made-up-1.2.4")
+    (action,) = red_ci(decide([dependabot], [], OWNERS, BOTH_BOTS, now=NOW))
+    note = action.item["note"]
+    assert said in note and "push access" in note and HEAD[:12] in note
+    # The head in it still settles that head: one item a head.
+    written = {
+        "id": "ass00012", "kind": "assess", "subject": f"pr {HOMELAB}#12", "open": False, "resolution": "done",
+        "fields": {"kind": "assess", "issue": None, "pr": {"repo": HOMELAB, "number": 12}, "note": note},
+    }
+    assert red_ci(decide([dependabot], [written], OWNERS, BOTH_BOTS, now=NOW)) == []
+    (renovate,) = red_ci(decide([red_bump()], [], OWNERS, BOTH_BOTS, now=NOW))
+    assert said not in renovate.item["note"] and "push access" not in renovate.item["note"]
 
 
 def test_the_rebase_does_not_wait_on_the_assess_item():

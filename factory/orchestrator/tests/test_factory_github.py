@@ -1782,20 +1782,17 @@ def test_a_box_already_ticked_is_left_and_a_body_without_one_says_so(tmp_path):
     assert len(gh.calls) == 1
 
 
-def test_dependabot_is_asked_with_its_command_as_a_comment(tmp_path):
-    gh = RebaseGh()
-    assert GitHub(tmp_path / "cache.json", gh).ask_rebase(HOMELAB, 12, "app/dependabot") is True
-    assert gh.calls == [["api", "-X", "POST", f"repos/{HOMELAB}/issues/12/comments", "-f", "body=@dependabot rebase"]]
-
-
-def test_a_refused_rebase_raises_and_no_other_author_is_asked(tmp_path):
-    with pytest.raises(GitHubError, match=f"{HOMELAB}#12 rebase comment: .*HTTP 403"):
-        GitHub(tmp_path / "a.json", RebaseGh(fail="gh: HTTP 403")).ask_rebase(HOMELAB, 12, "app/dependabot")
+def test_a_refused_rebase_raises(tmp_path):
     with pytest.raises(GitHubError, match=f"{HOMELAB}#12 body: .*HTTP 502"):
-        GitHub(tmp_path / "b.json", RebaseGh(fail="gh: HTTP 502")).ask_rebase(HOMELAB, 12, "app/renovate")
+        GitHub(tmp_path / "cache.json", RebaseGh(fail="gh: HTTP 502")).ask_rebase(HOMELAB, 12, "app/renovate")
+
+
+# Dependabot refuses the App's command (homelab#4773), so it gets no comment.
+@pytest.mark.parametrize("author", ["app/dependabot", "sometimeskind"])
+def test_no_author_but_renovate_is_asked(tmp_path, author):
     gh = RebaseGh()
     with pytest.raises(GitHubError, match="no way to ask"):
-        GitHub(tmp_path / "c.json", gh).ask_rebase(HOMELAB, 12, "sometimeskind")
+        GitHub(tmp_path / "cache.json", gh).ask_rebase(HOMELAB, 12, author)
     assert gh.calls == []
 
 
