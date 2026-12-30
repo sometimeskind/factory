@@ -1,6 +1,6 @@
 {
   "board": {
-    "commit": "fbf9d3a1cfb814282818b936c773a09b9b327c2b",
+    "commit": "48d7cdcf4c15f761993ef189b2e9c6eb46fba92e",
     "pydantic": "2.14.4",
     "repo": "sometimeskind/factory-board"
   },
