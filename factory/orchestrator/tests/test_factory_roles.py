@@ -1079,6 +1079,20 @@ def test_a_factory_merge_is_judged_on_silhouette_and_any_other_at_home():
     assert "Never judge by the home cluster instead" in section
 
 
+def test_the_terraform_part_of_a_factory_merge_is_dated_from_the_operator_s_done():
+    """homelab#4837: the role gave the `infra/silhouette/` part no date, so each run picked one.
+    It is dated from the Done of its apply item, or from the merge without one; whether it is
+    live is still looked for on silhouette."""
+    text = (DEFINITION / "roles" / "deploy-check" / "AGENTS.md").read_text()
+    have = " ".join(text.split("## What you have", 1)[1].split("\n## ", 1)[0].split())
+    entry = have.split("`operator_done`, beside `fields`", 1)[1].split("The item of a digest pull request", 1)[0]
+    assert "`silhouette`" in entry
+    section = " ".join(text.split("\n## A factory merge: silhouette, not the home cluster\n", 1)[1].split("\n## ", 1)[0].split())
+    part = section.split("- **`infra/silhouette/`.**", 1)[1].split("- **Is it healthy**", 1)[0]
+    assert "from the `done_at` of the `silhouette` entry in `operator_done`, or from the merge when there is none" in part
+    assert "look for what the change shows on silhouette" in part
+
+
 def test_review_agy_settings_match_the_shadow_allowlist_and_disable_auto_mode():
     """homelab#3410: the review role's agy settings pin default/request-review mode (never
     `auto`, which auto-approves workspace edits and sandboxed/safe commands), deny MCP, web
