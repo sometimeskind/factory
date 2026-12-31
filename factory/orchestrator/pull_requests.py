@@ -156,8 +156,8 @@ The rules (docs/how-it-works.md, "Rules that hold across the stages"; docs/READM
   runs from an installed copy (`installed_paths`, less `not_installed`) gets one `manual`
   item for the operator to run the bootstrap again, and its deploy-check waits on it
   (`_bootstrap_items`, homelab#4818). The run of a check that waited on a `hand_applied`
-  module's item or the bootstrap's gets the time of each Done in `item.json`
-  (`operator_dones`, homelab#4833). A merged bump whose `session` item
+  module's item, the bootstrap's or `silhouette`'s gets the time of each Done in `item.json`
+  (`operator_dones`, homelab#4833, homelab#4837). A merged bump whose `session` item
   is open waits on that item too, by its ID (`after`, #3738). A dependency PR's deploy check
   names the repo's bumps merged before it whose own check is still open (`alongside`,
   #3413): the runner hands them to the run, which attributes a fault to any of them.
@@ -285,6 +285,9 @@ MANUAL = "manual"
 BOOTSTRAP_KEY = re.compile(r"bootstrap:([^:/#]+):(\d+)")
 # What a deploy check's run is told that item's Done made live (`operator_dones`, homelab#4833).
 PILOT = "pilot"
+# The module of this repo's own Terraform, `infra/silhouette/` (`cluster_applied` in factory.toml),
+# whose Done the run is told too (homelab#4837). Only a merge here has an apply item for it.
+SILHOUETTE = "silhouette"
 # The working rooms' part of what the bootstrap installs: their images are built on pilot, by a
 # step of their own.
 ROOMS = "ucore/rooms/"
@@ -302,7 +305,7 @@ SILHOUETTE_SYNC = (
     "the apply alone leaves existing objects as they are."
 )
 # The manifest sync an apply item's summary names, by module; no other module's names one.
-MANIFEST_SYNCS = {"talos": TALOS_SYNC, "silhouette": SILHOUETTE_SYNC}
+MANIFEST_SYNCS = {"talos": TALOS_SYNC, SILHOUETTE: SILHOUETTE_SYNC}
 # The operator's `session` item for a bump an interactive session merges (`_session_item`): it
 # names its PR by its key alone. Open on a merged bump, the change is not rolled out yet
 # (#3738): the bump holds no turn, and its deploy check waits on the item.
@@ -851,17 +854,20 @@ async def answered_decision(board: ItemReader, pipeline_items: list[dict[str, An
 async def operator_dones(board: ItemReader, pipeline_items: list[dict[str, Any]], item: dict[str, Any]) -> list[dict[str, str]]:
     """When the operator marked Done each item whose Done made a part of a deploy check's merge
     live (homelab#4833), for its run's `item.json` (`operator_done`), the earliest first: `part`,
-    a module the check names in `hand_applied` or `pilot` for the bootstrap's item, and `done_at`
-    in UTC. Found by the keys the reconciler wrote them under. A `cluster_applied` module's is not
-    given: the run looks for that change itself. One still open in the pass's read was closed
-    since, or the check could not start: it is read again with `get_item`, and a read that fails
-    raises, so the start is released. An item that aged out of the lookback, or was closed any
-    other way, gives none: the role then dates the part from the merge."""
+    a module the check names in `hand_applied`, `pilot` for the bootstrap's item or `silhouette`
+    for its Terraform's, and `done_at` in UTC. Found by the keys the reconciler wrote them under.
+    The check does not name `silhouette`, a `cluster_applied` module: the run looks for that
+    change itself, and only dates it from the Done (homelab#4837). The home cluster's `talos` is
+    not given. One still open in the pass's read was closed since, or the check could not start:
+    it is read again with `get_item`, and a read that fails raises, so the start is released. An
+    item that aged out of the lookback, or was closed any other way, gives none: the role then
+    dates the part from the merge."""
     fields = item.get("fields") or {}
     repo, number = fields.get("repo"), fields.get("number")
     if item.get("kind") != "deploy-check" or not isinstance(repo, str) or type(number) is not int:
         return []
-    parts = {_apply_key(repo, number, module): ("terraform-apply", module) for module in fields.get("hand_applied") or ()}
+    modules = (*(fields.get("hand_applied") or ()), SILHOUETTE)
+    parts = {_apply_key(repo, number, module): ("terraform-apply", module) for module in modules}
     parts[_bootstrap_key(repo, number)] = (MANUAL, PILOT)
     found: dict[str, datetime] = {}
     for listed in pipeline_items:

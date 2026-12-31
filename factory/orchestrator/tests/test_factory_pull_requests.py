@@ -1099,7 +1099,7 @@ def test_the_keys_the_reconciler_writes_are_the_ones_the_dones_are_found_by():
     [
         waited_on("apply:homelab:13:hetzner"),
         waited_on("bootstrap:music-pipeline:12"),
-        # The cluster shows talos's change, so the check doesn't name the module.
+        # The home cluster shows talos's change: the run dates it from what it sees there.
         waited_on("apply:homelab:12:talos"),
         waited_on("apply:homelab:12:hetzner", resolution="rejected"),
         waited_on("apply:homelab:12:hetzner", closed_at=None),
@@ -1141,6 +1141,16 @@ def test_a_merge_of_silhouettes_terraform_gets_its_apply_item_and_a_deploy_check
     assert apply["ticket"] == {"repo": HOMELAB, "number": 101} and "infra/silhouette/" in apply["expected_plan"]
     # silhouette shows the change, so the run still looks for it: the module is not named.
     assert "hand_applied" not in action.item
+
+
+def test_a_check_that_waited_on_silhouettes_apply_gets_the_time_it_was_marked_done():
+    # homelab#4837: the check names no module, so the item is found by its key alone.
+    action = one([merged(repo=FACTORY, files=("infra/silhouette/cluster.tf",))], cfg=COMMITTED)
+    ((key, _),) = action.after_items
+    check = pr_item("deploy-check", repo=FACTORY, merge_sha=MERGE, issues=[])
+    assert "hand_applied" not in check["fields"]
+    found = asyncio.run(pull_requests.operator_dones(FakeBoard(), [waited_on(key)], check))
+    assert found == [{"part": "silhouette", "done_at": DONE_AT}]
 
 
 @pytest.mark.parametrize("path", ["infra/silhouette/cilium-values.yaml", "infra/silhouette/bootstrap.tf"])

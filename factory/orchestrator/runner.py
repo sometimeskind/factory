@@ -1407,7 +1407,7 @@ class SystemdRunner:
             # names them beside its own PR (#3413). The board's item is left as it answered.
             item = {**item, "alongside": list(run.alongside)}
         if stage == "deploy-check" and run.operator_done:
-            # What the run dates the parts from that it can't see go live (homelab#4833).
+            # What the run dates the parts from that the operator made live (homelab#4833).
             item = {**item, "operator_done": list(run.operator_done)}
         if stage == "review" and run.decision is not None:
             # The operator's answer the review follows (#3746): what the earlier review asked,
