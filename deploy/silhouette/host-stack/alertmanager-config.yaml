@@ -1,0 +1,52 @@
+# Where silhouette's alerts go (homelab#4845): the home cluster's Pushover routes and its heartbeat.
+# kustomization.yaml makes a ConfigMap of it, so a change rolls the Alertmanager. The credentials are
+# files of two optional Secrets (README.md, "Sealing its two Secrets").
+global:
+  resolve_timeout: 5m
+route:
+  group_by: ["alertname", "namespace"]
+  group_wait: 30s
+  group_interval: 5m
+  # A year: an alert is sent once when it fires and once when it resolves. Holds only while
+  # --data.retention in alertmanager.yaml is longer.
+  repeat_interval: 8760h
+  # What no route below matches is in the UI only.
+  receiver: "null"
+  routes:
+  # Every 3 minutes. It looks once a group_interval whether repeat_interval has passed since the last
+  # send was done, a moment after the minute: a repeat_interval of 3m would send every 4 minutes.
+  - matchers:
+    - alertname = "Watchdog"
+    receiver: heartbeat
+    group_interval: 1m
+    repeat_interval: 2m30s
+  - matchers:
+    - severity = "critical"
+    receiver: pushover-critical
+  - matchers:
+    - severity = "warning"
+    - push = "true"
+    receiver: pushover-warning
+receivers:
+- name: "null"
+- name: heartbeat
+  webhook_configs:
+  - url_file: /etc/alertmanager/secrets/alertmanager-heartbeat-url/url
+    send_resolved: false
+# Priority 1 is Pushover's high, 0 its normal. A resolve is sent at -1, without a sound.
+- name: pushover-critical
+  pushover_configs:
+  - user_key_file: /etc/alertmanager/secrets/pushover-credentials/user_key
+    token_file: /etc/alertmanager/secrets/pushover-credentials/token
+    title: '{{ if eq .Status "resolved" }}[RESOLVED] {{ end }}silhouette: {{ .CommonLabels.alertname }}'
+    message: "{{ range .Alerts }}{{ .Annotations.summary }}\n{{ end }}"
+    priority: '{{ if eq .Status "firing" }}1{{ else }}-1{{ end }}'
+    send_resolved: true
+- name: pushover-warning
+  pushover_configs:
+  - user_key_file: /etc/alertmanager/secrets/pushover-credentials/user_key
+    token_file: /etc/alertmanager/secrets/pushover-credentials/token
+    title: '{{ if eq .Status "resolved" }}[RESOLVED] {{ end }}silhouette: {{ .CommonLabels.alertname }}'
+    message: "{{ range .Alerts }}{{ .Annotations.summary }}\n{{ end }}"
+    priority: '{{ if eq .Status "firing" }}0{{ else }}-1{{ end }}'
+    send_resolved: true

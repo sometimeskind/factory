@@ -1,9 +1,9 @@
 # silhouette's alert rules (homelab#4840), in the Prometheus rule file format. Nothing evaluates
-# them yet: vmalert and the Alertmanager are later chunks of homelab#4754. The promtool tests are in
-# rules.test.yaml, which `pytest factory` runs.
+# them yet: vmalert is a later chunk of homelab#4754. The promtool tests are in rules.test.yaml, which
+# `pytest factory` runs.
 #
-# Labels follow the home cluster's routing: `severity: critical` pages, and a `severity: warning`
-# reaches the phone only with `push: "true"`.
+# Labels follow the routes in alertmanager-config.yaml: `severity: critical` pages, and a
+# `severity: warning` reaches the phone only with `push: "true"`.
 groups:
 - name: heartbeat
   rules:

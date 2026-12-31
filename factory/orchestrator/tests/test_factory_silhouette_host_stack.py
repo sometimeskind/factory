@@ -3,14 +3,25 @@ deploy/silhouette/host-stack/. Images are pinned and Dependabot reads them, each
 retention and a disk bound, every container a memory limit, the data is on local-path claims,
 what is scraped exists and may be read, and nothing is exposed or secret.
 
-homelab#4840: its alert rules pass promtool, and each has a severity and a test of both its states."""
+homelab#4840: its alert rules pass promtool, and each has a severity and a test of both its states.
+
+homelab#4845: its Alertmanager's routes, asked of the real amtool, and the real Alertmanager started
+without its two Secrets, which it reads when it sends."""
 
 import hashlib
+import http.server
+import json
 import os
 import platform
+import queue
 import re
+import socket
 import subprocess
 import tarfile
+import threading
+import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 import pytest
@@ -23,6 +34,12 @@ LOGS_PLUGIN = "victoriametrics-logs-datasource"
 # The promtool that homelab's Validate checks its rules with. Bumped by hand, both lines together.
 PROMTOOL_VERSION = "3.17.0"
 PROMTOOL_SHA256 = "9a73a05033c76ccec9dba2285eabdd897d347186908fa79417356f915fdb9427"
+# The amtool and Alertmanager that read alertmanager-config.yaml here. Bumped by hand after
+# Dependabot's bump of the image, both lines together.
+ALERTMANAGER_VERSION = "0.35.1"
+ALERTMANAGER_SHA256 = "626bb9ae4486e14044705a6d6a0394f2ad8e3bf40df918f18f15b3d3775aa069"
+# The Secrets the operator seals for the Alertmanager, and their keys.
+SEALED = {"pushover-credentials": {"user_key", "token"}, "alertmanager-heartbeat-url": {"url"}}
 
 
 def read(path):
@@ -50,14 +67,14 @@ def container(name):
 
 
 def flags(name):
-    return dict(arg.removeprefix("-").split("=", 1) for arg in container(name)["args"])
+    return dict(arg.lstrip("-").split("=", 1) for arg in container(name)["args"])
 
 
 def gib(size):
     return int(re.fullmatch(r"(\d+)Gi?B?", size).group(1))
 
 
-STATEFUL = ("grafana", "victoria-logs", "victoria-metrics")
+STATEFUL = ("alertmanager", "grafana","victoria-logs", "victoria-metrics")
 STATELESS = ("kube-state-metrics", "node-exporter")
 WORKLOADS = STATEFUL + STATELESS
 
@@ -81,9 +98,9 @@ def test_silhouette_syncs_the_workloads():
     assert "host-stack" in read(STACK.parent / "kustomization.yaml")["resources"]
     assert sorted(of_kind("StatefulSet")) == sorted(STATEFUL)
     assert sorted(of_kind("Deployment")) == sorted(STATELESS)
-    # No workload of another kind that the tests below would miss.
+    # No workload of another kind that the tests below would miss. The operator adds SealedSecrets.
     kinds = {o["kind"] for o in objects()}
-    assert kinds == {
+    assert kinds - {"SealedSecret"} == {
         "ClusterRole",
         "ClusterRoleBinding",
         "Deployment",
@@ -107,14 +124,18 @@ def test_a_workload_is_pinned_and_bounded(name):
     assert PINNED.match(container(name)["image"])
     assert re.fullmatch(r"\d+[MG]i", container(name)["resources"]["limits"]["memory"])
     # No hostPath: the namespace is held to the restricted PodSecurity.
-    assert all({"configMap", "emptyDir"} & set(v) for v in pod(name).get("volumes", []))
+    kinds = {"configMap", "emptyDir"} | ({"secret"} if name == "alertmanager" else set())
+    assert all(kinds & set(v) for v in pod(name).get("volumes", []))
 
 
 @pytest.mark.parametrize("name", STATEFUL)
 def test_a_store_keeps_its_data_on_local_path(name):
     (claim,) = of_kind("StatefulSet")[name]["spec"]["volumeClaimTemplates"]
     assert claim["spec"]["storageClassName"] == "local-path"
-    path = "/var/lib/grafana" if name == "grafana" else flags(name)["storageDataPath"]
+    if name == "grafana":
+        path = "/var/lib/grafana"
+    else:
+        path = flags(name)["storage.path" if name == "alertmanager" else "storageDataPath"]
     mounts = {m["mountPath"]: m["name"] for m in container(name)["volumeMounts"]}
     assert mounts[path] == claim["metadata"]["name"]
 
@@ -166,10 +187,83 @@ def test_nothing_is_exposed():
     }
 
 
+def sealed_faults(doc):
+    """What in a SealedSecret is not sealed, not one of the two, or lets it open elsewhere."""
+    metadata, spec = doc["metadata"], doc["spec"]
+    template, values = spec.get("template") or {}, spec.get("encryptedData") or {}
+    found = []
+    if metadata.get("namespace") != "host-stack" or set(values) != SEALED.get(metadata.get("name")):
+        found.append("another name, namespace or key than the Alertmanager mounts")
+    if any("sealedsecrets.bitnami.com" in a for a in metadata.get("annotations") or {}):
+        found.append("opens under another name or namespace")
+    # kubeseal's output has these fields; a template's `data` would be in plain text.
+    if set(doc) - {"apiVersion", "kind", "metadata", "spec"} or set(spec) - {"encryptedData", "template"}:
+        found.append("a field that kubeseal does not write")
+    if set(template) - {"metadata", "type"}:
+        found.append("a template with more than metadata")
+    # It starts with the length of an RSA-encrypted key of 512 bytes, then the key and the value.
+    if not all(re.fullmatch(r"Ag[A-Za-z0-9+/]{690,}=*", str(value)) for value in values.values()):
+        found.append("a value that is not sealed")
+    return found
+
+
+def secret_faults(text):
+    found = []
+    for part in re.split(r"^---.*$", text, flags=re.MULTILINE):
+        doc = yaml.safe_load(part)
+        if isinstance(doc, dict) and doc.get("kind") == "SealedSecret":
+            found += sealed_faults(doc)
+            continue
+        settings = "\n".join(line.split("#")[0] for line in part.splitlines())
+        pattern = r"password|\btoken:|secure_?json|kind: Secret|secretGenerator"
+        found += re.findall(pattern, settings, re.IGNORECASE)
+    return found
+
+
 def test_no_secret_is_committed():
-    for path in STACK.iterdir():
-        settings = "\n".join(line.split("#")[0] for line in path.read_text().splitlines())
-        assert not re.search(r"password|\btoken:|secure_?json|kind: Secret", settings, re.IGNORECASE)
+    assert {path.name: secret_faults(path.read_text()) for path in STACK.iterdir()} == {
+        path.name: [] for path in STACK.iterdir()
+    }
+
+
+def a_sealed_secret(name="pushover-credentials", **changes):
+    metadata = {"name": name, "namespace": "host-stack"}
+    values = {key: "AgB" + "x" * 700 + "==" for key in SEALED.get(name, {"token"})}
+    doc = {
+        "apiVersion": "bitnami.com/v1alpha1",
+        "kind": "SealedSecret",
+        "metadata": metadata | changes.get("metadata", {}),
+        "spec": {"encryptedData": values, "template": {"metadata": metadata}} | changes.get("spec", {}),
+    }
+    return "---\n" + yaml.safe_dump(doc)
+
+
+@pytest.mark.parametrize("name", SEALED)
+def test_the_operators_sealed_files_are_admitted(name):
+    assert secret_faults(a_sealed_secret(name)) == []
+
+
+A_SECRET = "apiVersion: v1\nkind: Secret\nmetadata:\n  name: pushover-credentials\nstringData:\n  user_key: x\n"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        A_SECRET,
+        a_sealed_secret() + "---\n" + A_SECRET,
+        a_sealed_secret("another"),
+        a_sealed_secret(metadata={"namespace": "default"}),
+        a_sealed_secret(metadata={"annotations": {"sealedsecrets.bitnami.com/cluster-wide": "true"}}),
+        a_sealed_secret(spec={"encryptedData": {"user_key": "x" * 30, "token": "x" * 30}}),
+        a_sealed_secret(spec={"template": {"data": {"token": "x"}}}),
+        a_sealed_secret(spec={"data": "x"}),
+        "secretGenerator:\n- name: pushover-credentials\n  literals: [user_key=x]\n",
+    ],
+    ids=["plain", "plain-beside-a-sealed-one", "another-name", "another-namespace", "cluster-wide", "not-sealed",
+         "plain-in-the-template", "another-field", "generated"],
+)
+def test_a_secret_that_is_not_sealed_is_seen(text):
+    assert secret_faults(text)
 
 
 def test_every_scraped_service_exists():
@@ -213,40 +307,62 @@ def test_the_scrapers_read_metrics_and_no_more():
     assert sorted(resource for _, resource in grants) == sorted(listed)
     assert "secrets" not in listed
     assert all(verbs == {"list", "watch"} for verbs in grants.values())
-    for name in ("grafana", "node-exporter", "victoria-logs"):
+    for name in ("alertmanager", "grafana", "node-exporter", "victoria-logs"):
         assert pod(name)["automountServiceAccountToken"] is False
 
 
-def no_promtool(why):
-    """Elsewhere a machine without it may skip its tests; in CI nothing else checks the rules."""
+def no_release(project, why):
+    """Elsewhere a machine without it may skip its tests; in CI nothing else does what they do."""
     if os.environ.get("CI"):
-        pytest.fail(f"CI can't get promtool, so nothing checks the alert rules: {why}")
-    pytest.skip(f"no promtool: {why}")
+        pytest.fail(f"CI can't get {project}'s release, so nothing checks what its programs read: {why}")
+    pytest.skip(f"no {project} release: {why}")
 
 
 @pytest.fixture(scope="module")
-def promtool(request, tmp_path_factory):
-    """The pinned promtool, out of Prometheus' release, kept in pytest's cache."""
-    binary = request.config.cache.mkdir(f"promtool-{PROMTOOL_VERSION}") / "promtool"
-    if binary.exists():
-        return binary
-    if (platform.system(), platform.machine()) != ("Linux", "x86_64"):
-        no_promtool("the pinned release is Linux x86_64's")
-    name = f"prometheus-{PROMTOOL_VERSION}.linux-amd64"
-    url = f"https://github.com/prometheus/prometheus/releases/download/v{PROMTOOL_VERSION}/{name}.tar.gz"
-    archive = tmp_path_factory.mktemp("promtool") / "prometheus.tar.gz"
-    retry = ["--retry", "5", "--retry-delay", "20", "--retry-all-errors"] if os.environ.get("CI") else []
-    try:
-        subprocess.run(["curl", "-fsSL", "--connect-timeout", "10", *retry, "-o", str(archive), url], check=True)
-    except (OSError, subprocess.CalledProcessError) as exc:
-        no_promtool(exc)
-    got = hashlib.sha256(archive.read_bytes()).hexdigest()
-    assert got == PROMTOOL_SHA256, f"{url} has the SHA-256 {got}"
-    with tarfile.open(archive) as release:
-        unpacked = binary.with_name(f"promtool.{os.getpid()}")
-        unpacked.write_bytes(release.extractfile(f"{name}/promtool").read())
-    unpacked.chmod(0o755)
-    return unpacked.rename(binary)
+def released(request, tmp_path_factory):
+    """Gets programs out of a pinned release of a Prometheus project, kept in pytest's cache."""
+
+    def get(project, version, sha256, *programs):
+        kept = request.config.cache.mkdir(f"{project}-{version}")
+        if all((kept / program).exists() for program in programs):
+            return [kept / program for program in programs]
+        if (platform.system(), platform.machine()) != ("Linux", "x86_64"):
+            no_release(project, "the pinned release is Linux x86_64's")
+        name = f"{project}-{version}.linux-amd64"
+        url = f"https://github.com/prometheus/{project}/releases/download/v{version}/{name}.tar.gz"
+        archive = tmp_path_factory.mktemp(project) / "release.tar.gz"
+        retry = ["--retry", "5", "--retry-delay", "20", "--retry-all-errors"] if os.environ.get("CI") else []
+        try:
+            subprocess.run(["curl", "-fsSL", "--connect-timeout", "10", *retry, "-o", str(archive), url], check=True)
+        except (OSError, subprocess.CalledProcessError) as exc:
+            no_release(project, exc)
+        got = hashlib.sha256(archive.read_bytes()).hexdigest()
+        assert got == sha256, f"{url} has the SHA-256 {got}"
+        with tarfile.open(archive) as release:
+            for program in programs:
+                unpacked = kept / f"{program}.{os.getpid()}"
+                unpacked.write_bytes(release.extractfile(f"{name}/{program}").read())
+                unpacked.chmod(0o755)
+                unpacked.rename(kept / program)
+        return [kept / program for program in programs]
+
+    return get
+
+
+@pytest.fixture(scope="module")
+def promtool(released):
+    (program,) = released("prometheus", PROMTOOL_VERSION, PROMTOOL_SHA256, "promtool")
+    return program
+
+
+@pytest.fixture(scope="module")
+def alertmanager_release(released):
+    return released("alertmanager", ALERTMANAGER_VERSION, ALERTMANAGER_SHA256, "alertmanager", "amtool")
+
+
+@pytest.fixture(scope="module")
+def amtool(alertmanager_release):
+    return alertmanager_release[1]
 
 
 @pytest.mark.parametrize("args", [("check", "rules", "rules.yaml"), ("test", "rules", "rules.test.yaml")])
@@ -290,3 +406,192 @@ def test_the_rules_fit_what_is_scraped():
         for name in ("LocalPathSpaceLow", "LocalPathSpaceCritical")
     )
     assert low > critical > floor
+
+
+# --- The Alertmanager (homelab#4845) -----------------------------------------------------------
+
+ROUTING = STACK / "alertmanager-config.yaml"
+
+
+def receivers():
+    return {r["name"]: {k: v for k, v in r.items() if k != "name"} for r in read(ROUTING)["receivers"]}
+
+
+def seconds(duration):
+    units = {"h": 3600, "m": 60, "s": 1}
+    parts = re.findall(r"(\d+)([hms])", duration)
+    assert "".join(n + unit for n, unit in parts) == duration
+    return sum(int(n) * units[unit] for n, unit in parts)
+
+
+def run(*command):
+    done = subprocess.run([str(part) for part in command], capture_output=True, text=True, check=False)
+    assert done.returncode == 0, done.stdout + done.stderr
+    return done.stdout
+
+
+def test_the_alertmanager_reads_its_config_and_the_two_optional_secrets():
+    (generated,) = [
+        g
+        for g in read(STACK / "kustomization.yaml")["configMapGenerator"]
+        if g["files"] == ["alertmanager.yaml=alertmanager-config.yaml"]
+    ]
+    volumes = {v["name"]: v for v in pod("alertmanager")["volumes"]}
+    mounts = {m["name"]: m["mountPath"] for m in container("alertmanager")["volumeMounts"]}
+    (config,) = [name for name, v in volumes.items() if v.get("configMap", {}).get("name") == generated["name"]]
+    assert flags("alertmanager")["config.file"] == f"{mounts[config]}/alertmanager.yaml"
+
+    secrets = {v["secret"]["secretName"]: (name, v["secret"]) for name, v in volumes.items() if "secret" in v}
+    assert set(secrets) == set(SEALED)
+    assert all(secret["optional"] is True for _, secret in secrets.values())
+    named = set(re.findall(r"^[ -]*(?:url|user_key|token)_file: (\S+)$", ROUTING.read_text(), re.MULTILINE))
+    assert named == {f"{mounts[secrets[name][0]]}/{key}" for name, keys in SEALED.items() for key in keys}
+
+
+def test_a_sent_alert_is_remembered_past_the_longest_repeat():
+    root = read(ROUTING)["route"]
+    assert not any("routes" in route for route in root["routes"])
+    repeats = [seconds(route["repeat_interval"]) for route in (root, *root["routes"]) if "repeat_interval" in route]
+    assert seconds(flags("alertmanager")["data.retention"]) > max(repeats) == 365 * 24 * 3600
+
+
+def test_the_config_passes_amtool(amtool):
+    run(amtool, "check-config", ROUTING)
+
+
+@pytest.mark.parametrize(
+    ("labels", "receiver"),
+    [
+        ({"alertname": "Watchdog", "severity": "none"}, "heartbeat"),
+        ({"severity": "critical"}, "pushover-critical"),
+        ({"severity": "critical", "push": "true"}, "pushover-critical"),
+        ({"severity": "warning", "push": "true"}, "pushover-warning"),
+        ({"severity": "warning", "push": "false"}, "null"),
+        ({"severity": "warning"}, "null"),
+        ({"severity": "info", "push": "true"}, "null"),
+        ({"severity": "none"}, "null"),
+        ({}, "null"),
+    ],
+)
+def test_an_alert_goes_to_its_receiver(amtool, labels, receiver):
+    labels = {"alertname": "Any", "namespace": "host-stack"} | labels
+    pairs = [f"{name}={value}" for name, value in labels.items()]
+    assert run(amtool, "config", "routes", "test", f"--config.file={ROUTING}", *pairs).split() == [receiver]
+
+
+def test_each_receiver_sends_where_it_says():
+    pushover = {"pushover-critical", "pushover-warning"}
+    assert {name: list(kinds) for name, kinds in receivers().items()} == {
+        "null": [],
+        "heartbeat": ["webhook_configs"],
+        **{name: ["pushover_configs"] for name in pushover},
+    }
+    (heartbeat,) = receivers()["heartbeat"]["webhook_configs"]
+    assert heartbeat["send_resolved"] is False
+    for name in pushover:
+        (config,) = receivers()[name]["pushover_configs"]
+        assert config["send_resolved"] is True
+
+
+def test_the_heartbeat_is_sent_every_3_minutes():
+    """At each group_interval it is sent again if repeat_interval has passed since the last send was
+    done. That is just after a tick, so a repeat that is a multiple of the interval waits one more."""
+    (route,) = [r for r in read(ROUTING)["route"]["routes"] if r["receiver"] == "heartbeat"]
+    tick, repeat = seconds(route["group_interval"]), seconds(route["repeat_interval"])
+    assert (repeat // tick + 1) * tick == 180
+
+
+@pytest.mark.parametrize(
+    ("receiver", "status", "priority", "title"),
+    [
+        ("pushover-critical", "firing", "1", "silhouette: NodeMemoryLow"),
+        ("pushover-critical", "resolved", "-1", "[RESOLVED] silhouette: NodeMemoryLow"),
+        ("pushover-warning", "firing", "0", "silhouette: NodeMemoryLow"),
+        ("pushover-warning", "resolved", "-1", "[RESOLVED] silhouette: NodeMemoryLow"),
+    ],
+)
+def test_what_pushover_gets(amtool, tmp_path, receiver, status, priority, title):
+    (config,) = receivers()[receiver]["pushover_configs"]
+    data = tmp_path / "data.json"
+    data.write_text(json.dumps({
+        "receiver": receiver,
+        "status": status,
+        "commonLabels": {"alertname": "NodeMemoryLow"},
+        "alerts": [{"status": status, "annotations": {"summary": summary}} for summary in ("one", "two")],
+    }))
+    templates = tmp_path / "none.tmpl"
+    templates.write_text('{{ define "none" }}{{ end }}')
+
+    def rendered(field):
+        return run(amtool, "template", "render", f"--template.glob={templates}", f"--template.data={data}",
+                   f"--template.text={config[field]}").strip()
+
+    assert rendered("priority") == priority
+    assert rendered("title") == title
+    assert rendered("message").splitlines() == ["one", "two"]
+
+
+class Monitor(http.server.BaseHTTPRequestHandler):
+    """Stands in for the heartbeat's monitor."""
+
+    def do_POST(self):
+        self.server.received.put(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+        self.send_response(200)
+        self.end_headers()
+
+    def log_message(self, *args):
+        pass
+
+
+@pytest.fixture
+def monitor():
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Monitor) as server:
+        server.received = queue.Queue()
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        yield server
+        server.shutdown()
+
+
+def test_it_starts_without_the_secrets_and_reads_them_when_it_sends(alertmanager_release, monitor, tmp_path):
+    """With the manifest's own flags. The operator seals the Secrets after it runs."""
+    program = alertmanager_release[0]
+    secrets, config, log = tmp_path / "secrets", tmp_path / "alertmanager.yaml", tmp_path / "log"
+    text = ROUTING.read_text()
+    assert "/etc/alertmanager/secrets/" in text and "group_wait: 30s" in text
+    config.write_text(text.replace("/etc/alertmanager/secrets/", f"{secrets}/").replace("group_wait: 30s", "group_wait: 1s"))
+    with socket.socket() as free:
+        free.bind(("127.0.0.1", 0))
+        address = f"127.0.0.1:{free.getsockname()[1]}"
+    own = {"config.file": config, "storage.path": tmp_path / "data", "web.listen-address": address}
+    command = [str(program), *(f"--{name}={value}" for name, value in (flags("alertmanager") | own).items())]
+
+    def ready():
+        try:
+            path = container("alertmanager")["readinessProbe"]["httpGet"]["path"]
+            with urllib.request.urlopen(f"http://{address}{path}", timeout=5) as answer:
+                return answer.status == 200
+        except (urllib.error.URLError, OSError):
+            return False
+
+    with log.open("w") as out, subprocess.Popen(command, stdout=out, stderr=out) as process:
+        try:
+            deadline = time.monotonic() + 30
+            while not ready():
+                assert process.poll() is None and time.monotonic() < deadline, log.read_text()
+                time.sleep(0.2)
+            assert not secrets.exists()
+
+            (secrets / "alertmanager-heartbeat-url").mkdir(parents=True)
+            url = f"http://127.0.0.1:{monitor.server_port}/heartbeat"
+            (secrets / "alertmanager-heartbeat-url" / "url").write_text(url)
+            alert = [{"labels": {"alertname": "Watchdog", "severity": "none"}}]
+            urllib.request.urlopen(urllib.request.Request(
+                f"http://{address}/api/v2/alerts", json.dumps(alert).encode(), {"Content-Type": "application/json"},
+            ), timeout=5).close()
+            try:
+                sent = monitor.received.get(timeout=30)
+            except queue.Empty:
+                pytest.fail(f"no heartbeat came: {log.read_text()}")
+            assert (sent["receiver"], sent["status"]) == ("heartbeat", "firing")
+        finally:
+            process.terminate()

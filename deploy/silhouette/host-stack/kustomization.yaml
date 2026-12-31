@@ -12,7 +12,11 @@ resources:
 - grafana.yaml
 - node-exporter.yaml
 - kube-state-metrics.yaml
+- alertmanager.yaml
 configMapGenerator:
+- name: alertmanager-config
+  files:
+  - alertmanager.yaml=alertmanager-config.yaml
 - name: grafana-datasources
   files:
   - datasources.yaml=grafana-datasources.yaml
