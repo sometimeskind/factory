@@ -493,7 +493,31 @@ Bound:
 kubectl --kubeconfig ~/.kube/silhouette.yaml -n host-stack get pods,pvc
 ```
 
+### The alert rules (homelab#4840)
+
+`host-stack/rules.yaml` holds silhouette's alert rules, in the Prometheus rule file format. **Nothing
+evaluates them yet**, and no manifest reads the file: `vmalert` and the Alertmanager are later chunks
+of homelab#4754.
+
+| Alerts | Fire on |
+|--------|---------|
+| `Watchdog` | Always: the heartbeat, whose silence is the alert |
+| `TargetDown`, `VictoriaMetricsDown`, `VictoriaLogsDown` | A scrape that fails, and VictoriaMetrics storing no new samples |
+| `NodeDiskUsageWarning`, `NodeDiskUsageCritical` | `/var` over 80% and 95% full |
+| `LocalPathSpaceLow`, `LocalPathSpaceCritical` | Under 20 and 12 GiB free on the local-path volume, both above the floor at which VictoriaMetrics takes no new samples |
+| `NodeMemoryLow`, `NodeMemoryCritical` | Under 10% and 5% of the memory available |
+| `KubePodCrashLooping`, `KubePodNotReady` | A pod in that state for 15 minutes |
+
+- **The labels** follow the home cluster's routing: `severity: critical` pages, and a
+  `severity: warning` reaches the phone only with `push: "true"`, which every warning here has.
+- **The tests** are in `host-stack/rules.test.yaml`, for `promtool test rules`: each alert when it fires
+  and when it doesn't. `pytest factory` runs them, and `promtool check rules`, with the promtool that
+  `factory/orchestrator/tests/test_factory_silhouette_host_stack.py` pins and downloads. Without it the
+  test fails in CI, and is skipped elsewhere.
+- **Its version** is bumped by hand, with its SHA-256 (`sha256sums.txt` of the Prometheus release).
+
 ## Checks
 
 CI renders every kustomization here and lints it with kube-linter (`.kube-linter.yaml`, the
-homelab's rules). Dependabot bumps the image pins; the local-path manifest URL is bumped by hand.
+homelab's rules). `pytest factory` reads the manifests and tests the alert rules. Dependabot bumps
+the image pins; the local-path manifest URL is bumped by hand.

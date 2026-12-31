@@ -1,0 +1,143 @@
+# silhouette's alert rules (homelab#4840), in the Prometheus rule file format. Nothing evaluates
+# them yet: vmalert and the Alertmanager are later chunks of homelab#4754. The promtool tests are in
+# rules.test.yaml, which `pytest factory` runs.
+#
+# Labels follow the home cluster's routing: `severity: critical` pages, and a `severity: warning`
+# reaches the phone only with `push: "true"`.
+groups:
+- name: heartbeat
+  rules:
+  # Always firing. Its silence is the alert: it stops when vmalert or the Alertmanager is down, and
+  # when VictoriaMetrics is, since vmalert evaluates every rule by a query to it.
+  - alert: Watchdog
+    expr: vector(1)
+    labels:
+      severity: none
+    annotations:
+      summary: "silhouette's alerting works"
+      description: "Always firing, for the heartbeat. When it stops, vmalert, VictoriaMetrics or the Alertmanager on silhouette is down."
+
+- name: host-stack
+  rules:
+  - alert: TargetDown
+    # The two stores have rules of their own below.
+    expr: up{job!~"victoria-metrics|victoria-logs"} == 0
+    for: 5m
+    labels:
+      severity: warning
+      push: "true"
+    annotations:
+      summary: "silhouette: the scrape of {{ $labels.job }} fails"
+      description: "VictoriaMetrics could not scrape {{ $labels.instance }} (job {{ $labels.job }}) for 5 minutes, so the alerts on its metrics are blind."
+
+  - alert: VictoriaMetricsDown
+    # Also when it answers but takes no samples, as under its floor of free space. When it does not
+    # answer at all, no rule can be evaluated, and the Watchdog's silence tells.
+    expr: absent(up{job="victoria-metrics"} == 1)
+    for: 5m
+    labels:
+      severity: critical
+    annotations:
+      summary: "silhouette: VictoriaMetrics stores no new metrics"
+      description: "VictoriaMetrics has had no good scrape of itself for 5 minutes, so every other alert here is blind. Check its pod in host-stack, and the free space on the local-path volume."
+
+  - alert: VictoriaLogsDown
+    expr: up{job="victoria-logs"} == 0
+    for: 5m
+    labels:
+      severity: warning
+      push: "true"
+    annotations:
+      summary: "silhouette: VictoriaLogs is down"
+      description: "VictoriaMetrics could not scrape VictoriaLogs for 5 minutes. Check its pod in host-stack."
+
+- name: node
+  rules:
+  # /ephemeral is EPHEMERAL (/var): images, logs and etcd. The kubelet's image GC starts at 75%
+  # (infra/silhouette/cluster.tf), below the warning.
+  - alert: NodeDiskUsageWarning
+    expr: 1 - node_filesystem_avail_bytes{mountpoint="/ephemeral"} / node_filesystem_size_bytes{mountpoint="/ephemeral"} > 0.80
+    for: 5m
+    labels:
+      severity: warning
+      push: "true"
+    annotations:
+      summary: "silhouette: /var is over 80% full"
+      description: "/var (EPHEMERAL) is {{ $value | humanizePercentage }} full. The image GC, which starts at 75%, did not free enough."
+
+  - alert: NodeDiskUsageCritical
+    expr: 1 - node_filesystem_avail_bytes{mountpoint="/ephemeral"} / node_filesystem_size_bytes{mountpoint="/ephemeral"} > 0.95
+    for: 1m
+    labels:
+      severity: critical
+    annotations:
+      summary: "silhouette: /var is over 95% full"
+      description: "/var (EPHEMERAL) is {{ $value | humanizePercentage }} full. A full one breaks the kubelet, etcd and the pods."
+
+  # The volume behind every claim, which local-path holds to no size. Free bytes and not a share:
+  # VictoriaMetrics takes no new samples under its floor (-storage.minFreeDiskSpaceBytes), so both
+  # have to fire above that.
+  - alert: LocalPathSpaceLow
+    expr: vm_free_disk_space_bytes{job="victoria-metrics"} < 20 * 2^30
+    for: 15m
+    labels:
+      severity: warning
+      push: "true"
+    annotations:
+      summary: "silhouette: the local-path volume has under 20 GiB free"
+      description: "{{ $value | humanize1024 }}B is free on the volume that the stores and the CI workspaces share. VictoriaMetrics takes no new samples under its floor of 10 GiB."
+
+  - alert: LocalPathSpaceCritical
+    expr: vm_free_disk_space_bytes{job="victoria-metrics"} < 12 * 2^30
+    for: 1m
+    labels:
+      severity: critical
+    annotations:
+      summary: "silhouette: the local-path volume has under 12 GiB free"
+      description: "{{ $value | humanize1024 }}B is free on the volume that the stores and the CI workspaces share. Under 10 GiB VictoriaMetrics takes no new samples, and the alerts go blind."
+
+  - alert: NodeMemoryLow
+    expr: node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes < 0.10
+    for: 15m
+    labels:
+      severity: warning
+      push: "true"
+    annotations:
+      summary: "silhouette: under 10% of the memory is available"
+      description: "{{ $value | humanizePercentage }} of the node's memory is available."
+
+  - alert: NodeMemoryCritical
+    expr: node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes < 0.05
+    for: 5m
+    labels:
+      severity: critical
+    annotations:
+      summary: "silhouette: under 5% of the memory is available"
+      description: "{{ $value | humanizePercentage }} of the node's memory is available. The kernel is about to kill processes."
+
+- name: pods
+  rules:
+  - alert: KubePodCrashLooping
+    # Over 5 minutes, since the reason is gone each time the container runs again for a moment.
+    expr: max by (namespace, pod, container) (max_over_time(kube_pod_container_status_waiting_reason{reason="CrashLoopBackOff"}[5m])) >= 1
+    for: 15m
+    labels:
+      severity: warning
+      push: "true"
+    annotations:
+      summary: "silhouette: {{ $labels.namespace }}/{{ $labels.pod }} is crash-looping"
+      description: "The container {{ $labels.container }} has been in CrashLoopBackOff for 15 minutes."
+
+  - alert: KubePodNotReady
+    # From the phase, since a pod that was never scheduled has no Ready condition. A finished pod
+    # (Succeeded, Failed) is not waited for.
+    expr: |
+      max by (namespace, pod) (kube_pod_status_phase{phase=~"Pending|Running|Unknown"} == 1)
+        unless on (namespace, pod) (kube_pod_status_ready{condition="true"} == 1)
+    for: 15m
+    labels:
+      severity: warning
+      push: "true"
+    annotations:
+      summary: "silhouette: {{ $labels.namespace }}/{{ $labels.pod }} is not ready"
+      description: "The pod has been pending, or running and not ready, for 15 minutes."

@@ -1,9 +1,16 @@
 """homelab#4318, homelab#4162: silhouette's metrics and logs stack, read from
 deploy/silhouette/host-stack/. Images are pinned and Dependabot reads them, each store has a
 retention and a disk bound, every container a memory limit, the data is on local-path claims,
-what is scraped exists and may be read, and nothing is exposed or secret."""
+what is scraped exists and may be read, and nothing is exposed or secret.
 
+homelab#4840: its alert rules pass promtool, and each has a severity and a test of both its states."""
+
+import hashlib
+import os
+import platform
 import re
+import subprocess
+import tarfile
 from pathlib import Path
 
 import pytest
@@ -13,6 +20,9 @@ ROOT = Path(__file__).resolve().parents[3]
 STACK = ROOT / "deploy" / "silhouette" / "host-stack"
 PINNED = re.compile(r"^[a-z0-9.-]+\.[a-z]+/[a-z0-9._/-]+:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}$")
 LOGS_PLUGIN = "victoriametrics-logs-datasource"
+# The promtool that homelab's Validate checks its rules with. Bumped by hand, both lines together.
+PROMTOOL_VERSION = "3.17.0"
+PROMTOOL_SHA256 = "0" * 64
 
 
 def read(path):
@@ -205,3 +215,78 @@ def test_the_scrapers_read_metrics_and_no_more():
     assert all(verbs == {"list", "watch"} for verbs in grants.values())
     for name in ("grafana", "node-exporter", "victoria-logs"):
         assert pod(name)["automountServiceAccountToken"] is False
+
+
+def no_promtool(why):
+    """Elsewhere a machine without it may skip its tests; in CI nothing else checks the rules."""
+    if os.environ.get("CI"):
+        pytest.fail(f"CI can't get promtool, so nothing checks the alert rules: {why}")
+    pytest.skip(f"no promtool: {why}")
+
+
+@pytest.fixture(scope="module")
+def promtool(request, tmp_path_factory):
+    """The pinned promtool, out of Prometheus' release, kept in pytest's cache."""
+    binary = request.config.cache.mkdir(f"promtool-{PROMTOOL_VERSION}") / "promtool"
+    if binary.exists():
+        return binary
+    if (platform.system(), platform.machine()) != ("Linux", "x86_64"):
+        no_promtool("the pinned release is Linux x86_64's")
+    name = f"prometheus-{PROMTOOL_VERSION}.linux-amd64"
+    url = f"https://github.com/prometheus/prometheus/releases/download/v{PROMTOOL_VERSION}/{name}.tar.gz"
+    archive = tmp_path_factory.mktemp("promtool") / "prometheus.tar.gz"
+    retry = ["--retry", "5", "--retry-delay", "20", "--retry-all-errors"] if os.environ.get("CI") else []
+    try:
+        subprocess.run(["curl", "-fsSL", "--connect-timeout", "10", *retry, "-o", str(archive), url], check=True)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        no_promtool(exc)
+    got = hashlib.sha256(archive.read_bytes()).hexdigest()
+    assert got == PROMTOOL_SHA256, f"{url} has the SHA-256 {got}"
+    with tarfile.open(archive) as release:
+        unpacked = binary.with_name(f"promtool.{os.getpid()}")
+        unpacked.write_bytes(release.extractfile(f"{name}/promtool").read())
+    unpacked.chmod(0o755)
+    return unpacked.rename(binary)
+
+
+@pytest.mark.parametrize("args", [("check", "rules", "rules.yaml"), ("test", "rules", "rules.test.yaml")])
+def test_the_rules_pass_promtool(promtool, args):
+    done = subprocess.run([promtool, *args], cwd=STACK, capture_output=True, text=True, check=False)
+    assert done.returncode == 0, done.stdout + done.stderr
+
+
+def alerts():
+    return {rule["alert"]: rule for group in read(STACK / "rules.yaml")["groups"] for rule in group["rules"]}
+
+
+def test_each_alert_has_a_severity_that_home_routes():
+    severities = {name: rule["labels"]["severity"] for name, rule in alerts().items()}
+    assert severities.pop("Watchdog") == "none"
+    assert set(severities.values()) == {"critical", "warning"}
+    for name, severity in severities.items():
+        # A warning without it reaches nobody's phone.
+        assert alerts()[name]["labels"].get("push") == ("true" if severity == "warning" else None)
+
+
+def test_each_alert_is_tested_firing_and_quiet():
+    """promtool passes a rule that no test names."""
+    seen = {name: set() for name in alerts()}
+    for test in read(STACK / "rules.test.yaml")["tests"]:
+        for case in test["alert_rule_test"]:
+            seen[case["alertname"]].add(bool(case["exp_alerts"]))
+    assert seen.pop("Watchdog") == {True}
+    assert all(states == {True, False} for states in seen.values()), seen
+
+
+def test_the_rules_fit_what_is_scraped():
+    """promtool's series are made up, so a wrong job or threshold passes it."""
+    exprs = {name: rule["expr"] for name, rule in alerts().items()}
+    jobs = {job["job_name"] for job in read(STACK / "scrape.yaml")["scrape_configs"]}
+    assert set(re.findall(r'job="([^"]+)"', " ".join(exprs.values()))) <= jobs
+    # Under its floor of free space VictoriaMetrics takes no samples, the free space's included.
+    floor = gib(flags("victoria-metrics")["storage.minFreeDiskSpaceBytes"])
+    low, critical = (
+        int(re.search(r"< (\d+) \* 2\^30$", exprs[name]).group(1))
+        for name in ("LocalPathSpaceLow", "LocalPathSpaceCritical")
+    )
+    assert low > critical > floor
