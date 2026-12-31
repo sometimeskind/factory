@@ -15,9 +15,23 @@ import tarfile
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from helpers_factory import HOMELAB, STAGES, FakeSchemas, config, result_schema
+from helpers_factory import (
+    HOMELAB,
+    STAGES,
+    FakeBoard,
+    FakeSchemas,
+    config,
+    result_schema,
+)
 
-from factory.orchestrator import agy, dispatcher, github, result_check, usage
+from factory.orchestrator import (
+    agy,
+    dispatcher,
+    github,
+    pull_requests,
+    result_check,
+    usage,
+)
 from factory.orchestrator import runner as runner_module
 from factory.orchestrator.config import Seat, Stage, load
 from factory.orchestrator.runner import (
@@ -403,6 +417,31 @@ def test_a_deploy_check_gets_the_bumps_it_names_beside_its_own_in_its_item(tmp_p
     asyncio.run(runner.start(dataclasses.replace(a_run(), alongside=earlier)))
     item = json.loads(untar(sudo.calls[0][1])["item.json"])
     assert item == {**ITEM, "alongside": [{"repo": HOMELAB, "number": 70, "merge_sha": "d" * 40}]}
+
+
+def waited_on(item_id, kind, key, closed_at):
+    """An operator item of the reconciler's that a deploy check waited on, marked Done."""
+    return {"id": item_id, "kind": kind, "key": key, "open": False, "resolution": "done", "closed_at": closed_at, "fields": {"kind": kind}}
+
+
+def test_a_deploy_check_gets_the_time_each_operator_item_it_waited_on_was_marked_done(tmp_path, definition):
+    # homelab#4833: a part live by the operator's Done is dated from it, not from the run's start.
+    item = {**ITEM, "fields": {**ITEM["fields"], "hand_applied": ["hetzner"]}}
+    waited = [
+        waited_on("man00001", "manual", "bootstrap:homelab:77", "2026-11-26T10:30:00+00:00"),
+        waited_on("tfa00001", "terraform-apply", "apply:homelab:77:hetzner", "2026-11-26T09:00:00+00:00"),
+    ]
+    dones = asyncio.run(pull_requests.operator_dones(FakeBoard(), waited, item))
+    sudo = FakeSudo()
+    runner, _ = make(tmp_path, definition, sudo=sudo, item=item)
+    asyncio.run(runner.start(dataclasses.replace(a_run(), item=item, operator_done=tuple(dones))))
+    assert json.loads(untar(sudo.calls[0][1])["item.json"]) == {
+        **item,
+        "operator_done": [
+            {"part": "hetzner", "done_at": "2026-11-26T09:00:00+00:00"},
+            {"part": "pilot", "done_at": "2026-11-26T10:30:00+00:00"},
+        ],
+    }
 
 
 def test_the_board_token_stays_with_core_and_the_github_token_file_is_gone_after_the_start(tmp_path, definition):

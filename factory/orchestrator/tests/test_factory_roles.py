@@ -1020,7 +1020,7 @@ def test_step_4_takes_what_pilot_installs_as_live_by_the_operator_s_done():
 
 
 def test_a_part_live_by_the_operator_s_done_adds_no_wait_of_its_own():
-    """homelab#4827: step 4 dates such a part from the run's start, so every new run of a mixed
+    """homelab#4827: step 4 dated such a part from the run's start, so every new run of a mixed
     merge found it younger than step 6's 15 minutes and released again. The wait counts from
     the go-live of the parts the cluster shows."""
     text = (DEFINITION / "roles" / "deploy-check" / "AGENTS.md").read_text()
@@ -1029,6 +1029,24 @@ def test_a_part_live_by_the_operator_s_done_adds_no_wait_of_its_own():
     assert "less than 15 minutes have passed since the change went live" in soon
     assert "A part that is live by the operator's Done (step 4: a module in `hand_applied`, or what pilot installs) adds no 15-minute wait of its own" in soon
     assert "in a merge that also has parts the cluster shows, the 15 minutes count from the go-live of those parts" in soon
+
+
+def test_a_part_live_by_the_operator_s_done_is_dated_from_that_done():
+    """homelab#4833: dated from the run's start, a fault the applied change raised between the
+    Done and the run counted as an older one. The item has each Done's time (`operator_done`,
+    from the runner); without one the part is live from the merge."""
+    text = (DEFINITION / "roles" / "deploy-check" / "AGENTS.md").read_text()
+    flat = " ".join(text.split())
+    assert "from the time this run started" not in flat and "this run's start" not in flat
+    have = " ".join(text.split("## What you have", 1)[1].split("\n## ", 1)[0].split())
+    assert "`operator_done`, beside `fields`" in have and "`part`" in have and "`done_at`" in have
+    step = " ".join(text.split("4. **Not live.**", 1)[1].split("\n5. ", 1)[0].split())
+    hand, pilot = step.split("**And except what pilot installs**", 1)
+    assert "from the `done_at` of its entry in `operator_done`, or from the merge when it has none" in hand
+    assert "from the `done_at` of the `pilot` entry in `operator_done`, or from the merge when there is none" in pilot
+    healthy = " ".join(text.split("5. **Is it healthy.**", 1)[1].split("\n6. ", 1)[0].split())
+    assert "starts at the earliest go-live and ends three hours after the latest, or now if that is sooner" in healthy
+    assert "counted back from the earliest" in healthy
 
 
 def test_a_factory_merge_is_judged_on_silhouette_and_any_other_at_home():

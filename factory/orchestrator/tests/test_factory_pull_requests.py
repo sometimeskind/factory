@@ -26,7 +26,7 @@ from helpers_factory import (
     work_item,
 )
 
-from factory.orchestrator import chain, github, verdicts
+from factory.orchestrator import chain, github, pull_requests, verdicts
 from factory.orchestrator.config import Chain, ChainImage, Repo, load
 from factory.orchestrator.github import BUILD_FAILED, BUILDING, BUILT, NO_BUILD
 from factory.orchestrator.pull_requests import (
@@ -1067,6 +1067,53 @@ def test_an_installed_file_beside_a_hand_applied_module_waits_on_both_items():
     action = one([merged(files=("ucore/gh-app-token.sh", "hetzner/main.tf", "kubernetes/made-up/app.yaml"))], cfg=COMMITTED)
     assert [key for key, _ in action.after_items] == ["apply:homelab:12:hetzner", "bootstrap:homelab:12"]
     assert action.item["hand_applied"] == ["hetzner"]
+
+
+# --- when the operator marked what a deploy check waited on Done (homelab#4833) ---
+
+DONE_AT = "2026-11-24T09:00:00+00:00"
+
+
+def waited_on(key, *, item_id="op000001", resolution="done", closed_at=DONE_AT):
+    """An operator item under the reconciler's key; `resolution` None is one still open."""
+    kind = "manual" if key.startswith("bootstrap:") else "terraform-apply"
+    item = {"id": item_id, "kind": kind, "key": key, "open": resolution is None, "fields": {"kind": kind}}
+    return item if resolution is None else {**item, "resolution": resolution, "closed_at": closed_at}
+
+
+def dones(waited, *, modules=("hetzner",), items=None):
+    board = FakeBoard(items=items)
+    check = pr_item("deploy-check", merge_sha=MERGE, issues=[], hand_applied=list(modules))
+    return asyncio.run(pull_requests.operator_dones(board, waited, check)), board.item_reads
+
+
+def test_the_keys_the_reconciler_writes_are_the_ones_the_dones_are_found_by():
+    action = one([merged(files=("ucore/gh-app-token.sh", "hetzner/main.tf"))], cfg=COMMITTED)
+    waited = [waited_on(key, item_id=f"op00000{n}") for n, (key, _) in enumerate(action.after_items)]
+    found, reads = dones(waited, modules=action.item["hand_applied"])
+    assert found == [{"part": "hetzner", "done_at": DONE_AT}, {"part": "pilot", "done_at": DONE_AT}] and reads == []
+
+
+@pytest.mark.parametrize(
+    "waited",
+    [
+        waited_on("apply:homelab:13:hetzner"),
+        waited_on("bootstrap:music-pipeline:12"),
+        # The cluster shows talos's change, so the check doesn't name the module.
+        waited_on("apply:homelab:12:talos"),
+        waited_on("apply:homelab:12:hetzner", resolution="rejected"),
+        waited_on("apply:homelab:12:hetzner", closed_at=None),
+    ],
+    ids=["another-pr", "another-repo", "cluster-applied", "rejected", "no-time"],
+)
+def test_an_item_that_gives_the_check_no_done_is_left_out(waited):
+    assert dones([waited]) == ([], [])
+
+
+def test_an_item_marked_done_after_the_pass_read_the_board_is_read_again():
+    key = "apply:homelab:12:hetzner"
+    found, reads = dones([waited_on(key, resolution=None)], items={"op000001": waited_on(key)})
+    assert found == [{"part": "hetzner", "done_at": DONE_AT}] and reads == ["op000001"]
 
 
 # The factory's own repo, by its committed entry: what silhouette runs deploys, and the program

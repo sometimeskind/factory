@@ -1273,6 +1273,37 @@ def test_a_bumps_deploy_check_starts_with_the_earlier_bumps_whose_check_is_open(
     assert run.alongside == ({"repo": HOMELAB, "number": 11, "merge_sha": f"{11:040d}"},)
 
 
+def hand_applied_start(tmp_path, *, refuse=()):
+    """A tick that starts the deploy check of a hand-applied change, whose apply item was marked
+    Done after the tick read the board. Returns the status, the runner and the queue."""
+    check = pr_item("deploy-check", 12, item_id="dc000012", merge_sha="c" * 40, issues=[], hand_applied=["hetzner"])
+    apply = {
+        "id": "tfa00001", "kind": "terraform-apply", "key": "apply:homelab:12:hetzner", "open": True, "subject": None,
+        "fields": {"kind": "terraform-apply", "module": "hetzner", "pr": {"repo": HOMELAB, "number": 12}},
+    }
+    closed = {**apply, "open": False, "resolution": "done", "closed_at": (NOW - timedelta(seconds=20)).isoformat()}
+    queue, runner = FakeQueue([{**check, "urgent": False}]), FakeRunner()
+    starter = Starter(runner, tmp_path / "state" / "starts.json", fake_mint([]))
+    board = FakeBoard(pipeline=[apply, check], items={"tfa00001": closed}, refuse=refuse)
+    cfg = config("write", dispatcher_mode="run")
+    status = asyncio.run(tick(cfg, FakeGitHub(ISSUES), board, NOW, tmp_path / "seen.json", dispatcher_board=queue, starter=starter))
+    return status, runner, queue
+
+
+def test_a_deploy_check_starts_with_the_time_of_the_done_it_waited_on(tmp_path):
+    # homelab#4833: the part that Done made live is dated from it.
+    status, runner, _ = hand_applied_start(tmp_path)
+    (run,) = runner.runs
+    assert status == 0 and run.item["id"] == "dc000012"
+    assert run.operator_done == ({"part": "hetzner", "done_at": (NOW - timedelta(seconds=20)).isoformat()},)
+
+
+def test_a_deploy_check_whose_done_can_t_be_read_is_released(tmp_path, capsys):
+    status, runner, queue = hand_applied_start(tmp_path, refuse={"tfa00001"})
+    assert status == 1 and runner.runs == [] and queue.releases == [("dc000012", "start-failed")]
+    assert "outcome=operator-done-failed" in capsys.readouterr().out
+
+
 def test_a_review_after_an_answered_decision_starts_with_the_decision(tmp_path, capsys):
     # #3746: the reconciler wrote the review in an earlier pass; the start reads the decision
     # again with the reconciler's get_item and hands it to the runner.
