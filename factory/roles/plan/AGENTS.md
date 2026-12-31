@@ -165,8 +165,8 @@ all of them and nothing else, and the command names it:
 
     python3 kit/role/order.py append --issue <number> --replaces <n> --file order.md
 
-The script appends the lines as above, marks line `<n>` as struck and split into them, as in
-`5. ~~The sentence.~~ (split into 15-17)`, and prints
+The script appends the lines as above, marks line `<n>` as struck and split into them, with
+today's date, as in `5. ~~The sentence.~~ Split into 15 to 17, 2026-12-31.`, and prints
 `appended <first>-<last> to <repo>#<number> in place of <n>`. The replaced chunk is then never
 filed, and whatever waits for it waits for all the new ones: leave those lines as they are.
 

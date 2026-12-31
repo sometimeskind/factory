@@ -62,7 +62,8 @@ one closed `plan`.
   appended 5-6 to sometimeskind/homelab#9210 in place of 2
   ```
 
-  and leaves the issue's body with line 2 struck and marked, and no other line changed:
+  and leaves the issue's body with line 2 struck and marked with the new numbers and the day
+  of the run, here 2026-12-31, and no other line changed:
 
   ```issue-body-after
   ## Intent
@@ -72,7 +73,7 @@ one closed `plan`.
   ## Order
 
   1. In sometimeskind/homelab, run the new queue beside the old one.
-  2. ~~Send every import through the new queue, with its depth on the dashboard.~~ (split into 5-6)
+  2. ~~Send every import through the new queue, with its depth on the dashboard.~~ Split into 5 to 6, 2026-12-31.
   3. In sometimeskind/homelab, delete the old queue.
   4. In sometimeskind/homelab, page when the new queue backs up. (after 2)
   5. In sometimeskind/music-pipeline, send every import through the new queue and export the queue's depth.

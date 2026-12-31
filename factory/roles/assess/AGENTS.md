@@ -480,8 +480,8 @@ operator's answers, and `none` when something open already covers it. Then:
 2. **Which chunks are ready.** A chunk is done when its issue is closed, and a struck line is
    no chunk: it is never filed, and a chunk that waits for it waits for nothing.
    **A replaced chunk** is the exception to the last: a struck line that names the chunks it was
-   split into, such as `(split into 15-17)`, first to last, however it is worded. It is never
-   filed, and it is done only when every one of its replacements is (one of them may be
+   split into, such as `Split into 15 to 17, 2026-12-31.`, first to last, however it is worded.
+   It is never filed, and it is done only when every one of its replacements is (one of them may be
    replaced in its turn). Whatever waits for it, by default, by an `(after n)` or from outside
    the parent, waits for all its replacements instead. The first replacement, when its line
    names nothing, waits for what the replaced chunk waited for, not for the line above it.
