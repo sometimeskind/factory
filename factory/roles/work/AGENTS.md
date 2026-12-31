@@ -64,6 +64,12 @@ handoff note ([below](#the-handoff)).
   When the change needs an issue that `kit/issues/` does not have, look in your item's
   `evidence` and in the merged pull requests. When they don't cover it, don't guess what the
   issue says: say so in your summary and name `github` in `wanted`.
+- **A chunk's parent is in `kit/issues/` too.** When GitHub links your issue as a sub-issue,
+  the parent's file, `<parent's number>.md`, is beside it, with the comments of trusted
+  accounts, and so is the parent of each issue your pull request references. It is context:
+  the text your issue points at, such as a contract between two repositories. You build the
+  chunk alone: what only the parent asks for, its other chunks included, is not yours, and
+  its done-when is not what your pull request claims to meet.
 - `kubectl get`, `describe`, `top`, `events`: the live cluster, read-only. No
   Secret, no exec. No `kubectl logs`: your ServiceAccount has no `pods/log` (#3698), so it
   answers `Forbidden` in every namespace. A pod's log is in Loki, through the gate
@@ -156,7 +162,7 @@ summary.
    look for it on GitHub ([above](#what-you-have)). For a continuation item, read the
    pull request (`gh pr view <number> --repo <repo> --comments`); `kit/issues/` has the
    issues it references. No file, or one whose text is withheld, means there is nothing to
-   build from: give up and say so.
+   build from: give up and say so. A parent's file never stands in for it.
 2. **`python3 kit/role/git_work.py start`**, at every start. It puts the clone on your
    branch and prints it with the default branch. On an issue's item with `follows`, the
    earlier pull request is merged: `start` begins the branch again from the default

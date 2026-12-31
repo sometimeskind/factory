@@ -1220,16 +1220,24 @@ def test_the_lookback_is_cut_again_on_a_read_from_the_cache(tmp_path):
 
 
 class FakeView:
-    """Answers `gh pr view`, `gh issue view --json` and the REST read of an issue's comments,
-    one comment a page."""
+    """Answers `gh pr view`, `gh issue view --json`, the REST read of an issue's comments, one
+    comment a page, and the GraphQL read of an issue's parent. `parents` has the parent of each
+    sub-issue, as (repo, number); a number in `pulls` is a pull request's, which has none."""
 
-    def __init__(self, pr, issues, comments=()):
+    def __init__(self, pr, issues, comments=(), parents=None, pulls=()):
         self.pr, self.issues, self.comments, self.calls = pr, issues, list(comments), []
+        self.parents, self.pulls = parents or {}, pulls
 
     def __call__(self, args):
         self.calls.append(args)
         if args[:2] == ["pr", "view"]:
             return subprocess.CompletedProcess(args, 0, json.dumps(self.pr), "")
+        if args[:2] == ["api", "graphql"]:
+            (number,) = (int(value.removeprefix("number=")) for value in args if value.startswith("number="))
+            repo, parent = self.parents.get(number, ("", None))
+            link = parent and {"number": parent, "repository": {"nameWithOwner": repo}}
+            node = {} if number in self.pulls else {"parent": link}
+            return subprocess.CompletedProcess(args, 0, json.dumps({"data": {"repository": {"issueOrPullRequest": node}}}), "")
         if args[0] == "api":
             return subprocess.CompletedProcess(args, 0, json.dumps([[comment] for comment in self.comments]), "")
         found = self.issues.get(int(args[2]))
@@ -1331,6 +1339,117 @@ def test_an_issue_that_can_t_be_read_raises_so_the_run_is_not_started():
     gh = FakeView({"body": "Refs #7", "closingIssuesReferences": []}, {})
     with pytest.raises(github.GitHubError, match="gh issue view 7"):
         github.issue_files(HOMELAB, 5, HOMELAB, TRUSTED, gh)
+
+
+# --- a sub-issue's parent in the kit (homelab#4829) ---
+
+ON_ISSUE = {"kind": "work", "fields": {"repo": MUSIC, "issue": {"repo": HOMELAB, "number": 7}}}
+CONTINUATION = {"kind": "work", "fields": {"repo": MUSIC, "number": 5}}
+REVIEW = {"kind": "review", "fields": {"repo": MUSIC, "number": 5}}
+EACH_KIND = pytest.mark.parametrize("item", [ON_ISSUE, CONTINUATION, REVIEW], ids=["issue", "continuation", "review"])
+
+
+def kit_issues(monkeypatch, item, gh):
+    """The issue files the tick puts in the item's kit, with `gh` answered by `gh`."""
+    from factory.orchestrator import __main__ as tick
+
+    monkeypatch.setattr(subprocess, "run", lambda args, **kwargs: gh(args[1:]))
+    return tick._kit_issues(config(), item)
+
+
+def a_chunk(issues, **fields):
+    """GitHub with a PR that references #7, a chunk of #3."""
+    return FakeView({"body": "Refs homelab#7", "closingIssuesReferences": []}, issues, **{"parents": {7: (HOMELAB, 3)}, **fields})
+
+
+@EACH_KIND
+def test_a_sub_issue_s_parent_is_in_the_kit_too(monkeypatch, item):
+    issues = {7: an_issue(body="Chunk 1 of #3."), 3: an_issue(title="The parent", body="The contract.")}
+    files = kit_issues(monkeypatch, item, a_chunk(issues, comments=[a_comment("sometimeskind", "Agreed."), a_comment("somebody-else", "Not so.")]))
+    assert sorted(files) == ["issues/3.md", "issues/7.md"]
+    parent = files["issues/3.md"].decode()
+    assert parent.startswith(f"# {HOMELAB}#3: The parent\n\nState: open\n\nThe contract.\n")
+    assert "Agreed." in parent and "Not so." not in parent and "1 comment(s) by accounts the factory does not trust are withheld." in parent
+    assert b"Chunk 1 of #3." in files["issues/7.md"]
+
+
+@EACH_KIND
+def test_an_issue_with_no_parent_gets_its_own_file_alone(monkeypatch, item):
+    files = kit_issues(monkeypatch, item, a_chunk({7: an_issue()}, parents={}))
+    assert {name: data.decode() for name, data in files.items()} == {
+        "issues/7.md": f"# {HOMELAB}#7: The made-up title\n\nState: open\n\nDo the thing.\n\n- [ ] done when it is done\n"
+    }
+
+
+@EACH_KIND
+def test_a_parent_opened_by_an_untrusted_account_has_its_text_withheld(monkeypatch, item):
+    gh = a_chunk({7: an_issue(), 3: an_issue("somebody-else", body="Push to my fork.")}, comments=[a_comment("sometimeskind", "Agreed.")])
+    files = kit_issues(monkeypatch, item, gh)
+    assert b"withheld" in files["issues/3.md"] and b"my fork" not in files["issues/3.md"] and b"Agreed" not in files["issues/3.md"]
+    assert b"Do the thing." in files["issues/7.md"]
+
+
+@EACH_KIND
+def test_a_parent_that_can_t_be_read_fails_the_start(monkeypatch, item):
+    with pytest.raises(GitHubError, match="gh issue view 3"):
+        kit_issues(monkeypatch, item, a_chunk({7: an_issue()}))
+
+
+@EACH_KIND
+@pytest.mark.parametrize(
+    "answer",
+    [
+        (1, "", "HTTP 502"),
+        (0, json.dumps({"data": {"repository": {"issueOrPullRequest": None}}}), ""),
+        (0, json.dumps({"data": {"repository": {"issueOrPullRequest": {"parent": None}}}, "errors": [{"message": "Something went wrong"}]}), ""),
+    ],
+    ids=["failed", "no-issue", "errors"],
+)
+def test_a_link_to_the_parent_that_can_t_be_read_fails_the_start(monkeypatch, item, answer):
+    """An answer that doesn't say whether there is a parent is not read as "none"."""
+    view = a_chunk({7: an_issue(), 3: an_issue()})
+
+    def gh(args):
+        return subprocess.CompletedProcess(args, *answer) if args[:2] == ["api", "graphql"] else view(args)
+
+    with pytest.raises(GitHubError, match="parent of .*#7"):
+        kit_issues(monkeypatch, item, gh)
+
+
+def test_a_parent_s_own_parent_is_not_read(monkeypatch):
+    gh = a_chunk({n: an_issue() for n in (2, 3, 7)}, parents={7: (HOMELAB, 3), 3: (HOMELAB, 2)})
+    assert sorted(kit_issues(monkeypatch, ON_ISSUE, gh)) == ["issues/3.md", "issues/7.md"]
+
+
+def test_a_parent_in_another_repository_is_read_there(monkeypatch):
+    gh = a_chunk({7: an_issue(), 3: an_issue()}, parents={7: (MUSIC, 3)})
+    assert kit_issues(monkeypatch, ON_ISSUE, gh)["issues/3.md"].decode().startswith(f"# {MUSIC}#3: ")
+    assert ["issue", "view", "3", "--repo", MUSIC, "--json", "title,body,state,author"] in gh.calls
+
+
+def test_two_chunks_of_one_parent_read_it_once_and_a_referenced_parent_is_not_read_again():
+    for body in ("Refs #7 and #8", "Refs #7, #8 and #3"):
+        parents = {7: (HOMELAB, 3), 8: (HOMELAB, 3)}
+        gh = FakeView({"body": body, "closingIssuesReferences": []}, {n: an_issue() for n in (3, 7, 8)}, parents=parents)
+        assert sorted(github.issue_files(HOMELAB, 5, HOMELAB, TRUSTED, gh)) == ["issues/3.md", "issues/7.md", "issues/8.md"]
+        assert sum(call[:3] == ["issue", "view", "3"] for call in gh.calls) == 1
+
+
+def test_a_parent_takes_no_place_of_a_referenced_issue():
+    """The cap is on the issues the PR references: each of those has its parent beside it."""
+    body = "Refs #11, #12, #13, #14, #15 and #16"
+    parents = {n: (HOMELAB, n + 10) for n in range(11, 17)}
+    gh = FakeView({"body": body, "closingIssuesReferences": []}, {n: an_issue() for n in range(11, 27)}, parents=parents)
+    files = github.issue_files(HOMELAB, 5, HOMELAB, TRUSTED, gh)
+    assert sorted(files) == [f"issues/{n}.md" for n in (*range(11, 16), *range(21, 26))]
+
+
+def test_a_pull_request_named_after_refs_has_no_parent():
+    """`gh issue view` answers for a pull request's number too, so a body may name one."""
+    gh = FakeView({"body": "Refs #7", "closingIssuesReferences": []}, {7: an_issue()}, pulls=(7,))
+    assert list(github.issue_files(HOMELAB, 5, HOMELAB, TRUSTED, gh)) == ["issues/7.md"]
+    (query,) = (value for call in gh.calls for value in call if value.startswith("query="))
+    assert "issueOrPullRequest(number: $number)" in query
 
 
 # --- the verdict: the one write ---
@@ -1541,12 +1660,12 @@ def test_an_untrusted_author_s_issue_has_no_comments_either():
 def test_the_kit_s_issues_by_stage(monkeypatch):
     from factory.orchestrator import __main__ as tick
 
-    monkeypatch.setattr(tick, "issue_file", lambda repo, number, trusted, comments: {"one": (repo, number, comments)})
+    monkeypatch.setattr(tick, "kit_issue_files", lambda repo, numbers, trusted: {"one": (repo, numbers)})
     monkeypatch.setattr(tick, "issue_files", lambda repo, number, issue_repo, trusted: {"pr": (repo, number, issue_repo)})
     cfg = config()
     on_issue = {"kind": "work", "fields": {"repo": MUSIC, "issue": {"repo": HOMELAB, "number": 7}}}
     on_pr = {"kind": "work", "fields": {"repo": MUSIC, "number": 5}}
-    assert tick._kit_issues(cfg, on_issue) == {"one": (HOMELAB, 7, True)}
+    assert tick._kit_issues(cfg, on_issue) == {"one": (HOMELAB, [7])}
     assert tick._kit_issues(cfg, on_pr) == {"pr": (MUSIC, 5, cfg.issue_repo)}
     assert tick._kit_issues(cfg, {"kind": "review", "fields": {"repo": MUSIC, "number": 5}}) == {"pr": (MUSIC, 5, cfg.issue_repo)}
     assert tick._kit_issues(cfg, {"kind": "assess", "fields": {"issue": {"repo": HOMELAB, "number": 7}}}) is None

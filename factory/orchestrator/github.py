@@ -166,6 +166,17 @@ query($owner: String!, $name: String!, $number: Int!) {
 }
 """
 
+# The issue that one is a sub-issue of, for a run's kit (`_parent`).
+PARENT_QUERY = """
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    issueOrPullRequest(number: $number) {
+      ... on Issue { parent { number repository { nameWithOwner } } }
+    }
+  }
+}
+"""
+
 # A repo's merged PRs, newest change first, a page at a time: the invariant checker's read
 # (`GitHub.merged`, for invariants.py), with what an open PR's head has.
 MERGED_QUERY = """
@@ -927,8 +938,9 @@ def issue_files(
     mention first, then GitHub's closing references by number (`_referenced`). So the issue
     the body opens with always has its file. An issue opened by anyone but a trusted author gets a file that
     withholds its text: the reviewer measures the change against these files, so they hold
-    only what assess would read. A PR that references none gets no file. A failed read
-    raises: the run is not started on half its input.
+    only what assess would read. A PR that references none gets no file. The parent of each
+    one kept has its file too (`kit_issue_files`), over the cap. A failed read raises: the
+    run is not started on half its input.
     """
 
     def gh(args: list[str]) -> dict:
@@ -943,10 +955,42 @@ def issue_files(
         named = linked.get("repository") or {}
         if f"{(named.get('owner') or {}).get('login')}/{named.get('name')}" == issue_repo:
             closing.append(linked["number"])
+    return kit_issue_files(issue_repo, _referenced(pr.get("body"), closing, repo, issue_repo)[:KIT_ISSUES_MAX], trusted, run)
+
+
+def kit_issue_files(
+    issue_repo: str, numbers: Collection[int], trusted: frozenset[str] | tuple[str, ...] | list[str], run: Run = _run
+) -> dict[str, bytes]:
+    """The issues as files for a run's kit, with their trusted comments (`issue_file`), and
+    after them the parent of each one that GitHub links as a sub-issue, made the same way
+    (homelab#4829): a chunk's issue can rest on text only its parent holds. A parent's own
+    parent is not read. A file is named by its number alone, so a parent in another
+    repository whose number one of the files has already is left out: `numbers` come first. A
+    failed read, of the link or of the parent, raises."""
     files = {}
-    for issue in _referenced(pr.get("body"), closing, repo, issue_repo)[:KIT_ISSUES_MAX]:
-        files |= issue_file(issue_repo, issue, trusted, run, comments=True)
+    for number in numbers:
+        files |= issue_file(issue_repo, number, trusted, run, comments=True)
+    for number in numbers:
+        parent = _parent(issue_repo, number, run)
+        if parent is not None and f"issues/{parent[1]}.md" not in files:
+            files |= issue_file(*parent, trusted, run, comments=True)
     return files
+
+
+def _parent(repo: str, number: int, run: Run) -> tuple[str, int] | None:
+    """The issue that this one is a sub-issue of, as (repo, number), or None when it has none:
+    a pull request's number, which `gh issue view` answers for too, never has. Raises when
+    GitHub does not say."""
+    owner, name = repo.split("/")
+    done = run(["api", "graphql", "-f", f"query={PARENT_QUERY}", "-f", f"owner={owner}", "-f", f"name={name}", "-F", f"number={number}"])
+    if done.returncode != 0:
+        raise GitHubError(f"parent of {repo}#{number}: {done.stderr.strip()[:200]}")
+    body = json.loads(done.stdout)
+    node = ((body.get("data") or {}).get("repository") or {}).get("issueOrPullRequest")
+    if body.get("errors") or node is None:
+        raise GitHubError(f"parent of {repo}#{number}: {str(body.get('errors') or 'no such issue')[:200]}")
+    parent = node.get("parent")
+    return (parent["repository"]["nameWithOwner"], parent["number"]) if parent else None
 
 
 def _issue_comments(repo: str, number: int, run: Run) -> list[dict]:

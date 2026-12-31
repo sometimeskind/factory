@@ -947,7 +947,8 @@ def _add_dir(archive: tarfile.TarFile, name: str) -> None:
     archive.addfile(info)
 
 
-# The issues a review run's PR references, as `issues/<number>.md` (github.issue_files).
+# The issues a review or work run reads, and their parents, as `issues/<number>.md`
+# (github.issue_files, github.kit_issue_files).
 ISSUE_FILE = re.compile(r"issues/[0-9]{1,9}\.md")
 
 
