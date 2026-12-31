@@ -102,9 +102,9 @@ from .github import (
     PullRequest,
     Read,
     issue_closed,
-    issue_file,
     issue_files,
     issue_text,
+    kit_issue_files,
     pr_author,
     pr_branch,
     pr_lines,
@@ -1015,12 +1015,13 @@ async def tick(
 
 def _kit_issues(cfg: config_module.Config, item: dict) -> dict[str, bytes] | None:
     """A review run reads the issues its PR references, and so does a work run on a
-    continuation item. A work run on an issue's item reads that issue, with its comments.
+    continuation item. A work run on an issue's item reads that issue, with its comments. A
+    sub-issue's parent is there too, whichever way the sub-issue came (homelab#4829).
     The run's token is for the repository it changes, which is often not the issues'."""
     fields = item["fields"]
     if item.get("kind") == "work" and fields.get("issue"):
         issue = fields["issue"]
-        return issue_file(issue["repo"], issue["number"], cfg.trusted_authors, comments=True)
+        return kit_issue_files(issue["repo"], [issue["number"]], cfg.trusted_authors)
     if item.get("kind") not in ("review", "work"):
         return None
     return issue_files(fields["repo"], fields["number"], cfg.issue_repo, cfg.trusted_authors)

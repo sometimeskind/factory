@@ -1660,12 +1660,12 @@ def test_an_untrusted_author_s_issue_has_no_comments_either():
 def test_the_kit_s_issues_by_stage(monkeypatch):
     from factory.orchestrator import __main__ as tick
 
-    monkeypatch.setattr(tick, "issue_file", lambda repo, number, trusted, comments: {"one": (repo, number, comments)})
+    monkeypatch.setattr(tick, "kit_issue_files", lambda repo, numbers, trusted: {"one": (repo, numbers)})
     monkeypatch.setattr(tick, "issue_files", lambda repo, number, issue_repo, trusted: {"pr": (repo, number, issue_repo)})
     cfg = config()
     on_issue = {"kind": "work", "fields": {"repo": MUSIC, "issue": {"repo": HOMELAB, "number": 7}}}
     on_pr = {"kind": "work", "fields": {"repo": MUSIC, "number": 5}}
-    assert tick._kit_issues(cfg, on_issue) == {"one": (HOMELAB, 7, True)}
+    assert tick._kit_issues(cfg, on_issue) == {"one": (HOMELAB, [7])}
     assert tick._kit_issues(cfg, on_pr) == {"pr": (MUSIC, 5, cfg.issue_repo)}
     assert tick._kit_issues(cfg, {"kind": "review", "fields": {"repo": MUSIC, "number": 5}}) == {"pr": (MUSIC, 5, cfg.issue_repo)}
     assert tick._kit_issues(cfg, {"kind": "assess", "fields": {"issue": {"repo": HOMELAB, "number": 7}}}) is None
