@@ -48,8 +48,11 @@ SEAT_NAME_MAX = 40
 # The board's limit on a claim's time cap (claim_item).
 CAP_MAX_MINUTES = 1440
 # Which repos a stage's GitHub token reaches: the item's own; the item's and homelab (the
-# repo with issues = true, which every repo deploys through); every repo in [[github.repos]].
-TOKEN_REPOS = ("item", "item-and-homelab", "all")
+# repo with issues = true, which every repo deploys through); those two and the repos whose
+# merges a digest PR's item carries (`carries`), to read only (homelab#4787); every repo in
+# [[github.repos]].
+CARRIED_TOO = "item-homelab-and-carried"
+TOKEN_REPOS = ("item", "item-and-homelab", CARRIED_TOO, "all")
 # A repo a run reads beside those, with a second token that is `contents: read` on it alone
 # (homelab#4306): the repo of the item's issue, when the item's token does not reach it.
 TOKEN_READS = ("issue-repo",)
@@ -395,6 +398,9 @@ def _token(where: str, table: dict) -> TokenSpec:
         if level not in TOKEN_PERMISSIONS[permission]:
             allowed = ", ".join(TOKEN_PERMISSIONS[permission])
             raise ConfigError(f"[{where} token.permissions] {permission} is {allowed}, not {level!r}")
+    # A token has one set of permissions for all its repos, and the carried ones are board data.
+    if table["repos"] == CARRIED_TOO and set(table["permissions"].values()) != {"read"}:
+        raise ConfigError(f"[{where} token] repos = \"{CARRIED_TOO}\" needs every permission to be read")
     return TokenSpec(
         table["repos"], MappingProxyType(dict(table["permissions"])), table.get("reads"), table.get("workflows")
     )

@@ -37,7 +37,7 @@ STAGES = {
     "assess": Stage("assess", 40, (Seat("lisbon", "normal"), Seat("vienna", "urgent")), TokenSpec("all", {"issues": "write", **READ})),
     "work": Stage("work", 180, (Seat("oslo", "normal"), Seat("lima", "urgent")), TokenSpec("item", {**READ, "contents": "write", "pull_requests": "write"})),
     "review": Stage("review", 40, (Seat("dublin", "normal"), Seat("hanoi", "urgent")), TokenSpec("item", {**READ, "pull_requests": "write"})),
-    "deploy-check": Stage("deploy-check", 30, (Seat("nairobi", "normal"), Seat("addis-ababa", "urgent")), TokenSpec("item-and-homelab", READ)),
+    "deploy-check": Stage("deploy-check", 30, (Seat("nairobi", "normal"), Seat("addis-ababa", "urgent")), TokenSpec("item-homelab-and-carried", READ)),
 }
 
 

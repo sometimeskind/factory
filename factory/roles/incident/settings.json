@@ -17,6 +17,7 @@
       "Bash(python3 kit/check/git_read.py *)",
       "Bash(jq *)",
       "Bash(date *)",
+      "Bash(sleep 20)",
       "Bash(python3 kit/role/issue.py file --title-file title.txt --file issue.md)",
       "Bash(python3 kit/check/result_check.py kit/check/result.schema.json result.json)",
       "Write(title.txt)",
@@ -28,6 +29,13 @@
       "mcp__grafana__grafana_search",
       "mcp__grafana__grafana_execute",
       "mcp__gateway__request_action",
+      "mcp__gateway__request_outcome",
+      "mcp__gateway__scale-to-zero",
+      "mcp__gateway__suspend-cronjob",
+      "mcp__gateway__pause-sync",
+      "mcp__gateway__database-metadata",
+      "mcp__gateway__undo_change",
+      "mcp__gateway__keep_change",
       "mcp__gateway__web-fetch"
     ],
     "deny": [

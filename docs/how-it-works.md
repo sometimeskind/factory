@@ -211,7 +211,9 @@ homelab#3978).
   the item reads them (at most 50; `pull_requests._with_carries`). The board lets those items
   through an incident's pause when one of the names is the fix's. It never adds a name to an
   item it has, so a link the pass got no answer for stays out of the item. A digest-only PR
-  gets no review, so before it merges only the tick's own link says what it carries.
+  gets no review, so before it merges only the tick's own link says what it carries. The digest
+  PR's deploy-check run has a clone of each repo the item names, to read (homelab#4787;
+  `tokens.repos_for`): the change it puts live is there, and homelab's diff has a digest alone.
 - **The wait.** A chained merge gets no deploy check at its merge, so nothing wakes assess on
   its issues then, and the orphaned sweep leaves those issues alone while it waits. Once the
   first merged digest PR that carries it has its own deploy check closed by a run with

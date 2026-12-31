@@ -10,9 +10,10 @@ the tests use a fake.
 - The body is `repositories` (names, without the owner: one installation, one owner) and
   `permissions`, both always set: GitHub reads a call without them as "everything the App
   has". The stage's `repos` says which: `item` (the item's repo), `item-and-homelab` (and
-  the repo with issues = true), `all` (every repo in [[github.repos]]). An item's repo must
-  be one of those: it is board data, and must not widen a token to a repo the factory
-  doesn't know.
+  the repo with issues = true), `item-homelab-and-carried` (and the repos whose merges a digest
+  PR's item names in `carries`, homelab#4787), `all` (every repo in [[github.repos]]). An
+  item's repo must be one of those: it is board data, and must not widen a token to a repo the
+  factory doesn't know. A carried one that is not is left out.
 - `workflows: write` is never among the stage's own permissions: a stage whose `[token]` says
   `workflows = "listed-repos"` gets it for an item whose repo has `workflows = true` in
   [[github.repos]], and for no other (homelab#4109).
@@ -47,7 +48,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
-from .config import Config, Stage
+from .config import CARRIED_TOO, Config, Stage
 from .secret import Secret
 
 GH_APP_TOKEN = Path.home() / ".local/bin/gh-app-token"
@@ -99,7 +100,17 @@ def repos_for(stage: Stage, item: dict[str, Any], cfg: Config) -> list[str]:
         raise TokenError(f"item {item.get('id')} is about {own}, which is not in [[github.repos]]")
     if stage.token.repos == "item":
         return [own]
-    return sorted({own, cfg.issue_repo})
+    carried = _carried_repos(item, own, configured) if stage.token.repos == CARRIED_TOO else set()
+    return sorted({own, cfg.issue_repo} | carried)
+
+
+def _carried_repos(item: dict[str, Any], own: str, configured: Sequence[str]) -> set[str]:
+    """The repos whose merges a digest PR's item says it carries (`carries`, homelab#4654), of
+    those the factory knows with the item's owner. The list is board data, as `read_repo`'s
+    issue is: a repo that is not one of them is left out, and the run starts without it."""
+    carries = (item.get("fields") or {}).get("carries")
+    names = [entry.get("repo") for entry in carries if isinstance(entry, dict)] if isinstance(carries, list) else []
+    return {name for name in configured if name in names and name.split("/", 1)[0] == own.split("/", 1)[0]}
 
 
 def body(stage: Stage, item: dict[str, Any], cfg: Config) -> dict[str, Any]:

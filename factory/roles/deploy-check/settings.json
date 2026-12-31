@@ -26,6 +26,8 @@
       "mcp__gateway__rollout-restart",
       "mcp__gateway__create-job",
       "mcp__gateway__annotate",
+      "mcp__gateway__pause-sync",
+      "mcp__gateway__scale-to-zero",
       "mcp__gateway__web-fetch"
     ],
     "deny": [

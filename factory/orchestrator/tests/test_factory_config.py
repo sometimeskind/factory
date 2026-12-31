@@ -314,9 +314,10 @@ def test_the_committed_stages_tokens_are_the_designs():
     # plan, incident, health and postmortem reach every repo. The approver has none.
     stages = {name: stage for name, stage in config.load().stages.items() if name != "approver"}
     # review reaches homelab, the issue repo, to read a done-when fact there (homelab#3952,
-    # the operator's answer to decision sp8frvzx).
+    # the operator's answer to decision sp8frvzx). deploy-check reads the repos whose merges a
+    # digest PR carries too (homelab#4787).
     assert {name: stage.token.repos for name, stage in stages.items()} == {
-        "assess": "all", "work": "item", "review": "item-and-homelab", "deploy-check": "item-and-homelab", "plan": "all",
+        "assess": "all", "work": "item", "review": "item-and-homelab", "deploy-check": "item-homelab-and-carried", "plan": "all",
         "incident": "all", "health": "all", "postmortem": "all",
     }
     # homelab#4306: only work reads its issue's repo with a second, read-only token.
@@ -500,6 +501,8 @@ def test_run_mode_takes_several_switched_on_stages():
         (lambda s: s["work"]["token"].update(repos="item", workflows=True), "workflows must be a str"),
         (lambda s: s["work"]["token"].update(repos="item-and-homelab", workflows="listed-repos"), "workflows needs repos"),
         (lambda s: s["work"]["token"].update(repos="all", workflows="listed-repos"), "workflows needs repos"),
+        # The carried repos are board data: a token that reaches them only reads (homelab#4787).
+        (lambda s: s["deploy-check"]["token"]["permissions"].update(contents="write"), "needs every permission to be read"),
         (lambda s: s["work"]["token"]["permissions"].update(contents="admin"), "contents"),
         (lambda s: s["work"]["token"]["permissions"].update(contents="none"), "contents"),
         (lambda s: s["work"]["token"].pop("permissions"), "permissions"),

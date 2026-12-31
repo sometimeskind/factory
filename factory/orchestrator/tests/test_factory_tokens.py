@@ -73,6 +73,33 @@ def test_a_deploy_check_reaches_its_prs_repo_and_homelab():
     assert body("deploy-check", pr_item("deploy-check", merge_sha=MERGE))["repositories"] == ["homelab"]
 
 
+def carrying(kind="deploy-check", carries=None):
+    """The item of a digest PR in homelab that names the merges it puts live (homelab#4654)."""
+    return pr_item(kind, 30, carries=[{"repo": MUSIC, "number": 7}, {"repo": MUSIC, "number": 8}] if carries is None else carries)
+
+
+def test_a_digest_pr_s_deploy_check_reads_the_repos_whose_merges_it_carries():
+    # homelab#4787: the change it puts live is in those repos, and homelab has a digest alone.
+    assert body("deploy-check", carrying()) == {
+        "repositories": ["homelab", "music-pipeline"],
+        "permissions": {"contents": "read", "pull_requests": "read", "actions": "read"},
+    }
+    # No other reach reads the names.
+    beside = dataclasses.replace(STAGES["review"], token=dataclasses.replace(STAGES["review"].token, repos="item-and-homelab"))
+    assert tokens.body(beside, carrying("review"), CFG)["repositories"] == ["homelab"]
+
+
+@pytest.mark.parametrize(
+    "carries",
+    [[{"repo": "sometimeskind/unknown", "number": 7}], [{"repo": "someone-else/notes", "number": 7}], [{"number": 7}], [{"repo": None}], [MUSIC], MUSIC, []],
+    ids=["not-configured", "another-owner", "no-repo", "a-null-repo", "a-bare-name", "not-a-list", "none"],
+)
+def test_a_carried_repo_the_factory_does_not_know_is_left_out(carries):
+    # Board data must not widen a token, and the check of the digest PR itself goes on.
+    cfg = dataclasses.replace(CFG, repos=(*CFG.repos, Repo("someone-else/notes")))
+    assert tokens.body(STAGES["deploy-check"], carrying(carries=carries), cfg)["repositories"] == ["homelab"]
+
+
 # --- a push under .github/workflows/ (homelab#4109) ---
 
 PUSHING = dataclasses.replace(STAGES["work"], token=dataclasses.replace(STAGES["work"].token, workflows="listed-repos"))
