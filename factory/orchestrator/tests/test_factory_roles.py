@@ -978,6 +978,23 @@ def test_step_4_names_the_runner_s_refusal_of_a_release():
     assert "When `kit/check/release.json` refuses a release (step 4), don't wait" in decide
 
 
+def test_step_4_takes_what_pilot_installs_as_live_by_the_operator_s_done():
+    """homelab#4818: no run sees pilot's installed copies, and no field of the item names them,
+    so the role says that the operator's Done on the bootstrap's item is the deploy fact, and
+    what the close names as live. That close is one the board takes."""
+    text = (DEFINITION / "roles" / "deploy-check" / "AGENTS.md").read_text()
+    step = " ".join(text.split("4. **Not live.**", 1)[1].split("\n5. ", 1)[0].split())
+    part = step.split("**And except what pilot installs**", 1)[1].split("**The runner refuses those two releases**", 1)[0]
+    for said in ("`manual` item", "`ucore/pilot-bootstrap.sh`", "`just rebuild-rooms`", "That Done is the deploy fact", "never release for them"):
+        assert said in part, said
+    assert "`live` is by `revision`, with `pilot` in `on` and the merge commit in `value`" in part
+    result = {"close": {
+        "outcome": "healthy", "summary": "s", "evidence": ["e"], "alerts": {"state": "read"},
+        "live": {"by": "revision", "on": "pilot", "value": "a" * 40},
+    }}
+    assert result_check.check(result, result_check.load_schema(RESULTS / "deploy-check.json")) == []
+
+
 def test_a_factory_merge_is_judged_on_silhouette_and_any_other_at_home():
     """homelab#4375: the check of a factory merge reads silhouette with its own kubeconfig, by
     its Application and the factory's history; the item's repository decides which cluster.

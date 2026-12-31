@@ -790,8 +790,10 @@ def release_refused(fields: dict[str, Any], merge: Merge | None, repo: Repo | No
     saying what to do instead; empty when it may. Worked out at the run's start, so the run's
     own check (`check/release.json`) and the one before the submit agree.
 
-    - Every changed path of the PR that deploys (under the repo's `deploy_paths`) is under a
-      `hand_applied` prefix whose module the item names: the operator's apply made it live.
+    - Every changed path of the PR that deploys (under the repo's `deploy_paths`, or one pilot
+      installs) is under a `hand_applied` prefix whose module the item names, or is one pilot
+      runs from an installed copy (`Repo.installs`, homelab#4818; no field of the item says so):
+      the operator's apply or bootstrap run made it live.
     - The merge is RELEASE_UNTIL old or more.
 
     Nothing is refused when GitHub did not answer (`merge` is None), and the first rule
@@ -802,13 +804,19 @@ def release_refused(fields: dict[str, Any], merge: Merge | None, repo: Repo | No
     refused = []
     modules = fields.get("hand_applied")
     named = set(modules) if isinstance(modules, list) else set()
-    if repo is not None and named and merge.files_complete:
+    if repo is not None and merge.files_complete:
         prefixes = tuple(prefix for prefix, module in repo.hand_applied if module in named)
-        deploying = [path for path in merge.files if repo.deploy_paths and path.startswith(repo.deploy_paths)]
-        if prefixes and deploying and all(path.startswith(prefixes) for path in deploying):
+        installed = [path for path in merge.files if repo.installs(path)]
+        deploying = [path for path in merge.files if path.startswith(repo.deploy_paths)]
+        if (deploying or installed) and all(path.startswith(prefixes) for path in deploying):
+            by_hand = []
+            if deploying:
+                by_hand.append(f"under the hand_applied module(s) {', '.join(sorted(named))}")
+            if installed:
+                by_hand.append("a file pilot runs from an installed copy")
             refused.append(
-                f"every changed path that deploys is under the hand_applied module(s) {', '.join(sorted(named))},"
-                " live by the operator's apply: close it healthy or unhealthy on what home sees of it, never release (role step 4)"
+                f"every changed path that deploys is {' or '.join(by_hand)},"
+                " live by the operator's Done: close it healthy or unhealthy on what home sees of it, never release (role step 4)"
             )
     if now - merge.merged_at >= RELEASE_UNTIL:
         refused.append(
@@ -1622,7 +1630,7 @@ class SystemdRunner:
 
     def _release_refused(self, item: dict[str, Any]) -> list[str]:
         """Why this deploy check's run may not release (`release_refused`), from the PR as
-        GitHub has it now and the repo's `hand_applied` in the config."""
+        GitHub has it now and the repo's `hand_applied` and `installed_paths` in the config."""
         fields = item.get("fields") or {}
         name, number = fields.get("repo"), fields.get("number")
         if not isinstance(name, str) or type(number) is not int:
