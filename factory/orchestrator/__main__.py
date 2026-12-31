@@ -219,6 +219,7 @@ async def _start(
     reading: usage.Reading | None = None,
     alongside: dict[str, list[dict]] | None = None,
     decisions: Callable[[dict], Awaitable[dict | None]] | None = None,
+    dones: Callable[[dict], Awaitable[list[dict]]] | None = None,
 ) -> int:
     """Claim the decision's item from its seat, then mint the run's GitHub token and hand both
     to the runner. A claimed run that can't be started is released at once as `start-failed`,
@@ -227,7 +228,9 @@ async def _start(
     with the run's setup still going counts as neither failed nor succeeded here (homelab#4683).
     `alongside`: the bumps each dependency PR's deploy check names beside its own, by item
     ID (`pull_requests.alongside`, #3413). `decisions`: for a review item, the operator's
-    answered decision it follows, or None (`pull_requests.answered_decision`, #3746)."""
+    answered decision it follows, or None (`pull_requests.answered_decision`, #3746).
+    `dones`: for a deploy check, when the operator's items it waited on were marked Done
+    (`pull_requests.operator_dones`, homelab#4833)."""
     item, seat = decision.item, decision.seat
     assert item is not None and seat is not None and decision.cap_minutes is not None
     if starter is None:
@@ -256,13 +259,15 @@ async def _start(
         read_token = tokens.mint_read(cfg.stages[item["kind"]], item, cfg, starter.mint)
         step = "decision"
         answered = await decisions(item) if decisions is not None and item["kind"] == "review" else None
+        step = "operator-done"
+        done = tuple(await dones(item)) if dones is not None and item["kind"] == dispatcher.DEPLOY_CHECK else ()
         step = "start"
         named = tuple((alongside or {}).get(item["id"], ()))
         past_setup = await starter.runner.start(
             Run(
                 item, run_id, claim.token, seat, github_token, decision.cap_minutes, reading, named,
                 decision=answered, read_token=read_token, gateway_token=claim.gateway_token,
-                input_hash=decision.input_hash,
+                input_hash=decision.input_hash, operator_done=done,
             )
         )
     except Exception as exc:  # noqa: BLE001 - every failure after the claim releases it
@@ -481,12 +486,14 @@ async def dispatch(
     alongside: dict[str, list[dict]] | None = None,
     decisions: Callable[[dict], Awaitable[dict | None]] | None = None,
     revised: dict[tuple[str, int], str] | None = None,
+    dones: Callable[[dict], Awaitable[list[dict]]] | None = None,
 ) -> int:
     """The dispatcher's part of a tick: submit the results of the runs that ended, decide and
     log, and in `run` mode start the run. Then the merge script (`merges`, called with the
     pause this read showed and what it lets through), never after a failed pass.
     `alongside` is the pass's `pull_requests.alongside`, for a deploy check's start;
-    `decisions` reads the answered decision a review's start follows (#3746); `revised` is
+    `decisions` reads the answered decision a review's start follows (#3746), and `dones` when
+    the operator's items a deploy check waited on were marked Done (homelab#4833); `revised` is
     each issue's hash before an assess run's own revision (`reconciler.revised_from`, #3843).
     Returns the exit status: 1 when the board could not be read, a start failed, a run could
     not be finished or a merge failed."""
@@ -585,7 +592,7 @@ async def dispatch(
             _line(event="dispatch", mode=cfg.dispatcher_mode, **said)
             status = finished
             if run_mode and decision.does == "start":
-                status |= await _start(cfg, board, decision, starter, now, gates.usage, alongside, decisions)
+                status |= await _start(cfg, board, decision, starter, now, gates.usage, alongside, decisions, dones)
             # The board's view of this pass for the overview page (homelab#4121), after the
             # start so it never holds one up. Neither a seat's call nor the report changes
             # `status`: the status is a view, never something the tick waits on.
@@ -997,6 +1004,9 @@ async def tick(
             # the same read as the pass's `read_decisions` (#3746).
             return await pull_requests.answered_decision(board, items, item)
 
+        async def dones(item: dict) -> list[dict]:
+            return await pull_requests.operator_dones(board, items, item)
+
         status |= await dispatch(
             cfg,
             dispatcher_board,
@@ -1009,6 +1019,7 @@ async def tick(
             alongside=pull_requests.alongside(prs, items, cfg),
             decisions=decisions,
             revised=revised,
+            dones=dones,
         )
     return status
 

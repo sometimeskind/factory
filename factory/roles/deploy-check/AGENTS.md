@@ -13,9 +13,12 @@ with what you can see and say what you could not see.
   references. A dependency bump's item may also have `alongside`, beside `fields`: the
   bumps of the same repository that merged before this one and whose own deploy check
   had not closed when this run started, each with `repo`, `number` and `merge_sha`
-  ([below](#a-dependency-bump-the-whole-cluster-counts)). The item of a digest pull request
-  may have `fields.carries`: the merges in our own repositories whose image it puts live, each
-  with `repo` and `number`.
+  ([below](#a-dependency-bump-the-whole-cluster-counts)). The item of a merge with a part that
+  is live by the operator's Done (step 4) has `operator_done`, beside `fields`: one entry a
+  part, with `part` (a module of `hand_applied`, or `pilot`) and `done_at`, when the operator
+  marked that part's item Done (UTC). The item of a digest pull request may have
+  `fields.carries`: the merges in our own repositories whose image it puts live, each with
+  `repo` and `number`.
 - `repos/<name>/`: fresh clones of the pull request's repository, of `homelab` and of each
   repository in `fields.carries`, at their default branch. They are partial clones: `log`, `show`, `diff`, `grep`, `ls-tree`, `merge-base` and `rev-parse`
   work, and file contents are fetched as you read them. Always through
@@ -279,21 +282,22 @@ the cluster's state.
    what the change would show (a resource, a field, a version) and treat it the same way.
    **Except a module your item names under `hand_applied`**: nothing at home shows those,
    so you were started only once the operator marked its `terraform-apply` item done. That
-   module's part is live, by their word, from the time this run started; don't look for it
-   and never release for it. Judge its health in step 5 from what home sees of it (for
-   `hetzner`, the `Edge*` alerts by `alertname`, such as `EdgeUnreachable`,
-   `EdgeBackendDown` and `EdgeCertExpiringSoon`, and Loki `{source="edge"}`), and say in the
-   summary what of it could not be seen. Any other part of the change is checked as above.
+   module's part is live, by their word, from the `done_at` of its entry in `operator_done`,
+   or from the merge when it has none; don't look for it and never release for it. Judge its
+   health in step 5 from what home sees of it (for `hetzner`, the `Edge*` alerts by
+   `alertname`, such as `EdgeUnreachable`, `EdgeBackendDown` and `EdgeCertExpiringSoon`, and
+   Loki `{source="edge"}`), and say in the summary what of it could not be seen. Any
+   other part of the change is checked as above.
    **And except what pilot installs** (homelab#4818): homelab's `ucore/` is what the host
    pilot runs, from copies its bootstrap installs, and no field of your item names it. A merge
    that changes such a file writes the operator a `manual` item (pull the checkout, run
    `ucore/pilot-bootstrap.sh` again, for `ucore/rooms/` also `just rebuild-rooms`), and you
    were started only once they marked it Done. That Done is the deploy fact: the part is live,
-   by their word, from the time this run started. You can't see pilot's copies, so don't look
-   for them and never release for them. Judge its health in step 5 from what home sees of it
-   (the alerts on what the changed script or unit reports, if any), and say in the summary
-   what could not be seen. When nothing else of the change deploys, `live` is by `revision`,
-   with `pilot` in `on` and the merge commit in `value`. Markdown, the tests, and the few
+   by their word, from the `done_at` of the `pilot` entry in `operator_done`, or from the merge
+   when there is none. You can't see pilot's copies, so don't look for them and never release
+   for them. Judge its health in step 5 from what home sees of it (the alerts on what
+   the changed script or unit reports, if any), and say in the summary what could not be seen.
+   When nothing else of the change deploys, `live` is by `revision`, with `pilot` in `on` and the merge commit in `value`. Markdown, the tests, and the few
    files there that are never installed (`ucore/Brewfile`, `ucore/ucore.bu`) deploy nothing.
 
    **The runner refuses those two releases** (#3657): a release when every path of the
@@ -311,6 +315,11 @@ the cluster's state.
    go-live (a cut-over's backlog, a day's wait on an operator item), and what the cluster did
    hours later is not the change's: a fault that began after the window's end is named in
    the summary and never decides the outcome.
+   **When parts went live at different times** (each Done of step 4 is a go-live of its own),
+   there is still one window: it starts at the earliest go-live and ends three hours after the
+   latest, or now if that is sooner. "The time it went live" below is then the window's start,
+   so the hour before, and every comparison with the time before, is counted back from the
+   earliest. A Loki count over more than 24 hours takes more than one query.
    - **the alert state** of the namespaces the change touched, through `grafana_execute`
      with `query_prometheus` on `prometheus`:
      - *firing in the window*: a range query of
@@ -359,10 +368,10 @@ the cluster's state.
      what the window shows so far, and say in the summary how long it was and which alert
      is still pending.
      A part that is live by the operator's Done (step 4: a module in `hand_applied`, or
-     what pilot installs) adds no 15-minute wait of its own: it counts as live from this
-     run's start, so every new run would find it too young and release again. So in a merge
-     that also has parts the cluster shows, the 15 minutes count from the go-live of those
-     parts, the latest of them.
+     what pilot installs) adds no 15-minute wait of its own, however recent its Done is. So
+     in a merge that also has parts the cluster shows, the 15 minutes count from the go-live
+     of those parts, the latest of them. The three hours count from the latest go-live of any
+     part, a Done included: the window's end.
    - `healthy`: live, and nothing above shows a fault in the window.
    - `unhealthy`: live, and a fault that started in the window, on something the
      change touched or that plainly follows from it (a firing alert is one). It wakes an urgent assessment, so it
