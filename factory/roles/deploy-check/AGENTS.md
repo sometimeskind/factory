@@ -358,6 +358,11 @@ the cluster's state.
      wait. When `kit/check/release.json` refuses a release (step 4), don't wait: decide on
      what the window shows so far, and say in the summary how long it was and which alert
      is still pending.
+     A part that is live by the operator's Done (step 4: a module in `hand_applied`, or
+     what pilot installs) adds no 15-minute wait of its own: it counts as live from this
+     run's start, so every new run would find it too young and release again. So in a merge
+     that also has parts the cluster shows, the 15 minutes count from the go-live of those
+     parts, the latest of them.
    - `healthy`: live, and nothing above shows a fault in the window.
    - `unhealthy`: live, and a fault that started in the window, on something the
      change touched or that plainly follows from it (a firing alert is one). It wakes an urgent assessment, so it
