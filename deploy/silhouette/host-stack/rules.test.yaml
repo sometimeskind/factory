@@ -1,0 +1,284 @@
+# promtool tests of rules.yaml: each alert when it fires and when it doesn't. `pytest factory` runs
+# them (factory/orchestrator/tests/test_factory_silhouette_host_stack.py).
+#
+# A sample a minute from t=0: `1x10 0x30` is 1 up to 10m and 0 from 11m.
+rule_files:
+- rules.yaml
+evaluation_interval: 1m
+
+tests:
+# Watchdog: fires with no series at all.
+- interval: 1m
+  input_series: []
+  alert_rule_test:
+  - eval_time: 0m
+    alertname: Watchdog
+    exp_alerts: &watchdog
+    - exp_labels:
+        severity: none
+      exp_annotations:
+        summary: "silhouette's alerting works"
+        description: "Always firing, for the heartbeat. When it stops, vmalert, VictoriaMetrics or the Alertmanager on silhouette is down."
+  - eval_time: 1h
+    alertname: Watchdog
+    exp_alerts: *watchdog
+
+# TargetDown: one target of three goes down. A store that is down is not its business.
+- interval: 1m
+  input_series:
+  - series: up{job="node-exporter", instance="node-exporter:9100"}
+    values: 1x10 0x30
+  - series: up{job="grafana", instance="grafana:3000"}
+    values: 1x40
+  - series: up{job="victoria-logs", instance="victoria-logs:9428"}
+    values: 0x40
+  alert_rule_test:
+  - eval_time: 15m
+    alertname: TargetDown
+    exp_alerts: []
+  - eval_time: 17m
+    alertname: TargetDown
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        push: "true"
+        job: node-exporter
+        instance: node-exporter:9100
+      exp_annotations:
+        summary: "silhouette: the scrape of node-exporter fails"
+        description: "VictoriaMetrics could not scrape node-exporter:9100 (job node-exporter) for 5 minutes, so the alerts on its metrics are blind."
+
+# VictoriaMetricsDown: its samples stop after 10m, and are gone 5 minutes later.
+- interval: 1m
+  input_series:
+  - series: up{job="victoria-metrics", instance="127.0.0.1:8428"}
+    values: 1x10
+  alert_rule_test:
+  - eval_time: 10m
+    alertname: VictoriaMetricsDown
+    exp_alerts: []
+  - eval_time: 18m
+    alertname: VictoriaMetricsDown
+    exp_alerts: []
+  - eval_time: 22m
+    alertname: VictoriaMetricsDown
+    exp_alerts: &victoria_metrics_down
+    - exp_labels:
+        severity: critical
+      exp_annotations:
+        summary: "silhouette: VictoriaMetrics stores no new metrics"
+        description: "VictoriaMetrics has had no good scrape of itself for 5 minutes, so every other alert here is blind. Check its pod in host-stack, and the free space on the local-path volume."
+
+# The same for a scrape of itself that fails.
+- interval: 1m
+  input_series:
+  - series: up{job="victoria-metrics", instance="127.0.0.1:8428"}
+    values: 1x10 0x30
+  alert_rule_test:
+  - eval_time: 15m
+    alertname: VictoriaMetricsDown
+    exp_alerts: []
+  - eval_time: 17m
+    alertname: VictoriaMetricsDown
+    exp_alerts: *victoria_metrics_down
+
+# VictoriaLogsDown: down for 3 minutes is a restart, longer is not.
+- interval: 1m
+  input_series:
+  - series: up{job="victoria-logs", instance="victoria-logs:9428"}
+    values: 1x10 0x2 1x10 0x30
+  alert_rule_test:
+  - eval_time: 13m
+    alertname: VictoriaLogsDown
+    exp_alerts: []
+  - eval_time: 32m
+    alertname: VictoriaLogsDown
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        push: "true"
+        job: victoria-logs
+        instance: victoria-logs:9428
+      exp_annotations:
+        summary: "silhouette: VictoriaLogs is down"
+        description: "VictoriaMetrics could not scrape VictoriaLogs for 5 minutes. Check its pod in host-stack."
+
+# NodeDiskUsage*: /var goes from 50% to 85% to 96% full.
+- interval: 1m
+  input_series:
+  - series: node_filesystem_size_bytes{job="node-exporter", mountpoint="/ephemeral"}
+    values: 60000000000x60
+  - series: node_filesystem_avail_bytes{job="node-exporter", mountpoint="/ephemeral"}
+    values: 30000000000x10 9000000000x19 2400000000x29
+  alert_rule_test:
+  - eval_time: 10m
+    alertname: NodeDiskUsageWarning
+    exp_alerts: []
+  - eval_time: 17m
+    alertname: NodeDiskUsageWarning
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        push: "true"
+        job: node-exporter
+        mountpoint: /ephemeral
+      exp_annotations:
+        summary: "silhouette: /var is over 80% full"
+        description: "/var (EPHEMERAL) is 85% full. The image GC, which starts at 75%, did not free enough."
+  - eval_time: 29m
+    alertname: NodeDiskUsageCritical
+    exp_alerts: []
+  - eval_time: 33m
+    alertname: NodeDiskUsageCritical
+    exp_alerts:
+    - exp_labels:
+        severity: critical
+        job: node-exporter
+        mountpoint: /ephemeral
+      exp_annotations:
+        summary: "silhouette: /var is over 95% full"
+        description: "/var (EPHEMERAL) is 96% full. A full one breaks the kubelet, etcd and the pods."
+
+# LocalPathSpace*: 25 GiB free, then 18, then 11.
+- interval: 1m
+  input_series:
+  - series: vm_free_disk_space_bytes{job="victoria-metrics", path="/storage"}
+    values: 26843545600x10 19327352832x29 11811160064x19
+  alert_rule_test:
+  - eval_time: 10m
+    alertname: LocalPathSpaceLow
+    exp_alerts: []
+  - eval_time: 24m
+    alertname: LocalPathSpaceLow
+    exp_alerts: []
+  - eval_time: 27m
+    alertname: LocalPathSpaceLow
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        push: "true"
+        job: victoria-metrics
+        path: /storage
+      exp_annotations:
+        summary: "silhouette: the local-path volume has under 20 GiB free"
+        description: "18GiB is free on the volume that the stores and the CI workspaces share. VictoriaMetrics takes no new samples under its floor of 10 GiB."
+  - eval_time: 39m
+    alertname: LocalPathSpaceCritical
+    exp_alerts: []
+  - eval_time: 43m
+    alertname: LocalPathSpaceCritical
+    exp_alerts:
+    - exp_labels:
+        severity: critical
+        job: victoria-metrics
+        path: /storage
+      exp_annotations:
+        summary: "silhouette: the local-path volume has under 12 GiB free"
+        description: "11GiB is free on the volume that the stores and the CI workspaces share. Under 10 GiB VictoriaMetrics takes no new samples, and the alerts go blind."
+
+# NodeMemory*: 50% available, then 8%, then 4%.
+- interval: 1m
+  input_series:
+  - series: node_memory_MemTotal_bytes{job="node-exporter"}
+    values: 16000000000x60
+  - series: node_memory_MemAvailable_bytes{job="node-exporter"}
+    values: 8000000000x10 1280000000x29 640000000x19
+  alert_rule_test:
+  - eval_time: 24m
+    alertname: NodeMemoryLow
+    exp_alerts: []
+  - eval_time: 27m
+    alertname: NodeMemoryLow
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        push: "true"
+        job: node-exporter
+      exp_annotations:
+        summary: "silhouette: under 10% of the memory is available"
+        description: "8% of the node's memory is available."
+  - eval_time: 39m
+    alertname: NodeMemoryCritical
+    exp_alerts: []
+  - eval_time: 47m
+    alertname: NodeMemoryCritical
+    exp_alerts:
+    - exp_labels:
+        severity: critical
+        job: node-exporter
+      exp_annotations:
+        summary: "silhouette: under 5% of the memory is available"
+        description: "4% of the node's memory is available. The kernel is about to kill processes."
+
+# KubePodCrashLooping: `loops` is seen in the back-off every 4 minutes from 10m, running between.
+# `recovers` is seen in it at the start only.
+- interval: 1m
+  input_series:
+  - series: kube_pod_container_status_waiting_reason{namespace="grafana-gate", pod="loops", container="gate", reason="CrashLoopBackOff"}
+    values: _x10 1 _x3 1 _x3 1 _x3 1 _x3 1 _x3 1
+  - series: kube_pod_container_status_waiting_reason{namespace="grafana-gate", pod="recovers", container="gate", reason="CrashLoopBackOff"}
+    values: 1x3
+  - series: kube_pod_container_status_waiting_reason{namespace="grafana-gate", pod="starts", container="gate", reason="ContainerCreating"}
+    values: 1x40
+  alert_rule_test:
+  - eval_time: 23m
+    alertname: KubePodCrashLooping
+    exp_alerts: []
+  - eval_time: 27m
+    alertname: KubePodCrashLooping
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        push: "true"
+        namespace: grafana-gate
+        pod: loops
+        container: gate
+      exp_annotations:
+        summary: "silhouette: grafana-gate/loops is crash-looping"
+        description: "The container gate has been in CrashLoopBackOff for 15 minutes."
+
+# KubePodNotReady: `stuck` starts and never gets ready, and `unscheduled` has no Ready condition.
+# `ready` is ready, and `done` has finished.
+- interval: 1m
+  input_series:
+  - series: kube_pod_status_phase{namespace="ci-runner", pod="stuck", phase="Pending"}
+    values: 1x5 0x35
+  - series: kube_pod_status_phase{namespace="ci-runner", pod="stuck", phase="Running"}
+    values: 0x5 1x35
+  - series: kube_pod_status_ready{namespace="ci-runner", pod="stuck", condition="true"}
+    values: 0x40
+  - series: kube_pod_status_phase{namespace="ci-runner", pod="unscheduled", phase="Pending"}
+    values: 1x40
+  - series: kube_pod_status_phase{namespace="ci-runner", pod="ready", phase="Running"}
+    values: 1x40
+  - series: kube_pod_status_ready{namespace="ci-runner", pod="ready", condition="true"}
+    values: 1x40
+  - series: kube_pod_status_phase{namespace="ci-runner", pod="done", phase="Running"}
+    values: 0x40
+  - series: kube_pod_status_phase{namespace="ci-runner", pod="done", phase="Succeeded"}
+    values: 1x40
+  - series: kube_pod_status_ready{namespace="ci-runner", pod="done", condition="true"}
+    values: 0x40
+  alert_rule_test:
+  - eval_time: 14m
+    alertname: KubePodNotReady
+    exp_alerts: []
+  - eval_time: 16m
+    alertname: KubePodNotReady
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        push: "true"
+        namespace: ci-runner
+        pod: stuck
+      exp_annotations:
+        summary: "silhouette: ci-runner/stuck is not ready"
+        description: "The pod has been pending, or running and not ready, for 15 minutes."
+    - exp_labels:
+        severity: warning
+        push: "true"
+        namespace: ci-runner
+        pod: unscheduled
+      exp_annotations:
+        summary: "silhouette: ci-runner/unscheduled is not ready"
+        description: "The pod has been pending, or running and not ready, for 15 minutes."
