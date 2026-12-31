@@ -375,13 +375,14 @@ def test_the_work_and_review_roles_say_what_a_parent_s_file_is_for():
     work, review = (" ".join((DEFINITION / "roles" / role / "AGENTS.md").read_text().split()) for role in ("work", "review"))
     for text in (work, review):
         have = text.split("## What you have", 1)[1].split(" ## ", 1)[0]
-        assert "sub-issue" in have and "the parent's file" in have and "is context" in have
+        assert "sub-issue" in have and "parent's file" in have and "context: " in have
     assert "You build the chunk alone" in work
-    assert "You judge the change against the chunk alone" in review
+    assert "you judge the change against the chunk alone, by its own text and done-when" in review
     # A parent's readable file does not stand in for a chunk whose text is withheld.
-    assert "the file of every issue the pull request references withholds its text" in review
+    assert "every referenced issue's text is withheld" in review
+    assert "A parent's file never stands in for it" in work
     # Nor is the parent the issue a decision belongs to.
-    assert "The `ticket` of a `decision` item is the first issue the pull request references that you were given a file for" in review
+    assert "The `ticket` of a `decision` item is the first referenced issue that has a file" in review
 
 
 @pytest.mark.parametrize("role", sorted(NO_TEXT))
