@@ -112,7 +112,8 @@ item whose wait named facts (`waits_on`, homelab#4176) is woken with the reason
 names is merged (`pr-merged`) or the issue of a parent's chunk it names is closed
 (`chunk-closed`, homelab#4675: a closed sub-issue of the parent, completed or not planned,
 with the line `Chunk <chunk> of #<parent>.` in its body; a chunk not filed yet can be
-waited for), the facts in its `woken_by` (`reconciler.decide_waits`); a
+waited for, and one the plan stage split into new chunks is waited for by theirs, since it
+never gets an issue, homelab#4825), the facts in its `woken_by` (`reconciler.decide_waits`); a
 fact its `woken_by` has wakes nothing again, an item a run holds is left alone, and the
 board wakes `pr-live` and `item-closed` itself. A fact the pass's read lacks (closed or
 merged before the window, an issue of a repo whose issues are not read, or a chunk of a

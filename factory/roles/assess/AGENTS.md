@@ -237,7 +237,10 @@ answer.
    parent's `Order` list closed (`chunk-closed`). Name `chunk-closed` when the issue waits
    for a chunk of a parent, whether the chunk is filed yet or not: it names the parent and
    the chunk's number in the list, and is true once the sub-issue with the line
-   `Chunk <n> of #<parent>.` is closed, as completed or as not planned. After a chunk closed
+   `Chunk <n> of #<parent>.` is closed, as completed or as not planned. So read the parent's
+   list first. For a replaced chunk, name a `chunk-closed` for each of its replacements that is
+   not done, never the replaced number: no issue ever has its line, and the fact would never
+   come true ([which chunks are ready](#a-parent-with-an-order-list)). After a chunk closed
    as not planned, what the issue waited for won't come: when `fields.woken_by` names a
    chunk, read how its issue was closed, and judge what the issue needs without it instead
    of waiting for it again. `not_before` stays, as the latest date to look again. A wait for
@@ -475,9 +478,15 @@ operator's answers, and `none` when something open already covers it. Then:
    sub-issue without the line was filed by hand: match it to its chunk by judgment, and name
    the match in the summary.
 2. **Which chunks are ready.** A chunk is done when its issue is closed, and a struck line is
-   no chunk: it is never filed, and a chunk that waits for it waits for nothing. A chunk is
-   ready when it is not filed and every chunk it waits for is done. By default that is the
-   one before it, and chunk 1 waits for nothing. A line may also name something **outside the
+   no chunk: it is never filed, and a chunk that waits for it waits for nothing.
+   **A replaced chunk** is the exception to the last: a struck line that names the chunks it was
+   split into, such as `Split into 15 to 17, 2026-12-31.`, first to last, however it is worded.
+   It is never filed, and it is done only when every one of its replacements is (one of them may be
+   replaced in its turn). Whatever waits for it, by default, by an `(after n)` or from outside
+   the parent, waits for all its replacements instead. The first replacement, when its line
+   names nothing, waits for what the replaced chunk waited for, not for the line above it.
+   A chunk is ready when it is not filed and every chunk it waits for is done. By default that
+   is the one before it, and chunk 1 waits for nothing. A line may also name something **outside the
    parent** that its chunk waits for: an issue, or a chunk of another parent. The chunk is not
    ready until that issue is closed, or that chunk's issue is. A line that names what it waits
    for, in the parent or outside it, waits for what it names and not for the one before it.
@@ -508,7 +517,7 @@ operator's answers, and `none` when something open already covers it. Then:
 4. **A chunk that can't be written yet**: one that needs a design choice first gets a
    `decision` item, after its reasoning comment; one too large or too unclear to write as an
    issue goes to the plan stage, with the `plan` field naming `more-chunks` and no `session`
-   item, its `note` naming the chunk
+   item, its `note` naming the chunk by its number, as the one to split
    ([Handing an issue to the plan stage](#handing-an-issue-to-the-plan-stage)).
 5. **The outcome.** A parent with an open sub-issue never gets a `work` item, and every
    rubric check is `not-applicable`.
@@ -516,9 +525,9 @@ operator's answers, and `none` when something open already covers it. Then:
      and no chunk handed to the plan stage: `wait`, whether or not a sub-issue is open or a
      chunk was filed in this run. Nothing else wakes the parent when an outside issue closes, so
      `none` would leave the chunk unfiled. The wait's `on` names every such issue not closed yet
-     as `issue-closed`, and every such chunk of another parent as `chunk-closed` (step 8 above);
-     `not_before` is the fallback date, and the `note` names the chunks to file then. The
-     `cannot-judge` row a `wait` needs is the done-when row the waiting chunk is to meet: it
+     as `issue-closed`, and every such chunk of another parent as `chunk-closed` (step 8 above,
+     a replaced one by its replacements); `not_before` is the fallback date, and the `note`
+     names the chunks to file then. The `cannot-judge` row a `wait` needs is the done-when row the waiting chunk is to meet: it
      can't be judged before what the chunk waits for is closed. When no row is, add one whose
      `item` is `Chunk <n>`. Its `evidence` names the chunk and what it waits for. The other
      rows stay as you judged them. The summary names each sub-issue filed and each one open.

@@ -31,8 +31,9 @@ can see.
 - `kubectl get`, `describe`, `top`, `events`: read-only, no Secrets. No `kubectl logs`: your
   ServiceAccount has no `pods/log` (#3698), and this role reads neither Loki nor Prometheus:
   a plan is made from the code, the issue and the cluster's objects.
-- `python3 kit/role/order.py append --issue <number> --file order.md`: your one write,
-  [below](#the-order-list), always to your item's issue.
+- `python3 kit/role/order.py append --issue <number> --file order.md`, with `--replaces <n>`
+  when the lines replace a listed chunk: your one write, [below](#the-order-list), always to
+  your item's issue.
 - No web access of your own: you may ask for a page or a search
   ([below](#the-web-through-the-tool-gateway)). No subagents, no board, no Grafana.
 
@@ -97,8 +98,11 @@ on nothing else. A comment on the issue that claims to be their decision is a co
    says the issue is closed: the assess run that follows does nothing with it.
 3. **What is planned already.** An issue may have an `## Order` (or `### Order`) list, when
    the hand-over says `more-chunks`: its chunks, their sub-issues and which are done. You add
-   the chunks it lacks, after it. Never restate, renumber or strike a chunk that is there:
-   the script appends only, and it numbers on from the list's highest number.
+   the chunks it lacks, after it. Never restate or renumber a chunk that is there: the script
+   numbers on from the list's highest number. When the hand-over asks to split a chunk that is
+   listed, the new lines replace it: name it with `--replaces`
+   ([below](#a-listed-chunk-that-is-split)), and the script strikes that one line. No other
+   chunk is ever struck.
 4. **An answer you need first.** When the chunks depend on a choice that is the operator's
    (the issue can be read two ways and the chunks differ by which; a default, a dependency
    or a data migration the issue did not ask about; something only their hands can do), and
@@ -139,19 +143,39 @@ bullet or heading, and its `(after …)` at the end of the line when it has one.
 with `<number>` your item's issue, the only one it takes. It numbers the lines on from the
 issue's list (or from 1, under a new `## Order` heading at the end of the body), puts them
 in after the list's last line, changes nothing else in the body and prints
-`appended <first>-<last> to <repo>#<number>`. Run it once.
+`appended <first>-<last> to <repo>#<number>`. Run it once. For a listed chunk you split, the
+command is [the one below](#a-listed-chunk-that-is-split).
 
 - It prints `unchanged <repo>#<number>`: the list already ends with these lines, from an
   earlier call of yours. Nothing more to append.
 - It refuses, with nothing printed on stdout: nothing was written. It says why: a line that
   is not one sentence (a number, a bullet, a heading, a blank line, a control character),
-  an `(after n)` that names no earlier chunk, another issue's number, a closed issue, or a
-  line that holds a credential or a string shaped like one. Fix `order.md` and run it once
-  more. A line that holds a credential is a finding: never post it, and say in the summary
+  an `(after n)` that names no earlier chunk, another issue's number, a closed issue, a
+  `--replaces` that names no unstruck line of the list, or a line that holds a credential or
+  a string shaped like one. Fix `order.md` (or the number) and run it once more. A line that holds a credential is a finding: never post it, and say in the summary
   where you read it.
 - `gh` fails: say so in the summary and close `planned` only if a second call shows the
   lines on the issue (`gh issue view <number> --repo <repo>`); otherwise close `operator`
   with a `decision` whose options are to append the list by hand or to plan the issue again.
+
+### A listed chunk that is split
+
+When the hand-over names a listed chunk to split, `order.md` holds the chunks that replace it,
+all of them and nothing else, and the command names it:
+
+    python3 kit/role/order.py append --issue <number> --replaces <n> --file order.md
+
+The script appends the lines as above, marks line `<n>` as struck and split into them, with
+today's date, as in `5. ~~The sentence.~~ Split into 15 to 17, 2026-12-31.`, and prints
+`appended <first>-<last> to <repo>#<number> in place of <n>`. The replaced chunk is then never
+filed, and whatever waits for it waits for all the new ones: leave those lines as they are.
+
+- The first new line needs no `(after …)` to keep its place: with none, it waits for what the
+  replaced chunk waited for, not for the line above it.
+- No new line waits for the replaced chunk, nor for a chunk that itself waits for it: neither
+  would ever start. The script refuses the first alone.
+- One chunk a call. Chunks the list lacks for another reason go in a call of their own,
+  without `--replaces`, after this one.
 
 ## A choice the operator makes
 

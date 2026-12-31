@@ -12,8 +12,8 @@ author's. So the role allows no `gh issue` write: it allows this script, which a
         The script numbers the lines: an issue without an Order list gets one at the end of
         its body, numbered from 1; an issue with one gets the new lines after its last line,
         numbered on from the highest number in it (a struck line keeps its number). Nothing
-        that is in the body is changed or removed: the body after is the body before with
-        the lines put in.
+        that is in the body is changed or removed, but for the one line `--replaces` names:
+        the body after is the body before with the lines put in.
 
         A line is one sentence of intent, at most 300 characters, with no control or format
         character, and may end with the chunks it waits for when that is not the one before
@@ -24,6 +24,13 @@ author's. So the role allows no `gh issue` write: it allows this script, which a
         Prints `appended <first>-<last> to <repo>#<number>`, or `unchanged <repo>#<number>`
         when the list already ends with these lines (a run that runs it again after gh said
         nothing).
+
+    python3 kit/role/order.py append --issue <number> --replaces <n> --file order.md
+        The same, for lines that replace chunk `<n>` of the list (homelab#4825): its line is
+        struck and names the first and last new numbers and the day (UTC), as in
+        `5. ~~The sentence.~~ Split into 15 to 17, 2026-12-31.` `<n>` must be one line of the
+        list that is not struck, and no new line may wait for it. Prints
+        `appended <first>-<last> to <repo>#<number> in place of <n>`.
 
 No text is posted that holds one of the unit's credentials (the run's GitHub token, the
 harness's), the run's renewed GitHub token (`kit/github-token`, homelab#3482) or that has a credential's shape (a GitHub, Anthropic, AWS or Slack token, a
@@ -42,6 +49,7 @@ import re
 import subprocess
 import sys
 import unicodedata
+from datetime import UTC, datetime
 from pathlib import Path
 
 ITEM = Path(__file__).resolve().parent.parent / "item.json"
@@ -61,6 +69,9 @@ ANY_HEADING = re.compile(r"(#{1,6})[ \t]+\S.*")
 NUMBERED = re.compile(r"[ \t]*(?:~~[ \t]*)?([0-9]{1,4})[.)][ \t]+(.*?)(?:[ \t]*~~)?[ \t]*")
 # The chunks a line waits for, at its end.
 AFTER = re.compile(r"\(after ([0-9]{1,4}(?:, [0-9]{1,4})*)\)")
+# What `_split_mark` writes, at the end of a replaced line: the first and last new numbers, and
+# the day of the split, whichever it was.
+SPLIT_MARK = re.compile(r"~~ Split into ([0-9]{1,4}) to ([0-9]{1,4}), [0-9]{4}-[0-9]{2}-[0-9]{2}\.[ \t]*\Z")
 # The start of a line that is Markdown structure, not a sentence: the script numbers lines.
 STRUCTURE = re.compile(r"(?:[0-9]+[.)]|#|-|\*|\+|>|\||~~|```)")
 # Credential shapes (the tripwire): GitHub's tokens, Anthropic's API keys, an AWS access key,
@@ -180,28 +191,49 @@ def _section(lines: list[str]) -> tuple[int, int, int] | None:
     return start, last + 1, max(numbers, default=0)
 
 
-def _listed(lines: list[str], start: int, stop: int) -> list[str]:
-    """The texts of the section's numbered lines, without their numbers, in order."""
-    return [match.group(2) for line in lines[start + 1:stop] if (match := NUMBERED.fullmatch(line.rstrip("\r\n")))]
+def _listed(lines: list[str], start: int, stop: int) -> list[tuple[int, re.Match]]:
+    """The section's numbered lines in order, each as its index and its match (its number and
+    its text are the groups)."""
+    return [(index, match) for index in range(start + 1, stop) if (match := NUMBERED.fullmatch(lines[index].rstrip("\r\n")))]
 
 
-def appended(body: str, given: list[tuple[str, tuple[int, ...]]]) -> tuple[str, int, int] | None:
-    """The body with the lines put in, and the first and last numbers they took; None when the
-    list already ends with them."""
+def _split_mark(first: int, last: int, today: str) -> str:
+    """What follows the struck text of a line that chunks `first` to `last` replace, in the form
+    a list marked by hand has. `SPLIT_MARK` reads it back."""
+    return f" Split into {first} to {last}, {today}."
+
+
+def appended(
+    body: str, given: list[tuple[str, tuple[int, ...]]], today: str, replaces: int | None = None,
+) -> tuple[str, int, int] | None:
+    """The body with the lines put in, and line `replaces` marked as split into them `today`
+    when it is given, and the first and last numbers they took; None when that is done
+    already, on whatever day."""
     newline = "\r\n" if "\r\n" in body else "\n"
     lines = body.splitlines(keepends=True)
     section = _section(lines)
     highest = 0 if section is None else section[2]
-    if section is not None:
-        listed = _listed(lines, section[0], section[1])
-        if listed and listed[-len(given):] == [text for text, _ in given]:
-            return None
+    listed = [] if section is None else _listed(lines, section[0], section[1])
+    replaced = [(index, match) for index, match in listed if int(match.group(1)) == replaces]
+    if replaces is not None and len(replaced) != 1:
+        raise Refused(f"the Order list has {'more than one' if replaced else 'no'} line {replaces}")
+    tail = [match for _, match in listed[-len(given):]]
+    if [match.group(2) for match in tail] == [text for text, _ in given]:
+        mark = SPLIT_MARK.search(replaced[0][1].string) if replaced else None
+        if replaced and (mark is None or mark.groups() != (tail[0].group(1), tail[-1].group(1))):
+            raise Refused(f"the list ends with these lines already, and line {replaces} is not marked as replaced by them")
+        return None
+    if replaced and ("~~" in replaced[0][1].string or not replaced[0][1].group(2)):
+        raise Refused(f"line {replaces} is struck, in whole or in part, or empty: only an unstruck chunk is replaced")
     first = highest + 1
     for offset, (_, waits) in enumerate(given):
         own = first + offset
         for wait in waits:
             if not 1 <= wait < own:
                 raise Refused(f"chunk {own} waits for {wait}, which is not an earlier chunk")
+            if wait == replaces:
+                raise Refused(f"chunk {own} waits for {wait}, which these lines replace")
+    last = first + len(given) - 1
     text = "".join(f"{first + offset}. {line}{newline}" for offset, (line, _) in enumerate(given))
     if section is None:
         lead = body if not body or body.endswith(("\n", "\r\n")) else body + newline
@@ -216,12 +248,19 @@ def appended(body: str, given: list[tuple[str, tuple[int, ...]]]) -> tuple[str, 
     # Append-only, whatever the parsing above did: the body before, with text put in at one place.
     if not (after.startswith(body[:cut]) and after.endswith(body[cut:]) and len(after) > len(body)):
         raise Refused("the list would change what the issue holds: nothing was written")
+    if replaced:
+        # The one change to a line that is there. It is above the new lines, so where it is in
+        # the body before is where it is in the body after.
+        index, match = replaced[0]
+        at = sum(len(line) for line in lines[:index])
+        start, end = at + match.start(2), at + match.end(2)
+        after = f"{after[:start]}~~{after[start:end]}~~{_split_mark(first, last, today)}{after[end:]}"
     if len(after) > BODY_MAX:
         raise Refused(f"the issue's body would be over {BODY_MAX} characters")
-    return after, first, first + len(given) - 1
+    return after, first, last
 
 
-def append(item: dict, number: int, path: Path, gh) -> str:
+def append(item: dict, number: int, path: Path, gh, today: str, replaces: int | None = None) -> str:
     repo, own = _issue(item)
     if number != own:
         raise Refused(f"--issue {number} is not this item's issue ({repo}#{own})")
@@ -237,24 +276,25 @@ def append(item: dict, number: int, path: Path, gh) -> str:
         raise Refused("gh printed no issue") from exc
     if str(issue.get("state") or "").upper() != "OPEN":
         raise Refused(f"{repo}#{own} is not open")
-    done = appended(issue.get("body") or "", given)
+    done = appended(issue.get("body") or "", given, today, replaces)
     if done is None:
         return f"unchanged {repo}#{own}"
     body, first, last = done
     gh(["issue", "edit", str(own), "--repo", repo, "--body", body])
-    return f"appended {first}-{last} to {repo}#{own}"
+    return f"appended {first}-{last} to {repo}#{own}" + ("" if replaces is None else f" in place of {replaces}")
 
 
-def main(argv: list[str], gh=_gh, item_path: Path = ITEM) -> int:
+def main(argv: list[str], gh=_gh, item_path: Path = ITEM, today: str | None = None) -> int:
     parser = argparse.ArgumentParser(prog="order.py")
     commands = parser.add_subparsers(dest="command", required=True)
     command = commands.add_parser("append")
     command.add_argument("--issue", type=int, required=True)
+    command.add_argument("--replaces", type=int)
     command.add_argument("--file", type=Path, required=True)
     args = parser.parse_args(argv)
     try:
         item = json.loads(item_path.read_text())
-        said = append(item, args.issue, args.file, gh)
+        said = append(item, args.issue, args.file, gh, today or datetime.now(UTC).strftime("%Y-%m-%d"), args.replaces)
     except Refused as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return 1

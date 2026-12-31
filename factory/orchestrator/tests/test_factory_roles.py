@@ -1,6 +1,7 @@
 """The committed roles (factory/roles/<stage>/): each has what the runner packs, and its
 settings keep the limits every stage starts with."""
 
+import fnmatch
 import importlib.util
 import json
 import re
@@ -271,6 +272,12 @@ def test_plan_runs_on_opus_and_writes_its_issue_s_order_list_through_its_script_
     text = " ".join((DEFINITION / "roles" / "plan" / "AGENTS.md").read_text().split())
     assert "python3 kit/role/order.py append --issue <number> --file order.md" in text
     assert "`(after 2)`" in text and "`## Order`" in text and "Run it once" in text
+    # homelab#4825: the new lines name the listed chunk they replace, in a command the one rule
+    # for the script lets through.
+    assert "When the hand-over asks to split a chunk that is listed, the new lines replace it: name it with `--replaces`" in text
+    replacing = "python3 kit/role/order.py append --issue <number> --replaces <n> --file order.md"
+    assert replacing in text and fnmatch.fnmatchcase(replacing, "python3 kit/role/order.py append --issue * --file order.md")
+    assert "`5. ~~The sentence.~~ Split into 15 to 17, 2026-12-31.`" in text
     # The two closes the board takes, each shown, the decision named by `as`.
     schema = json.loads((RESULTS / "plan.json").read_text())["close"]
     assert schema["$defs"]["PlanOutcome"]["enum"] == ["planned", "operator"]
@@ -732,6 +739,23 @@ def test_assess_waits_for_what_a_parent_s_chunk_waits_for_outside_it():
     # Both ways to `none` leave such a chunk out.
     assert "A chunk filed, none waiting for something outside the parent" in outcome
     assert "Nothing filed, nothing to ask and no chunk waiting for something outside the parent" in outcome
+
+
+def test_assess_waits_for_a_replaced_chunk_s_replacements():
+    """homelab#4825: a listed chunk the plan stage split is struck and names its new numbers.
+    It is never filed, it is done only when they are, and what waits for it, in the parent or
+    outside it, waits for them: no sub-issue ever has the replaced chunk's own number."""
+    text = (DEFINITION / "roles" / "assess" / "AGENTS.md").read_text()
+    section = " ".join(text.split("## A parent with an Order list", 1)[1].split("\n## ", 1)[0].split())
+    ready = section.split("2. **Which chunks are ready.**", 1)[1].split("3. **File each ready chunk**", 1)[0]
+    replaced = ready.split("**A replaced chunk**", 1)[1]
+    assert "`Split into 15 to 17, 2026-12-31.`" in replaced
+    assert "It is never filed, and it is done only when every one of its replacements is" in replaced
+    assert "by default, by an `(after n)` or from outside the parent, waits for all its replacements instead" in replaced
+    assert "The first replacement, when its line names nothing, waits for what the replaced chunk waited for" in replaced
+    steps = text.split("## Steps", 1)[1].split("\n## ", 1)[0]
+    waiting = " ".join(steps.split("8. **Is it only waiting?**", 1)[1].split("\n9. ", 1)[0].split())
+    assert "For a replaced chunk, name a `chunk-closed` for each of its replacements that is not done, never the replaced number" in waiting
 
 
 def golden_results(section):
