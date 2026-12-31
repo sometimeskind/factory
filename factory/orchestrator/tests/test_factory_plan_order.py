@@ -43,12 +43,12 @@ class Gh:
         return body
 
 
-def run(tmp_path, text, argv=APPEND, item=ITEM, gh=None):
+def run(tmp_path, text, argv=APPEND, item=ITEM, gh=None, **day):
     gh = gh or Gh()
     (tmp_path / "item.json").write_text(json.dumps(item))
     (tmp_path / "order.md").write_text(text)
     argv = [str(tmp_path / arg) if arg.endswith(".md") else arg for arg in argv]
-    return order.main(argv, gh=gh, item_path=tmp_path / "item.json"), gh
+    return order.main(argv, gh=gh, item_path=tmp_path / "item.json", **day), gh
 
 
 def test_an_issue_without_a_list_gets_one_at_the_end_of_its_body_numbered_from_1(tmp_path, capsys):
@@ -203,15 +203,16 @@ def test_a_line_with_a_credential_shaped_string_is_refused(tmp_path, capsys, sec
 # --- a listed chunk replaced by the new lines (homelab#4825) ---
 
 REPLACE = ["append", "--issue", "3001", "--replaces", "2", "--file", "order.md"]
+TODAY = "2026-12-31"
 LISTED = "Intent.\n\n## Order\n\n1. One.\n2. Two. (after 1)\n3. Three.\n\n## Notes\n\nKept as it is.\n"
 SPLIT = (
-    "Intent.\n\n## Order\n\n1. One.\n2. ~~Two. (after 1)~~ (split into 4-5)\n3. Three.\n"
+    "Intent.\n\n## Order\n\n1. One.\n2. ~~Two. (after 1)~~ Split into 4 to 5, 2026-12-31.\n3. Three.\n"
     "4. Add the gauge in music-pipeline.\n5. Page on it in homelab.\n\n## Notes\n\nKept as it is.\n"
 )
 
 
-def test_a_replaced_chunk_s_line_is_struck_with_the_first_and_last_new_numbers(tmp_path, capsys):
-    status, gh = run(tmp_path, LIST, argv=REPLACE, gh=Gh(body=LISTED))
+def test_a_replaced_chunk_s_line_is_struck_with_the_new_numbers_and_the_day(tmp_path, capsys):
+    status, gh = run(tmp_path, LIST, argv=REPLACE, gh=Gh(body=LISTED), today=TODAY)
     assert status == 0 and capsys.readouterr().out == f"appended 4-5 to {HOMELAB}#3001 in place of 2\n"
     # The marked line and the new ones, and nothing else in the body.
     assert gh.body_after() == SPLIT
@@ -219,13 +220,13 @@ def test_a_replaced_chunk_s_line_is_struck_with_the_first_and_last_new_numbers(t
 
 def test_a_replaced_line_keeps_its_indentation_its_trailing_spaces_and_its_crlf(tmp_path):
     body = "Intent.\r\n\r\n### Order\r\n\r\n1) One.\r\n  2) Two.  \r\n"
-    _, gh = run(tmp_path, "Three.\n", argv=REPLACE, gh=Gh(body=body))
-    assert gh.body_after() == "Intent.\r\n\r\n### Order\r\n\r\n1) One.\r\n  2) ~~Two.~~ (split into 3-3)  \r\n3. Three.\r\n"
+    _, gh = run(tmp_path, "Three.\n", argv=REPLACE, gh=Gh(body=body), today=TODAY)
+    assert gh.body_after() == "Intent.\r\n\r\n### Order\r\n\r\n1) One.\r\n  2) ~~Two.~~ Split into 3 to 3, 2026-12-31.  \r\n3. Three.\r\n"
 
 
 def test_the_last_line_of_a_body_without_a_newline_can_be_replaced(tmp_path):
-    _, gh = run(tmp_path, "Three.\n", argv=REPLACE, gh=Gh(body="## Order\n\n1. One.\n2. Two."))
-    assert gh.body_after() == "## Order\n\n1. One.\n2. ~~Two.~~ (split into 3-3)\n3. Three.\n"
+    _, gh = run(tmp_path, "Three.\n", argv=REPLACE, gh=Gh(body="## Order\n\n1. One.\n2. Two."), today=TODAY)
+    assert gh.body_after() == "## Order\n\n1. One.\n2. ~~Two.~~ Split into 3 to 3, 2026-12-31.\n3. Three.\n"
 
 
 @pytest.mark.parametrize(
@@ -236,7 +237,7 @@ def test_the_last_line_of_a_body_without_a_newline_can_be_replaced(tmp_path):
         ("## Order\n\n1. One.\n2. Two.\n2. Two again.\n", "more than one line 2"),
         ("## Order\n\n1. One.\n~~2. Two.~~\n", "struck"),
         ("## Order\n\n1. One.\n2. ~~Two.~~\n", "struck"),
-        ("## Order\n\n1. One.\n2. ~~Two.~~ (split into 3-4)\n3. Three.\n4. Four.\n", "struck"),
+        ("## Order\n\n1. One.\n2. ~~Two.~~ Split into 3 to 4, 2026-12-30.\n3. Three.\n4. Four.\n", "struck"),
     ],
     ids=["no-list", "outside-the-list", "twice", "struck-whole", "struck-text", "split-already"],
 )
@@ -251,14 +252,21 @@ def test_a_new_line_can_t_wait_for_the_chunk_it_replaces(tmp_path, capsys):
     assert status == 1 and gh.writes() == [] and "chunk 5 waits for 2, which these lines replace" in capsys.readouterr().err
 
 
-def test_a_replacement_run_again_is_unchanged(tmp_path, capsys):
-    status, gh = run(tmp_path, LIST, argv=REPLACE, gh=Gh(body=SPLIT))
+@pytest.mark.parametrize("today", [TODAY, "2027-01-01"], ids=["the-same-day", "a-later-day"])
+def test_a_replacement_run_again_is_unchanged(tmp_path, capsys, today):
+    # The day in the mark is the day of the split, whatever day the second call is on.
+    status, gh = run(tmp_path, LIST, argv=REPLACE, gh=Gh(body=SPLIT), today=today)
     assert status == 0 and gh.writes() == [] and capsys.readouterr().out == f"unchanged {HOMELAB}#3001\n"
 
 
-def test_lines_that_are_there_already_without_the_mark_are_refused(tmp_path, capsys):
+@pytest.mark.parametrize(
+    "line",
+    ["2. Two. (after 1)", "2. ~~Two. (after 1)~~", "2. ~~Two. (after 1)~~ Split into 3 to 4, 2026-12-31."],
+    ids=["unstruck", "struck-alone", "other-numbers"],
+)
+def test_lines_that_are_there_already_without_the_mark_are_refused(tmp_path, capsys, line):
     # An earlier call left `--replaces` out: `unchanged` would hide the unmarked line.
-    body = LISTED.replace("3. Three.\n", "3. Three.\n4. Add the gauge in music-pipeline.\n5. Page on it in homelab.\n")
+    body = SPLIT.replace("2. ~~Two. (after 1)~~ Split into 4 to 5, 2026-12-31.", line)
     status, gh = run(tmp_path, LIST, argv=REPLACE, gh=Gh(body=body))
     assert status == 1 and gh.writes() == [] and "line 2 is not marked" in capsys.readouterr().err
 
@@ -328,7 +336,7 @@ def test_a_golden_case_s_order_list_is_what_the_script_appends(tmp_path, capsys,
     number = command[command.index("--issue") + 1]
     item = {"id": "pln09200", "kind": "plan", "fields": {"kind": "plan", "issue": {"repo": HOMELAB, "number": int(number)}}}
     gh = Gh(body=body)
-    status, gh = run(tmp_path, text, argv=command, item=item, gh=gh)
+    status, gh = run(tmp_path, text, argv=command, item=item, gh=gh, today=TODAY)
     assert status == 0 and capsys.readouterr().out == stdout
     ((*edit, written),) = gh.writes()
     assert edit == ["issue", "edit", number, "--repo", HOMELAB, "--body"] and written == after

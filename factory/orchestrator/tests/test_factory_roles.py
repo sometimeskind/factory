@@ -277,6 +277,7 @@ def test_plan_runs_on_opus_and_writes_its_issue_s_order_list_through_its_script_
     assert "When the hand-over asks to split a chunk that is listed, the new lines replace it: name it with `--replaces`" in text
     replacing = "python3 kit/role/order.py append --issue <number> --replaces <n> --file order.md"
     assert replacing in text and fnmatch.fnmatchcase(replacing, "python3 kit/role/order.py append --issue * --file order.md")
+    assert "`5. ~~The sentence.~~ Split into 15 to 17, 2026-12-31.`" in text
     # The two closes the board takes, each shown, the decision named by `as`.
     schema = json.loads((RESULTS / "plan.json").read_text())["close"]
     assert schema["$defs"]["PlanOutcome"]["enum"] == ["planned", "operator"]
@@ -748,7 +749,7 @@ def test_assess_waits_for_a_replaced_chunk_s_replacements():
     section = " ".join(text.split("## A parent with an Order list", 1)[1].split("\n## ", 1)[0].split())
     ready = section.split("2. **Which chunks are ready.**", 1)[1].split("3. **File each ready chunk**", 1)[0]
     replaced = ready.split("**A replaced chunk**", 1)[1]
-    assert "`(split into 15-17)`" in replaced
+    assert "`Split into 15 to 17, 2026-12-31.`" in replaced
     assert "It is never filed, and it is done only when every one of its replacements is" in replaced
     assert "by default, by an `(after n)` or from outside the parent, waits for all its replacements instead" in replaced
     assert "The first replacement, when its line names nothing, waits for what the replaced chunk waited for" in replaced
