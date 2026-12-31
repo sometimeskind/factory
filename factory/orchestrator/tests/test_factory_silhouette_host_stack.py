@@ -476,7 +476,7 @@ def test_each_receiver_sends_where_it_says():
     assert {name: list(kinds) for name, kinds in receivers().items()} == {
         "null": [],
         "heartbeat": ["webhook_configs"],
-        **dict.fromkeys(pushover, ["pushover_configs"]),
+        **{name: ["pushover_configs"] for name in pushover},
     }
     (heartbeat,) = receivers()["heartbeat"]["webhook_configs"]
     assert heartbeat["send_resolved"] is False
