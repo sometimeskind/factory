@@ -1,11 +1,15 @@
 # silhouette's Cilium (homelab#4411), the CNI and kube-proxy replacement. The Talos settings are
 # home's (homelab helm/cilium-values.yaml). Left out is what one node with no Gateway, no
 # LoadBalancer and no Prometheus has no use for: Gateway API, BGP, L2 announcements, WireGuard,
-# IPv6 (the pod network is IPv4 only), metrics, and Hubble's relay and UI. bootstrap.tf adds
-# ipv4NativeRoutingCIDR.
+# metrics, and Hubble's relay and UI. bootstrap.tf adds ipv4NativeRoutingCIDR and
+# ipv6NativeRoutingCIDR.
 priorityClassName: "system-node-critical"
+# The node's own pod ranges, one per family. The agent waits for a range of each family that is on,
+# so the node must have an IPv6 one before this reaches it: README.md, "Giving a running node IPv6".
 ipam:
   mode: kubernetes
+ipv6:
+  enabled: true
 routingMode: native
 kubeProxyReplacement: true
 # KubePrism, Talos's API server proxy on every node: Cilium can't reach the API through the

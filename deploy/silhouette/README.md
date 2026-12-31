@@ -151,8 +151,15 @@ run's pod to it. **No run starts here yet** (homelab#3913).
   are copies of homelab's `ucore/factory/allowlists/<stage>.txt`, which the dev box uses: a change
   is made there first, then here. A changed list rolls that stage's proxy, which ends its open
   connections.
-- **Not reachable from here yet**: the pods have IPv4 only, and some lists name the home cluster's
-  API server by its IPv6 address. The first stage that runs here settles that (homelab#3913).
+- **The home cluster's API server**, which some lists name by its IPv6 address, takes a proxy that has
+  an IPv6 address itself. A node built with IPv4 only gets there
+  [in a window](../../infra/silhouette/README.md#giving-a-running-node-ipv6), which restarts the proxies.
+- **To settle before the first stage runs here** (homelab#3913): a proxy with both families may try a
+  name's IPv6 address first, and the router blocks silhouette from the IPv6 address of the home's
+  private gateway. `gateway.prins.id`, on most lists, could then wait out the proxy's 10 s limit
+  before the IPv4 address is tried. Not tried yet.
+- **The Services stay IPv4 only**, at the addresses above. The policies go by labels, names and
+  entities and hold no address range, so they cover both families.
 - **A new stage** gets a directory under `stages/` with its list, the next free address and its name
   in the policy's patch, a line in `factory-runs/kustomization.yaml` and a row above.
   `factory/orchestrator/tests/test_factory_silhouette_egress_proxies.py` fails when a stage has no
@@ -351,7 +358,8 @@ session uses it. A wipe of silhouette makes a new sealing key, so the token has 
 - **The node's route** to `192.168.11.21`: [`infra/silhouette/`](../../infra/silhouette/README.md#the-route-to-the-home-private-gateway).
 - **The router's rule pair** for silhouette to that address on 443: homelab's
   `docs/networking/notes/silhouette-vip-allowlist.md`. On 2026-12-27 it was still to be added.
-- **The name.** A pod has to resolve `grafana.prins.id` to `192.168.11.21`. Not checked yet:
+- **The name.** A pod has to resolve `grafana.prins.id` to `192.168.11.21`. An IPv6 address beside it
+  is of no use here, since the router blocks it. Not checked yet:
 
   ```
   kubectl --kubeconfig ~/.kube/silhouette.yaml run name-check --rm -i --restart=Never --image=busybox:1.37 -- nslookup grafana.prins.id

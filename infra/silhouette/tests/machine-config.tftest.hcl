@@ -85,10 +85,10 @@ run "render" {
 
   assert {
     condition = (
-      [for d in split("\n---\n", data.talos_machine_configuration.this.machine_configuration) : yamldecode(d) if try(yamldecode(d).kind, "") == "KubeNodeConfig"][0].nodeIP.validSubnets == ["192.168.11.35/32"] &&
+      [for d in split("\n---\n", data.talos_machine_configuration.this.machine_configuration) : yamldecode(d) if try(yamldecode(d).kind, "") == "KubeNodeConfig"][0].nodeIP.validSubnets == ["192.168.11.35/32", "fd00:0:0:11::35/128"] &&
       !can([for d in split("\n---\n", data.talos_machine_configuration.this.machine_configuration) : yamldecode(d) if try(yamldecode(d).kind, "") == "KubeNodeConfig"][0].taints["node-role.kubernetes.io/control-plane"])
     )
-    error_message = "The kubelet must stay on the static IPv4, and the control-plane taint must be gone so the single node schedules workloads."
+    error_message = "The kubelet must register the two static addresses and no other, and the control-plane taint must be gone so the single node schedules workloads."
   }
 
   assert {
@@ -116,11 +116,20 @@ run "render" {
 
   assert {
     condition = (
-      [for d in split("\n---\n", data.talos_machine_configuration.this.machine_configuration) : yamldecode(d) if try(yamldecode(d).kind, "") == "KubeNetworkConfig"][0].podSubnets == ["10.244.0.0/16"] &&
+      [for d in split("\n---\n", data.talos_machine_configuration.this.machine_configuration) : yamldecode(d) if try(yamldecode(d).kind, "") == "KubeNetworkConfig"][0].podSubnets == ["10.244.0.0/16", "fd00:0:5::/48"] &&
+      [for d in split("\n---\n", data.talos_machine_configuration.this.machine_configuration) : yamldecode(d) if try(yamldecode(d).kind, "") == "KubeNetworkConfig"][0].serviceSubnets == ["10.96.0.0/12", "fd00:0:6::/112"]
+    )
+    error_message = "The cluster has a pod range and a service range of each family, IPv4 first: a Service that names no family gets the first one's, and the proxies and the Grafana gate have fixed IPv4 addresses."
+  }
+
+  assert {
+    condition = (
+      yamldecode(data.helm_template.cilium.values[0]).ipv6.enabled == true &&
       yamldecode(data.helm_template.cilium.values[1]).ipv4NativeRoutingCIDR == "10.244.0.0/16" &&
+      yamldecode(data.helm_template.cilium.values[1]).ipv6NativeRoutingCIDR == "fd00:0:5::/48" &&
       yamldecode(data.helm_template.cilium.values[0]).kubeProxyReplacement == true
     )
-    error_message = "Cilium must replace kube-proxy, and its native routing CIDR must be the cluster's pod subnet: traffic outside it is masqueraded."
+    error_message = "Cilium must replace kube-proxy and have IPv6 on, and its native routing CIDRs must be the cluster's pod subnets: traffic outside them is masqueraded."
   }
 
   assert {

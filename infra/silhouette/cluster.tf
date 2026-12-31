@@ -19,9 +19,15 @@ locals {
   # migration: homelab docs/cluster/notes/talos-config-contract-pinned.md.
   talos_config_contract = "v1.14"
 
-  # Talos's default pod subnet, not set here but told to Cilium (bootstrap.tf), which must agree
-  # with it; tests/machine-config.tftest.hcl.
-  pod_cidr = "10.244.0.0/16"
+  # The pod and service ranges, one per family (homelab#4796). The IPv4 ones are Talos's defaults,
+  # the IPv6 ones are silhouette's own, not the home cluster's. Cilium is told the pod ranges too
+  # (bootstrap.tf) and must agree with them; tests/machine-config.tftest.hcl. A node gets its pod
+  # ranges when it registers, so changing one takes more than an apply: README.md, "Giving a
+  # running node IPv6".
+  pod_cidr          = "10.244.0.0/16"
+  pod_cidr_ipv6     = "fd00:0:5::/48"
+  service_cidr      = "10.96.0.0/12"
+  service_cidr_ipv6 = "fd00:0:6::/112"
 }
 
 resource "talos_machine_secrets" "this" {
@@ -61,6 +67,15 @@ data "talos_machine_configuration" "this" {
     # to v1alpha1, where it is on, so the document stays with enabled = false.
     yamlencode({ apiVersion = "v1alpha1", kind = "KubeFlannelCNIConfig", "$patch" = "delete" }),
     yamlencode({ apiVersion = "v1alpha1", kind = "KubeProxyConfig", enabled = false }),
+
+    # IPv4 first: a Service that names no family gets the first range's, and the addresses that the
+    # factory's runs are given (deploy/silhouette/README.md) are IPv4.
+    yamlencode({
+      apiVersion     = "v1alpha1"
+      kind           = "KubeNetworkConfig"
+      podSubnets     = [local.pod_cidr, local.pod_cidr_ipv6]
+      serviceSubnets = [local.service_cidr, local.service_cidr_ipv6]
+    }),
 
     # Only read at install time: an installed node ignores it, and upgrades pass the
     # installer image explicitly (README.md, "Upgrades").
@@ -141,13 +156,14 @@ data "talos_machine_configuration" "this" {
       nameservers = [{ address = "fd00:0:0:11::1" }, { address = "192.168.11.1" }]
     }),
 
-    # Pin the kubelet to the static IPv4. Single node: drop the generated control-plane
-    # taint so workloads schedule (what v1alpha1 cluster.allowSchedulingOnControlPlanes did).
+    # Pin the kubelet to the two static addresses, so that the node registers both. Single node:
+    # drop the generated control-plane taint so workloads schedule (what v1alpha1
+    # cluster.allowSchedulingOnControlPlanes did).
     yamlencode({
       apiVersion = "v1alpha1"
       kind       = "KubeNodeConfig"
       nodeIP = {
-        validSubnets = ["${var.node_ipv4}/32"]
+        validSubnets = ["${var.node_ipv4}/32", "${var.node_ipv6}/128"]
       }
       taints = {
         "node-role.kubernetes.io/control-plane" = { "$patch" = "delete" }

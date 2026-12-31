@@ -11,6 +11,7 @@ The notes: [a-run-pauses-the-factory-a-page-never-does](notes/a-run-pauses-the-f
 [factory-runs-as-own-user](notes/factory-runs-as-own-user.md),
 [factory-tuning-register](notes/factory-tuning-register.md),
 [run-pods-reach-the-gate-beside-their-proxy](notes/run-pods-reach-the-gate-beside-their-proxy.md),
+[silhouette-gets-ipv6-in-one-window](notes/silhouette-gets-ipv6-in-one-window.md),
 [verdict-written-by-the-tick](notes/verdict-written-by-the-tick.md),
 [work-pushes-workflows-in-listed-repos](notes/work-pushes-workflows-in-listed-repos.md).
 

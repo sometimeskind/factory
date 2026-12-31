@@ -15,10 +15,13 @@ data "helm_template" "cilium" {
   chart        = "cilium"
   version      = var.cilium_version
   kube_version = var.kubernetes_version
-  # Traffic to anything outside this CIDR leaves with the node's address.
+  # Traffic to anything outside these CIDRs leaves with the node's address of that family.
   values = [
     file("${path.module}/cilium-values.yaml"),
-    yamlencode({ ipv4NativeRoutingCIDR = local.pod_cidr }),
+    yamlencode({
+      ipv4NativeRoutingCIDR = local.pod_cidr
+      ipv6NativeRoutingCIDR = local.pod_cidr_ipv6
+    }),
   ]
 }
 
