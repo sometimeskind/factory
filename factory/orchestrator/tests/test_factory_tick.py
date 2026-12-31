@@ -2035,7 +2035,8 @@ def fits_reported_issue(entry):
 
     labels = entry["labels"]
     return (
-        set(entry) - {"parent"} == {"repo", "number", "title", "created_at", "state", "reason", "labels"}
+        set(entry) - {"parent", "outside_sub_issues"} == {"repo", "number", "title", "created_at", "state", "reason", "labels"}
+        and 0 <= entry.get("outside_sub_issues", 0) <= 100
         and line(entry["title"], 256)
         and line(entry["reason"], 200)
         and len(labels) <= 20
@@ -2075,6 +2076,14 @@ def test_a_writing_pass_sends_one_report_with_an_entry_per_open_issue(tmp_path, 
         {"repo": HOMELAB, "number": 103, "title": "issue 103", "created_at": OPENED.isoformat(), "state": "operator",
          "reason": "1 open item(s) on the board", "labels": []},
     ])]
+
+
+def test_a_pass_counts_a_parent_s_open_sub_issues_in_a_repo_whose_issues_are_not_read(tmp_path):
+    # homelab#4810: the satellite is in the config, but its issues are not in the report.
+    board = FakeBoard()
+    run("write", board, tmp_path, issues=[opened(101, sub_issues=[f"{HOMELAB}#102", f"{MUSIC}#7"]), opened(102)])
+    _, entries = report_of(board)
+    assert entries[101]["outside_sub_issues"] == 1 and "outside_sub_issues" not in entries[102]
 
 
 def test_a_pass_with_no_open_issue_reports_the_repo_with_none(tmp_path):
