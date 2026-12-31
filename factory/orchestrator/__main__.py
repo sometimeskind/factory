@@ -683,7 +683,7 @@ async def _report_issues(
     try:
         for repo in repos:
             states = issue_state.compute(repo, issues, prs, branches, items, operator_items, now, cfg.parked_label)
-            entries += issue_state.report(issues, states, repo)
+            entries += issue_state.report(issues, states, repo, repos)
         await board.report_issues(repos, entries)
     except Exception as exc:  # noqa: BLE001 - the board's refusal is the message
         first = (str(exc).splitlines() or [""])[0]

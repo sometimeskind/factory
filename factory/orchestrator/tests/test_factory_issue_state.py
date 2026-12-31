@@ -436,9 +436,9 @@ def test_closed_issues_and_other_repos_issues_get_no_state():
 
 
 # ---------------------------------------------------------------- the board's report
-def reported(*issues, items=(), branches=None, pipeline=()):
+def reported(*issues, items=(), branches=None, pipeline=(), covered=(HOMELAB,)):
     found = compute(HOMELAB, issues, [], branches or {HOMELAB: ()}, pipeline, items, NOW)
-    return {entry["number"]: entry for entry in report(issues, found, HOMELAB)}
+    return {entry["number"]: entry for entry in report(issues, found, HOMELAB, covered)}
 
 
 def test_an_entry_has_the_fields_of_the_board_s_reported_issue():
@@ -452,6 +452,33 @@ def test_an_entry_has_the_fields_of_the_board_s_reported_issue():
 @pytest.mark.parametrize("parent", ["", f"{MUSIC}#7", f"{HOMELAB}#100"], ids=["none", "another-repo", "itself"])
 def test_only_another_issue_of_the_same_repo_is_sent_as_the_parent(parent):
     assert "parent" not in reported(issue(100, created_at=NOW, parent=parent))[100]
+
+
+@pytest.mark.parametrize(("subs", "covered", "want"), [
+    ([(5, "OPEN", MUSIC)], (HOMELAB,), 1),
+    # Counted by repo: a covered one's and a closed one are not, the same number elsewhere is.
+    ([(2, "OPEN"), (2, "OPEN", MUSIC), (6, "OPEN", "other/repo"), (7, "CLOSED", MUSIC)], (HOMELAB,), 2),
+    # Covered is every repo the report names, not the entry's own alone.
+    ([(5, "OPEN", MUSIC), (6, "OPEN", "other/repo")], (HOMELAB, MUSIC), 1),
+], ids=["one", "mixed", "two-repos-covered"])
+def test_open_sub_issues_in_repos_the_report_does_not_cover_are_counted(subs, covered, want):
+    parent = issue(100, created_at=NOW, **sub_issues(*subs))
+    entry = reported(parent, covered=covered)[100]
+    assert entry["outside_sub_issues"] == want
+    # Nothing else of the entry changes with them.
+    del entry["outside_sub_issues"]
+    assert entry == reported(issue(100, created_at=NOW))[100]
+
+
+@pytest.mark.parametrize(("subs", "covered"), [
+    ([], (HOMELAB,)),
+    ([(5, "CLOSED", MUSIC), (2, "CLOSED")], (HOMELAB,)),
+    ([(2, "OPEN")], (HOMELAB,)),
+    ([(2, "OPEN"), (5, "OPEN", MUSIC)], (HOMELAB, MUSIC)),
+], ids=["none", "closed", "same-repo", "another-covered-repo"])
+def test_an_issue_with_no_open_sub_issue_outside_the_report_has_no_count(subs, covered):
+    parent = issue(100, created_at=NOW, **sub_issues(*subs))
+    assert "outside_sub_issues" not in reported(parent, covered=covered)[100]
 
 
 def test_an_incomplete_state_and_an_issue_with_no_time_of_opening_are_left_out():

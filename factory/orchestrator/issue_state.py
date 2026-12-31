@@ -49,7 +49,7 @@ before, or when any of those sub-issues is, at any depth (homelab#4337).
 
 import re
 import unicodedata
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any
@@ -310,12 +310,22 @@ def _parent(issue: Issue) -> int | None:
     return int(number) if repo == issue.repo and number.isdigit() and int(number) != issue.number else None
 
 
-def report(issues: Iterable[Issue], states: Iterable[IssueState], issue_repo: str) -> list[dict[str, Any]]:
+def _outside_sub_issues(issue: Issue, covered: Collection[str]) -> int:
+    """How many open sub-issues the issue has in repos not in `covered`. At most 100, the
+    board's bound: the read takes an issue's first 100 sub-issues."""
+    return sum(ref.rpartition("#")[0] not in covered for ref in _open_sub_issues(issue))
+
+
+def report(
+    issues: Iterable[Issue], states: Iterable[IssueState], issue_repo: str, covered: Collection[str]
+) -> list[dict[str, Any]]:
     """The entries of factory-board's `report_issues` for `issue_repo` (its `ReportedIssue`,
     homelab#4338): one for each of `states`, which `compute` made from `issues`, within the
     board's bounds. An `incomplete` state is left out, and so is an issue GitHub gave no time
     of opening for, which the board requires. A title of refused characters alone is sent as
-    the issue's number."""
+    the issue's number. `covered` are all the repos the report names: an issue with open
+    sub-issues in any other has their number as `outside_sub_issues` (homelab#4810), since the
+    board's snapshot lacks them."""
     by_number = {issue.number: issue for issue in issues if issue.repo == issue_repo and issue.is_open}
     entries = []
     for row in states:
@@ -333,5 +343,7 @@ def report(issues: Iterable[Issue], states: Iterable[IssueState], issue_repo: st
         }
         if (parent := _parent(issue)) is not None:
             entry["parent"] = parent
+        if outside := _outside_sub_issues(issue, covered):
+            entry["outside_sub_issues"] = outside
         entries.append(entry)
     return entries
