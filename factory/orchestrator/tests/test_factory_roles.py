@@ -1019,6 +1019,18 @@ def test_step_4_takes_what_pilot_installs_as_live_by_the_operator_s_done():
     assert result_check.check(result, result_check.load_schema(RESULTS / "deploy-check.json")) == []
 
 
+def test_a_part_live_by_the_operator_s_done_adds_no_wait_of_its_own():
+    """homelab#4827: step 4 dates such a part from the run's start, so every new run of a mixed
+    merge found it younger than step 6's 15 minutes and released again. The wait counts from
+    the go-live of the parts the cluster shows."""
+    text = (DEFINITION / "roles" / "deploy-check" / "AGENTS.md").read_text()
+    decide = " ".join(text.split("6. **Decide.**", 1)[1].split("\n## ", 1)[0].split())
+    soon = decide.split("**Too soon to say**", 1)[1].split("- `healthy`:", 1)[0]
+    assert "less than 15 minutes have passed since the change went live" in soon
+    assert "A part that is live by the operator's Done (step 4: a module in `hand_applied`, or what pilot installs) adds no 15-minute wait of its own" in soon
+    assert "in a merge that also has parts the cluster shows, the 15 minutes count from the go-live of those parts" in soon
+
+
 def test_a_factory_merge_is_judged_on_silhouette_and_any_other_at_home():
     """homelab#4375: the check of a factory merge reads silhouette with its own kubeconfig, by
     its Application and the factory's history; the item's repository decides which cluster.
