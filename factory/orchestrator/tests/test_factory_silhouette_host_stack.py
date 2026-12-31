@@ -22,7 +22,7 @@ PINNED = re.compile(r"^[a-z0-9.-]+\.[a-z]+/[a-z0-9._/-]+:[A-Za-z0-9._-]+@sha256:
 LOGS_PLUGIN = "victoriametrics-logs-datasource"
 # The promtool that homelab's Validate checks its rules with. Bumped by hand, both lines together.
 PROMTOOL_VERSION = "3.17.0"
-PROMTOOL_SHA256 = "0" * 64
+PROMTOOL_SHA256 = "9a73a05033c76ccec9dba2285eabdd897d347186908fa79417356f915fdb9427"
 
 
 def read(path):
