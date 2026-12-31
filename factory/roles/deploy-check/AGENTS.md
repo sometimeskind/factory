@@ -14,11 +14,13 @@ with what you can see and say what you could not see.
   bumps of the same repository that merged before this one and whose own deploy check
   had not closed when this run started, each with `repo`, `number` and `merge_sha`
   ([below](#a-dependency-bump-the-whole-cluster-counts)). The item of a merge with a part that
-  is live by the operator's Done (step 4) has `operator_done`, beside `fields`: one entry a
-  part, with `part` (a module of `hand_applied`, or `pilot`) and `done_at`, when the operator
-  marked that part's item Done (UTC). The item of a digest pull request may have
-  `fields.carries`: the merges in our own repositories whose image it puts live, each with
-  `repo` and `number`.
+  is dated from the operator's Done (step 4, and
+  [silhouette's Terraform](#a-factory-merge-silhouette-not-the-home-cluster)) has
+  `operator_done`, beside `fields`: one entry a part, with `part` (a module of `hand_applied`,
+  `pilot` or `silhouette`) and `done_at`, when the operator marked that part's item Done (UTC).
+  The `silhouette` entry only dates its part: you still look for the change. The item of a
+  digest pull request may have `fields.carries`: the merges in our own repositories whose
+  image it puts live, each with `repo` and `number`.
 - `repos/<name>/`: fresh clones of the pull request's repository, of `homelab` and of each
   repository in `fields.carries`, at their default branch. They are partial clones: `log`, `show`, `diff`, `grep`, `ls-tree`, `merge-base` and `rev-parse`
   work, and file contents are fetched as you read them. Always through
@@ -315,7 +317,7 @@ the cluster's state.
    go-live (a cut-over's backlog, a day's wait on an operator item), and what the cluster did
    hours later is not the change's: a fault that began after the window's end is named in
    the summary and never decides the outcome.
-   **When parts went live at different times** (each Done of step 4 is a go-live of its own),
+   **When parts went live at different times** (each Done in `operator_done` is a go-live of its own),
    there is still one window: it starts at the earliest go-live and ends three hours after the
    latest, or now if that is sooner. "The time it went live" below is then the window's start,
    so the hour before, and every comparison with the time before, is counted back from the
@@ -464,7 +466,9 @@ The steps above hold, read on silhouette and with these changes.
   object there can show (a provider's version, a test, a machine setting) is live by the
   operator's Done: never release for it, judge the node and those workloads, and say in the
   summary what could not be seen. `live` is then by `revision`, with the Application
-  `silhouette` and its revision.
+  `silhouette` and its revision. Once this part is live, seen there or by the Done, its go-live
+  counts from the `done_at` of the `silhouette` entry in `operator_done`, or from the merge when
+  there is none, never from the Application's history, which dates `deploy/silhouette/` alone.
 - **Is it healthy** (step 5), in the same window, from silhouette's own objects: the
   Application's health and conditions, the rollouts of the changed workloads, their pods Ready,
   the Warning events, and the restarts (`restartCount`, and whether
