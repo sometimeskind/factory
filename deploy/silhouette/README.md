@@ -19,7 +19,7 @@ Every PR here needs the operator's approval, and whatever merges here runs on th
 | `factory-agent/` | The read-only account of the factory's runs (below) |
 | `factory-runs/` | The namespace of the factory's run pods, defined there and nowhere else, the account that will start them, each stage's egress proxy, and the policies that make the proxy a run's exit (below). No run starts in it yet (homelab#3913) |
 | `grafana-gate/` | The Grafana gate of the factory's run pods, in a namespace of its own (below) |
-| `host-stack/` | silhouette's own metrics and logs: VictoriaMetrics, VictoriaLogs and a Grafana (below) |
+| `host-stack/` | silhouette's own metrics, logs and alerts: VictoriaMetrics, VictoriaLogs, a Grafana and an Alertmanager (below) |
 
 ## The CI runner (homelab#4241)
 
@@ -440,7 +440,8 @@ With the token sealed and the three points above in place, by the operator:
 ## The metrics and logs stack (homelab#4318)
 
 `host-stack/` is how silhouette is observed without the home cluster: VictoriaMetrics,
-VictoriaLogs and a Grafana with both as datasources, in the namespace `host-stack`.
+VictoriaLogs, a Grafana with both as datasources, and an [Alertmanager](#the-alertmanager-homelab4845),
+in the namespace `host-stack`.
 **VictoriaLogs is empty yet**: nothing ships logs into it until homelab#4162's chunk 9.
 
 | Store | Keeps | Disk bound |
@@ -456,7 +457,7 @@ What VictoriaMetrics scrapes (`scrape.yaml`):
 | `kubelet` | The kubelet itself |
 | `node-exporter` | The node's CPU, memory, pressure, disks and temperature, every 15 s |
 | `kube-state-metrics` | Pods and workloads: requests, limits, phase, restarts |
-| `victoria-metrics`, `victoria-logs`, `grafana` | The stack itself |
+| `victoria-metrics`, `victoria-logs`, `grafana`, `alertmanager` | The stack itself |
 
 node-exporter has no access to the host, so the node's network counters are not there, and the
 free space of the two volumes is `node_filesystem_avail_bytes` (EPHEMERAL) and
@@ -474,8 +475,8 @@ rate(node_pressure_cpu_waiting_seconds_total[1m])
 - **The bounds are the stores' own flags.** local-path enforces no size, so a claim's is only a
   number, and the volume is shared with the CI workspaces: a full one stops the metrics.
 - **The data is not backed up.** Losing it is accepted, as for everything on local-path.
-- **Only pods of `host-stack` can connect** (`networkpolicy.yaml`): the stores have no login, and
-  CI jobs run a pull request's code on this node.
+- **Only pods of `host-stack` can connect** (`networkpolicy.yaml`): the stores and the Alertmanager
+  have no login, and CI jobs run a pull request's code on this node.
 - **Grafana** is reached by a port-forward from the workstation, then `http://localhost:3000`. The
   first login is `admin` / `admin` and asks for a new password, which its volume keeps:
 
@@ -486,7 +487,7 @@ rate(node_pressure_cpu_waiting_seconds_total[1m])
 - **Bumps**: Dependabot has the images. The VictoriaLogs plugin's version, in `grafana.yaml`,
   is bumped by hand. Grafana downloads it at its first start, so that start needs the internet.
 
-After the first sync, and again after a reboot of the node, five pods are Ready and three claims
+After the first sync, and again after a reboot of the node, six pods are Ready and four claims
 Bound:
 
 ```
@@ -496,8 +497,8 @@ kubectl --kubeconfig ~/.kube/silhouette.yaml -n host-stack get pods,pvc
 ### The alert rules (homelab#4840)
 
 `host-stack/rules.yaml` holds silhouette's alert rules, in the Prometheus rule file format. **Nothing
-evaluates them yet**, and no manifest reads the file: `vmalert` and the Alertmanager are later chunks
-of homelab#4754.
+evaluates them yet**, and no manifest reads the file: `vmalert`, which will send them to the
+[Alertmanager](#the-alertmanager-homelab4845), is a later chunk of homelab#4754.
 
 | Alerts | Fire on |
 |--------|---------|
@@ -515,6 +516,89 @@ of homelab#4754.
   `factory/orchestrator/tests/test_factory_silhouette_host_stack.py` pins and downloads. Without it the
   test fails in CI, and is skipped elsewhere.
 - **Its version** is bumped by hand, with its SHA-256 (`sha256sums.txt` of the Prometheus release).
+
+### The Alertmanager (homelab#4845)
+
+`host-stack/alertmanager.yaml` runs one Alertmanager, at the home cluster's version, and
+`host-stack/alertmanager-config.yaml` holds its routes. They follow home's, without the board's hook:
+
+| Matches | Goes to |
+|---------|---------|
+| `Watchdog` | The heartbeat: a webhook to a monitor in UptimeRobot, every 3 minutes, with no resolve |
+| `severity="critical"` | Pushover, high priority |
+| `severity="warning"` **and** `push="true"` | Pushover, normal priority |
+| Anything else | The Alertmanager's UI only |
+
+**Nothing reaches the phone until the operator has [sealed both Secrets](#sealing-its-two-secrets) and
+made the UptimeRobot monitor.** Until then the Alertmanager is ready, and what it tries to send fails.
+It has no alerts to send either, until `vmalert` runs.
+
+- **An alert is sent once** when it fires and once when it resolves: the repeat interval is a year.
+  What was sent is on the claim, so a restart sends nothing again. `--data.retention` has to stay longer
+  than the longest repeat interval, or a firing alert is sent again when its entry is dropped.
+- **The titles** start with `silhouette:`, after `[RESOLVED]` on a resolve.
+- **The UI** is reached by a port-forward from the workstation, then `http://localhost:9093`, where the
+  link in a Pushover message goes too:
+
+  ```
+  kubectl --kubeconfig ~/.kube/silhouette.yaml -n host-stack port-forward svc/alertmanager 9093
+  ```
+
+- **The tests**, in `factory/orchestrator/tests/test_factory_silhouette_host_stack.py`, ask the real
+  `amtool` where an alert goes and what Pushover gets, and start the real Alertmanager without the
+  Secrets. They pin its release by version and SHA-256, bumped by hand after Dependabot bumps the image.
+
+#### Sealing its two Secrets
+
+By the operator, on the workstation, in a checkout of this repo. Both are in the namespace
+`host-stack`, and the names and keys are fixed, since the Alertmanager mounts them:
+
+| Secret | Key | Holds |
+|--------|-----|-------|
+| `pushover-credentials` | `user_key` | The Pushover user key |
+| | `token` | The API token of the Pushover application that sends. The home cluster's does |
+| `alertmanager-heartbeat-url` | `url` | The heartbeat URL of silhouette's own UptimeRobot monitor |
+
+1. In the UptimeRobot account, make a heartbeat monitor for silhouette, with an interval of 5 minutes, and
+   copy its URL. Not home's monitor: the home cluster's heartbeat would hide silhouette's silence. It
+   shows as down until `vmalert` runs, so pause it until then.
+2. Fetch silhouette's sealing certificate to `/tmp/silhouette-seal.pem`: step 1 of
+   [the gate's token](#sealing-its-token).
+3. Seal both. The values are read without echo and are in no command line or file:
+
+   ```
+   read -rs PUSHOVER_USER
+   read -rs PUSHOVER_TOKEN
+   kubectl create secret generic pushover-credentials -n host-stack \
+       --from-file=user_key=<(printf %s "$PUSHOVER_USER") --from-file=token=<(printf %s "$PUSHOVER_TOKEN") \
+       --dry-run=client -o yaml \
+     | kubeseal --cert /tmp/silhouette-seal.pem --format yaml > deploy/silhouette/host-stack/sealed-pushover-credentials.yaml
+   unset PUSHOVER_USER PUSHOVER_TOKEN
+   ```
+
+   ```
+   read -rs HEARTBEAT_URL
+   printf %s "$HEARTBEAT_URL" \
+     | kubectl create secret generic alertmanager-heartbeat-url -n host-stack --from-file=url=/dev/stdin --dry-run=client -o yaml \
+     | kubeseal --cert /tmp/silhouette-seal.pem --format yaml > deploy/silhouette/host-stack/sealed-alertmanager-heartbeat-url.yaml
+   unset HEARTBEAT_URL
+   ```
+
+4. Add `- sealed-pushover-credentials.yaml` and `- sealed-alertmanager-heartbeat-url.yaml` to `resources`
+   in `host-stack/kustomization.yaml`, and commit all three files through a pull request. The stack's
+   test admits these two Secrets when they are sealed, and refuses any other.
+
+The Alertmanager needs no restart: it reads the files each time it sends, and they are in its mounts a
+minute or two after the sync. A wipe of silhouette makes a new sealing key, so both have to be sealed
+again.
+
+To check Pushover, send a test alert during the port-forward above. It reaches the phone after 30 seconds,
+at high priority, and its resolve follows within about 10 minutes:
+
+```
+curl -sf -H 'Content-Type: application/json' http://localhost:9093/api/v2/alerts \
+  -d '[{"labels":{"alertname":"SealingCheck","severity":"critical"},"annotations":{"summary":"silhouette: a test alert"}}]'
+```
 
 ## Checks
 
