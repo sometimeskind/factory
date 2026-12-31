@@ -31,11 +31,22 @@ the homelab's Terraform state bucket (`silhouette/terraform.tfstate`).
   machine config contract is pinned at v1.14 (not `talos_version`), so a Talos upgrade never
   restructures the config.
 - **Static DMZ addressing**, OPNsense Unbound for DNS, and no control-plane taint.
+- **IPv4 and IPv6 for pods and Services** (homelab#4796), IPv4 first, so a Service that names no
+  family is IPv4 only. A node built before this gets IPv6
+  [in a window](#giving-a-running-node-ipv6).
+
+  | | IPv4 | IPv6 |
+  |---|------|------|
+  | Pods | `10.244.0.0/16` | `fd00:0:5::/48` |
+  | Services | `10.96.0.0/12` | `fd00:0:6::/112` |
+
+  Pods leave with the node's address of the same family. The node's IPv6 address is a private one,
+  so count on IPv6 for the local network only, not for the internet.
 - **A host route to the home cluster's private gateway**, `192.168.11.21/32` via the router
   (homelab#4483), so that pods here can reach Grafana. The address is in the node's own /24 but
   answers no ARP there, so without the route the node looks for it on the link and finds nothing.
-  IPv4 only, as the pod network is. A node built before this gets it
-  [by an apply](#the-route-to-the-home-private-gateway).
+  IPv4 only: the router lets silhouette reach the gateway's IPv4 address and not its IPv6 one. A
+  node built before this gets it [by an apply](#the-route-to-the-home-private-gateway).
 - **Disk.** The SSD is split at install. EPHEMERAL (`/var`: images, logs, etcd) is capped at
   `ephemeral_max_size` (60 GB), and the rest is the `local-path` user volume
   (`/var/mnt/local-path`), behind the default StorageClass. Neither can fill the other. Changing
@@ -175,6 +186,286 @@ What has to hold first:
    ```
 
    It prints `open`. When it times out with the route in place, look at the router's rules.
+
+## Giving a running node IPv6
+
+For the node as it was built with IPv4 only (homelab#4796); a rebuilt one comes up with both
+families. The operator runs it in one window, on the workstation, with the same credentials as
+[the move to Cilium](#moving-a-running-node-to-cilium). It reboots the node once and restarts every
+pod. Nothing here was tried on silhouette before it was written: where a step says what to expect,
+check it before going on.
+
+- **The order matters.** Cilium's agent waits for a pod range of each family that is on, and a node
+  gets its ranges only when it registers. Syncing the manifests before the node has an IPv6 range
+  leaves the only node without a pod network. If that happened, do steps 2 and 3 of the window: they
+  give the node the range that the agent waits for.
+- **The `terraform-apply` item is not Done after the apply**, nor after the sync, though its text
+  names only those two. Mark it Done when step 9 is through: the deploy check starts from it.
+
+### Before the window
+
+1. **The ranges are free.** On the router, look for `fd00:0:5:` and `fd00:0:6:` in the IPv6 routes, and
+   in the interfaces, the firewall's aliases and the VPN's routes:
+
+   ```
+   netstat -rn -f inet6 | grep -E 'fd00:0:[56]:'
+   ```
+
+   It prints nothing. If a range is taken, stop: another one is a change to `cluster.tf` and its test.
+2. **Nothing works on silhouette.** `ci-runner` has the three `runner-<n>` pods and no job pod, and
+   `factory-runs` has only the proxies. If a stage has `runs_on = "silhouette"` by now, pause the
+   factory first. Homelab's Validate waits while the node is away.
+
+   ```
+   kubectl -n ci-runner get pods
+   kubectl -n factory-runs get pods
+   ```
+
+3. **The volumes can take it.** Deleting a node object deletes no claim, no volume and no directory.
+   What would lose data is a claim that goes with its pod, or a volume that is tied to another node
+   name. Save what is there, to compare with afterwards:
+
+   ```
+   mkdir -p ~/silhouette-ipv6
+   kubectl get node silhouette -o yaml > ~/silhouette-ipv6/node.yaml
+   kubectl get pvc -A -o custom-columns='NS:.metadata.namespace,NAME:.metadata.name,PHASE:.status.phase,VOLUME:.spec.volumeName' > ~/silhouette-ipv6/pvc
+   talosctl -n 192.168.11.35 list /var/mnt/local-path > ~/silhouette-ipv6/directories
+   cat ~/silhouette-ipv6/pvc ~/silhouette-ipv6/directories
+   kubectl get pvc -A -o json | jq -r '.items[] | select(.metadata.ownerReferences or .metadata.deletionTimestamp) | "\(.metadata.namespace)/\(.metadata.name)"'
+   kubectl get pv -o json | jq -r '.items[] | "\(.metadata.name) \([.spec.nodeAffinity.required.nodeSelectorTerms[]?.matchExpressions[]?.values[]?] | join(","))"'
+   ```
+
+   Every claim is `Bound` and has a directory. The first `jq`, which looks for claims with an owner or
+   on their way out, prints nothing. The second prints `silhouette` beside every volume. Otherwise
+   stop. Nothing on local-path is backed up, so copy out first what must not be lost.
+
+### The window
+
+1. **Apply the config** from this directory. The plan must change
+   `talos_machine_configuration_apply.this` in place, and nothing else.
+
+   ```
+   just tf plan
+   just tf apply
+   ```
+
+   The API server is away for a moment while its pod is replaced. Cilium stays as it was.
+2. **See that the control plane has the new ranges.** A node that registers before that gets an IPv4
+   range alone.
+
+   ```
+   kubectl -n kube-system get pod kube-controller-manager-silhouette kube-apiserver-silhouette -o yaml | grep -E -- '--(cluster-cidr|service-cluster-ip-range)='
+   ```
+
+   `--cluster-cidr` has both pod ranges, and `--service-cluster-ip-range` has both service ranges,
+   once for each of the two pods. Wait until it does.
+3. **Delete the node object and reboot at once**, so that the node registers again. Without the
+   object the cluster starts to remove the node's pods, and only a restart of the kubelet makes a
+   new one.
+
+   ```
+   kubectl delete node silhouette
+   talosctl -n 192.168.11.35 reboot
+   talosctl -n 192.168.11.35 health
+   ```
+
+4. **See two pod ranges.** Don't go on to step 6 without them.
+
+   ```
+   kubectl get node silhouette -o jsonpath='{.spec.podCIDRs}{"\n"}{.status.addresses}{"\n"}'
+   ```
+
+   The first line has a range from `10.244.0.0/16` and one from `fd00:0:5::/48`, the second an
+   `InternalIP` of each family. With one range, go back to step 2 and repeat step 3. With one address
+   but two ranges, the kubelet has not taken the new `nodeIP`: look at
+   `talosctl -n 192.168.11.35 get nodeips -o yaml`.
+5. **See the second service range.** The sync needs it, since it gives `kube-dns` an IPv6 address.
+
+   ```
+   kubectl get servicecidrs
+   ```
+
+   The API server should have added `fd00:0:6::/112` to its own object, `kubernetes`. On the home
+   cluster it did, but some minutes after the second range was also made by hand. So if `kubernetes`
+   still has IPv4 alone after five minutes, make the range by hand:
+
+   ```
+   kubectl apply -f - <<'EOF'
+   apiVersion: networking.k8s.io/v1
+   kind: ServiceCIDR
+   metadata:
+     name: kubernetes-ipv6
+   spec:
+     cidrs: ["fd00:0:6::/112"]
+   EOF
+   kubectl get servicecidr kubernetes-ipv6 -o jsonpath='{.status.conditions}{"\n"}'
+   ```
+
+   It becomes `Ready`. It may stay when `kubernetes` gets the range too: the home cluster has both.
+6. **Sync the manifests**: [the two commands](#syncing-the-inline-manifests), the dry run first. The
+   dry run should change `cilium-config` (IPv6 on, and its native routing range),
+   `cilium-envoy-config`, and the Service `kube-dns`, and prune nothing. Talos writes `kube-dns`
+   itself, so it is the one Service that gets an address of each family here. Then look at both:
+
+   ```
+   kubectl -n kube-system get configmap cilium-config -o yaml | grep ipv6
+   kubectl -n kube-system get service kube-dns -o jsonpath='{.spec.clusterIPs}{"\n"}'
+   ```
+
+   `enable-ipv6` is `"true"`, `ipv6-native-routing-cidr` is `fd00:0:5::/48`, and `kube-dns` has
+   `10.96.0.10` and `fd00:0:6::a`.
+7. **Restart Cilium.** The sync changes its ConfigMaps, which running pods don't read again:
+
+   ```
+   kubectl -n kube-system rollout restart daemonset/cilium daemonset/cilium-envoy deployment/cilium-operator
+   kubectl -n kube-system rollout status daemonset/cilium --timeout=10m
+   kubectl -n kube-system rollout status daemonset/cilium-envoy --timeout=5m
+   kubectl -n kube-system rollout status deployment/cilium-operator --timeout=5m
+   kubectl -n kube-system exec ds/cilium -- cilium-dbg status | grep -E 'IPAM|Masquerading'
+   ```
+
+   `IPAM` shows addresses of both families. An agent that doesn't get Ready is waiting for a range:
+   step 4.
+8. **Restart the pods that have one address.** A pod gets its addresses when it starts, so those
+   from before step 7 stay on IPv4. This lists them, whatever they are:
+
+   ```
+   kubectl get pods -A -o json | jq -r '.items[] | select(.spec.hostNetwork != true and .status.phase == "Running" and (.status.podIPs | length) < 2) | "\(.metadata.namespace) \(.metadata.name)"' | tee ~/silhouette-ipv6/one-address
+   ```
+
+   Two of them matter now: **CoreDNS**, since `kube-dns` has nothing behind its IPv6 address until it
+   restarts, and **the stages' proxies**, which are what reaches the home API server for a run. The
+   rest can follow in the same go:
+
+   ```
+   kubectl -n kube-system rollout restart deployment/coredns
+   kubectl -n kube-system rollout status deployment/coredns --timeout=5m
+   kubectl -n factory-runs delete pods -l factory.prins.id/proxy
+   grep -vE '^(kube-system coredns-|factory-runs )' ~/silhouette-ipv6/one-address | xargs -r -n2 kubectl delete pod -n
+   ```
+
+   Run the list again once they are up: it prints nothing. A CI job that a runner took up after the
+   reboot is cut off by this: run it again.
+9. **Check it**, all of the next section, then mark the `terraform-apply` item Done.
+
+### Checking IPv6
+
+1. A new pod and a `PreferDualStack` Service have an address of each family:
+
+   ```
+   kubectl create namespace ipv6-check
+   kubectl -n ipv6-check run web --image=busybox:1.37 --labels=app=web -- httpd -f -p 8080
+   kubectl -n ipv6-check wait --for=condition=Ready pod/web --timeout=2m
+   kubectl apply -f - <<'EOF'
+   apiVersion: v1
+   kind: Service
+   metadata:
+     name: web
+     namespace: ipv6-check
+   spec:
+     ipFamilyPolicy: PreferDualStack
+     selector:
+       app: web
+     ports:
+     - port: 8080
+   EOF
+   WEB6=$(kubectl -n ipv6-check get pod web -o json | jq -r '.status.podIPs[].ip | select(contains(":"))')
+   SERVICE=$(kubectl -n ipv6-check get service web -o jsonpath='{.spec.clusterIPs[*]}')
+   echo "pod: $WEB6, service: $SERVICE"
+   ```
+
+2. From a pod under no policy, all of these print `open`: the Service on both addresses, the other
+   pod, the home API server and silhouette's own, the last three over IPv6.
+
+   ```
+   kubectl -n ipv6-check run probe --rm -i --restart=Never --image=busybox:1.37 -- \
+     sh -c "for ip in $SERVICE $WEB6; do nc -zv -w 5 \$ip 8080; done; for ip in fd00:0:0:11::32 fd00:0:0:11::35; do nc -zv -w 5 \$ip 6443; done"
+   ```
+
+3. From a pod with a run's labels, the first two print `open`, its stage's proxy and the Grafana
+   gate. The three IPv6 addresses time out. They were open in step 2, so it is the policy that
+   stops them.
+
+   ```
+   kubectl -n factory-runs run ipv6-check --rm -i --restart=Never --image=busybox:1.37 \
+     --labels=factory.prins.id/run=review-20260101T000000Z-000000,factory.prins.id/stage=review -- \
+     sh -c "nc -zv -w 5 10.96.0.88 3128; nc -zv -w 5 10.96.0.64 8080; nc -zv -w 5 $WEB6 8080; for ip in fd00:0:0:11::32 fd00:0:0:11::35; do nc -zv -w 5 \$ip 6443; done"
+   ```
+
+4. From a pod that stands for a CI job, `github.com` prints `open` and the three time out:
+
+   ```
+   kubectl -n ci-runner run ipv6-check --rm -i --restart=Never --image=busybox:1.37 -- \
+     sh -c "nc -zv -w 5 github.com 443; nc -zv -w 5 $WEB6 8080; for ip in fd00:0:0:11::32 fd00:0:0:11::35; do nc -zv -w 5 \$ip 6443; done"
+   ```
+
+   Then from one with a runner's label. The home API server and the other pod time out here too.
+   silhouette's own API server is left out: a runner may reach it.
+
+   ```
+   kubectl -n ci-runner run ipv6-check-runner --rm -i --restart=Never --image=busybox:1.37 --labels=app=ci-runner -- \
+     sh -c "nc -zv -w 5 github.com 443; nc -zv -w 5 $WEB6 8080; nc -zv -w 5 fd00:0:0:11::32 6443"
+   ```
+
+5. The volumes are the ones from before. Both `diff`s print nothing:
+
+   ```
+   kubectl get pvc -A -o custom-columns='NS:.metadata.namespace,NAME:.metadata.name,PHASE:.status.phase,VOLUME:.spec.volumeName' | diff ~/silhouette-ipv6/pvc -
+   talosctl -n 192.168.11.35 list /var/mnt/local-path | diff ~/silhouette-ipv6/directories -
+   ```
+
+   And the data is in them: the three runners show as idle in homelab's Settings without a new
+   registration, and silhouette's Grafana has metrics from before the window.
+6. Every Application is Synced and Healthy, every pod runs, and a homelab Validate job that is run
+   again completes on a `silhouette-<n>` runner:
+
+   ```
+   kubectl -n argocd get applications
+   kubectl get pods -A
+   kubectl delete namespace ipv6-check
+   ```
+
+### The way back
+
+Two things to know. Cilium must stop using IPv6 **before** the node loses its IPv6 range, and a
+controller manager without an IPv6 range is expected to refuse to start while the node object still
+has one, so the node object goes right after the apply. As above, none of this was tried.
+
+1. **Only if the sync has run** (step 6): turn IPv6 off in Cilium, and take `kube-dns` back to one
+   address while the API server still knows both ranges. This alone brings the pod network back
+   when IPv6 is what broke it, so it is also the first aid.
+
+   ```
+   kubectl -n kube-system patch configmap cilium-config --type merge -p '{"data":{"enable-ipv6":"false"}}'
+   kubectl -n kube-system rollout restart daemonset/cilium deployment/cilium-operator
+   kubectl -n kube-system rollout status daemonset/cilium --timeout=10m
+   kubectl -n kube-system patch service kube-dns --type merge -p '{"spec":{"ipFamilyPolicy":"SingleStack","ipFamilies":["IPv4"],"clusterIPs":["10.96.0.10"]}}'
+   ```
+
+2. Delete what else has an IPv6 Service address, `ipv6-check` for one. This lists the Services:
+
+   ```
+   kubectl get services -A -o json | jq -r '.items[] | select((.spec.ipFamilies // []) | index("IPv6")) | "\(.metadata.namespace)/\(.metadata.name)"'
+   ```
+
+3. Revert the pull request. From the reverted trunk (or, sooner, from a checkout of the commit
+   before it) apply, then at once delete the node object and reboot:
+
+   ```
+   just tf plan
+   just tf apply
+   kubectl delete node silhouette
+   talosctl -n 192.168.11.35 reboot
+   talosctl -n 192.168.11.35 health
+   ```
+
+4. If the sync had run, [sync](#syncing-the-inline-manifests) again and restart Cilium as in step 7
+   of the window. The node then has one pod range and the pods one address each.
+5. The `ServiceCIDR` objects may keep the IPv6 range. With no Service in it, that does nothing.
+
+If the node doesn't come back at all, the fallback is the same as for
+[the move to Cilium](#moving-a-running-node-to-cilium): wipe it and build it again. That loses what
+is on local-path.
 
 ## Delivery
 
