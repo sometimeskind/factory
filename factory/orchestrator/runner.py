@@ -324,6 +324,10 @@ class Run:
     # For a dependency PR's deploy check: the repo's bumps merged before it whose own check
     # is still open (`pull_requests.alongside`, #3413), as `item.json`'s `alongside`.
     alongside: tuple[dict[str, Any], ...] = ()
+    # For a deploy check that waited on the operator: when each item was marked Done whose Done
+    # made a part of the merge live (`pull_requests.operator_dones`, homelab#4833), as
+    # `item.json`'s `operator_done`.
+    operator_done: tuple[dict[str, str], ...] = ()
     # For a review after the operator answered the decision its head's escalate block wrote:
     # that decision (`pull_requests.answered_decision`, #3746), as `item.json`'s `decision`.
     decision: dict[str, Any] | None = None
@@ -1401,6 +1405,9 @@ class SystemdRunner:
             # The bumps not judged yet whose change is live in this one's window: the run
             # names them beside its own PR (#3413). The board's item is left as it answered.
             item = {**item, "alongside": list(run.alongside)}
+        if stage == "deploy-check" and run.operator_done:
+            # What the run dates the parts from that it can't see go live (homelab#4833).
+            item = {**item, "operator_done": list(run.operator_done)}
         if stage == "review" and run.decision is not None:
             # The operator's answer the review follows (#3746): what the earlier review asked,
             # and what was picked. The board's item is left as it answered.

@@ -155,7 +155,9 @@ The rules (docs/how-it-works.md, "Rules that hold across the stages"; docs/READM
   A Markdown file under a prefix does not count (#3389). A merge that changes a file pilot
   runs from an installed copy (`installed_paths`, less `not_installed`) gets one `manual`
   item for the operator to run the bootstrap again, and its deploy-check waits on it
-  (`_bootstrap_items`, homelab#4818). A merged bump whose `session` item
+  (`_bootstrap_items`, homelab#4818). The run of a check that waited on a `hand_applied`
+  module's item or the bootstrap's gets the time of each Done in `item.json`
+  (`operator_dones`, homelab#4833). A merged bump whose `session` item
   is open waits on that item too, by its ID (`after`, #3738). A dependency PR's deploy check
   names the repo's bumps merged before it whose own check is still open (`alongside`,
   #3413): the runner hands them to the run, which attributes a fault to any of them.
@@ -241,6 +243,7 @@ from .reconciler import (
     ORPHANED,
     RECONCILER,
     Action,
+    _aware,
     _tickets,
     takes_back,
 )
@@ -280,6 +283,8 @@ WAIT_KINDS = ("decision", "terraform-apply")
 # key alone, which tells it from every other `manual` item.
 MANUAL = "manual"
 BOOTSTRAP_KEY = re.compile(r"bootstrap:([^:/#]+):(\d+)")
+# What a deploy check's run is told that item's Done made live (`operator_dones`, homelab#4833).
+PILOT = "pilot"
 # The working rooms' part of what the bootstrap installs: their images are built on pilot, by a
 # step of their own.
 ROOMS = "ucore/rooms/"
@@ -843,6 +848,37 @@ async def answered_decision(board: ItemReader, pipeline_items: list[dict[str, An
     return found
 
 
+async def operator_dones(board: ItemReader, pipeline_items: list[dict[str, Any]], item: dict[str, Any]) -> list[dict[str, str]]:
+    """When the operator marked Done each item whose Done made a part of a deploy check's merge
+    live (homelab#4833), for its run's `item.json` (`operator_done`), the earliest first: `part`,
+    a module the check names in `hand_applied` or `pilot` for the bootstrap's item, and `done_at`
+    in UTC. Found by the keys the reconciler wrote them under. A `cluster_applied` module's is not
+    given: the run looks for that change itself. One still open in the pass's read was closed
+    since, or the check could not start: it is read again with `get_item`, and a read that fails
+    raises, so the start is released. An item that aged out of the lookback, or was closed any
+    other way, gives none: the role then dates the part from the merge."""
+    fields = item.get("fields") or {}
+    repo, number = fields.get("repo"), fields.get("number")
+    if item.get("kind") != "deploy-check" or not isinstance(repo, str) or type(number) is not int:
+        return []
+    parts = {_apply_key(repo, number, module): ("terraform-apply", module) for module in fields.get("hand_applied") or ()}
+    parts[_bootstrap_key(repo, number)] = (MANUAL, PILOT)
+    found: dict[str, datetime] = {}
+    for listed in pipeline_items:
+        kind, part = parts.get(listed.get("key") or "", (None, None))
+        if part is None or listed.get("kind") != kind:
+            continue
+        waited = await board.get_item(listed["id"]) if listed.get("open") else listed
+        at = _aware(waited.get("closed_at"))
+        if waited.get("open") or waited.get("resolution") != "done" or at is None:
+            continue
+        found[part] = max(at, found.get(part, at))
+    return [
+        {"part": part, "done_at": at.astimezone(UTC).isoformat(timespec="seconds")}
+        for part, at in sorted(found.items(), key=lambda done: (done[1], done[0]))
+    ]
+
+
 def _rounds(items: list[dict[str, Any]]) -> int:
     """The PR's continuation items for a fixable review, superseded ones included."""
     return sum(item["kind"] == "work" and (item.get("fields") or {}).get("cause") == "review-block" for item in items)
@@ -956,6 +992,16 @@ def _ticket(pr: PullRequest, cfg: Config) -> list[dict[str, Any]]:
     return [{"repo": cfg.issue_repo, "number": number} for number in pr.issues]
 
 
+def _apply_key(repo: str, number: int, module: str) -> str:
+    """The board key of the operator's terraform-apply item for a module a merged PR touches."""
+    return f"apply:{repo.split('/')[-1]}:{number}:{module}"
+
+
+def _bootstrap_key(repo: str, number: int) -> str:
+    """The board key of the operator's bootstrap item for a merged PR (`BOOTSTRAP_KEY`)."""
+    return f"bootstrap:{repo.split('/')[-1]}:{number}"
+
+
 def _apply_items(
     pr: PullRequest, applied: tuple[tuple[str, str], ...], cfg: Config
 ) -> tuple[tuple[str, dict[str, Any]], ...]:
@@ -984,7 +1030,7 @@ def _apply_items(
         under = ", ".join(prefixes)
         sync = f" {MANIFEST_SYNCS[module]}" if module in MANIFEST_SYNCS else ""
         applies.append((
-            f"apply:{name}:{pr.number}:{module}",
+            _apply_key(pr.repo, pr.number, module),
             {
                 "kind": "terraform-apply",
                 "ticket": tickets[0] if tickets else None,
@@ -1025,7 +1071,7 @@ def _bootstrap_items(pr: PullRequest, repo: Repo, cfg: Config) -> tuple[tuple[st
     }
     if pr.issues:
         item["ticket"] = _ticket(pr, cfg)[0]
-    return ((f"bootstrap:{name}:{pr.number}", item),)
+    return ((_bootstrap_key(pr.repo, pr.number), item),)
 
 
 def _bot(pr: PullRequest, cfg: Config) -> bool:
