@@ -37,7 +37,7 @@ PROMTOOL_SHA256 = "9a73a05033c76ccec9dba2285eabdd897d347186908fa79417356f915fdb9
 # The amtool and Alertmanager that read alertmanager-config.yaml here. Bumped by hand after
 # Dependabot's bump of the image, both lines together.
 ALERTMANAGER_VERSION = "0.35.1"
-ALERTMANAGER_SHA256 = "0" * 64
+ALERTMANAGER_SHA256 = "626bb9ae4486e14044705a6d6a0394f2ad8e3bf40df918f18f15b3d3775aa069"
 # The Secrets the operator seals for the Alertmanager, and their keys.
 SEALED = {"pushover-credentials": {"user_key", "token"}, "alertmanager-heartbeat-url": {"url"}}
 
@@ -311,50 +311,58 @@ def test_the_scrapers_read_metrics_and_no_more():
         assert pod(name)["automountServiceAccountToken"] is False
 
 
-def no_program(program, why):
+def no_release(project, why):
     """Elsewhere a machine without it may skip its tests; in CI nothing else does what they do."""
     if os.environ.get("CI"):
-        pytest.fail(f"CI can't get {program}, so nothing checks what it reads: {why}")
-    pytest.skip(f"no {program}: {why}")
+        pytest.fail(f"CI can't get {project}'s release, so nothing checks what its programs read: {why}")
+    pytest.skip(f"no {project} release: {why}")
 
 
 @pytest.fixture(scope="module")
 def released(request, tmp_path_factory):
-    """Gets a program out of a pinned release of a Prometheus project, kept in pytest's cache."""
+    """Gets programs out of a pinned release of a Prometheus project, kept in pytest's cache."""
 
-    def get(program, project, version, sha256):
-        binary = request.config.cache.mkdir(f"{program}-{version}") / program
-        if binary.exists():
-            return binary
+    def get(project, version, sha256, *programs):
+        kept = request.config.cache.mkdir(f"{project}-{version}")
+        if all((kept / program).exists() for program in programs):
+            return [kept / program for program in programs]
         if (platform.system(), platform.machine()) != ("Linux", "x86_64"):
-            no_program(program, "the pinned release is Linux x86_64's")
+            no_release(project, "the pinned release is Linux x86_64's")
         name = f"{project}-{version}.linux-amd64"
         url = f"https://github.com/prometheus/{project}/releases/download/v{version}/{name}.tar.gz"
-        archive = tmp_path_factory.mktemp(program) / "release.tar.gz"
+        archive = tmp_path_factory.mktemp(project) / "release.tar.gz"
         retry = ["--retry", "5", "--retry-delay", "20", "--retry-all-errors"] if os.environ.get("CI") else []
         try:
             subprocess.run(["curl", "-fsSL", "--connect-timeout", "10", *retry, "-o", str(archive), url], check=True)
         except (OSError, subprocess.CalledProcessError) as exc:
-            no_program(program, exc)
+            no_release(project, exc)
         got = hashlib.sha256(archive.read_bytes()).hexdigest()
         assert got == sha256, f"{url} has the SHA-256 {got}"
         with tarfile.open(archive) as release:
-            unpacked = binary.with_name(f"{program}.{os.getpid()}")
-            unpacked.write_bytes(release.extractfile(f"{name}/{program}").read())
-        unpacked.chmod(0o755)
-        return unpacked.rename(binary)
+            for program in programs:
+                unpacked = kept / f"{program}.{os.getpid()}"
+                unpacked.write_bytes(release.extractfile(f"{name}/{program}").read())
+                unpacked.chmod(0o755)
+                unpacked.rename(kept / program)
+        return [kept / program for program in programs]
 
     return get
 
 
 @pytest.fixture(scope="module")
 def promtool(released):
-    return released("promtool", "prometheus", PROMTOOL_VERSION, PROMTOOL_SHA256)
+    (program,) = released("prometheus", PROMTOOL_VERSION, PROMTOOL_SHA256, "promtool")
+    return program
 
 
 @pytest.fixture(scope="module")
-def amtool(released):
-    return released("amtool", "alertmanager", ALERTMANAGER_VERSION, ALERTMANAGER_SHA256)
+def alertmanager_release(released):
+    return released("alertmanager", ALERTMANAGER_VERSION, ALERTMANAGER_SHA256, "alertmanager", "amtool")
+
+
+@pytest.fixture(scope="module")
+def amtool(alertmanager_release):
+    return alertmanager_release[1]
 
 
 @pytest.mark.parametrize("args", [("check", "rules", "rules.yaml"), ("test", "rules", "rules.test.yaml")])
@@ -544,9 +552,9 @@ def monitor():
         server.shutdown()
 
 
-def test_it_starts_without_the_secrets_and_reads_them_when_it_sends(released, monitor, tmp_path):
+def test_it_starts_without_the_secrets_and_reads_them_when_it_sends(alertmanager_release, monitor, tmp_path):
     """With the manifest's own flags. The operator seals the Secrets after it runs."""
-    program = released("alertmanager", "alertmanager", ALERTMANAGER_VERSION, ALERTMANAGER_SHA256)
+    program = alertmanager_release[0]
     secrets, config, log = tmp_path / "secrets", tmp_path / "alertmanager.yaml", tmp_path / "log"
     text = ROUTING.read_text()
     assert "/etc/alertmanager/secrets/" in text and "group_wait: 30s" in text
