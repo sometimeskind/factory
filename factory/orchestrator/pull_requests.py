@@ -17,8 +17,8 @@ The rules (docs/how-it-works.md, "Rules that hold across the stages"; docs/READM
   oldest bump `merge_block` lets merge, and only while no bump of the repo is in flight
   (`_in_flight`: an open `merge` or `pr-merge` item on its head, or merged with no closed
   deploy check) and the repo is not held, so a deploy check blames the right bump. A merged
-  bump whose deploy check has waited `OPERATOR_WAIT` (6 hours) on an open `decision` or
-  `terraform-apply` item no longer holds the next merge (#3413), and the deploy check of
+  bump whose deploy check has waited `OPERATOR_WAIT` (6 hours) on an open `decision`,
+  `terraform-apply` or bootstrap item no longer holds the next merge (#3413), and the deploy check of
   whichever merges second names the other while the other's check is still open
   (`alongside`). Under an incident's pause (homelab#4654) a digest PR that carries the fix is
   not held by a bump the pause stops (`_stopped`), and goes before the repo's other bumps. A
@@ -144,7 +144,7 @@ The rules (docs/how-it-works.md, "Rules that hold across the stages"; docs/READM
 - **deploy-check**: one per merged PR, with the issues the PR references. Written closed
   when the merge deploys nothing here (a satellite whose merge builds no chained image, as
   agent-matrix's: "deploys through homelab"; no changed
-  path under the repo's `deploy_paths`: "nothing to deploy"); otherwise claimable from
+  path under the repo's `deploy_paths` and none pilot installs: "nothing to deploy"); otherwise claimable from
   `deploy_check_delay` after the merge. The ones written closed come after every open one
   of the pass: a closed one wakes assess for an issue no open deploy-check names yet. A
   merge under one of the repo's `hand_applied` prefixes first gets one `terraform-apply`
@@ -152,7 +152,10 @@ The rules (docs/how-it-works.md, "Rules that hold across the stages"; docs/READM
   One under a `cluster_applied` prefix (talos/ and what it reads: helm/, three directories
   under kubernetes/) gets the same item and wait, but the check does not name the module:
   the run still looks for the change (#3857).
-  A Markdown file under a prefix does not count (#3389). A merged bump whose `session` item
+  A Markdown file under a prefix does not count (#3389). A merge that changes a file pilot
+  runs from an installed copy (`installed_paths`, less `not_installed`) gets one `manual`
+  item for the operator to run the bootstrap again, and its deploy-check waits on it
+  (`_bootstrap_items`, homelab#4818). A merged bump whose `session` item
   is open waits on that item too, by its ID (`after`, #3738). A dependency PR's deploy check
   names the repo's bumps merged before it whose own check is still open (`alongside`,
   #3413): the runner hands them to the run, which attributes a fault to any of them.
@@ -269,8 +272,17 @@ HOLD_NUDGE = timedelta(days=7)
 # holding its repo's next merge (#3413, the operator's answer of 2026-12-02).
 OPERATOR_WAIT = timedelta(hours=6)
 # The operator items a deploy check waits on: the board's decision after two failed runs,
-# and a hand-applied module's apply (`after`, #3312).
+# and a hand-applied module's apply (`after`, #3312). The bootstrap's item is one too, by its
+# key (`BOOTSTRAP_KEY`).
 WAIT_KINDS = ("decision", "terraform-apply")
+# The operator's `manual` item to run pilot's bootstrap again after a merge that changes what
+# pilot runs from an installed copy (`_bootstrap_items`, homelab#4818): it names its PR by its
+# key alone, which tells it from every other `manual` item.
+MANUAL = "manual"
+BOOTSTRAP_KEY = re.compile(r"bootstrap:([^:/#]+):(\d+)")
+# The working rooms' part of what the bootstrap installs: their images are built on pilot, by a
+# step of their own.
+ROOMS = "ucore/rooms/"
 # What the `talos` apply item's summary adds (homelab#4636): Talos creates missing inline-manifest
 # objects at an apply and updates none, so a changed one is live only after homelab's skill.
 TALOS_SYNC = (
@@ -985,6 +997,37 @@ def _apply_items(
     return tuple(applies)
 
 
+def _bootstrap_items(pr: PullRequest, repo: Repo, cfg: Config) -> tuple[tuple[str, dict[str, Any]], ...]:
+    """The operator's `manual` item to run pilot's bootstrap again, as (key, item), when a merged
+    PR changes a file pilot runs from an installed copy (`Repo.installs`, homelab#4818), or none.
+    The deploy-check waits on it: its Done is the deploy fact, since no run can see pilot's
+    copies. The key, `bootstrap:<repo>:<pr>`, keeps one open a PR; the ticket is the first issue
+    the PR references, if any. A change to the rooms (`ROOMS`) also needs their images built
+    again: `just rebuild-rooms` pulls, runs the bootstrap and builds them. As for an apply item,
+    only the files the read has count."""
+    installed = [path for path in pr.files if repo.installs(path)]
+    if not installed:
+        return ()
+    name = pr.repo.split("/")[-1]
+    summary = (
+        f"{name}#{pr.number} is merged and changes what pilot runs from an installed copy: on pilot, pull ~/src/homelab "
+        "and re-run ucore/pilot-bootstrap.sh."
+    )
+    command = "git -C ~/src/homelab pull --ff-only && ~/src/homelab/ucore/pilot-bootstrap.sh"
+    if any(path.startswith(ROOMS) for path in installed):
+        summary += f" It changes {ROOMS}, so run `just rebuild-rooms` there: it does both, then rebuilds the room images."
+        command = "cd ~/src/homelab && just rebuild-rooms"
+    item: dict[str, Any] = {
+        "kind": MANUAL,
+        "summary": f"{summary} Its deploy check waits on this item's Done.",
+        "command": command,
+        "machine": "pilot",
+    }
+    if pr.issues:
+        item["ticket"] = _ticket(pr, cfg)[0]
+    return ((f"bootstrap:{name}:{pr.number}", item),)
+
+
 def _bot(pr: PullRequest, cfg: Config) -> bool:
     """A dependency bot's PR the reconciler acts on: not from a fork, its author not ignored."""
     return pr.author in DEPENDENCY_AUTHORS and not pr.from_fork and pr.author not in cfg.ignored_authors
@@ -998,22 +1041,25 @@ def _session_key(pr: PullRequest) -> str:
 
 def _operator_waits(*lists: list[dict[str, Any]], repos: Sequence[str] = ()) -> dict[tuple[str, int], list[dict[str, Any]]]:
     """The open operator items a merged PR may wait on, by PR: those its deploy check waits on
-    (`WAIT_KINDS`) and its `session` item (#3738). A `terraform-apply` names its PR under
-    `fields.pr`, the board's decision after two failed runs has the deploy check's subject
-    (`pr <repo>#<n>`), and a `session` item only its key (`SESSION_KEY`), whose repo is the
-    last part of one of `repos`' names. The reconciler's own items come with the pipeline's,
-    the rest with the operator's list: one item once."""
+    (`WAIT_KINDS`), the bootstrap's `manual` item among them (homelab#4818), and its `session`
+    item (#3738). A `terraform-apply` names its PR under `fields.pr`, the board's decision
+    after two failed runs has the deploy check's subject (`pr <repo>#<n>`), and a `session` or
+    the bootstrap's item only its key (`SESSION_KEY`, `BOOTSTRAP_KEY`), whose repo is the last
+    part of one of `repos`' names. Any other `manual` item (the hold's nudge) is no wait. The
+    reconciler's own items come with the pipeline's, the rest with the operator's list: one
+    item once."""
     found: dict[tuple[str, int], list[dict[str, Any]]] = {}
     seen: set[str] = set()
     names = {name.split("/")[-1]: name for name in repos}
+    keys = {SESSION: SESSION_KEY, MANUAL: BOOTSTRAP_KEY}
     for item in (item for items in lists for item in items):
         # The operator's list holds open items only, and may not say so.
         kind = item.get("kind")
-        if (kind not in WAIT_KINDS and kind != SESSION) or not item.get("open", True) or item.get("id") in seen:
+        if (kind not in WAIT_KINDS and kind not in keys) or not item.get("open", True) or item.get("id") in seen:
             continue
         seen.add(str(item.get("id")))
-        if kind == SESSION:
-            keyed = SESSION_KEY.fullmatch(item.get("key") or "")
+        if kind in keys:
+            keyed = keys[kind].fullmatch(item.get("key") or "")
             if keyed is not None and keyed.group(1) in names:
                 found.setdefault((names[keyed.group(1)], int(keyed.group(2))), []).append(item)
             continue
@@ -1055,7 +1101,7 @@ def _in_flight(
     blames the right bump). Open: an open `merge` or `pr-merge` item on its head. Its review,
     its pr-approve item and its block decision hold no other bump. Merged: no deploy-check
     yet, or an open one, unless that one has waited `OPERATOR_WAIT` on the operator (`waits`,
-    the PR's open decision or terraform-apply items; #3413): then the repo's next bump may
+    the PR's open decision, terraform-apply or bootstrap items; #3413): then the repo's next bump may
     merge, and its deploy check names this one beside its own (`alongside`). A merged one
     whose own `session` item is open (in `waits`, #3738) is not in flight from the first
     pass: the session has not rolled it out, so nothing of it is live to blame, and its
@@ -1784,10 +1830,12 @@ def _decide_done(
             return actions + found
     if repo.deploys_through is not None:
         actions.append(act("deploy-check", "deploys-through-homelab", item=item, closed_as="deploys-through-homelab", urgent=urgent))
-    elif pr.files_complete and not any(path.startswith(repo.deploy_paths) for path in pr.files):
+    elif pr.files_complete and not any(path.startswith(repo.deploy_paths) or repo.installs(path) for path in pr.files):
         actions.append(act("deploy-check", "nothing-to-deploy", item=item, closed_as="nothing-to-deploy", urgent=urgent))
     else:
         applies = _apply_items(pr, repo.hand_applied + repo.cluster_applied, cfg)
+        # No field of the check says so (homelab#4818): its run and the release refusal go by the paths.
+        bootstrap = _bootstrap_items(pr, repo, cfg)
         # Only the modules nothing at home shows are named: the run judges health alone for
         # those, and still looks for a cluster_applied module's change (#3857).
         hand = {module for _, module in repo.hand_applied}
@@ -1797,7 +1845,7 @@ def _decide_done(
         sessions = tuple(str(wait["id"]) for wait in waits if wait.get("kind") == SESSION and wait.get("id"))
         not_before = pr.merged_at + cfg.deploy_check_delay
         actions.append(
-            act("deploy-check", "merged", item=item, not_before=not_before, after_items=applies, after_ids=sessions, urgent=urgent)
+            act("deploy-check", "merged", item=item, not_before=not_before, after_items=applies + bootstrap, after_ids=sessions, urgent=urgent)
         )
     return actions
 

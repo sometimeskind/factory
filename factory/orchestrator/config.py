@@ -120,6 +120,16 @@ class Repo:
     # those are checked before this is set (homelab#4109,
     # docs/notes/work-pushes-workflows-in-listed-repos.md).
     workflows: bool = False
+    # Path prefixes pilot runs from installed copies: a change there is live only once the
+    # operator pulls the checkout and runs the bootstrap again. A merged PR that touches one
+    # gets a `manual` item for that, and its deploy-check waits on it (homelab#4818).
+    installed_paths: tuple[str, ...] = ()
+    # The paths under them that are never an installed copy (tests, what is read from a checkout).
+    not_installed: tuple[str, ...] = ()
+
+    def installs(self, path: str) -> bool:
+        """Pilot runs this path from an installed copy. A Markdown file is never one."""
+        return path.startswith(self.installed_paths) and not path.endswith(".md") and not path.startswith(self.not_installed)
 
 
 # The Terraform root modules the board's terraform-apply item takes: homelab's, and silhouette,
@@ -666,7 +676,7 @@ def parse(data: dict, stages: dict[str, dict]) -> Config:
     for entry in github["repos"]:
         keys = {
             "name", "issues", "work_docs", "deploy_paths", "deploys_through", "merge", "hand_applied", "session_paths",
-            "approve_every_pr", "cluster_applied", "workflows",
+            "approve_every_pr", "cluster_applied", "workflows", "installed_paths", "not_installed",
         }
         extra = sorted(set(entry) - keys)
         if extra or "name" not in entry:
@@ -699,6 +709,17 @@ def parse(data: dict, stages: dict[str, dict]) -> Config:
         for prefix in session_paths:
             if not deploy_paths or not prefix.startswith(deploy_paths):
                 raise ConfigError(f"[[github.repos]] {entry['name']} session_paths {prefix!r} is under none of its deploy_paths")
+        installed_paths, not_installed = entry.get("installed_paths", []), entry.get("not_installed", [])
+        for key, paths in (("installed_paths", installed_paths), ("not_installed", not_installed)):
+            if not isinstance(paths, list) or not all(isinstance(path, str) and path for path in paths):
+                raise ConfigError(f"[[github.repos]] {entry['name']} {key} must be a list of path prefixes")
+        for prefix in installed_paths:
+            # A path in both would be checked on the cluster and taken as live by the operator's Done.
+            if prefix.startswith(deploy_paths) or any(path.startswith(prefix) for path in deploy_paths):
+                raise ConfigError(f"[[github.repos]] {entry['name']} installed_paths {prefix!r} overlaps its deploy_paths")
+        for prefix in not_installed:
+            if not prefix.startswith(tuple(installed_paths)):
+                raise ConfigError(f"[[github.repos]] {entry['name']} not_installed {prefix!r} is under none of its installed_paths")
         repos.append(
             Repo(
                 entry["name"],
@@ -712,6 +733,8 @@ def parse(data: dict, stages: dict[str, dict]) -> Config:
                 entry.get("approve_every_pr", False),
                 tuple(sorted(cluster_applied.items())),
                 entry.get("workflows", False),
+                tuple(installed_paths),
+                tuple(not_installed),
             )
         )
     if len({repo.name for repo in repos}) != len(repos):

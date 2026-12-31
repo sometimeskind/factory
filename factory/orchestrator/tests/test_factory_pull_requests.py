@@ -1007,6 +1007,68 @@ def test_a_merge_of_what_argocd_applies_under_kubernetes_waits_on_no_apply():
     assert action.after_items == ()
 
 
+# What pilot runs from an installed copy, by homelab's committed entry: live only once the
+# operator pulls the checkout and runs the bootstrap again (homelab#4818).
+@pytest.mark.parametrize(
+    "path",
+    [
+        "ucore/factory/factory-run.sh",
+        "ucore/gh-app-token.sh",
+        "ucore/claude-hooks/loop-guard.sh",
+        # It writes units and pins versions itself, which a bot bumps.
+        "ucore/pilot-bootstrap.sh",
+    ],
+)
+def test_a_merge_of_an_installed_file_gets_one_operator_item_and_a_deploy_check_after_it(path):
+    action = one([merged(files=(path, "ucore/tests/test_made_up.py", "docs/a-note.md"), issues=(101, 102))], cfg=COMMITTED)
+    assert (action.kind, action.why, action.closed_as) == ("deploy-check", ("merged",), None)
+    assert action.not_before is not None
+    ((key, item),) = action.after_items
+    assert key == "bootstrap:homelab:12"
+    assert set(item) == {"kind", "ticket", "summary", "command", "machine"}
+    assert (item["kind"], item["machine"], item["ticket"]) == ("manual", "pilot", {"repo": HOMELAB, "number": 101})
+    assert "homelab#12" in item["summary"] and "~/src/homelab" in item["summary"] and "ucore/pilot-bootstrap.sh" in item["summary"]
+    assert "pull" in item["command"] and "ucore/pilot-bootstrap.sh" in item["command"]
+    assert "rebuild-rooms" not in str(item) and len(item["summary"]) <= 500
+    # The board's deploy check has no field for it: the role and the runner know the paths.
+    assert set(action.item) == {"kind", "repo", "number", "merge_sha", "issues"}
+
+
+@pytest.mark.parametrize("path", ["ucore/rooms/room-session.py", "ucore/rooms/daemon/Containerfile"])
+def test_the_item_for_a_change_to_the_rooms_names_rebuild_rooms_too(path):
+    ((key, item),) = one([merged(files=(path, "ucore/gh-app-token.sh"))], cfg=COMMITTED).after_items
+    assert key == "bootstrap:homelab:12" and "ticket" not in item
+    assert "ucore/pilot-bootstrap.sh" in item["summary"] and "just rebuild-rooms" in item["summary"]
+    assert "just rebuild-rooms" in item["command"] and len(item["summary"]) <= 500
+
+
+@pytest.mark.parametrize(
+    "files",
+    [
+        ("ucore/README.md", "ucore/factory/README.md", "ucore/rooms/made-up.md"),
+        ("ucore/tests/test_made_up.py", "ucore/claude-hooks/tests/loop-guard.sh"),
+        # Read from a checkout, or by a new install alone: no installed copy.
+        ("ucore/Brewfile", "ucore/ucore.bu", "ucore/agent-loops/settings-nightly.json", "ucore/factory/factory-drain-check.py"),
+    ],
+    ids=["markdown", "tests", "never-installed"],
+)
+def test_a_merge_that_changes_nothing_installed_under_ucore_closes_as_nothing_to_deploy(files):
+    action = one([merged(files=files)], cfg=COMMITTED)
+    assert (action.kind, action.why, action.closed_as) == ("deploy-check", ("nothing-to-deploy",), "nothing-to-deploy")
+    assert action.after_items == ()
+
+
+def test_markdown_under_ucore_beside_a_cluster_change_waits_on_nothing():
+    action = one([merged(files=("ucore/README.md", "kubernetes/made-up/app.yaml"))], cfg=COMMITTED)
+    assert (action.why, action.closed_as, action.after_items) == (("merged",), None, ())
+
+
+def test_an_installed_file_beside_a_hand_applied_module_waits_on_both_items():
+    action = one([merged(files=("ucore/gh-app-token.sh", "hetzner/main.tf", "kubernetes/made-up/app.yaml"))], cfg=COMMITTED)
+    assert [key for key, _ in action.after_items] == ["apply:homelab:12:hetzner", "bootstrap:homelab:12"]
+    assert action.item["hand_applied"] == ["hetzner"]
+
+
 # The factory's own repo, by its committed entry: what silhouette runs deploys, and the program
 # does not (homelab#4375).
 FACTORY = "sometimeskind/factory"

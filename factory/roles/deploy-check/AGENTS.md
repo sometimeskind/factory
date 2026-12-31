@@ -284,14 +284,25 @@ the cluster's state.
    `hetzner`, the `Edge*` alerts by `alertname`, such as `EdgeUnreachable`,
    `EdgeBackendDown` and `EdgeCertExpiringSoon`, and Loki `{source="edge"}`), and say in the
    summary what of it could not be seen. Any other part of the change is checked as above.
+   **And except what pilot installs** (homelab#4818): homelab's `ucore/` is what the host
+   pilot runs, from copies its bootstrap installs, and no field of your item names it. A merge
+   that changes such a file writes the operator a `manual` item (pull the checkout, run
+   `ucore/pilot-bootstrap.sh` again, for `ucore/rooms/` also `just rebuild-rooms`), and you
+   were started only once they marked it Done. That Done is the deploy fact: the part is live,
+   by their word, from the time this run started. You can't see pilot's copies, so don't look
+   for them and never release for them. Judge its health in step 5 from what home sees of it
+   (the alerts on what the changed script or unit reports, if any), and say in the summary
+   what could not be seen. When nothing else of the change deploys, `live` is by `revision`,
+   with `pilot` in `on` and the merge commit in `value`. Markdown, the tests, and the few
+   files there that are never installed (`ucore/Brewfile`, `ucore/ucore.bu`) deploy nothing.
 
    **The runner refuses those two releases** (#3657): a release when every path of the
-   change that deploys is under a module your item names in `hand_applied`, and a release
-   24 hours or more after the merge. It worked them out from the pull request when this run
+   change that deploys is under a module your item names in `hand_applied` or is one pilot
+   installs, and a release 24 hours or more after the merge. It worked them out from the pull request when this run
    started, and `kit/check/release.json` lists the ones that hold for this run; your
    result check then says `/release: refused: …` for a release. Such a release is never
    submitted: the claim is released as a refused result, which counts against the item.
-   So when the file names one, close: `healthy` or `unhealthy` for a hand-applied change,
+   So when the file names one, close: `healthy` or `unhealthy` for a hand-applied change or an installed one,
    `stuck` with a `decision` item for a change that is not live a day after its merge.
 5. **Is it healthy.** Only once everything is live. Look at what the change touched, in
    **the window**: from the time it went live to three hours after it, or to now if that is

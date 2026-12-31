@@ -49,6 +49,18 @@ hand_applied = { "backblaze/" = "backblaze", "desec/" = "desec", "cloudflare/" =
 # no run polls before the apply is done. The check doesn't name the module in hand_applied:
 # the run still looks for the change on the cluster, and may release while it doesn't show (#3857).
 cluster_applied = { "talos/" = "talos", "helm/" = "talos", "kubernetes/agent-rbac/" = "talos", "kubernetes/gateway-rbac/" = "talos", "kubernetes/argocd-bootstrap/" = "talos" }
+# What pilot runs from copies that ucore/pilot-bootstrap.sh installs (homelab#4818): a merge there
+# is live only once the operator pulls ~/src/homelab and runs the bootstrap again. A merged PR that
+# touches a path here gets one manual item for that, and its deploy-check waits on it, so the
+# operator's Done is the deploy fact. Markdown never counts, nor does what not_installed lists:
+# the tests, and the files pilot reads from a checkout or only a new install reads. A file that is
+# new under ucore/ counts until it is listed there: an item too many costs less than a change that
+# is never installed.
+installed_paths = ["ucore/"]
+not_installed = [
+  "ucore/tests/", "ucore/claude-hooks/tests/", "ucore/Brewfile", "ucore/ucore.bu",
+  "ucore/agent-loops/settings-nightly.json", "ucore/factory/factory-drain-check.py",
+]
 # A dependency bump under one of these rolls out through an apply (an infra window, or the
 # workstation for the edge and the providers): the dependency-upgrades skill's types B to E.
 # The factory never merges a bot's PR that touches one; the operator's interactive session

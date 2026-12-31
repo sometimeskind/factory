@@ -19,7 +19,7 @@ from helpers_factory import HOMELAB, STAGES, FakeSchemas, config, result_schema
 
 from factory.orchestrator import agy, dispatcher, github, result_check, usage
 from factory.orchestrator import runner as runner_module
-from factory.orchestrator.config import Seat, Stage
+from factory.orchestrator.config import Seat, Stage, load
 from factory.orchestrator.runner import (
     CollectRefused,
     Run,
@@ -858,11 +858,11 @@ def merge_read(hours, *files, complete=True):
     return lambda repo, number: github.Merge(merged_at, tuple(files), complete)
 
 
-def release_checked(tmp_path, definition, merge, *, item=ITEM, result=NOT_LIVE):
+def release_checked(tmp_path, definition, merge, *, item=ITEM, result=NOT_LIVE, homelab=HAND_APPLIED_HOMELAB):
     """Start a deploy check with `merge` as the PR's read, then finish it with `result`.
     Returns the finish's status, the kit's refusals, the board's calls and the releases."""
     sudo = FakeSudo({"result.json": result, "harness.tail": harness_tail()})
-    runner, log = make(tmp_path, definition, sudo=sudo, item=item, pr_merge=merge, repos=(HAND_APPLIED_HOMELAB, *config().repos[1:]))
+    runner, log = make(tmp_path, definition, sudo=sudo, item=item, pr_merge=merge, repos=(homelab, *config().repos[1:]))
     asyncio.run(runner.start(dataclasses.replace(a_run(), item=item)))
     refused = json.loads(untar(sudo.calls[0][1])["check/release.json"])["refused"]
     queue = FakeDispatcher()
@@ -902,6 +902,43 @@ def test_a_change_with_a_cluster_part_or_unknown_paths_may_still_be_released(tmp
     assert refused == [] and status == 0 and queue.releases == []
     assert log[1:] == [("release_my_item", "not-live", "2026-11-26T12:30:00+00:00")]
     assert run_line(capsys.readouterr().out)["outcome"] == "released:not-live"
+
+
+# What pilot runs from an installed copy (homelab#4818), by homelab's committed entry.
+COMMITTED_HOMELAB = load().repos[0]
+
+
+@pytest.mark.parametrize(
+    ("files", "modules", "said"),
+    [
+        (("ucore/gh-app-token.sh", "ucore/README.md", "docs/a-note.md"), (), ["pilot"]),
+        (("ucore/rooms/room-session.py", "hetzner/main.tf"), ("hetzner",), ["pilot", "hetzner"]),
+    ],
+    ids=["installed-alone", "beside-a-hand-applied-module"],
+)
+def test_an_installed_change_s_release_is_refused_and_never_submitted(tmp_path, definition, capsys, files, modules, said):
+    item = hand_applied_item(*modules) if modules else ITEM
+    status, refused, log, queue = release_checked(tmp_path, definition, merge_read(2, *files), item=item, homelab=COMMITTED_HOMELAB)
+    assert len(refused) == 1 and "step 4" in refused[0] and all(name in refused[0] for name in said)
+    assert status == 0 and log == [("my_item",)] and queue.releases == [("dck00001", "result-refused")]
+    assert run_line(capsys.readouterr().out)["outcome"] == "release-refused"
+
+
+@pytest.mark.parametrize(
+    "merge",
+    [
+        merge_read(2, "ucore/gh-app-token.sh", "kubernetes/apps/x/deployment.yaml"),
+        # Its item did not name the module, so no apply item's Done stands behind that part.
+        merge_read(2, "ucore/gh-app-token.sh", "talos/variables.tf"),
+        merge_read(2, "ucore/gh-app-token.sh", complete=False),
+        merge_read(2, "ucore/README.md", "kubernetes/apps/x/deployment.yaml"),
+    ],
+    ids=["mixed", "beside-talos", "over-100-files", "markdown-alone"],
+)
+def test_an_installed_change_with_another_part_may_still_be_released(tmp_path, definition, merge):
+    status, refused, log, queue = release_checked(tmp_path, definition, merge, homelab=COMMITTED_HOMELAB)
+    assert refused == [] and status == 0 and queue.releases == []
+    assert log[1:] == [("release_my_item", "not-live", "2026-11-26T12:30:00+00:00")]
 
 
 @pytest.mark.parametrize(("hours", "released"), [(23, True), (25, False)], ids=["under-24h", "over-24h"])

@@ -1072,6 +1072,40 @@ def test_a_wait_that_is_not_this_checks_or_not_open_holds_as_before(wait):
     assert what_now([merged_bump(11), passed(12)], [OPEN_CHECK, passes(12), wait]) == []
 
 
+def bootstrap_wait(hours_ago, *, number=11, **kw):
+    """The operator's item to run pilot's bootstrap again after a merge (homelab#4818), as the
+    board lists it: a `manual` item, which has no `fields.pr`, so only its key names the PR."""
+    return {
+        "id": "op000002", "kind": "manual", "key": f"bootstrap:homelab:{number}", "subject": f"issue {HOMELAB}#101",
+        "assignee": "operator", "held_by": None, "open": True, "created_at": (NOW - timedelta(hours=hours_ago)).isoformat(),
+        "fields": {"kind": "manual", "summary": "Run it again.", "command": "true", "machine": "pilot"}, **kw,
+    }
+
+
+@pytest.mark.parametrize("listed", ["pipeline", "operator"])
+def test_a_bump_merges_once_the_merged_one_has_waited_six_hours_on_the_bootstrap(listed):
+    prs = [merged_bump(11, files=("ucore/pilot-bootstrap.sh",)), passed(12)]
+    for hours_ago, found in ((6, MERGES), (5.9, [])):
+        wait = [bootstrap_wait(hours_ago)]
+        items, operator = (wait, []) if listed == "pipeline" else ([], wait)
+        assert what_now(prs, [OPEN_CHECK, passes(12), *items], operator) == found
+
+
+@pytest.mark.parametrize(
+    "wait",
+    [
+        bootstrap_wait(7, number=10),
+        bootstrap_wait(7, open=False),
+        bootstrap_wait(7, key="bootstrap:music-pipeline:11"),
+        bootstrap_wait(7, key="dependency-hold:homelab:11"),
+        bootstrap_wait(7, key=None),
+    ],
+    ids=["another-prs", "done", "another-repos", "the-holds-nudge", "a-session-s-own"],
+)
+def test_another_manual_item_is_no_wait_of_the_merged_bump(wait):
+    assert what_now([merged_bump(11), passed(12)], [OPEN_CHECK, passes(12), wait]) == []
+
+
 def test_a_deploy_check_open_for_long_without_an_operator_item_holds_as_before():
     # One that releases not-live for hours waits on the cluster, not on the operator.
     assert what_now([merged_bump(11), passed(12)], [OPEN_CHECK, passes(12)]) == []

@@ -130,7 +130,8 @@ observation is a dated `assess` item, not a PR state.
   limits (`orphaned-limit:<repo>:<issue>`, `orphaned-pr-limit:<repo>:<pr>:<head>`) are `decision` items for the operator, once a key,
   with the PR's first referenced issue (or the issue) as their ticket, beside the block
   decision on a bot PR, the chain's decisions, the tripwire's, `pr-approve`, `pr-merge`,
-  `terraform-apply` and the ticket cap. The reconciler reads no answer: the item's close wakes
+  `terraform-apply`, the `manual` item to run pilot's bootstrap again (`bootstrap:<repo>:<pr>`,
+  homelab#4818) and the ticket cap. The reconciler reads no answer: the item's close wakes
   assess on its ticket. A key that aged out of `item_lookback` while its fact holds is
   written again. A stranger's or a fork's issue or PR gets no item and no run, a decision
   included (homelab#3940).

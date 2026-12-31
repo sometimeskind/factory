@@ -140,6 +140,34 @@ def test_wrong_session_paths_are_refused(session_paths, says):
         parse(data)
 
 
+def test_the_committed_definition_names_what_pilot_installs():
+    # homelab#4818: ucore/ is live only once the operator runs the bootstrap again. A new file
+    # there counts until it is listed as never installed.
+    homelab, *others = config.load().repos
+    assert homelab.installs("ucore/factory/factory-run.sh") and homelab.installs("ucore/a-new-file.sh")
+    for path in ("ucore/README.md", "ucore/tests/test_made_up.py", "ucore/Brewfile", "scripts/ucore/made-up.sh"):
+        assert not homelab.installs(path)
+    assert not any(repo.installs("ucore/factory/factory-run.sh") for repo in others)
+
+
+@pytest.mark.parametrize(
+    ("paths", "says"),
+    [
+        ({"installed_paths": "ucore/"}, "installed_paths must be a list"),
+        ({"installed_paths": [""]}, "installed_paths must be a list"),
+        ({"not_installed": [1]}, "not_installed must be a list"),
+        ({"installed_paths": ["kubernetes/apps/"], "not_installed": []}, "overlaps its deploy_paths"),
+        ({"installed_paths": ["k"], "not_installed": []}, "overlaps its deploy_paths"),
+        ({"not_installed": ["scripts/"]}, "under none of its installed_paths"),
+    ],
+)
+def test_wrong_installed_paths_are_refused(paths, says):
+    data = copy.deepcopy(raw())
+    data["github"]["repos"][0].update(paths)
+    with pytest.raises(config.ConfigError, match=says):
+        parse(data)
+
+
 def test_the_committed_definition_sweeps_for_orphans():
     # On since the board lets the reconciler read the operator's items (factory-board#14).
     assert config.load().orphan_sweep is True

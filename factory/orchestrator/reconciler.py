@@ -239,7 +239,8 @@ class Action:
     # The board key of an item that is about no issue (the tripwire's).
     item_key: str | None = None
     # A deploy-check's operator items, as (key, item): written first, and the deploy-check
-    # waits on them (`after`). The terraform-apply items of a hand-applied change (#3312).
+    # waits on them (`after`). The terraform-apply items of a hand-applied change (#3312), and
+    # the `manual` item to run pilot's bootstrap again (homelab#4818).
     after_items: tuple[tuple[str, dict[str, Any]], ...] = field(default=(), compare=False)
     # A deploy-check's open operator items it waits on too, by ID: nothing is written for
     # them. A merged session bump's own `session` item (#3738).
