@@ -72,13 +72,15 @@ merge = true
 # A work run may change .github/workflows/ here (homelab#4109). Its workflow runs on the branch
 # before any review, so a repo gets this only once the operator has confirmed in its Settings
 # that it has no repository secret for Actions, and that each environment with a secret deploys
-# from the default branch alone (docs/notes/work-pushes-workflows-in-listed-repos.md).
+# from the default branch alone, and once its images are off [chain] unattested
+# (docs/notes/work-pushes-workflows-in-listed-repos.md).
 workflows = true
 
 [[github.repos]]
 name = "sometimeskind/document-pipeline"
 deploys_through = "sometimeskind/homelab"
 merge = true
+workflows = true
 
 [[github.repos]]
 name = "sometimeskind/music-pipeline"
@@ -99,17 +101,20 @@ merge = true
 name = "sometimeskind/transaction-pipeline"
 deploys_through = "sometimeskind/homelab"
 merge = true
+workflows = true
 
 [[github.repos]]
 name = "sometimeskind/meals-mcp"
 deploys_through = "sometimeskind/homelab"
 merge = true
+workflows = true
 
 [[github.repos]]
 name = "sometimeskind/factory-board"
 deploys_through = "sometimeskind/homelab"
 merge = true
 approve_every_pr = true
+workflows = true
 
 # The tool gateway (homelab#3241): it holds a cluster write credential, so every PR waits on
 # the operator's approval of its head, as factory-board's do. Its image is in [chain].
@@ -118,6 +123,7 @@ name = "sometimeskind/factory-gateway"
 deploys_through = "sometimeskind/homelab"
 merge = true
 approve_every_pr = true
+workflows = true
 
 # The cluster's own small images (homelab#3152), out of homelab's docker/ since GitHub attests
 # builds for public repos only: reviewed and merged as they were there, and only its CI and
@@ -150,6 +156,7 @@ deploy_paths = ["deploy/silhouette/", "infra/silhouette/"]
 cluster_applied = { "infra/silhouette/" = "silhouette" }
 merge = true
 approve_every_pr = true
+workflows = true
 
 # The satellite chain (#3477): a merge that builds one of our images goes live through
 # Renovate's digest PR in homelab that pins it, and that PR's deploy check is the real one.
@@ -170,8 +177,7 @@ outside = ["prins.id"]
 # never verified. Take a name out once the digest homelab pins verifies. prins.id stays: it is in
 # no [[chain.images]].
 unattested = [
-  "document-pipeline", "factory-board", "factory-gateway", "meals-mcp",
-  "music-mcp", "music-pipeline", "omada-exporter", "transaction-pipeline",
+  "music-mcp", "music-pipeline", "omada-exporter",
   "calendar-sync", "etcd-backup", "goimapnotify", "mail-sync", "proton-bridge",
   "prins.id",
 ]
