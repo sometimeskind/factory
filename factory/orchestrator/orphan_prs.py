@@ -128,11 +128,14 @@ def _has_its_turn_ahead(
     fixing: frozenset[tuple[str, int]],
 ) -> bool:
     """A dependency PR that something else has to finish before, or that the operator is to
-    close: its repo's bumps are held, its fix is in flight, the red-CI clock of its
-    head runs (it writes an assess item of its own), or only the lane keeps its merge."""
+    close: its repo's bumps are held, its fix is in flight, an assess item on it is open (one
+    that a wait left too, which is no fix in flight but moves the PR at its date,
+    homelab#4889), the red-CI clock of its head runs (it writes an assess item of its own),
+    or only the lane keeps its merge."""
     return (
         pr.repo in held
         or pull_requests._fixing(pr, items, fixing)
+        or pull_requests._open(items, "assess") is not None
         or (pr.checks == "failed" and pr.failed_since is not None and now - pr.failed_since < pull_requests.RED_CI)
         or bool(pull_requests._answered_for_the_pr(items, pull_requests.CLOSE))
         or pull_requests.merge_block(pr, items, owners, cfg) is None

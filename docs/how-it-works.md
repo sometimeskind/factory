@@ -113,7 +113,9 @@ observation is a dated `assess` item, not a PR state.
   `merge` item is written for the oldest bump ready to merge, only while no other bump of
   the repo has an open `merge` or `pr-merge` item or is merged with its deploy check open,
   and never in a held repo, so a deploy check blames the right bump
-  (`pull_requests._merge_lanes`).
+  (`pull_requests._merge_lanes`). A bump whose fix is in flight gets no `review` item, block
+  decision or `merge` item, unless the operator approved its head; an open dated `assess`
+  item is no fix in flight (`pull_requests._fixing`, homelab#4889).
 - **A bot PR closed unmerged** gets no item, and its open `pr-approve`, `pr-merge` or block
   decision is superseded: closing the PR is how the operator declines a version
   (`pull_requests.py`).
