@@ -15,6 +15,7 @@ use elsewhere.
 | `images/homelab-ci/` | The job image for homelab's Validate on silhouette, built here because a Talos node can't build and this repo's minutes are free (homelab#4241) |
 | `images/factory-run/` | The image of a run's pod on silhouette: the dev box's run image plus Claude Code, `gh` and `kubectl`, pinned in its Containerfile and bumped by hand, and the pod's launcher, with copies of homelab's in-run programs: [`images/factory-run/README.md`](images/factory-run/README.md). Nothing starts one yet (homelab#4599, homelab#4666) |
 | `images/factory-egress-proxy/` | The egress proxy of silhouette's run pods. Its program is a copy of homelab's `ucore/factory/factory-egress-proxy.py`: a change is made there first, then here (homelab#4599) |
+| `rooms/` | The working rooms of the homelab's operator: a Claude Code session in a container, reached from Matrix, and the lobby daemon that starts them. Its two images are built, published and attested here: [`rooms/README.md`](rooms/README.md) (homelab#4864) |
 | `infra/silhouette/` | The factory host's Talos layer: install, disk split, and the bootstrap of its own ArgoCD: [`infra/silhouette/README.md`](infra/silhouette/README.md) (homelab#4224) |
 | `deploy/silhouette/` | What runs on silhouette, the factory host, synced by its own ArgoCD: [`deploy/silhouette/README.md`](deploy/silhouette/README.md) (homelab#4239) |
 | `docs/` | How it works: [`docs/how-it-works.md`](docs/how-it-works.md); how it runs on the dev box: [`docs/README.md`](docs/README.md) |
@@ -23,7 +24,7 @@ use elsewhere.
 
 `factory/` moved here from the homelab repo (homelab#3254). It was last imported from
 homelab `d9a0e4a09dd8c77501e333dbc9c929eb311bc5de`, and its history up to that commit is in the homelab repo, which is
-private.
+private. `rooms/` came the same way from homelab's `ucore/rooms/`, without its history (homelab#4864).
 
 ## What stays in the homelab repo
 
@@ -58,4 +59,4 @@ Every pull request needs the operator's approval of its head (`.github/CODEOWNER
 and the repo's entry in `factory/factory.toml` sets `approve_every_pr`), then CI's `Tests`
 job green. The factory merges it after that.
 
-Tests: `pip install -r requirements-dev.txt`, then `ruff check factory` and `pytest factory`.
+Tests: `pip install -r requirements-dev.txt`, then `ruff check factory rooms` and `pytest factory rooms`.

@@ -1042,6 +1042,20 @@ def test_the_item_for_a_change_to_the_rooms_names_rebuild_rooms_too(path):
     assert "just rebuild-rooms" in item["command"] and len(item["summary"]) <= 500
 
 
+def test_a_merge_of_the_rooms_code_here_waits_on_rebuild_rooms_and_on_no_digest_pr():
+    # Its images are in no homelab manifest (homelab#4864): chained, it would wait for a digest PR for good.
+    factory = "sometimeskind/factory"
+    found = merged(repo=factory, files=("rooms/room-session.py", "rooms/tests/test_room_session.py"))
+    assert chain.images(found, COMMITTED) == ()
+    action = one([found], cfg=COMMITTED)
+    assert (action.kind, action.why, action.closed_as) == ("deploy-check", ("merged",), None)
+    ((key, item),) = action.after_items
+    assert key == "bootstrap:factory:12" and "factory#12" in item["summary"] and "changes rooms/" in item["summary"]
+    assert item["command"] == "cd ~/src/homelab && just rebuild-rooms" and len(item["summary"]) <= 500
+    tests = one([merged(repo=factory, files=("rooms/tests/test_room_session.py", "rooms/README.md"))], cfg=COMMITTED)
+    assert tests.closed_as == "nothing-to-deploy"
+
+
 @pytest.mark.parametrize(
     "files",
     [

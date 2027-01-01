@@ -25,7 +25,7 @@ spec:
       containers:
       - name: proxy
         # images/factory-egress-proxy/, published by .github/workflows/factory-images.yml.
-        image: ghcr.io/sometimeskind/factory-egress-proxy:latest@sha256:91f59255b5f8b85311a19f8298ce1f6e9a3a2c9022acc25d24d8f7fa60d5f738
+        image: ghcr.io/sometimeskind/factory-egress-proxy:latest@sha256:486013b5025c729f899b8d7d9589562feb811a353d421c3512155252963a94cf
         args:
         - --allowlist=/etc/egress-proxy/allowlist.txt
         - --listen=0.0.0.0:3128

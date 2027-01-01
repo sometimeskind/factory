@@ -289,8 +289,8 @@ PILOT = "pilot"
 # whose Done the run is told too (homelab#4837). Only a merge here has an apply item for it.
 SILHOUETTE = "silhouette"
 # The working rooms' part of what the bootstrap installs: their images are built on pilot, by a
-# step of their own.
-ROOMS = "ucore/rooms/"
+# step of their own. Their code is this repo's `rooms/` (homelab#4864), and was homelab's `ucore/rooms/`.
+ROOMS = ("rooms/", "ucore/rooms/")
 # What the `talos` apply item's summary adds (homelab#4636): Talos creates missing inline-manifest
 # objects at an apply and updates none, so a changed one is live only after homelab's skill.
 TALOS_SYNC = (
@@ -1066,8 +1066,8 @@ def _bootstrap_items(pr: PullRequest, repo: Repo, cfg: Config) -> tuple[tuple[st
         "and re-run ucore/pilot-bootstrap.sh."
     )
     command = "git -C ~/src/homelab pull --ff-only && ~/src/homelab/ucore/pilot-bootstrap.sh"
-    if any(path.startswith(ROOMS) for path in installed):
-        summary += f" It changes {ROOMS}, so run `just rebuild-rooms` there: it does both, then rebuilds the room images."
+    if rooms := sorted({root for path in installed for root in ROOMS if path.startswith(root)}):
+        summary += f" It changes {rooms[0]}, so run `just rebuild-rooms` there: it does both, then rebuilds the room images."
         command = "cd ~/src/homelab && just rebuild-rooms"
     item: dict[str, Any] = {
         "kind": MANUAL,

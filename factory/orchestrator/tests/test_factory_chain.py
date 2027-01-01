@@ -18,7 +18,6 @@ CHAIN = Chain(
         ChainImage("music-pipeline", "sometimeskind/music-pipeline", "CI"),
         ChainImage("music-mcp", "sometimeskind/music-pipeline", "CI"),
         ChainImage("goimapnotify", "sometimeskind/homelab", "goimapnotify", "docker/goimapnotify/"),
-        ChainImage("a-ci-image", "sometimeskind/music-pipeline", "CI image", chained=False),
     ),
     outside=("proton-bridge",),
 )
@@ -48,8 +47,6 @@ def test_a_pin_of_a_chained_image_is_found_with_or_without_its_tag():
         # Outside the chain, not in its table, or another registry's.
         f"image: ghcr.io/sometimeskind/proton-bridge:3.27.2@{DIGEST}",
         f"image: ghcr.io/sometimeskind/prins.id:sha-abc0f43@{DIGEST}",
-        # In the table for its attestation alone (homelab#4835).
-        f"image: ghcr.io/sometimeskind/a-ci-image:latest@{DIGEST}",
         f"image: docker.io/sometimeskind/music-mcp@{DIGEST}",
         f"image: ghcr.io/someone-else/music-mcp@{DIGEST}",
         # A tag alone pins no digest.

@@ -89,7 +89,7 @@ def test_the_committed_config_verifies_the_switched_on_images_and_can_verify_eac
     chain = config_module.load().chain
     # An image goes on this list once the digest homelab pins verifies (homelab#3152).
     assert {image.name for image in chain.images} - chain.unattested == {
-        "bridge-monitor", "document-pipeline", "factory-board", "factory-gateway", "homelab-ci", "meals-mcp", "transaction-pipeline",
+        "bridge-monitor", "document-pipeline", "factory-board", "factory-gateway", "meals-mcp", "transaction-pipeline",
     }
     assert set(chain.outside) <= chain.unattested
     # homelab's own moved to a public repo (homelab#3152): GitHub attests nothing for a private one.
@@ -134,12 +134,13 @@ def test_a_digest_is_verified_against_its_repo_workflow_and_branch(tmp_path):
     assert lines == [{"image": "meals-mcp", "digest": D1, "does": "verified"}]
 
 
-def test_the_committed_homelab_ci_digest_is_verified_on_trunk_and_every_other_image_on_main(tmp_path):
-    # homelab#4835: factory builds homelab-ci, and its default branch is trunk.
+def test_the_committed_homelab_ci_digest_is_verified_on_trunk_and_every_chained_image_on_main(tmp_path):
+    # homelab#4835: factory builds homelab-ci, and its default branch is trunk. homelab pins it in
+    # its workflows alone, so it is in attest_only: chain.images is what homelab's manifests pin.
     chain = dataclasses.replace(config_module.load().chain, unattested=frozenset())
     cfg = merging(chain=chain)
     gh = FakeGh(D1)
-    for name in sorted({image.name for image in chain.images} | {"homelab-ci"}):
+    for name in ("homelab-ci", *(image.name for image in chain.images)):
         (found,), _ = read(tmp_path, bump((f"{OURS}/{name}:latest", D1), files=(".github/workflows/validate.yaml",)), gh=gh, cfg=cfg)
         assert attestations.unverified(found, cfg) == (), name
     asked = {args[2].removeprefix(f"oci://{OURS}/").split("@")[0]: args for args in gh.calls}
@@ -148,7 +149,24 @@ def test_the_committed_homelab_ci_digest_is_verified_on_trunk_and_every_other_im
         "--signer-workflow", "sometimeskind/factory/.github/workflows/homelab-ci-image.yml",
         "--source-ref", "refs/heads/trunk", "--deny-self-hosted-runners",
     ]
+    assert set(asked) == {image.name for image in chain.images}
     assert {args[args.index("--source-ref") + 1] for args in asked.values()} == {"refs/heads/main"}
+
+
+def test_the_rooms_images_are_verified_from_factorys_trunk(tmp_path):
+    # Listed for this alone (homelab#4864): built in this repo, whose default branch is trunk.
+    cfg = merging(chain=config_module.load().chain)
+    names = ("agent-matrix-daemon", "room-session")
+    gh = FakeGh(D1)
+    (found,), _ = read(tmp_path, bump(*((f"{OURS}/{name}:latest", D1) for name in names)), gh=gh, cfg=cfg)
+    assert sorted(gh.calls) == [[
+        "attestation", "verify", f"oci://{OURS}/{name}@{D1}", "--repo", "sometimeskind/factory",
+        "--signer-workflow", "sometimeskind/factory/.github/workflows/rooms-images.yml",
+        "--source-ref", "refs/heads/trunk", "--deny-self-hosted-runners",
+    ] for name in names]
+    assert attestations.unverified(found, cfg) == ()
+    (refused,), _ = read(tmp_path, bump((f"{OURS}/room-session:latest", D2)), gh=FakeGh(), cfg=cfg)
+    assert attestations.unverified(refused, cfg) == ("room-session",)
 
 
 def test_a_verified_digest_is_kept_and_a_new_one_is_asked_about(tmp_path):

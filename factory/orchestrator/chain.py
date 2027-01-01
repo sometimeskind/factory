@@ -81,11 +81,11 @@ def _fetch(url: str, headers: dict[str, str]) -> tuple[int, bytes]:
 
 
 def pins(text: str, chain: Chain) -> set[tuple[str, str]]:
-    """The chained images of the chain's table a text pins, as (image, `sha256:<hex>`): every
-    `<registry>/<image>[:<tag>]@sha256:<hex>` in it whose image is one. Read from the
-    lines a digest PR's diff adds, or from a manifest; an image outside the table, one with
-    `chained = false` or another registry's counts for nothing."""
-    names = {image.name for image in chain.images if image.chained}
+    """The images of the chain's table a text pins, as (image, `sha256:<hex>`): every
+    `<registry>/<image>[:<tag>]@sha256:<hex>` in it whose image is in the table. Read from the
+    lines a digest PR's diff adds, or from a manifest; an image outside the table or another
+    registry's counts for nothing."""
+    names = {image.name for image in chain.images}
     found = set()
     pattern = re.compile(rf"{re.escape(chain.registry)}/([a-z0-9][a-z0-9._-]*)(?::[A-Za-z0-9_][A-Za-z0-9._-]*)?@(sha256:[0-9a-f]{{64}})")
     for image, digest in pattern.findall(text):
@@ -176,13 +176,9 @@ def images(pr: PullRequest, cfg: Config) -> tuple[ChainImage, ...]:
     """The chain's images a merged PR builds: a satellite's every one (its every merge runs
     the workflow), and in a repo with deploy_paths those whose `path` a changed path is under.
     An image the chain leaves out (`outside`) is in no entry, so a homelab PR that
-    changes only its directory builds none. One with `chained = false` counts for none either:
-    its digest PR deploys nothing, so that PR's check would never have an outcome to carry
-    (homelab#4835). Only the paths the read has count."""
+    changes only its directory builds none. Only the paths the read has count."""
     return tuple(
-        image
-        for image in cfg.chain.of(pr.repo)
-        if image.chained and (image.path is None or any(path.startswith(image.path) for path in pr.files))
+        image for image in cfg.chain.of(pr.repo) if image.path is None or any(path.startswith(image.path) for path in pr.files)
     )
 
 

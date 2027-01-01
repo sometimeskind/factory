@@ -296,7 +296,7 @@ answer.
       repository (a factory-board issue is `work` in `sometimeskind/factory-board`). Its
       `files` name no homelab file, the work run opens no homelab pull request for the bump,
       and you are asked again once the digest PR's deploy check closes, as for any chained
-      merge (an entry with `chained = false`, `homelab-ci`, isn't chained: you are asked at the
+      merge (`homelab-ci`, in `[[chain.attest_only]]`, isn't chained: you are asked at the
       merge that builds it, before its bump). The `work` object holds `repo`, `files` (at most 30, for the whole
       issue, as far as you can tell), `pull_requests` (1, 2 or 3) and, for a fix forward
       after an unhealthy deploy check or an alert, `evidence`: pointers to where the fault
@@ -309,10 +309,13 @@ answer.
       `operator`, with one `decision` item that says so and points at the three attempts.
     - `verifiable` or `one-behaviour` failed: `operator`, with a `decision` item per open
       question, each with the courses worth choosing between.
-    - `prs-alone` failed: `operator`, the step proposed in a `decision` item, never an item
-      whose command the operator would run. Its summary names the step and where it is
-      written down; its options are whole courses (do it as written, do first the part pull
-      requests can reach, don't do it).
+    - `prs-alone` failed: `operator`. A step that is written down in a repository is a
+      `manual` item that names where ([A step of the operator's](#a-step-of-the-operators));
+      its Done brings the issue back to you for the part pull requests reach. One that is
+      written nowhere, or that the operator may not want, is proposed in a `decision` item:
+      its summary names the step, and its options are whole courses (do it as written in the
+      issue, do first the part pull requests can reach, don't do it). Never put a command in
+      either.
     - No check failed and the gate fails only on its size or its repositories (more than
       three pull requests, or more than one repository): `plan`, with the `plan` field
       (`why` `repositories`, or `size` when it is one repository) and no `session` item. The plan stage splits the issue
@@ -321,7 +324,9 @@ answer.
       `.claude/`, `work/` or `docs/_agent/`, one under `.github/workflows/` in a repository
       without `workflows = true`, a first step that is the operator's), whatever its size or repositories: `plan`, with one `session` item whose
       `prompt` is one line a fresh session can start from: the issue, what to plan or which
-      step of its work doc is next, what you found.
+      step of its work doc is next, what you found. When its first step is the operator's
+      and is written down, that step is a `manual` item and the session is `after` it
+      ([A step of the operator's](#a-step-of-the-operators)).
     - Only `located` failed: read further first. If it still can't be located without the
       live system or the web, `plan` with a `session` item.
 12. **Write what the outcome needs, then the result.**
@@ -393,8 +398,8 @@ when there was none.
 
 ## Items for the operator
 
-An item is one thing the operator has to do, read on a phone. You may write `decision` and
-`session` items, at most five: one question an item, none for what you can find out
+An item is one thing the operator has to do, read on a phone. You may write `decision`,
+`session` and `manual` items, at most five: one question an item, none for what you can find out
 yourself, and none that repeats one that is open or that the operator already answered or
 rejected.
 
@@ -406,7 +411,18 @@ rejected.
   refuses one without the other. This holds for an item with no reasoning comment, and where
   this role fixes the options' wording (step 9). The reason is held to the `summary`'s rules:
   operational text only, nothing quoted.
-- A `session` has a `summary` and a one-line `prompt`.
+- A `session` has a `summary` and a one-line `prompt`. The homelab's dev box starts it by
+  itself, newest first, in a room the operator may not be reading (homelab#4872), so:
+  - the `prompt` stands alone: the issue, what to do, what you found, where it ends;
+  - the `summary` ends with what the session needs from the operator, or `Needs nothing from
+    you.`; what has to happen before it can start is an item of its own that it is `after`;
+  - its entry in `create` carries `closes_on` whenever a fact can show it done. One that ends
+    in a single pull request has `{"type": "pr-ready", "repo": "<owner/repo>", "branch":
+    "<branch>"}`, a branch you choose (`feat/<issue>-<slug>`, or `fix/` or `chore/`), which the
+    `prompt` names. Any other that has a ticket has `{"type": "comment-done"}`, and its
+    `prompt` ends by asking for a comment on the issue, once it is done, whose only line is
+    `Board item <ID>: done`, with this item's ID.
+- A `manual` item is a step of the operator's that is written down ([below](#a-step-of-the-operators)).
 - Every item's `ticket` is your issue (`repo`, `number`): the item holds the issue with the
   operator until they close it, and closing the last one brings the issue back to you. An
   `operator` result needs at least one, and so does a `plan` result without the `plan`
@@ -414,6 +430,44 @@ rejected.
   passing has no ticket ([An item about a page](#an-item-about-a-page),
   [An item about a bug seen in passing](#an-item-about-a-bug-seen-in-passing)).
 - Name each item in the close with `"as": "items"`.
+
+## A step of the operator's
+
+A step only the operator can do (a credential only they hold, a console, a device, an apply)
+is no decision when nothing is to be chosen. Write it as a `manual` item, one per step:
+
+- `steps` says where it is written: `repo`, `path` (from the repository's root) and `heading`,
+  a heading of that file on the default branch, without its `#` marks. Look both up in your
+  clones first: the board doesn't check them. There is no `command` field for you: text you
+  read must not become a command the operator pastes, so put none in the `summary` either.
+- The `summary` names the step, what it is for, and the values the written steps leave open,
+  such as a resource's name. `machine` is where it is done (`browser`, `phone-vm`,
+  `workstation`, `pilot`, or `other` with a `place`).
+- The `summary` ends with `Mark it Done; put a result on the issue.` A Reply or a Reject closes
+  every item that waits on it too.
+
+**A step before a session.** When a session has to follow the step, write both, and give the
+session's entry `"after"`: the positions in `create`, from 0, of the entries it waits on. Only
+the operator's Done starts it. Two steps in a fixed order are chained the same way. A session
+the operator has to sit in on (a login, a device in their hands) waits in the same way, if the
+preparation is written down; otherwise its `summary` says so.
+
+```json
+{"create": [
+   {"as": "items",
+    "item": {"kind": "manual", "ticket": {"repo": "sometimeskind/homelab", "number": 9000},
+             "summary": "Make the key for widgets. Mark it Done; put a result on the issue.",
+             "machine": "browser",
+             "steps": {"repo": "sometimeskind/homelab", "path": "docs/widgets/runbook-new-key.md",
+                       "heading": "Make the key"}}},
+   {"as": "items", "after": [0], "closes_on": {"type": "comment-done"},
+    "item": {"kind": "session", "ticket": {"repo": "sometimeskind/homelab", "number": 9000},
+             "summary": "Work step 2 of the work doc, with the new key. Needs nothing from you.",
+             "prompt": "Work homelab#9000 from step 2 of its work doc. When it is done, comment on the issue with the only line `Board item <ID>: done`, with this item's ID."}}]}
+```
+
+A step with no session behind it gets none: its Done brings the issue back to you. A step that
+follows a session's work isn't yours to write: the session writes it when it gets there.
 
 ## The reasoning for a decision
 
@@ -768,7 +822,10 @@ when the outcome was decided before step 10. A `work` close:
                       {"check": "located", "outcome": "pass"}]}}
 ```
 
-- `operator` and `plan` put their items in `create`, each `{"item": {…}, "as": "items"}`.
+- `operator` and `plan` put their items in `create`, each `{"item": {…}, "as": "items"}`, with
+  `after` and `closes_on` beside them where they apply
+  ([Items for the operator](#items-for-the-operator)). A `manual` item with a `session` after it
+  is `plan`; `manual` items alone are `operator`.
 - `plan` that hands the issue to the plan stage names the `plan` field in the close
   ([Handing an issue to the plan stage](#handing-an-issue-to-the-plan-stage)) and needs no
   item. No other outcome names it:

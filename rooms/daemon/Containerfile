@@ -1,0 +1,34 @@
+# The working rooms' lobby daemon (homelab#4021, chunk 8 of homelab#3249): agent-matrix-daemon, with podman's
+# remote client and room-session, which it runs through the libpod socket (CONTAINER_HOST).
+#
+# Built by CI (.github/workflows/rooms-images.yml) and, while the rooms run on pilot, there by
+# `room-session build-daemon`, at the agent-matrix commit that ../agent-matrix-channel/install.sh pins
+# (the rooms' channel speaks the same protocol). The context is rooms/. What it copies in is
+# DAEMON_SOURCES in room-session.py. Fedora 45, as pilot, so podman-remote matches pilot's podman:
+# .github/dependabot.yml holds the major. The base is pinned by digest, and Fedora's packages are
+# what its repositories have at the build. From quay.io, where the same image is: Dependabot may not
+# reach registry.fedoraproject.org.
+FROM quay.io/fedora/fedora-minimal:45@sha256:77fd6e6463c1df5eca341aac4cb32540927c7c2bb8eb7f2119862a682116bdf1
+
+RUN microdnf install -y --setopt=install_weak_deps=0 git-core podman-remote python3 \
+  && microdnf clean all
+
+# As the channel's install.sh does it.
+COPY agent-matrix-channel/requirements.txt /opt/room-session/requirements.txt
+ARG AGENT_MATRIX_REF
+RUN : "${AGENT_MATRIX_REF:?}" \
+  && python3 -m venv /opt/agent-matrix \
+  && /opt/agent-matrix/bin/pip install --no-cache-dir --disable-pip-version-check \
+     -r /opt/room-session/requirements.txt \
+  && /opt/agent-matrix/bin/pip install --no-cache-dir --disable-pip-version-check \
+     --no-deps --no-build-isolation \
+     "agent-matrix @ git+https://github.com/sometimeskind/agent-matrix@${AGENT_MATRIX_REF}" \
+  && /opt/agent-matrix/bin/pip check
+
+COPY room-session.py session-pod.yaml lobby-pod.yaml queue-pod.yaml /opt/room-session/
+RUN chmod 755 /opt/room-session/room-session.py \
+  && ln -s /opt/room-session/room-session.py /usr/local/bin/room-session \
+  && ln -s /usr/bin/podman-remote /usr/local/bin/podman
+
+# The daemon handles SIGTERM itself (agent_matrix/run.py), and waits for every child it starts.
+ENTRYPOINT ["/opt/agent-matrix/bin/agent-matrix-daemon"]

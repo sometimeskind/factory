@@ -197,10 +197,12 @@ homelab#3978).
   satellite in the table, and a homelab PR under an image's `path` there, which is chained as a
   whole, its manifests' change included. No image has a `path` since homelab's own moved to
   homelab-images (homelab#3152). A merge that builds only an image outside the chain keeps the
-  deploy check it had before. So does one that builds an image with `chained = false`, which is
-  in the table for its attestation alone: `homelab-ci`, which this repo builds and homelab pins
-  only in its workflows, so its digest PR deploys nothing and has no outcome to carry
-  (homelab#4835).
+  deploy check it had before. So does one that builds an image of `[[chain.attest_only]]`, which
+  no homelab manifest pins. homelab doesn't pin the working rooms' at all (homelab#4864): no
+  digest PR of homelab's would ever carry such a merge, so chained it would ask the operator for a
+  decision every time. It pins `homelab-ci`, its CI's job image, in its workflows alone
+  (homelab#4835): that digest PR deploys nothing, so its check has no outcome to carry. Those
+  images are listed for the attestation a digest PR that pins one needs.
 - **The link** (`chain.read`, in the tick). A digest PR is a dependency bot's PR in homelab,
   open or merged. Its pins are the `ghcr.io/sometimeskind/<image>@sha256:` the lines of its
   diff add (`chain.pins`), and each pinned image's config carries the commit its build ran on

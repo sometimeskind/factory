@@ -72,7 +72,8 @@ jobs:
           cache-to: type=gha,mode=max
 
       # What Validate counts on, checked before anything is published: a non-root user that may
-      # write /usr/local/bin, the tools, and the tool-cache link.
+      # write /usr/local/bin, the tools, the tool-cache link, and Postgres with its cube extension
+      # (homelab#4839), whose server tools Ubuntu keeps off PATH.
       - name: Check the image
         env:
           IMAGE_ID: ${{ steps.build.outputs.imageid }}
@@ -85,6 +86,10 @@ jobs:
             git --version
             yq --version
             xz --version >/dev/null
+            for tool in initdb pg_dump pg_restore; do
+              /usr/lib/postgresql/*/bin/"$tool" --version
+            done
+            test -f /usr/share/postgresql/*/extension/cube.control
           '
 
       # With push and no load, its digest is the one the registry serves and homelab pins. The

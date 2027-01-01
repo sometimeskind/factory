@@ -4,13 +4,15 @@
 # public, so its Actions minutes are free: it is built here and pulled from GHCR.
 #
 # GitHub's runner image (Ubuntu 24.04, like ubuntu-latest) plus what Validate's steps take from
-# ubuntu-latest without installing it. That is the same list as pilot's runner image
-# (homelab ucore/ci/Containerfile.runner), and the two move together:
+# ubuntu-latest without installing it:
 # - python3 with PyYAML: the YAML syntax step and check-argocd-project-kinds.py run the system
 #   python3 before actions/setup-python installs the tested one;
 # - git: actions/checkout clones with it inside a job container, and falls back to a tarball
 #   without it;
 # - xz-utils: the ShellCheck release is a .tar.xz;
+# - postgresql: a real server, its client tools and the cube extension, for tests that dump and
+#   restore a database (homelab#4839, docs/notes/homelab-ci-takes-ubuntus-postgres.md). initdb
+#   and pg_ctl are in /usr/lib/postgresql/<major>/bin, not on PATH, and no server is started;
 # - mikefarah's yq (not Ubuntu's yq package, which is a different tool), checked against the
 #   release's own SHA-256 list;
 # - /usr/local/bin writable by runner: the steps untar promtool, kube-linter, helm and
@@ -24,7 +26,7 @@
 FROM ghcr.io/actions/actions-runner:2.339.1@sha256:c42d2486c3e48af611257202bf1616cceaa916d5b56d5a1c84a5a138d206e84f
 USER root
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends git python3 python3-yaml xz-utils \
+  && apt-get install -y --no-install-recommends git postgresql python3 python3-yaml xz-utils \
   && rm -rf /var/lib/apt/lists/*
 ARG YQ_VERSION=v4.55.1
 RUN set -eu; cd /tmp; \
