@@ -164,8 +164,9 @@ class FakeRunBoard:
         self._call("my_item")
         return self.item
 
-    async def create_item(self, item, key):
-        self._call("create_item", item["kind"], key)
+    async def create_item(self, item, key, after=None, closes_on=None):
+        # Only an item that waits or closes on a fact says so in the log.
+        self._call("create_item", item["kind"], key, *([after, closes_on] if after or closes_on else []))
         # factory-board's rules for a run's operator item (`server.py`, `_new_item`; the
         # unique index `items_open_key`): a ticket or a key, and one open item per key over
         # the whole board, so a create under the held item's key answers with that item.
@@ -1668,6 +1669,24 @@ def test_an_assess_close_lists_every_item_created_for_it(tmp_path, definition, c
         ("close_my_item", {**result["close"], "items": ["dec00001", "dec00002"]}),
     ]
     assert run_line(capsys.readouterr().out)["created"] == "dec00001,dec00002"
+
+
+def test_a_session_is_created_after_the_step_it_waits_on(tmp_path, definition):
+    step = {
+        "kind": "manual", "ticket": DECISION["ticket"], "summary": "Make the key.", "machine": "browser",
+        "steps": {"repo": "sometimeskind/homelab", "path": "docs/key.md", "heading": "Make the key"},
+    }
+    session = {"kind": "session", "ticket": DECISION["ticket"], "summary": "Use the key.", "prompt": "Go on with #3001."}
+    fact = {"type": "comment-done"}
+    creates = [{"item": step, "as": "items"}, {"item": step, "as": "items"}, {"item": session, "as": "items", "after": [1], "closes_on": fact}]
+    result = {"close": {**ASSESS_CLOSE, "outcome": "plan"}, "create": creates}
+    _, log, _ = assess(tmp_path, definition, {"result.json": result})
+    assert log[2:] == [
+        ("create_item", "manual", None),
+        ("create_item", "manual", None),
+        ("create_item", "session", None, ["dec00002"], fact),
+        ("close_my_item", {**result["close"], "items": ["dec00001", "dec00002", "dec00003"]}),
+    ]
 
 
 # An alert-born item (#3700): the Alertmanager hook's key, no issue.

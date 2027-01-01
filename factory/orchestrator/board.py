@@ -319,7 +319,9 @@ class RunBoard(Protocol):
     async def __aexit__(self, *exc: object) -> None: ...
     async def my_item(self) -> dict[str, Any]: ...
     async def get_item(self, item_id: str) -> dict[str, Any]: ...
-    async def create_item(self, item: dict[str, Any], key: str | None) -> dict[str, Any]: ...
+    async def create_item(
+        self, item: dict[str, Any], key: str | None, after: list[str] | None = None, closes_on: dict[str, Any] | None = None
+    ) -> dict[str, Any]: ...
     async def my_issue_items(self) -> dict[str, Any]: ...
     async def write_work_item(self, work: dict[str, Any]) -> dict[str, Any]: ...
     async def write_continuation_item(self, continuation: dict[str, Any]) -> dict[str, Any]: ...
@@ -350,12 +352,19 @@ class McpRunBoard(_McpClient):
         found = answer.get("item")
         return found if isinstance(found, dict) else answer
 
-    async def create_item(self, item: dict[str, Any], key: str | None) -> dict[str, Any]:
+    async def create_item(
+        self, item: dict[str, Any], key: str | None, after: list[str] | None = None, closes_on: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
         """An item for the operator, of a kind the run's stage may write. An item already open
-        under the same key comes back in place of a new one."""
+        under the same key comes back in place of a new one. `after` has the IDs of the items it
+        waits on, `closes_on` the fact that closes it."""
         arguments: dict[str, Any] = {"item": item}
         if key is not None:
             arguments["key"] = key
+        if after:
+            arguments["after"] = after
+        if closes_on is not None:
+            arguments["closes_on"] = closes_on
         return await self._call("create_item", arguments)
 
     async def my_issue_items(self) -> dict[str, Any]:
