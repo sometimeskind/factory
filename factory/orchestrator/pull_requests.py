@@ -240,7 +240,6 @@ from .github import (
     Issue,
     PullRequest,
 )
-from .issue_state import DATED
 from .reconciler import (
     FACTORY_BRANCH,
     ORPHANED,
@@ -267,6 +266,9 @@ SETTLED = ("done", "rejected")
 # A dependency PR whose head stays red this long gets an assess item on the PR (#3001,
 # "Dependency and bot PRs"): the clock is per head, so a rebase starts it again.
 RED_CI = timedelta(hours=24)
+# The board's reason on the assess item an assess run's `wait` leaves (homelab#4889). As
+# issue_state.py's, which the tick alone imports.
+DATED = "dated"
 # The action that asks Renovate to rebase its red PR onto a moved base (#3539), and the state
 # file beside the tick's others that keeps the base SHA each PR was asked at.
 BOT_REBASE = "bot-rebase"
