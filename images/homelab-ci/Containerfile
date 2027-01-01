@@ -25,7 +25,9 @@
 #   their fake upstream, could not load libpython there, homelab#4241.)
 FROM ghcr.io/actions/actions-runner:2.339.1@sha256:c42d2486c3e48af611257202bf1616cceaa916d5b56d5a1c84a5a138d206e84f
 USER root
+# The upgrade takes the fixes Ubuntu published after the base image was built.
 RUN apt-get update \
+  && apt-get upgrade -y \
   && apt-get install -y --no-install-recommends git postgresql python3 python3-yaml xz-utils \
   && rm -rf /var/lib/apt/lists/*
 ARG YQ_VERSION=v4.55.1
