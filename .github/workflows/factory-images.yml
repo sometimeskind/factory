@@ -28,6 +28,45 @@ permissions:
   contents: read
 
 jobs:
+  # Known, fixable vulnerabilities in the images (homelab#4887). A job of its own: a read-only
+  # token, no registry login, and its own build without a cache. Threshold: trivy.yaml. Accepted
+  # findings: .trivyignore.yaml. Trivy's version and hash are ci.yml's: bump them together.
+  vuln-scan:
+    name: Vulnerability scan ${{ matrix.image }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      # Every image is scanned, also when another one has a finding.
+      fail-fast: false
+      matrix:
+        image: [factory-run, factory-egress-proxy]
+    permissions:
+      contents: read
+    env:
+      TRIVY_VERSION: "0.77.0"
+      TRIVY_SHA256: c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Trivy (pinned release, checked by SHA-256)
+        run: |
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/trivy.tgz" \
+            "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          echo "${TRIVY_SHA256}  $RUNNER_TEMP/trivy.tgz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/bin" && tar -xzf "$RUNNER_TEMP/trivy.tgz" -C "$RUNNER_TEMP/bin" trivy
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Build the image
+        run: >-
+          docker build --no-cache -t vuln-scan-${{ matrix.image }}:local
+          -f images/${{ matrix.image }}/Containerfile images/${{ matrix.image }}
+
+      - name: Scan the image
+        run: trivy image vuln-scan-${{ matrix.image }}:local
+
   image:
     name: Build, check and push ${{ matrix.image }}
     runs-on: ubuntu-latest
