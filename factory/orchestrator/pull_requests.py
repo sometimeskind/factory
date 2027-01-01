@@ -51,7 +51,9 @@ The rules (docs/how-it-works.md, "Rules that hold across the stages"; docs/READM
   operator's approval overrides a
   review's block. No continuation item: no stage owns the bot's branch. A head red for
   `RED_CI` (24 hours, from the earliest failure on it now) gets one `assess` item on the PR,
-  its note naming the head; a new head starts the clock again. **The rebase** (#3539): such
+  its note naming the head; a new head starts the clock again. While that item is open the PR
+  is `_fixing` too; an item a wait left (`DATED`) holds nothing of it (homelab#4889).
+  **The rebase** (#3539): such
   a head of Renovate's, without a conflict (`CONFLICTING` or `UNKNOWN`), whose base moved
   since its failing checks began (`PullRequest.base_moved`: a fix that landed since is in
   none of them, and a bot rebases only on a conflict), gets a `bot-rebase` action once a base
@@ -264,6 +266,9 @@ SETTLED = ("done", "rejected")
 # A dependency PR whose head stays red this long gets an assess item on the PR (#3001,
 # "Dependency and bot PRs"): the clock is per head, so a rebase starts it again.
 RED_CI = timedelta(hours=24)
+# The board's reason on the assess item an assess run's `wait` leaves (homelab#4889). As
+# issue_state.py's, which the tick alone imports.
+DATED = "dated"
 # The action that asks Renovate to rebase its red PR onto a moved base (#3539), and the state
 # file beside the tick's others that keeps the base SHA each PR was asked at.
 BOT_REBASE = "bot-rebase"
@@ -1218,8 +1223,10 @@ def _fixing(pr: PullRequest, items: list[dict[str, Any]], fixing: frozenset[tupl
     (`dependencies.fixing`), an `assess` item on it is still open (a block's Fix first, or
     the red-CI clock's, before assess files the issue), or a block on any of its heads was
     answered Fix first and its assess item is not written yet (`_fix_first_due`,
-    homelab#4181: the pass that reads the answer writes it)."""
-    return (pr.repo, pr.number) in fixing or _open(items, "assess") is not None or _fix_first_due(items) is not None
+    homelab#4181: the pass that reads the answer writes it). An `assess` item that a wait
+    left (`DATED` among its reasons) fixes nothing and doesn't count (homelab#4889)."""
+    assessing = any(item["kind"] == "assess" and item.get("open") and DATED not in (item.get("reasons") or []) for item in items)
+    return (pr.repo, pr.number) in fixing or assessing or _fix_first_due(items) is not None
 
 
 def _starts(

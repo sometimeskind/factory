@@ -162,6 +162,15 @@ def test_a_bump_that_waits_for_its_turn_is_no_orphan():
     assert numbers([bump(conflicting=True)], fixing=frozenset({(HOMELAB, 12)})) == []
 
 
+def test_a_bump_with_a_dated_assess_item_is_no_orphan():
+    # homelab#4889: the wait's item holds no review, but it is still what moves the PR next.
+    waiting = pr_assess_item(12) | {"reasons": ["dated"]}
+    conflicting = bump(conflicting=True)
+    assert numbers([conflicting]) == [12]
+    assert orphan_prs.decide(find([conflicting], [waiting]), [waiting], CFG) == []
+    assert orphan_prs._has_its_turn_ahead(conflicting, [waiting], "", CFG, NOW, (), frozenset())
+
+
 def test_a_red_bump_is_the_red_ci_clock_s_until_it_runs_out():
     # Committed over a day ago, red for just under one: the clock's item is still to come.
     red = bump(checks="failed", failed_since=NOW - timedelta(hours=23, minutes=50))

@@ -931,6 +931,59 @@ def test_an_open_fix_first_assess_item_holds_the_bumps_reviews_until_the_issue_i
     assert [(action.kind, action.number) for action in found] == [("review", 13)]
 
 
+# homelab#4889: an assessment that closed with `wait` leaves a dated assess item on the bump. It
+# fixes nothing, so it holds none of the bump's review, block decision and merge.
+
+
+def bump_assess(*, note, reasons=()):
+    """An open assess item on #12, as the board lists it. The reconciler's own writes (Fix first,
+    red CI) have no reason; the one a wait leaves has `dated`."""
+    return {
+        "id": "ass00012", "kind": "assess", "subject": f"pr {HOMELAB}#12", "open": True, "held_by": None, "reasons": list(reasons),
+        "fields": {"kind": "assess", "issue": None, "pr": {"repo": HOMELAB, "number": 12}, "note": note},
+    }
+
+
+def dated_assess(reasons=("dated",)):
+    return bump_assess(note="Look again once the bot has rebased it.", reasons=reasons)
+
+
+@pytest.mark.parametrize("reasons", [("dated",), ("dated", "waited-fact")], ids=["dated", "woken"])
+def test_a_green_bump_whose_only_assess_item_is_a_dated_one_gets_its_review(reasons):
+    assert what([bump(12, head_sha=NEW_HEAD)], [dated_assess(reasons)]) == [("review", 12, ("dependency",))]
+
+
+def test_a_passed_bump_with_a_dated_assess_item_gets_its_merge_item():
+    assert what([passed(12)], [passes(12), dated_assess()]) == [("merge", 12, ("passed-and-green",))]
+
+
+def test_a_blocked_bump_with_a_dated_assess_item_gets_its_block_decision():
+    block = reviewed_item("block", 12, item_id="rev00012")
+    assert what([bump(12, verdict="failure")], [block, dated_assess()]) == [("block-decision", 12, ("review-block",))]
+
+
+@pytest.mark.parametrize(
+    ("items", "fixing"),
+    [
+        ([], FIXING),
+        ([dated_assess()], FIXING),
+        ([bump_assess(note=f"The review blocked {HEAD[:12]} and the operator answered Fix first.")], frozenset()),
+        ([bump_assess(note=f"Red CI on {HEAD[:12]} since 2026-11-23 11:00 UTC: read the failing checks.")], frozenset()),
+    ],
+    ids=["fix-issue", "fix-issue-beside-a-dated-item", "fix-first", "red-ci"],
+)
+def test_a_fix_in_flight_still_holds_the_review_of_a_new_head(items, fixing):
+    assert decide([bump(12, head_sha=NEW_HEAD)], items, OWNERS, CFG, fixing=fixing) == []
+
+
+def test_a_fix_first_answer_beside_a_dated_assess_item_still_holds_the_review_of_a_new_head():
+    # The board folds the write into the open dated item and keeps that item's note, so the
+    # answer stays due, and holds the bump, until an item of its own is written.
+    block = reviewed_item("block", 12, item_id="rev00012")
+    items = [block, block_decision(is_open=False, option=FIX_FIRST), dated_assess()]
+    assert what([bump(12, head_sha=NEW_HEAD)], items) == [("assess-pr", 12, ("fix-first",))]
+
+
 def test_once_the_fixs_issue_closes_the_bump_is_reviewed_again():
     assert what([bump(12, head_sha=NEW_HEAD)]) == [("review", 12, ("dependency",))]
     closed = dependencies.fixing([held_issue(3400, body=FIX_BODY, is_open=False)], TRUSTED)
