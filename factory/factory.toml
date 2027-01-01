@@ -188,10 +188,11 @@ unattested = [
   "prins.id",
 ]
 
-# Images of ours that homelab doesn't pin, so no digest PR there ever carries a merge that builds
-# one (homelab#4864). Such a merge is not chained: it would wait for that PR, and ask the operator
-# after digest_wait_hours, every time. They are here for the attestation alone, which a digest PR
-# that pins one needs, in this repo's deploy/silhouette/ once the rooms run there.
+# Images of ours that no homelab manifest pins, so no digest PR there ever carries a merge that
+# builds one (homelab#4864). Such a merge is not chained: it would wait for that PR, and ask the
+# operator after digest_wait_hours, every time. They are here for the attestation alone, which a
+# digest PR that pins one needs: for the rooms' two, in this repo's deploy/silhouette/ once the
+# rooms run there.
 [[chain.attest_only]]
 name = "room-session"
 repo = "sometimeskind/factory"
@@ -204,6 +205,16 @@ name = "agent-matrix-daemon"
 repo = "sometimeskind/factory"
 workflow = "rooms images"
 workflow_file = "rooms-images.yml"
+branch = "trunk"
+
+# The job image of homelab's CI on silhouette (homelab#4835). homelab pins it in
+# .github/workflows/ alone, so its digest PR there deploys nothing: that PR's check has no outcome
+# a merge here could wait for.
+[[chain.attest_only]]
+name = "homelab-ci"
+repo = "sometimeskind/factory"
+workflow = "homelab CI image"
+workflow_file = "homelab-ci-image.yml"
 branch = "trunk"
 
 # The six satellites, by the workflow (its name) whose run on a merge to the default

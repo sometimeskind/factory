@@ -5,9 +5,9 @@ digest.
 The read keeps the image references a dependency PR's diff adds (`PullRequest.image_pins`,
 `github.image_pins`: the diff of the head, by its SHA). An image is ours when it is under
 `[chain] registry`; every other one is left alone. One of ours needs an attestation unless
-`[chain] unattested` lists it. `[[chain.attest_only]]` has those homelab doesn't pin
-(homelab#4864), which are asked about the same way. A name in no table can't be verified, so a new image fails
-closed until someone lists it.
+`[chain] unattested` lists it. `[[chain.attest_only]]` has those no homelab manifest pins
+(homelab#4864, homelab#4835), which are asked about the same way. A name in no table can't be
+verified, so a new image fails closed until someone lists it.
 
 `read` is the tick's part: it asks `gh attestation verify` about each digest that needs it and
 puts what is known on the PR (`attested`, `unverified_since`). `unverified` is the rule over
