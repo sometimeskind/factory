@@ -105,7 +105,8 @@ SILENT_CANCELS = ("head-moved", "approved")
 # The docs PRs no review run reads, in the issue repo. scripts/docs-index-merge.sh pushes the
 # generated docs as the Docs index App, always to one branch, which a branch ruleset is to let
 # only that App push to (the operator's step, #3325). The App is `github.DOCS_INDEX_AUTHOR`: the
-# read takes every file of its PR, however many (homelab#4874).
+# read takes its PR's files past the first hundred too, up to `github.FILE_PAGES` pages
+# (homelab#4874).
 DOCS_INDEX_BRANCH = "docs-index/trunk"
 DOCS_INDEX_FILE = re.compile(r"docs/.+\.md")
 # A handoff from scripts/agent-docs-pr.sh (#3469): the App sometimeskind-handoff, the script's
