@@ -88,7 +88,9 @@ def what(found, items=(), now=NOW, cfg=CFG):
 def test_the_committed_config_verifies_the_switched_on_images_and_can_verify_each():
     chain = config_module.load().chain
     # An image goes on this list once the digest homelab pins verifies (homelab#3152).
-    assert {image.name for image in chain.images} - chain.unattested == {"bridge-monitor"}
+    assert {image.name for image in chain.images} - chain.unattested == {
+        "bridge-monitor", "document-pipeline", "factory-board", "factory-gateway", "meals-mcp", "transaction-pipeline",
+    }
     assert set(chain.outside) <= chain.unattested
     # homelab's own moved to a public repo (homelab#3152): GitHub attests nothing for a private one.
     assert [image.name for image in chain.images if image.workflow_file is None or image.repo == HOMELAB] == []

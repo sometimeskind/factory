@@ -30,16 +30,28 @@ repository gives Actions. So the operator first confirms in the repository's Set
 - each secret it does have is in an environment whose only deployment branch is the default
   one.
 
+The session that lists it also checks that none of the repository's images is in `[chain]
+unattested`, since a branch's workflow can push an image. A test holds that for the committed
+configuration.
+
 A secret added later to a listed repository goes in such an environment too. The factory's
 App can't list secrets, so nothing here checks it.
 
 ## What stays possible
 
 A run's workflow can raise its own `GITHUB_TOKEN`'s permissions, `packages: write` for one,
-and use the runners the repository has. That is accepted for a repository where the default
-branch needs a check only the factory's App can write, `.github/` is code-owned (so the merge
-needs the operator's approval), and an image's digest is taken only with an attestation from
-the default branch.
+and use the runners the repository has. That is accepted for a repository where `.github/` is
+code-owned (so the merge needs the operator's approval) and an image's digest is taken only
+with an attestation from the default branch. The default branch also needs a check only the
+factory's App can write, or the operator's approval of every pull request, as `factory`,
+`factory-board` and `factory-gateway` do.
+
+## The listed repositories
+
+homelab was the first. homelab#4872 added `document-pipeline`, `transaction-pipeline`,
+`meals-mcp`, `factory-board`, `factory-gateway` and `factory` on 2027-01-01: the operator
+confirmed that none has a repository secret for Actions, GitHub listed no environment for any of
+them, and the digest homelab pinned for each of the five images in `[chain]` verified.
 
 ## The `wanted` path never grants it
 

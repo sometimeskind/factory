@@ -374,7 +374,14 @@ def test_the_committed_stages_tokens_are_the_designs():
     # homelab#4109: only work may push a workflow, and only in a repo listed for it.
     assert {name for name, stage in stages.items() if stage.token.workflows is not None} == {"work"}
     assert stages["work"].token.workflows == "listed-repos"
-    assert [repo.name for repo in config.load().repos if repo.workflows] == ["sometimeskind/homelab"]
+    cfg = config.load()
+    listed = {repo.name for repo in cfg.repos if repo.workflows}
+    assert listed == {
+        f"sometimeskind/{name}"
+        for name in ("homelab", "document-pipeline", "transaction-pipeline", "meals-mcp", "factory-board", "factory-gateway", "factory")
+    }
+    # homelab#4872: a branch's workflow can push an image, so a listed repo's digests need an attestation.
+    assert not {image.name for image in cfg.chain.images if image.repo in listed} & cfg.chain.unattested
     for stage in stages.values():
         assert "workflows" not in stage.token.permissions and stage.token.permissions.get("statuses") != "write"
 
