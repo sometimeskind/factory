@@ -153,6 +153,11 @@ approve_every_pr = true
 [[github.repos]]
 name = "sometimeskind/factory"
 deploy_paths = ["deploy/silhouette/", "infra/silhouette/"]
+# The working rooms' code (homelab#4864), which pilot runs from a copy that homelab's bootstrap
+# installs from the tick's checkout, and whose images it builds itself until the rooms run on
+# silhouette (homelab#4688): a merge there gets the operator's `just rebuild-rooms` item.
+installed_paths = ["rooms/"]
+not_installed = ["rooms/tests/"]
 cluster_applied = { "infra/silhouette/" = "silhouette" }
 merge = true
 approve_every_pr = true
@@ -162,7 +167,8 @@ workflows = true
 # Renovate's digest PR in homelab that pins it, and that PR's deploy check is the real one.
 # A digest PR carries a merge when the org.opencontainers.image.revision label of a digest
 # it pins is that merge or a later commit of the image's repo (factory/orchestrator/chain.py).
-# Each image of ours the cluster pins is in [[chain.images]] or in `outside`.
+# Each image of ours the cluster pins is in [[chain.images]] or in `outside`; [[chain.attest_only]]
+# has those it doesn't pin.
 [chain]
 registry = "ghcr.io/sometimeskind"
 # A merge whose image built and that no digest PR carries after this long: a decision item
@@ -173,14 +179,32 @@ digest_wait_hours = 3
 outside = ["prins.id"]
 # Our images whose digest PRs merge without a verified attestation (homelab#3152): a digest-only
 # bump of any other image of ours merges once `gh attestation verify` says its workflow_file built
-# the digest on main (factory/orchestrator/attestations.py). An image of ours listed nowhere is
-# never verified. Take a name out once the digest homelab pins verifies. prins.id stays: it is in
+# the digest on its `branch`, main unless it says another (factory/orchestrator/attestations.py).
+# An image of ours listed nowhere is never verified. Take a name out once the digest homelab pins verifies. prins.id stays: it is in
 # no [[chain.images]].
 unattested = [
   "music-mcp", "music-pipeline", "omada-exporter",
   "calendar-sync", "etcd-backup", "goimapnotify", "mail-sync", "proton-bridge",
   "prins.id",
 ]
+
+# Images of ours that homelab doesn't pin, so no digest PR there ever carries a merge that builds
+# one (homelab#4864). Such a merge is not chained: it would wait for that PR, and ask the operator
+# after digest_wait_hours, every time. They are here for the attestation alone, which a digest PR
+# that pins one needs, in this repo's deploy/silhouette/ once the rooms run there.
+[[chain.attest_only]]
+name = "room-session"
+repo = "sometimeskind/factory"
+workflow = "rooms images"
+workflow_file = "rooms-images.yml"
+branch = "trunk"
+
+[[chain.attest_only]]
+name = "agent-matrix-daemon"
+repo = "sometimeskind/factory"
+workflow = "rooms images"
+workflow_file = "rooms-images.yml"
+branch = "trunk"
 
 # The six satellites, by the workflow (its name) whose run on a merge to the default
 # branch builds and pushes the image. One merge in music-pipeline builds two images.

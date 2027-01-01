@@ -1,0 +1,42 @@
+# The pod in which `room-session session-items` and `room-session may-start` read the board and
+# Grafana for the lobby daemon (homelab#4872), played with `podman kube play` for one call and removed after
+# it. room-session fills in the dollar-brace fields (string.Template).
+#
+# It exists so that the daemon's container gets neither token: both come from the shared podman
+# secret room-access, and only these two of its keys. No model runs in it, and it mounts nothing.
+#
+# The container ends by itself after `seconds`, for a call that was killed before it could remove its
+# pod. The label is not homelab.room: this is not a room, and list doesn't show it.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: ${name}
+  labels:
+    homelab.queue: "read"
+spec:
+  restartPolicy: Never
+  containers:
+    - name: read
+      image: ${image}
+      # room-session runs room-brief in it with `podman exec`.
+      command: ["/usr/bin/tini", "--", "sleep", "${seconds}"]
+      workingDir: /tmp
+      env:
+        # The board's launcher signs in as session room-queue. It only lists items.
+        - name: ROOM_ID
+          value: queue
+        - name: MCP_HTTP_STDIO_BIN
+          value: /usr/local/bin/mcp-http-stdio
+        - name: FACTORY_BOARD_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: ${secret}
+              key: board-token
+        - name: GRAFANA_SERVICE_ACCOUNT_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: ${secret}
+              key: grafana-token
+      resources:
+        limits:
+          memory: 256Mi

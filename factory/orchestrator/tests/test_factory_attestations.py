@@ -134,6 +134,22 @@ def test_a_digest_is_verified_against_its_repo_workflow_and_branch(tmp_path):
     assert lines == [{"image": "meals-mcp", "digest": D1, "does": "verified"}]
 
 
+def test_the_rooms_images_are_verified_from_factorys_trunk(tmp_path):
+    # Listed for this alone (homelab#4864): built in this repo, whose default branch is trunk.
+    cfg = merging(chain=config_module.load().chain)
+    names = ("agent-matrix-daemon", "room-session")
+    gh = FakeGh(D1)
+    (found,), _ = read(tmp_path, bump(*((f"{OURS}/{name}:latest", D1) for name in names)), gh=gh, cfg=cfg)
+    assert sorted(gh.calls) == [[
+        "attestation", "verify", f"oci://{OURS}/{name}@{D1}", "--repo", "sometimeskind/factory",
+        "--signer-workflow", "sometimeskind/factory/.github/workflows/rooms-images.yml",
+        "--source-ref", "refs/heads/trunk", "--deny-self-hosted-runners",
+    ] for name in names]
+    assert attestations.unverified(found, cfg) == ()
+    (refused,), _ = read(tmp_path, bump((f"{OURS}/room-session:latest", D2)), gh=FakeGh(), cfg=cfg)
+    assert attestations.unverified(refused, cfg) == ("room-session",)
+
+
 def test_a_verified_digest_is_kept_and_a_new_one_is_asked_about(tmp_path):
     read(tmp_path, bump(MEALS), gh=FakeGh(D1))
     (kept,), lines = read(tmp_path, bump(MEALS), now=NOW + timedelta(days=1))

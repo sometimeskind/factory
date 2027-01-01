@@ -5,7 +5,8 @@ digest.
 The read keeps the image references a dependency PR's diff adds (`PullRequest.image_pins`,
 `github.image_pins`: the diff of the head, by its SHA). An image is ours when it is under
 `[chain] registry`; every other one is left alone. One of ours needs an attestation unless
-`[chain] unattested` lists it. A name in neither table can't be verified, so a new image fails
+`[chain] unattested` lists it. `[[chain.attest_only]]` has those homelab doesn't pin
+(homelab#4864), which are asked about the same way. A name in no table can't be verified, so a new image fails
 closed until someone lists it.
 
 `read` is the tick's part: it asks `gh attestation verify` about each digest that needs it and
@@ -45,8 +46,6 @@ KEEP = timedelta(days=90)
 # The operator is asked about a digest that has not verified this long after it was first seen:
 # the attest job runs after the push, and GitHub, ghcr or Sigstore may be down for a while.
 WAIT = timedelta(minutes=30)
-# The branch the images are built on. Every repo of ours that can attest has it as its default.
-SOURCE_REF = "refs/heads/main"
 # A reference under our registry whose name can't be read: ours, and never verified.
 UNREADABLE = "unreadable-name"
 
@@ -86,7 +85,7 @@ def _verify(image: ChainImage, digest: str, registry: str, run: Run) -> str | No
         "attestation", "verify", f"oci://{registry}/{image.name}@{digest}",
         "--repo", image.repo,
         "--signer-workflow", f"{image.repo}/.github/workflows/{image.workflow_file}",
-        "--source-ref", SOURCE_REF,
+        "--source-ref", f"refs/heads/{image.branch}",
         "--deny-self-hosted-runners",
     ]
     try:
@@ -127,7 +126,7 @@ def read(
     digest asked about, and the errors. Nothing is asked, read or written while no open
     digest-only PR pins an image that needs an attestation. The file keeps this pass's
     digests, and the verified ones of the last KEEP."""
-    images = {image.name: image for image in cfg.chain.images if image.workflow_file is not None}
+    images = {image.name: image for image in (*cfg.chain.images, *cfg.chain.attest_only) if image.workflow_file is not None}
     pins = {
         (pr.repo, pr.number): needed
         for pr in prs

@@ -1,0 +1,183 @@
+name: rooms images
+
+# The working rooms' two images (homelab#4864): the session's, which the lobby agent's and the
+# queue's pods run too, and the lobby daemon's. A pull request builds and checks both; a push to
+# trunk also publishes them to GHCR and attests each digest. This repo is public, so these minutes
+# are free.
+
+on:
+  pull_request:
+    branches:
+      - trunk
+    paths:
+      - rooms/**
+      - "!rooms/tests/**"
+      - "!rooms/README.md"
+      - .github/workflows/rooms-images.yml
+  push:
+    branches:
+      - trunk
+    paths:
+      - rooms/**
+      - "!rooms/tests/**"
+      - "!rooms/README.md"
+      - .github/workflows/rooms-images.yml
+
+# A push to trunk is never cancelled: its image may be published and not yet attested.
+concurrency:
+  group: rooms-images-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    name: Build, check and push ${{ matrix.image }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: room-session
+            file: rooms/Containerfile
+          - image: agent-matrix-daemon
+            file: rooms/daemon/Containerfile
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GitHub Container Registry
+        if: github.event_name == 'push' && github.ref == 'refs/heads/trunk'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}
+          tags: |
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/trunk' }}
+            type=sha,format=short
+
+      # The daemon speaks the channel's protocol, so both are built at the commit this file pins.
+      - name: Read the agent-matrix pin
+        id: pin
+        run: |
+          ref=$(sed -n 's/^REF=//p' rooms/agent-matrix-channel/install.sh)
+          [[ "$ref" =~ ^[0-9a-f]{40}$ ]]
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+
+      # The session's image takes the channel, and the daemon's the pin; each ignores the other's.
+      - name: Build image
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: rooms
+          file: ${{ matrix.file }}
+          build-contexts: channel=rooms/agent-matrix-channel
+          build-args: AGENT_MATRIX_REF=${{ steps.pin.outputs.ref }}
+          load: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=${{ matrix.image }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image }}
+
+      # Before anything is published. The settings describe the homelab and come from a mount, so an
+      # image that holds any is a leak, and a session without them must not start.
+      - name: Check the session's image
+        if: matrix.image == 'room-session'
+        env:
+          IMAGE_ID: ${{ steps.build.outputs.imageid }}
+        run: |
+          docker run --rm -i --entrypoint bash "$IMAGE_ID" -euc '
+            test ! -e /etc/claude-code
+            for tool in claude gh kubectl yq kubeseal agy git jq tmux mcp-grafana room-entry room-brief \
+                lobby-entry factory-board-mcp mcp-http-stdio gh-app-token agent-matrix-channel \
+                agent-matrix-hook agent-matrix-config agent-matrix-reader; do command -v "$tool"; done
+            claude --version; gh --version; kubectl version --client; yq --version; kubeseal --version
+            agy --version
+            test -s /opt/room-plugins/dotfiles/.claude-plugin/plugin.json
+            # It starts with the flags a room gives it, so a bump that drops one fails here.
+            args=$(echo "{\"mcpServers\":{}}" | jq -r --arg grafana_url x --arg room ci --arg board_token_file x \
+              -f /usr/local/lib/room-session/room-mcp.jq | jq -r ".mcpServers.grafana.args[]")
+            init="{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"ci\",\"version\":\"1\"}}}"
+            { echo "$init"; sleep 3; } | GRAFANA_URL=https://grafana.invalid timeout 20 mcp-grafana $args | grep -q serverInfo
+          '
+          status=0
+          docker run --rm -i --entrypoint lobby-entry "$IMAGE_ID" agent <<<'"hello"' || status=$?
+          test "$status" = 72
+
+      - name: Check the daemon's image
+        if: matrix.image == 'agent-matrix-daemon'
+        env:
+          IMAGE_ID: ${{ steps.build.outputs.imageid }}
+        run: |
+          docker run --rm --entrypoint bash "$IMAGE_ID" -euc '
+            podman --version
+            room-session --help >/dev/null
+            /opt/agent-matrix/bin/agent-matrix-daemon --help >/dev/null
+          '
+
+      - name: Push image
+        if: github.event_name == 'push' && github.ref == 'refs/heads/trunk'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: rooms
+          file: ${{ matrix.file }}
+          build-contexts: channel=rooms/agent-matrix-channel
+          build-args: AGENT_MATRIX_REF=${{ steps.pin.outputs.ref }}
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=${{ matrix.image }}
+
+  # Signed provenance for each pushed image (homelab#3152, homelab#4864): which commit and workflow
+  # run built the digest. A job of its own, so no pull request run and no build step holds id-token,
+  # and a failed attestation is run again without building a new digest. Whatever runs here can sign
+  # provenance as this repo: only actions/attest, pinned by commit. The digest is the registry's,
+  # which is what a manifest pins.
+  attest:
+    name: Attest ${{ matrix.image }}
+    if: github.event_name == 'push' && github.ref == 'refs/heads/trunk'
+    needs: image
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [room-session, agent-matrix-daemon]
+    permissions:
+      id-token: write
+      attestations: write
+      packages: write
+    steps:
+      # To read the digest, and for push-to-registry below.
+      - name: Log in to GitHub Container Registry
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "$GITHUB_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+
+      - name: Read the registry's digest
+        id: digest
+        env:
+          IMAGE: ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}
+        run: |
+          digest=$(docker buildx imagetools inspect "$IMAGE:sha-${GITHUB_SHA::7}" --format '{{.Manifest.Digest}}')
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Attest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}
+          subject-digest: ${{ steps.digest.outputs.digest }}
+          push-to-registry: true

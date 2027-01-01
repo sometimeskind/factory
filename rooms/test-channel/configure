@@ -1,0 +1,13 @@
+#!/bin/sh
+# The test channel's start step: write its MCP server, its name and the tools it allows into $1.
+# Its inbox and outbox are on the room's volume, where room-session send and replies find them.
+set -eu
+out=$1
+printf 'roomtest\n' > "$out/name"
+printf 'mcp__roomtest__reply\n' > "$out/allowed-tools"
+cat > "$out/mcp.json" <<JSON
+{"mcpServers": {"roomtest": {
+  "command": "python3",
+  "args": ["/opt/room-channel/channel.py"],
+  "env": {"ROOM_CHANNEL_DIR": "$ROOM_DIR/channel"}}}}
+JSON

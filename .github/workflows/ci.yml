@@ -32,10 +32,10 @@ jobs:
         run: pip install -r requirements-dev.txt
 
       - name: Ruff
-        run: ruff check factory
+        run: ruff check factory rooms
 
       - name: Pytest
-        run: pytest factory
+        run: pytest factory rooms
 
   # deploy/silhouette, what silhouette's ArgoCD syncs (homelab#4239): every kustomization
   # renders and passes the homelab's kube-linter rules.

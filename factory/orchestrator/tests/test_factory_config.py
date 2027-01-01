@@ -775,6 +775,16 @@ def test_each_image_of_ours_the_cluster_pins_is_in_the_chain_or_named_outside_it
         # An image that names no workflow_file is exempt, or nothing could merge.
         (lambda d: (chain_entry(d, "mail-sync").pop("workflow_file"), d["chain"]["unattested"].remove("mail-sync")), "mail-sync: neither"),
         (lambda d: chain_entry(d, "meals-mcp").update(workflow_file="../ci.yml"), "file name"),
+        (lambda d: chain_entry(d, "meals-mcp").update(branch="refs/heads/main"), "branch's name"),
+        # An image homelab doesn't pin (homelab#4864) is there to be verified, so it is never exempt.
+        (lambda d: d["chain"]["attest_only"][0].pop("workflow_file"), "workflow_file"),
+        (lambda d: d["chain"]["attest_only"][0].update(workflow_file="../ci.yml"), "file name"),
+        (lambda d: d["chain"]["attest_only"][0].update(path="rooms/"), "unknown"),
+        (lambda d: d["chain"]["attest_only"][0].update(repo="sometimeskind/made-up"), "not listed"),
+        (lambda d: d["chain"]["attest_only"][0].update(name="meals-mcp"), "twice"),
+        (lambda d: d["chain"]["attest_only"][0].update(branch="--repo"), "branch's name"),
+        (lambda d: d["chain"]["unattested"].append("room-session"), "unattested"),
+        (lambda d: d["chain"].update(attest_only=["room-session"]), "tables"),
     ],
 )
 def test_a_wrong_chain_table_is_refused(change, says):

@@ -1,0 +1,122 @@
+# A working room's session (homelab#3998, chunk 7 of homelab#3249): the harness runs in tmux inside this image,
+# one container per session, played from session-pod.yaml by room-session.
+#
+# Built by CI (.github/workflows/rooms-images.yml), which publishes and attests it, and, while the
+# rooms run on pilot, there by `room-session build`. Every version is pinned here, so both build the
+# same. Nothing of the host goes in: Claude Code's managed settings come from a mount (README.md).
+#
+# The channel is a build input (the `channel` context, README.md): its install.sh runs here, and its
+# configure runs at each start to write the session's MCP and hook settings. The default is
+# agent-matrix-channel/; test-channel/ is a file inbox and outbox that needs no daemon.
+
+# A room's Grafana MCP, run over stdio inside the session container. Dependabot bumps it and the base.
+FROM docker.io/grafana/mcp-grafana:1.2.0@sha256:cfae68f893dbe40cb6df69579f78beb226f973ded4436d47c844f91d2f00dc53 AS mcp-grafana
+
+FROM docker.io/library/debian:trixie-slim@sha256:110eb7328fd5fe79e6ffe98b9049db1d444f645f6978f5b3575aefdf998d4dea
+
+# Debian's packages are what its repositories have at the build.
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends \
+     ca-certificates curl git jq less openssh-client procps python3 tini tmux \
+  && rm -rf /var/lib/apt/lists/*
+
+# Bumped by hand, as images/factory-run's are: no updater reads them. Each checksum is the release's
+# own, and moves with its version:
+#   Claude Code  https://downloads.claude.ai/claude-code-releases/<version>/manifest.json (linux-x64)
+#   gh           gh_<version>_checksums.txt on its GitHub release (linux_amd64.tar.gz)
+#   kubectl      https://dl.k8s.io/release/v<version>/bin/linux/amd64/kubectl.sha256
+#   yq           checksums-bsd on its GitHub release, SHA256 (yq_linux_amd64). mikefarah's yq v4,
+#                which homelab's scripts are written for (homelab#4369): Debian's yq is another program
+#   kubeseal     sealed-secrets_<version>_checksums.txt on its GitHub release (linux-amd64.tar.gz)
+#   agy          "version", "url" and "sha512" of
+#                https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json
+#                AGY_RELEASE is the directory in the URL: <version>-<build>
+# kubectl follows the clusters' Kubernetes version, from which it may differ by one minor.
+ARG CLAUDE_VERSION=2.1.358
+ARG CLAUDE_SHA256=b4867406bbf4053e627d466a46dde08b509962e4f0cd240deefc08ed440617d5
+ARG GH_VERSION=2.108.0
+ARG GH_SHA256=09e70fd99387e52be0194131aafbac111d3404970ccc0a936f77654bba5f691e
+ARG KUBECTL_VERSION=1.36.7
+ARG KUBECTL_SHA256=b08f96b43904747897fe569b3c51056b00ddfc67847f6db1bf9fe0c9583a2d26
+ARG YQ_VERSION=4.55.1
+ARG YQ_SHA256=6e92be74575f4a03255b0aff9f7fcba37071a26c955387d4f62ca21ed4e190e9
+# For sealing a Secret in a room (homelab#4695): the certificate comes over a port-forward.
+ARG KUBESEAL_VERSION=0.41.2
+ARG KUBESEAL_SHA256=666b5db6788ad1dedb56e2d97064e1cc3779aa77bbd6f4b56b62beeb1941ed79
+RUN set -eu; \
+  cd /tmp; \
+  get() { curl -fsSL --retry 5 --retry-delay 20 --retry-all-errors -o "$1" "$2"; echo "$3  $1" | sha256sum -c -; }; \
+  get claude "https://downloads.claude.ai/claude-code-releases/$CLAUDE_VERSION/linux-x64/claude" "$CLAUDE_SHA256"; \
+  get gh.tar.gz "https://github.com/cli/cli/releases/download/v$GH_VERSION/gh_${GH_VERSION}_linux_amd64.tar.gz" "$GH_SHA256"; \
+  get kubectl "https://dl.k8s.io/release/v$KUBECTL_VERSION/bin/linux/amd64/kubectl" "$KUBECTL_SHA256"; \
+  get yq "https://github.com/mikefarah/yq/releases/download/v$YQ_VERSION/yq_linux_amd64" "$YQ_SHA256"; \
+  get kubeseal.tar.gz "https://github.com/bitnami-labs/sealed-secrets/releases/download/v$KUBESEAL_VERSION/kubeseal-$KUBESEAL_VERSION-linux-amd64.tar.gz" "$KUBESEAL_SHA256"; \
+  tar -xzf gh.tar.gz --strip-components=2 "gh_${GH_VERSION}_linux_amd64/bin/gh"; \
+  tar -xzf kubeseal.tar.gz kubeseal; \
+  install -m 755 claude gh kubectl yq kubeseal /usr/local/bin/; \
+  rm -rf /tmp/*
+
+# Antigravity CLI, for the rooms of the agy harness (homelab#4823). It is the image's only: no login is here.
+ARG AGY_RELEASE=1.6.7-6098544143237120
+ARG AGY_SHA512=2de21550d8eebf98b21e7c5bbb430dadece3dc66a1ae021cab3feeab2fe42b76fc5729f446f4d7158f645225034b78465dcbdbcda4b7cab20500744de58fba6b
+RUN set -eu; \
+  cd /tmp; \
+  curl -fsSL --retry 5 --retry-delay 20 --retry-all-errors -o agy.tar.gz \
+    "https://storage.googleapis.com/antigravity-public/antigravity-cli/$AGY_RELEASE/linux-x64/cli_linux_x64.tar.gz"; \
+  echo "$AGY_SHA512  agy.tar.gz" | sha512sum -c -; \
+  tar -xzf agy.tar.gz antigravity; \
+  install -m 755 antigravity /usr/local/bin/agy; \
+  rm -rf /tmp/*
+
+# git reaches GitHub through gh, which reads the App token room-session mounts (gh-app-token's
+# hosts.yml, refreshed on the host every 15 minutes).
+RUN git config --system credential.https://github.com.helper '' \
+  && git config --system --add credential.https://github.com.helper '!/usr/local/bin/gh auth git-credential'
+
+COPY --from=mcp-grafana /app/mcp-grafana /usr/local/bin/mcp-grafana
+
+# The channel: a pluggable install step (README.md).
+COPY --from=channel . /opt/room-channel/
+RUN test -x /opt/room-channel/configure && sh /opt/room-channel/install.sh
+
+# The board's session tier (homelab#4035): the launcher pilot's sessions use and its stdio bridge, both
+# byte-for-byte copies of homelab's (README.md). In a room the launcher takes room-<room> as its session ID and
+# the token room-entry writes from room-access: no hook, no 1Password.
+COPY factory-board-mcp.sh /usr/local/bin/factory-board-mcp
+COPY mcp-http-stdio.py /usr/local/bin/mcp-http-stdio
+COPY room-mcp.jq /usr/local/lib/room-session/room-mcp.jq
+COPY room-entry.sh /usr/local/bin/room-entry
+# `gh-app-token handoff` for scripts/agent-docs-pr.sh (homelab#4394): it prints the handoff App's token
+# that the host's gh-app-token keeps in the mounted /run/gh-app, and does nothing else.
+COPY room-gh-app-token.sh /usr/local/bin/gh-app-token
+# The room's first message (room-session brief): its issue and its open board items.
+COPY room-brief.py /usr/local/bin/room-brief
+# The lobby agent's pod runs this image too, with this entry instead (homelab#4520, lobby-pod.yaml).
+COPY lobby-entry.sh /usr/local/bin/lobby-entry
+RUN chmod 755 /usr/local/bin/room-entry /usr/local/bin/room-brief /usr/local/bin/factory-board-mcp /usr/local/bin/mcp-http-stdio \
+      /usr/local/bin/gh-app-token /usr/local/bin/lobby-entry
+
+# dotfiles' generic skills (homelab#4155). A room leaves user-scope skills out (--setting-sources), so the
+# skills sometimeskind/dotfiles keeps in agents/.agents/skills/ come in as a plugin instead, which
+# room-entry loads with --plugin-dir: /dotfiles:ticket-review and the rest. Bump DOTFILES_REF and
+# rebuild to take newer ones. The archive is the public repo's at a full commit SHA, not
+# checksummed, like the channel's pip install. herdr isn't among them: dotfiles keeps it under
+# claude/, and a room has no herdr.
+ARG DOTFILES_REF=36566ae351c5635e532fe743384943c9f6aaebc9
+RUN set -eu; \
+  cd /tmp; \
+  curl -fsSL "https://codeload.github.com/sometimeskind/dotfiles/tar.gz/$DOTFILES_REF" | tar -xz; \
+  dst=/opt/room-plugins/dotfiles; \
+  mkdir -p "$dst/.claude-plugin"; \
+  cp -rL "dotfiles-$DOTFILES_REF/agents/.agents/skills" "$dst/skills"; \
+  printf '{"name":"dotfiles","description":"Generic skills from sometimeskind/dotfiles at %s"}\n' \
+    "$DOTFILES_REF" > "$dst/.claude-plugin/plugin.json"; \
+  rm -rf /tmp/*
+
+# Claude Code's and agy's updates come with a rebuild, never in place: the binaries are not in $HOME.
+ENV DISABLE_AUTOUPDATER=1 \
+    AGY_CLI_DISABLE_AUTO_UPDATE=true \
+    LANG=C.UTF-8 \
+    TERM=xterm-256color
+
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/room-entry"]
