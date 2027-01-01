@@ -4,7 +4,7 @@
 # requirements.txt pins. Bump REF by hand to take a newer agent-matrix; the lobby daemon's image is
 # built at the same one. The PyPI packages are pinned by version, not by checksum.
 set -eu
-REF=0be22d530dec2ed386593d9ecbbfa34834a830c3
+REF=91a5d32c596866d7e7776681db666b6e359648cb
 
 apt-get update
 apt-get install -y --no-install-recommends python3-venv
