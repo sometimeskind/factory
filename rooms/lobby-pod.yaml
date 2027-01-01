@@ -1,0 +1,78 @@
+# The lobby agent's pod (homelab#4520, chunk 3 of homelab#4487), played with `podman kube play` by
+# `room-session ask-lobby` for one question and removed after it. ask-lobby fills in the
+# dollar-brace fields (string.Template, so a literal dollar is written twice).
+#
+# The agent reads issue text, which others can write, so what it could be talked into is kept out
+# of its container (homelab's docs/pilot/notes/lobby-agent-behind-the-daemon.md):
+#   - `agent` runs the Claude Code session, whose only tools are the reader's four. It has the
+#     rooms' Claude login and no other credential: no GitHub token, no board token, not @pilot's
+#     token, not the libpod socket.
+#   - `reader` runs agent-matrix-reader, which listens on the pod's loopback only. It has the
+#     board's session token and a GitHub token that can only read issues. The directory that token
+#     is in also holds the pilot App's full one, so the file is mounted and not the directory.
+#
+# The containers share the pod's network and /dev/shm, so nothing secret goes there, but not their
+# processes or files. Both end by themselves after `seconds`, for a call that was killed before it
+# could remove its pod. The label is not homelab.room: this is not a room, and list doesn't show it.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: ${name}
+  labels:
+    homelab.lobby: "agent"
+spec:
+  restartPolicy: Never
+  containers:
+    - name: agent
+      image: ${image}
+      # ask-lobby runs the session in it with `podman exec`, which takes the question on stdin.
+      command: ["/usr/bin/tini", "--", "sleep", "${seconds}"]
+      workingDir: /tmp
+      env:
+        - name: CLAUDE_CONFIG_DIR
+          value: /claude
+      resources:
+        limits:
+          memory: 1Gi
+      volumeMounts:
+        # Writable, as in a room: Claude Code renews the login by replacing its file.
+        - name: claude
+          mountPath: /claude
+        # Claude Code's managed settings, as in a room: lobby-entry starts no session without them.
+        - name: managed
+          mountPath: /etc/claude-code
+          readOnly: true
+    - name: reader
+      image: ${image}
+      command: ["/usr/bin/tini", "--", "timeout", "${seconds}", "/usr/local/bin/lobby-entry", "reader"]
+      env:
+        # lobby-entry writes it to the file the reader takes. Env rather than a secret volume:
+        # kube play copies a secret volume into a named volume that outlives the pod.
+        - name: LOBBY_BOARD_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: ${secret}
+              key: board-token
+      resources:
+        limits:
+          memory: 256Mi
+      volumeMounts:
+        - name: issues-token
+          mountPath: /run/issues-token
+          readOnly: true
+  volumes:
+    # The rooms' Claude login, labelled container_file_t by `room-session access`.
+    - name: claude
+      hostPath:
+        path: ${claude_dir}
+        type: Directory
+    - name: managed
+      hostPath:
+        path: ${managed_dir}
+        type: Directory
+    # Kept fresh by gh-app-token. A renewal replaces the file, which this mount doesn't follow, but
+    # a cached token is good for 30 minutes or more.
+    - name: issues-token
+      hostPath:
+        path: ${gh_app_dir}/issues-token
+        type: File

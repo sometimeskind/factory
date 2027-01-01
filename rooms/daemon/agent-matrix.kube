@@ -1,0 +1,20 @@
+# The working rooms' lobby daemon (homelab#4021). `room-session install-daemon` copies this unit to
+# ~/.config/containers/systemd with the rendered daemon-pod.yaml beside it as agent-matrix.yaml.
+# Quadlet makes agent-matrix.service of it; core's lingering starts it at boot. Stopping it stops
+# no room: the sessions are pods of their own, and a restart finds them again.
+[Unit]
+Description=Working rooms' lobby daemon (homelab#4021)
+Wants=network-online.target podman.socket
+After=network-online.target podman.socket
+
+[Kube]
+Yaml=agent-matrix.yaml
+# pasta, as the rooms have it: the tailnet's Matrix server, over IPv6 too.
+Network=pasta
+
+[Service]
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=default.target

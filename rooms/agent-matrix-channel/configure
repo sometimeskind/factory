@@ -1,0 +1,22 @@
+#!/bin/sh
+# agent-matrix's start step: the channel's MCP server, its hooks, its name and the tools it allows,
+# written into $1 for room-entry. The room's daemon socket and token file are on the room's own
+# volume, which the daemon's container mounts too; the token is the daemon's to make
+# (homelab's docs/pilot/notes/working-room-channel-and-hooks.md), and the channel exits at start without it.
+set -eu
+out=$1
+dir=$ROOM_DIR/agent-matrix
+socket=${AGENT_MATRIX_SOCKET:-$dir/daemon.sock}
+token=${AGENT_MATRIX_TOKEN_FILE:-$dir/token}
+mkdir -p "$dir"
+
+agent-matrix-config --out "$out" --room "$ROOM_ID" --socket "$socket" --token-file "$token" >/dev/null
+printf 'agent-matrix\n' > "$out/name"
+printf 'mcp__agent-matrix__reply\nmcp__agent-matrix__watch_pr\n' > "$out/allowed-tools"
+
+# The hooks read the room's identity from the session's environment, which a settings file's env
+# sets for the session and the hooks it runs.
+jq --arg room "$ROOM_ID" --arg socket "$socket" --arg token "$token" \
+  '.env = {AGENT_MATRIX_ROOM: $room, AGENT_MATRIX_SOCKET: $socket, AGENT_MATRIX_TOKEN_FILE: $token}' \
+  "$out/settings.json" > "$out/settings.json.tmp"
+mv "$out/settings.json.tmp" "$out/settings.json"

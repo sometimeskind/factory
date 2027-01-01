@@ -1,0 +1,109 @@
+# A working room's session pod (homelab#3998, chunk 7 of homelab#3249), played with `podman kube play` by
+# room-session start, which fills in the dollar-brace fields (string.Template, so a literal dollar
+# is written twice). The rendered pod is plain Kubernetes YAML that also runs on a cluster (homelab#3913).
+#
+# What the session can reach is today's interactive access on pilot (decided 2026-12-17), listed
+# in homelab's docs/pilot/README.md (Working-room sessions) with what homelab#3898's chunks 3 and 4 tighten:
+#   - its harness's login and no other's (login_env, login_mount and login_volume, from
+#     room-session's harness_login): a claude room has the rooms' Claude login and transcripts, a
+#     directory shared by every claude room (its config dir, labelled container_file_t by
+#     `room-session access`), and the host's managed settings, read-only at /etc/claude-code, which
+#     `room-session settings` copies and no image holds; an agy room has the rooms' Google login, from the podman secret
+#     room-agy (homelab#4823);
+#   - the Grafana Viewer token, the restricted kubeconfig, the read-only one for silhouette when
+#     pilot has it (homelab#4613) and the board's session-tier token (homelab#4035), from the shared podman
+#     secret room-access that `room-session access` writes;
+#   - the GitHub App token, and the handoff App's for /handoff (homelab#4394), from gh-app-token's tmpfs
+#     directory, read-only.
+# With the lobby daemon (homelab#4021), daemon_mount and daemon_volume add the room's own rooms/<room>
+# directory of the daemon's volume, read-only, at /rooms/<room>/agent-matrix: its token and the
+# daemon's socket, which the room can use and can't change. They are empty without the daemon.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: room-${room}
+  labels:
+    homelab.room: "${room}"
+    homelab.room.harness: "${harness}"
+    homelab.room.repo: "${repo_label}"
+spec:
+  restartPolicy: Never
+  containers:
+    - name: session
+      image: ${image}
+      # tmux gives the harness its terminal; these keep the container's own stdio open for
+      # `podman attach` (the spike's stop key) as well.
+      tty: true
+      stdin: true
+      env:
+        - name: ROOM_ID
+          value: "${room}"
+        - name: ROOM_REPO
+          value: "${repo}"
+        - name: ROOM_ISSUE
+          value: "${issue}"
+        - name: ROOM_HARNESS
+          value: "${harness}"${login_env}
+        - name: GIT_AUTHOR_NAME
+          value: "${git_name}"
+        - name: GIT_AUTHOR_EMAIL
+          value: "${git_email}"
+        - name: GIT_COMMITTER_NAME
+          value: "${git_name}"
+        - name: GIT_COMMITTER_EMAIL
+          value: "${git_email}"
+        # room-entry writes it to ~/.kube/config at each start. Env rather than a secret volume:
+        # kube play copies a secret volume into a named volume that outlives the pod.
+        - name: ROOM_KUBECONFIG
+          valueFrom:
+            secretKeyRef:
+              name: room-access
+              key: kubeconfig
+        # The read-only one for silhouette (homelab#4613), written to ~/.kube/silhouette.yaml the same way.
+        # Optional: a room starts without it when pilot has none.
+        - name: ROOM_SILHOUETTE_KUBECONFIG
+          valueFrom:
+            secretKeyRef:
+              name: room-access
+              key: silhouette-kubeconfig
+              optional: true
+        - name: GRAFANA_SERVICE_ACCOUNT_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: room-access
+              key: grafana-token
+        # room-entry writes it to a file the board's launcher reads, then drops it (homelab#4035).
+        - name: ROOM_BOARD_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: room-access
+              key: board-token
+      resources:
+        limits:
+          memory: ${memory}
+      volumeMounts:
+        # The room's path is its own, so its transcripts in the shared config dir are its own
+        # (Claude Code files them by the working directory).
+        - name: room
+          mountPath: /rooms/${room}
+        - name: tmp-${room}
+          mountPath: /tmp${login_mount}
+        - name: gh-app
+          mountPath: /run/gh-app
+          readOnly: true${daemon_mount}
+  volumes:
+    # The room's own state: its home and its checkout. A named volume, not a hostPath (SELinux
+    # denies an unlabelled one under kube play); `room-session stop` keeps it, so a later start
+    # with the same room resumes.
+    - name: room
+      persistentVolumeClaim:
+        claimName: room-${room}
+    # /tmp on disk, gone with the pod. Without it /tmp is a tmpfs, whose files count against the
+    # memory limit: a session was OOM-killed that way (homelab#4731). Named after the room, so that two
+    # rooms can't share one podman volume.
+    - name: tmp-${room}
+      emptyDir: {}${login_volume}
+    - name: gh-app
+      hostPath:
+        path: ${gh_app_dir}
+        type: Directory${daemon_volume}

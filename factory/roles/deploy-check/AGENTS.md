@@ -290,10 +290,10 @@ the cluster's state.
    `alertname`, such as `EdgeUnreachable`, `EdgeBackendDown` and `EdgeCertExpiringSoon`, and
    Loki `{source="edge"}`), and say in the summary what of it could not be seen. Any
    other part of the change is checked as above.
-   **And except what pilot installs** (homelab#4818): homelab's `ucore/` is what the host
-   pilot runs, from copies its bootstrap installs, and no field of your item names it. A merge
+   **And except what pilot installs** (homelab#4818): homelab's `ucore/` and factory's
+   `rooms/` are what the host pilot runs, from copies its bootstrap installs, and no field of your item names it. A merge
    that changes such a file writes the operator a `manual` item (pull the checkout, run
-   `ucore/pilot-bootstrap.sh` again, for `ucore/rooms/` also `just rebuild-rooms`), and you
+   `ucore/pilot-bootstrap.sh` again, for factory's `rooms/` also `just rebuild-rooms`), and you
    were started only once they marked it Done. That Done is the deploy fact: the part is live,
    by their word, from the `done_at` of the `pilot` entry in `operator_done`, or from the merge
    when there is none. You can't see pilot's copies, so don't look for them and never release

@@ -1,0 +1,72 @@
+# The working rooms' lobby daemon (homelab#4021, chunk 8 of homelab#3249), played by the Quadlet unit
+# agent-matrix.kube. `room-session install-daemon` fills in the dollar-brace fields
+# (string.Template) and writes the result beside the unit, in ~/.config/containers/systemd.
+#
+# - It holds the Matrix connection: the as_token reaches it as an environment variable from
+#   the podman secret `room-session access` writes, and the daemon drops it once read.
+# - It starts and reads the rooms' sessions with room-session through the libpod socket. Reaching
+#   that socket needs the container unconfined (spc_t): SELinux refuses container_t a socket held
+#   by a process on the host. The socket gives it core's podman anyway, so confinement would add
+#   nothing. Rooms stay confined, and still connect to the sockets the daemon holds (tried on
+#   pilot, 2026-12-17).
+# - Its volume holds the room map and a directory per room, rooms/<room>, which each room's pod
+#   mounts read-only (agent-matrix README, The daemon).
+# - The Matrix names are the host's configuration (room-session's MATRIX_VARS): this repo is public.
+# - The ROOM_* paths are the host's, for the room pods room-session renders from in here.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: agent-matrix
+spec:
+  restartPolicy: Always
+  containers:
+    - name: daemon
+      image: ${image}
+      args:
+        - --state-dir=/var/lib/agent-matrix
+        - "--homeserver=${homeserver}"
+        - "--user-id=${matrix_user}"
+        - "--operator=${matrix_operator}"
+        # How many of the four live sessions the board's session items may take (homelab#4872). One for the
+        # first two days, then two (homelab's docs/pilot/notes/session-items-start-rooms.md).
+        - --auto-slots=1
+      env:
+        - name: CONTAINER_HOST
+          value: unix:///run/podman/podman.sock
+        - name: ROOM_DAEMON_VOLUME
+          value: ${volume}
+        - name: ROOM_CLAUDE_DIR
+          value: ${claude_dir}
+        - name: ROOM_MANAGED_DIR
+          value: ${managed_dir}
+        - name: ROOM_GH_APP_DIR
+          value: ${gh_app_dir}
+        # Why a question to the lobby's agent failed (room-session ask-lobby, homelab#4520): the daemon
+        # logs only the exit code. On the volume, so it outlives the container.
+        - name: ROOM_LOBBY_LOG
+          value: /var/lib/agent-matrix/ask-lobby.log
+        - name: ROOM_GIT_NAME
+          value: "${git_name}"
+        - name: ROOM_GIT_EMAIL
+          value: "${git_email}"
+        - name: AGENT_MATRIX_AS_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: ${secret}
+              key: as-token
+      securityContext:
+        seLinuxOptions:
+          type: spc_t
+      volumeMounts:
+        - name: state
+          mountPath: /var/lib/agent-matrix
+        - name: libpod
+          mountPath: /run/podman/podman.sock
+  volumes:
+    - name: state
+      persistentVolumeClaim:
+        claimName: ${volume}
+    - name: libpod
+      hostPath:
+        path: ${podman_socket}
+        type: Socket
