@@ -76,7 +76,12 @@ from typing import Any, Protocol
 
 from . import attestations
 from .config import Config
-from .github import DEPENDENCY_AUTHORS, DOCS_INDEX_AUTHOR, VERDICT_DESCRIPTION_MAX, PullRequest
+from .github import (
+    DEPENDENCY_AUTHORS,
+    DOCS_INDEX_AUTHOR,
+    VERDICT_DESCRIPTION_MAX,
+    PullRequest,
+)
 from .reconciler import Action
 
 # A review result's verdict, and the status's state it is written as.
