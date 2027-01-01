@@ -976,7 +976,7 @@ def test_a_merge_that_changes_only_markdown_under_talos_and_helm_gets_no_apply_i
     assert action.after_items == () and "hand_applied" not in action.item
 
 
-COMMITTED = config(repos=load().repos)
+COMMITTED = config(repos=load().repos, chain=load().chain)
 
 
 # The directories under kubernetes/ that talos/ reads into inline manifests, by homelab's
@@ -1169,6 +1169,18 @@ def test_a_factory_merge_that_changes_nothing_on_silhouette_closes_as_nothing_to
     action = one([merged(repo=FACTORY, files=(path,))], cfg=COMMITTED)
     assert (action.kind, action.why, action.closed_as) == ("deploy-check", ("nothing-to-deploy",), "nothing-to-deploy")
     assert action.after_items == () and action.not_before is None
+
+
+def test_a_factory_merge_that_builds_the_homelab_ci_image_waits_for_no_digest_pr():
+    # homelab#4835: the image is in [chain] for its attestation alone. Its digest PR changes
+    # homelab's workflows only, so a merge that waited for that PR's outcome would never get a check.
+    built = merged(repo=FACTORY, files=("images/homelab-ci/Containerfile", ".github/workflows/homelab-ci-image.yml"))
+    assert chain.images(built, COMMITTED) == () and chain.waiting([built], [], COMMITTED) == []
+    assert one([built], cfg=COMMITTED).closed_as == "nothing-to-deploy"
+    # What silhouette runs beside it is still applied and checked.
+    action = one([merged(repo=FACTORY, files=("images/homelab-ci/Containerfile", "infra/silhouette/variables.tf"))], cfg=COMMITTED)
+    assert (action.why, action.closed_as) == (("merged",), None)
+    assert [key for key, _ in action.after_items] == ["apply:factory:12:silhouette"]
 
 
 def test_a_deploy_check_is_written_once_per_merged_pr():

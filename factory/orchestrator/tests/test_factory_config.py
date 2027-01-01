@@ -715,7 +715,8 @@ def built_in_homelab(data, **change):
 def test_the_committed_chain_maps_each_satellite_image_to_its_repo():
     chain = config.load().chain
     assert chain.registry == "ghcr.io/sometimeskind" and chain.digest_wait == timedelta(hours=3)
-    satellites = {image.name: (image.repo, image.workflow) for image in chain.images if image.path is None}
+    chained = [image for image in chain.images if image.chained]
+    satellites = {image.name: (image.repo, image.workflow) for image in chained if image.path is None}
     assert satellites == {
         "document-pipeline": ("sometimeskind/document-pipeline", "CI"),
         "music-pipeline": ("sometimeskind/music-pipeline", "CI"),
@@ -734,7 +735,13 @@ def test_the_committed_chain_maps_each_satellite_image_to_its_repo():
         "mail-sync": ("sometimeskind/homelab-images", "mail-sync"),
         "proton-bridge": ("sometimeskind/homelab-images", "proton-bridge"),
     }
-    assert len(satellites) == len(chain.images)
+    assert len(satellites) == len(chained)
+    # homelab#4835: homelab pins it for its CI alone, so it is there for its attestation only.
+    assert [image for image in chain.images if not image.chained] == [
+        config.ChainImage(
+            "homelab-ci", "sometimeskind/factory", "homelab CI image", workflow_file="homelab-ci-image.yml", branch="trunk", chained=False,
+        )
+    ]
     assert "factory-board" not in chain.outside
     # One merge in music-pipeline builds both its images.
     assert [image.name for image in chain.of("sometimeskind/music-pipeline")] == ["music-pipeline", "music-mcp"]
@@ -744,7 +751,7 @@ def test_the_committed_chain_maps_each_satellite_image_to_its_repo():
 def test_each_image_of_ours_the_cluster_pins_is_in_the_chain_or_named_outside_it():
     chain = config.load().chain
     pinned = {name for path in (ROOT / "kubernetes").rglob("*.yaml") for name in OUR_IMAGE.findall(path.read_text())}
-    assert pinned and pinned == {image.name for image in chain.images} | set(chain.outside)
+    assert pinned and pinned == {image.name for image in chain.images if image.chained} | set(chain.outside)
 
 
 @pytest.mark.parametrize(
@@ -775,6 +782,12 @@ def test_each_image_of_ours_the_cluster_pins_is_in_the_chain_or_named_outside_it
         # An image that names no workflow_file is exempt, or nothing could merge.
         (lambda d: (chain_entry(d, "mail-sync").pop("workflow_file"), d["chain"]["unattested"].remove("mail-sync")), "mail-sync: neither"),
         (lambda d: chain_entry(d, "meals-mcp").update(workflow_file="../ci.yml"), "file name"),
+        (lambda d: chain_entry(d, "meals-mcp").update(branch="--repo=evil"), "not a branch's name"),
+        (lambda d: chain_entry(d, "meals-mcp").update(branch=""), "not a branch's name"),
+        (lambda d: chain_entry(d, "homelab-ci").update(path="images/homelab-ci/"), "takes no path"),
+        (lambda d: chain_entry(d, "homelab-ci").update(chained="no"), "chained must be a bool"),
+        # Chained again, it is an image of a repo with deploy_paths like any other.
+        (lambda d: chain_entry(d, "homelab-ci").pop("chained"), "needs a path"),
     ],
 )
 def test_a_wrong_chain_table_is_refused(change, says):

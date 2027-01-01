@@ -45,8 +45,6 @@ KEEP = timedelta(days=90)
 # The operator is asked about a digest that has not verified this long after it was first seen:
 # the attest job runs after the push, and GitHub, ghcr or Sigstore may be down for a while.
 WAIT = timedelta(minutes=30)
-# The branch the images are built on. Every repo of ours that can attest has it as its default.
-SOURCE_REF = "refs/heads/main"
 # A reference under our registry whose name can't be read: ours, and never verified.
 UNREADABLE = "unreadable-name"
 
@@ -86,7 +84,7 @@ def _verify(image: ChainImage, digest: str, registry: str, run: Run) -> str | No
         "attestation", "verify", f"oci://{registry}/{image.name}@{digest}",
         "--repo", image.repo,
         "--signer-workflow", f"{image.repo}/.github/workflows/{image.workflow_file}",
-        "--source-ref", SOURCE_REF,
+        "--source-ref", f"refs/heads/{image.branch}",
         "--deny-self-hosted-runners",
     ]
     try:

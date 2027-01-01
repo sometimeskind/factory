@@ -162,7 +162,9 @@ workflows = true
 # Renovate's digest PR in homelab that pins it, and that PR's deploy check is the real one.
 # A digest PR carries a merge when the org.opencontainers.image.revision label of a digest
 # it pins is that merge or a later commit of the image's repo (factory/orchestrator/chain.py).
-# Each image of ours the cluster pins is in [[chain.images]] or in `outside`.
+# Each image of ours the cluster pins is in [[chain.images]] or in `outside`. One that homelab
+# pins for its CI alone is in [[chain.images]] with chained = false: its digest PRs are verified,
+# and a merge that builds it keeps the deploy check it has without the chain (homelab#4835).
 [chain]
 registry = "ghcr.io/sometimeskind"
 # A merge whose image built and that no digest PR carries after this long: a decision item
@@ -173,9 +175,10 @@ digest_wait_hours = 3
 outside = ["prins.id"]
 # Our images whose digest PRs merge without a verified attestation (homelab#3152): a digest-only
 # bump of any other image of ours merges once `gh attestation verify` says its workflow_file built
-# the digest on main (factory/orchestrator/attestations.py). An image of ours listed nowhere is
-# never verified. Take a name out once the digest homelab pins verifies. prins.id stays: it is in
-# no [[chain.images]].
+# the digest on its branch, `main` unless the entry names another
+# (factory/orchestrator/attestations.py). An image of ours listed nowhere is never verified.
+# Take a name out once the digest homelab pins verifies. prins.id stays: it is in no
+# [[chain.images]].
 unattested = [
   "music-mcp", "music-pipeline", "omada-exporter",
   "calendar-sync", "etcd-backup", "goimapnotify", "mail-sync", "proton-bridge",
@@ -276,6 +279,16 @@ name = "proton-bridge"
 repo = "sometimeskind/homelab-images"
 workflow = "proton-bridge"
 workflow_file = "proton-bridge.yml"
+
+# The job image of homelab's CI on silhouette (homelab#4835), built here. homelab pins it in
+# .github/workflows/ alone, so its digest PR deploys nothing and carries no merge.
+[[chain.images]]
+name = "homelab-ci"
+repo = "sometimeskind/factory"
+workflow = "homelab CI image"
+workflow_file = "homelab-ci-image.yml"
+branch = "trunk"
+chained = false
 
 [reconciler]
 # github-only: reads GitHub, never connects to the board, logs what it would write against

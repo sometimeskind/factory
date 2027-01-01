@@ -296,7 +296,8 @@ answer.
       repository (a factory-board issue is `work` in `sometimeskind/factory-board`). Its
       `files` name no homelab file, the work run opens no homelab pull request for the bump,
       and you are asked again once the digest PR's deploy check closes, as for any chained
-      merge. The `work` object holds `repo`, `files` (at most 30, for the whole
+      merge (an entry with `chained = false`, `homelab-ci`, isn't chained: you are asked at the
+      merge that builds it, before its bump). The `work` object holds `repo`, `files` (at most 30, for the whole
       issue, as far as you can tell), `pull_requests` (1, 2 or 3) and, for a fix forward
       after an unhealthy deploy check or an alert, `evidence`: pointers to where the fault
       shows, even one that has cleared ([A fault that has cleared](#a-fault-that-has-cleared)).
