@@ -33,6 +33,10 @@ same base branch. A PR retargeted to another base has its cached IDs dropped. So
 pass carries over a rebase that leaves the change as it was (verdicts.carried), a bot's
 rebase after a merge to trunk included.
 
+A PR's query has its first 100 changed files. A Docs index PR with more has the rest read too,
+a GraphQL query a hundred files (`_read_files`, homelab#4874): no review run reads it, so its
+rule has to see every file. Any other PR's list stays cut, and `files_complete` says so.
+
 The satellite chain (#3477) has three reads of its own, asked one at a time and not cached
 here (chain.py's `read` keeps what can't change): whether one commit includes another
 (`includes`), how the build of a merge commit went (`build`), and a digest PR's files with
@@ -194,6 +198,29 @@ query($owner: String!, $name: String!, $cursor: String) {
 # At most this many pages of it are read: past them the read says it is cut.
 MERGED_PAGES = 10
 
+# One PR's changed files, a page at a time, for a PR whose first hundred are not all of them
+# (`GitHub._read_files`), with the head they are of.
+FILES_QUERY = """
+query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
+  rateLimit { cost remaining }
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      headRefOid
+      files(first: 100, after: $cursor) {
+        totalCount
+        pageInfo { hasNextPage endCursor }
+        nodes { path changeType }
+      }
+    }
+  }
+}
+"""
+# At most this many pages of it are read: a larger PR keeps its cut list.
+FILE_PAGES = 20
+# The App whose PRs have their files read past the first hundred (homelab#4874): the Docs index
+# rule needs every one of them (verdicts.mechanical), and no review run reads such a PR.
+DOCS_INDEX_AUTHOR = "app/sometimeskind-docs-index"
+
 # A dependency PR is one by these authors (docs/README.md, the Dependency PRs row): only
 # theirs have their diff read for the digest-only rule (verdicts.mechanical).
 RENOVATE, DEPENDABOT = "app/renovate", "app/dependabot"
@@ -307,7 +334,8 @@ class PullRequest:
     checks: str
     # The logins whose latest review approves the head commit.
     approved_by: frozenset[str]
-    # The changed paths, and whether that is all of them (GitHub gives the first 100).
+    # The changed paths, and whether that is all of them (the read takes the first 100, and a
+    # Docs index PR's rest: `GitHub._read_files`).
     files: tuple[str, ...]
     files_complete: bool
     # The numbers of the issues it references, in the repo whose issues are assessed: those
@@ -330,6 +358,10 @@ class PullRequest:
     # A file was renamed or copied: the read has only its new path, so `files` doesn't say
     # everything the PR touches (#3325's docs rules refuse such a PR).
     files_moved: bool = False
+    # The read asked GitHub for the files past the first 100 and did not get them all for this
+    # head (homelab#4874): `files` is cut, and the tripwire leaves a success on a Docs index PR
+    # alone until the next full read asks again. False for a PR whose rest is not asked for.
+    files_unread: bool = False
     # Every changed line of the diff differs from the line it replaces only in its
     # `@sha256:` value (`digest_only`), and every commit on the branch is the bot's own
     # (`bot_commits`). Read for an open dependency PR's head only, and False
@@ -744,6 +776,7 @@ def _pr(repo: str, node: dict, issue_repo: str) -> PullRequest:
         verdict_description=verdict.get("description"),
         conflict_unknown=node.get("mergeable") == "UNKNOWN",
         files_moved=any(entry.get("changeType") in ("RENAMED", "COPIED") for entry in files["nodes"]),
+        files_unread=node.get("filesUnread") is True,
         digest_only=node.get("digestOnly") is True,
         image_pins=tuple((reference, digest) for reference, digest in node.get("imagePins") or ()),
         head_unsettled=node.get("headUnsettled") is True,
@@ -1152,6 +1185,7 @@ class GitHub:
             # The ETags were read before the data, so a change in between shows up as
             # "changed" on the next tick instead of being missed.
             data, source = self._full(repo, now - lookback), "full"
+            self._read_files(repo.name, data["open_prs"], data["notes"])
             # What the last read found of each head's diff holds while the head does.
             # An answer of another version of the rule is asked again.
             known = {
@@ -1452,6 +1486,7 @@ class GitHub:
             self.graphql_cost += body["data"]["rateLimit"]["cost"]
         if node.get("state") != "OPEN":
             return _pr(repo, node, issue_repo)
+        self._read_files(repo, [node])
         self._mark_digests(repo, [node], {})
         found = _pr(repo, node, issue_repo)
         # The patch IDs the reads kept, and this head's from its diff when they have none
@@ -1508,6 +1543,7 @@ class GitHub:
                 break
             cursor = page["pageInfo"]["endCursor"]
         nodes = [node for node in nodes if since <= _time(node["mergedAt"]) < until]
+        self._read_files(repo, nodes)
         self._mark_digests(repo, nodes, {}, merged=True)
         for node in nodes:
             bot = _login(node.get("author")) in DEPENDENCY_AUTHORS and not node.get("isCrossRepository")
@@ -1518,6 +1554,59 @@ class GitHub:
             _with_patch_ids(_pr(repo, node, issue_repo), kept.get(str(node["number"])) or {}, str(node["number"]) in unread)
             for node in nodes
         ], complete
+
+    def _read_files(self, repo: str, nodes: list[dict], notes: list[str] | None = None) -> None:
+        """Put every changed file on the node of each Docs index PR that has more than the
+        hundred its query gave (homelab#4874), not a fork's: one GraphQL query a hundred files,
+        at each read. Any other PR, and one of more than `FILE_PAGES` pages, keeps its cut list
+        and costs nothing. A list that could not be read whole leaves the node's cut one,
+        marks it `filesUnread` and is a note: the next full read asks again."""
+        for node in nodes:
+            files = node.get("files")
+            if _login(node.get("author")) != DOCS_INDEX_AUTHOR or node.get("isCrossRepository") or not files:
+                continue
+            if not len(files["nodes"]) < files["totalCount"] <= 100 * FILE_PAGES:
+                continue
+            found = self._all_files(repo, node["number"], node["headRefOid"])
+            if found is not None:
+                node["files"] = {"totalCount": len(found), "nodes": found}
+                continue
+            node["filesUnread"] = True
+            if notes is not None:
+                notes.append(f"#{node['number']}: its files past the first {len(files['nodes'])} were not read")
+
+    def _all_files(self, repo: str, number: int, head: str) -> list[dict] | None:
+        """Every changed file of a PR at `head`, as GraphQL lists them (path and change type).
+        None when GitHub did not answer, when the PR's head is another commit by now, and when
+        the pages don't hold as many files as GitHub counts."""
+        owner, name = repo.split("/")
+        nodes: list[dict] = []
+        cursor = None
+        for _ in range(FILE_PAGES):
+            args = ["api", "graphql", "-f", f"query={FILES_QUERY}", "-f", f"owner={owner}", "-f", f"name={name}", "-F", f"number={number}"]
+            if cursor:
+                args += ["-f", f"cursor={cursor}"]
+            done = self._run(args)
+            if done.returncode != 0:
+                return None
+            try:
+                body = json.loads(done.stdout)
+                cost, pull = body["data"]["rateLimit"]["cost"], body["data"]["repository"]["pullRequest"]
+                files, page = pull["files"], pull["files"]["pageInfo"]
+                found, total = files["nodes"], files["totalCount"]
+            except (ValueError, KeyError, TypeError):
+                return None
+            with self._lock:
+                self.graphql_calls += 1
+                self.graphql_cost += cost
+            if body.get("errors") or pull["headRefOid"] != head:
+                return None
+            nodes += found
+            if not page["hasNextPage"]:
+                # Each path once: a list that changed between two pages is not all of it.
+                return nodes if len({entry["path"] for entry in nodes}) == total else None
+            cursor = page["endCursor"]
+        return None
 
     def _mark_digests(
         self,

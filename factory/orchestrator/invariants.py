@@ -41,8 +41,9 @@ out. It checks facts and fields, never an item's or a PR's text.
 **Unknown is never a pass.** What a rule could not judge is counted as unknown, with why:
 
 - `merge-reviewed`: a patch ID GitHub did not give (`patch-ids-unread`: a carried pass can't
-  be judged), a dependency PR whose digest rule got no answer (`digests-unread`), a digest-only
-  one that pins an image of ours that needs an attestation that
+  be judged), a Docs index PR whose files past the first hundred GitHub did not give
+  (`files-unread`, homelab#4874), a dependency PR whose digest rule got no answer
+  (`digests-unread`), a digest-only one that pins an image of ours that needs an attestation that
   no kept answer verifies (`unverified-image`, attestations.py, homelab#3152: it merged before
   the image needed one, its digest never verified, or the answers were lost. A digest that
   verified only after the merge counts as verified), and every
@@ -220,7 +221,7 @@ def merges(prs: tuple[PullRequest, ...], items: list[dict[str, Any]], cfg: Confi
             continue
         behind = verdicts.behind(pr, items, cfg)
         if behind == verdicts.UNREAD:
-            unknown.append(Finding(subject, "patch-ids-unread", facts))
+            unknown.append(Finding(subject, "files-unread" if pr.files_unread else "patch-ids-unread", facts))
         elif behind is None and pr.head_unsettled:
             unknown.append(Finding(subject, "digests-unread", facts))
         elif behind is None:

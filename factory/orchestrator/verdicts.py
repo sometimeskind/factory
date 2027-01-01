@@ -76,7 +76,7 @@ from typing import Any, Protocol
 
 from . import attestations
 from .config import Config
-from .github import DEPENDENCY_AUTHORS, VERDICT_DESCRIPTION_MAX, PullRequest
+from .github import DEPENDENCY_AUTHORS, DOCS_INDEX_AUTHOR, VERDICT_DESCRIPTION_MAX, PullRequest
 from .reconciler import Action
 
 # A review result's verdict, and the status's state it is written as.
@@ -95,7 +95,8 @@ WITHDRAWN = "approval dismissed: no review queued"
 UNVERIFIED = "an image's provenance is not verified"
 # The key `carried` adds to the review it returns: the head that review closed on (#3520).
 CARRIED_FROM = "carried_from"
-# `behind`'s answer for a head whose carried pass the read could not judge.
+# `behind`'s answer for a head whose carried pass, or whose Docs index rule, the read could
+# not judge.
 UNREAD = "unread"
 # A review item superseded for one of these writes nothing: a moved head has its own item,
 # and the operator's approval is a mechanical success.
@@ -103,8 +104,8 @@ SILENT_CANCELS = ("head-moved", "approved")
 
 # The docs PRs no review run reads, in the issue repo. scripts/docs-index-merge.sh pushes the
 # generated docs as the Docs index App, always to one branch, which a branch ruleset is to let
-# only that App push to (the operator's step, #3325).
-DOCS_INDEX_AUTHOR = "app/sometimeskind-docs-index"
+# only that App push to (the operator's step, #3325). The App is `github.DOCS_INDEX_AUTHOR`: the
+# read takes every file of its PR, however many (homelab#4874).
 DOCS_INDEX_BRANCH = "docs-index/trunk"
 DOCS_INDEX_FILE = re.compile(r"docs/.+\.md")
 # A handoff from scripts/agent-docs-pr.sh (#3469): the App sometimeskind-handoff, the script's
@@ -159,6 +160,20 @@ def withdrawn_approval(pr: PullRequest, cfg: Config) -> bool:
     )
 
 
+def _docs_index(pr: PullRequest, cfg: Config) -> bool:
+    """The Docs index workflow's PR, by its author, its branch and every file the read has:
+    `mechanical` also wants the read to have them all."""
+    return (
+        pr.repo == cfg.issue_repo
+        and pr.author == DOCS_INDEX_AUTHOR
+        and pr.head_ref == DOCS_INDEX_BRANCH
+        and not pr.from_fork
+        and bool(pr.files)
+        and not pr.files_moved
+        and all(DOCS_INDEX_FILE.fullmatch(path) for path in pr.files)
+    )
+
+
 def mechanical(pr: PullRequest, cfg: Config) -> str | None:
     """The description of a success no review run is needed for, or None (#3325).
 
@@ -188,11 +203,7 @@ def mechanical(pr: PullRequest, cfg: Config) -> str | None:
         return None
     if pr.repo != cfg.issue_repo:
         return None
-    if (
-        pr.author == DOCS_INDEX_AUTHOR
-        and pr.head_ref == DOCS_INDEX_BRANCH
-        and all(DOCS_INDEX_FILE.fullmatch(path) for path in pr.files)
-    ):
+    if _docs_index(pr, cfg):
         return "Generated docs only, from the Docs index workflow: no review run is needed."
     if (
         pr.author == HANDOFF_AUTHOR
@@ -304,13 +315,18 @@ def behind(pr: PullRequest, items: list[dict[str, Any]], cfg: Config) -> str | N
     `UNREAD` for a passed head whose patch ID the read could not get, while the head's own
     was read: the carry can't be judged (#3520). Not when the head's own ID is missing: its
     author controls it (a branch with no common ancestor fails every compare), so that fails
-    closed. None when nothing stands behind it."""
+    closed. `UNREAD` too for a Docs index PR whose files past the first hundred GitHub did not
+    give (`PullRequest.files_unread`, homelab#4874), while those the read has all match the rule:
+    one failed request must not pause the factory over its own success. None when nothing
+    stands behind it."""
     record = reviewed(items, pr.repo, pr.number, pr.head_sha, carry=pr)
     if record is not None and record["result"]["verdict"] == "pass":
         return "carried" if record.get(CARRIED_FROM) else "review"
     if mechanical(pr, cfg) is not None and (record is None or cfg.operator in pr.approved_by):
         return "mechanical"
     if record is None and pr.patch_ids_unread and _pass_unread(items, pr):
+        return UNREAD
+    if record is None and pr.files_unread and _docs_index(pr, cfg):
         return UNREAD
     return None
 
@@ -330,7 +346,8 @@ def decide_tripwire(prs: list[PullRequest], pipeline_items: list[dict[str, Any]]
         if pr.state != "open" or pr.verdict != "success" or pr.head_unsettled:
             continue
         # A review that passed the head, a pass a rebase kept, or a mechanical success; and a
-        # carry the read could not judge this pass, which the next full read asks again.
+        # carry or a file list the read could not judge this pass, which the next full read asks
+        # again.
         if behind(pr, pipeline_items, cfg) is not None:
             continue
         # A digest rule's success from before an image needed an attestation, or whose kept
