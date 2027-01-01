@@ -10,7 +10,7 @@
 # agent-matrix-channel/; test-channel/ is a file inbox and outbox that needs no daemon.
 
 # A room's Grafana MCP, run over stdio inside the session container. Dependabot bumps it and the base.
-FROM docker.io/grafana/mcp-grafana:1.2.0@sha256:cfae68f893dbe40cb6df69579f78beb226f973ded4436d47c844f91d2f00dc53 AS mcp-grafana
+FROM docker.io/grafana/mcp-grafana:2.10.0@sha256:9386f8f1779b6bdbe25e50b54754348bbea39f1e37894f4e1601c18e2cef983d AS mcp-grafana
 
 FROM docker.io/library/debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 
