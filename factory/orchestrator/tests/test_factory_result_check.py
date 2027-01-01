@@ -309,9 +309,9 @@ def assess_close(outcome, done_when=("unmet",), **fields):
     return {"close": {"outcome": outcome, "summary": "Why.", "done_when": rows, "rubric": rubric, **fields}}
 
 
-def test_the_assess_schema_has_the_work_item_and_the_two_kinds_a_run_writes():
+def test_the_assess_schema_has_the_work_item_and_the_kinds_a_run_writes():
     data = json.loads((RESULTS / "assess.json").read_text())
-    assert set(data["creates"]) == {"decision", "session"} and data["releases"] == {}
+    assert set(data["creates"]) == {"decision", "manual", "session"} and data["releases"] == {}
     # The board fills the issue and the kind from the run's own item.
     assert set(data["work"]["properties"]) == {"repo", "files", "evidence", "pull_requests"} and data["work"]["additionalProperties"] is False
     assert result_check.list_fields(schema("assess")) >= {"items", "done_when", "rubric"}
@@ -432,11 +432,52 @@ def test_a_board_that_serves_no_continuation_takes_none():
 def test_an_assess_run_writes_no_item_with_a_command_and_does_not_release():
     manual = {"kind": "manual", "ticket": TICKET, "summary": "Run it.", "machine": "pilot", "command": "true"}
     problems = result_check.check({**assess_close("operator"), "create": [{"item": manual, "as": "items"}]}, schema("assess"))
-    assert any("assess run creates decision, session" in p for p in problems)
+    assert any("/create/0/item/command: unknown field" in p for p in problems)
+    assert any("/create/0/item" in p and "steps" in p for p in problems)
     assert result_check.check({"release": {"reason": "not-live", "not_before": "2026-01-31T08:00:00+00:00"}}, schema("assess"))
     # The close may not list items itself: each is one this run created.
     listed = {**assess_close("operator", items=["abcd1234"]), "create": [{"item": DECISION, "as": "items"}]}
     assert any("/close/items: filled from" in p for p in result_check.check(listed, schema("assess")))
+
+
+def assess_example():
+    """The role's own example of a step and the session behind it."""
+    text = role_text("assess").split("**A step before a session.**")[1]
+    return {**assess_close("plan"), **json.loads(text.split("```json")[1].split("```")[0])}
+
+
+def test_the_assess_roles_example_of_a_step_before_a_session_checks():
+    result = assess_example()
+    assert [entry["item"]["kind"] for entry in result["create"]] == ["manual", "session"]
+    assert result_check.check(result, schema("assess")) == []
+
+
+@pytest.mark.parametrize("after", [[1], [2], [-1], [0, 0], [True], ["0"], [], 0, None])
+def test_an_item_waits_on_earlier_entries_only(after):
+    result = assess_example()
+    result["create"][1]["after"] = after
+    assert any(p.startswith("/create/1/after: ") for p in result_check.check(result, schema("assess")))
+
+
+READY = {"type": "pr-ready", "repo": "sometimeskind/homelab", "branch": "feat/9000-widgets"}
+
+
+def test_a_session_names_the_fact_that_closes_it():
+    result = assess_example()
+    result["create"][1]["closes_on"] = READY
+    assert result_check.check(result, schema("assess")) == []
+    for wrong in ({**READY, "branch": "a b"}, {"type": "pr-ready"}, {"type": "pr-merged", "repo": READY["repo"], "number": 1}, {"type": "comment-done", "x": 1}, "x", None):
+        result["create"][1]["closes_on"] = wrong
+        assert any(p.startswith("/create/1/closes_on") for p in result_check.check(result, schema("assess"))), wrong
+
+
+def test_only_a_session_closes_on_a_fact_and_a_comment_needs_its_ticket():
+    result = assess_example()
+    result["create"][0]["closes_on"] = READY
+    assert "/create/0/closes_on: on a session item only" in result_check.check(result, schema("assess"))
+    result = assess_example()
+    del result["create"][1]["item"]["ticket"]
+    assert any("comment-done needs the item's ticket" in p for p in result_check.check(result, schema("assess")))
 
 
 # --- the work stage's result ---

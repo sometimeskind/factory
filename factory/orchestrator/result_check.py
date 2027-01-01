@@ -10,7 +10,10 @@ the runner submits it with the run's token. The file is one of
 optional `"key"`, and on a close an optional `"as": "<field>"`, which puts the created item's
 ID into that field of the close (a `stuck` deploy-check's `decision`). A field that is a
 list takes each item named for it, in order (an assess close's `items`). The runner creates
-them first, in order, then closes or releases.
+them first, in order, then closes or releases. Two more are optional (homelab#4872): `"after"`,
+the positions in `create`, from 0, of the earlier entries whose items this one waits on, for
+which the runner puts in the IDs; and on a `session` item `"closes_on"`, the fact on GitHub that
+shows it is done: `{"type": "pr-ready", "repo": ..., "branch": ...}` or `{"type": "comment-done"}`.
 
 `work` is for a stage whose schema file has one (assess), on a close only: the issue's
 `work` item, `{"repo": ..., "files": [...], "evidence": [...]}`. The runner writes it before
@@ -116,6 +119,21 @@ CAUSE = {
         "number": {"type": "integer", "exclusiveMinimum": 0},
         "why": {"type": "string", "minLength": 1, "maxLength": 500},
     },
+}
+# The `closes_on` of a session item (homelab#4872), by its type: the two of the board's facts
+# (its `ClosesOn`) that show a session done. Its schema of a result doesn't carry them.
+CLOSES_ON = {
+    "pr-ready": {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["type", "repo", "branch"],
+        "properties": {
+            "type": {"type": "string"},
+            "repo": CAUSE["properties"]["repo"],
+            "branch": {"type": "string", "pattern": r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$"},
+        },
+    },
+    "comment-done": {"type": "object", "additionalProperties": False, "required": ["type"], "properties": {"type": {"type": "string"}}},
 }
 
 # The JSON Schema keywords the board's export uses, and the ones that only describe.
@@ -380,6 +398,28 @@ def cause_rules(data: dict[str, Any]) -> list[str]:
     return problems
 
 
+def after_rules(after: Any, index: int, at: str) -> list[str]:
+    """The problems with what a created item waits on: earlier entries of `create`, each once."""
+    if not isinstance(after, list) or not after:
+        return [f"{at}/after: a list of positions in `create`, from 0; leave it out when the item waits on none"]
+    if any(type(n) is not int or not 0 <= n < index for n in after) or len(set(after)) != len(after):
+        return [f"{at}/after: positions of entries before this one in `create`, from 0, each once"]
+    return []
+
+
+def closes_on_rules(closes_on: Any, item: Any, at: str) -> list[str]:
+    """The problems with the fact that closes a created item."""
+    if not isinstance(item, dict) or item.get("kind") != "session":
+        return [f"{at}/closes_on: on a session item only"]
+    shape = CLOSES_ON.get(str(closes_on.get("type"))) if isinstance(closes_on, dict) else None
+    if shape is None:
+        return [f"{at}/closes_on: an object whose type is one of {', '.join(CLOSES_ON)}"]
+    problems = validate(closes_on, shape, shape, f"{at}/closes_on")
+    if closes_on["type"] == "comment-done" and item.get("ticket") is None:
+        problems.append(f"{at}/closes_on: comment-done needs the item's ticket: the comment goes there")
+    return problems
+
+
 def check(data: Any, schema: dict[str, Any]) -> list[str]:
     """The problems with a result file's content under a stage's schema file: empty when
     the runner may submit it."""
@@ -427,7 +467,7 @@ def check(data: Any, schema: dict[str, Any]) -> list[str]:
         if not isinstance(entry, dict):
             problems.append(f"{at}: must be object")
             continue
-        problems += [f"{at}/{name}: unknown field" for name in sorted(set(entry) - {"item", "key", "as"})]
+        problems += [f"{at}/{name}: unknown field" for name in sorted(set(entry) - {"item", "key", "as", "after", "closes_on"})]
         item = entry.get("item")
         kind = item.get("kind") if isinstance(item, dict) else None
         if kind not in allowed:
@@ -439,6 +479,10 @@ def check(data: Any, schema: dict[str, Any]) -> list[str]:
             key = entry["key"]
             if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", key):
                 problems.append(f"{at}/key: an identifier, e.g. finding:widget-press-hot")
+        if "after" in entry:
+            problems += after_rules(entry["after"], index, at)
+        if "closes_on" in entry:
+            problems += closes_on_rules(entry["closes_on"], item, at)
         if "as" in entry:
             name = entry["as"]
             if "close" not in data:

@@ -30,7 +30,7 @@ FIRST_NUMBER = 9000
 OUTCOMES = ("work", "operator", "wait", "close", "plan", "none")
 PLAN_WHYS = ("repositories", "size", "more-chunks")
 FACTS = ("issue-closed", "pr-merged", "pr-live", "item-closed", "chunk-closed")
-ITEM_KINDS = ("decision", "session")
+ITEM_KINDS = ("decision", "manual", "session")
 # The writes of roles/assess/issue.py a label names. `severity` is not among them: the role
 # sets it on every open issue that is not parked, so it follows from the case.
 WRITES = ("revise", "close", "close-not-planned", "comment", "file", "file-parent")
@@ -245,7 +245,8 @@ def _expected(table: dict[str, Any], repos: Path | None) -> Expected:
         if wrong := sorted(set(given) - set(known)):
             raise CaseError(f"[expect] names no known {what}: {', '.join(wrong)}")
     # What the role ties to each outcome, so a label can't ask for a result the board refuses.
-    _need("decision" in items if outcome == "operator" else "decision" not in items, "a decision goes with the outcome operator")
+    _need("decision" not in items or outcome == "operator", "a decision goes with the outcome operator")
+    _need(outcome != "operator" or bool({"decision", "manual"} & set(items)), "the outcome operator has a decision or a step by hand")
     _need(plan is None or (outcome == "plan" and plan in PLAN_WHYS), "plan is a why of the outcome plan")
     _need(("session" in items) != (plan is not None) if outcome == "plan" else True, "plan has either a session item or its field")
     _need(not items or outcome in ("operator", "plan"), f"{outcome} creates no item")

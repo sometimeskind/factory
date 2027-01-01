@@ -2305,9 +2305,12 @@ class SystemdRunner:
                     created.append(made)
                 if names_work:
                     close["work"] = made
+            ids: list[str] = []  # of `create` alone: `created` has the work item too
             for entry in keyed_on_page(data.get("create", []), page):
-                answer = await board.create_item(entry["item"], entry.get("key"))
+                after = [ids[n] for n in entry.get("after", [])]
+                answer = await board.create_item(entry["item"], entry.get("key"), after, entry.get("closes_on"))
                 made = str((answer.get("item") or {}).get("id"))
+                ids.append(made)
                 created.append(made)
                 if close is not None and "as" in entry:
                     if entry["as"] in lists:
