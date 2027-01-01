@@ -23,17 +23,6 @@ updates:
     ignore:
       - dependency-name: mcp
       - dependency-name: mcp-types
-  # The rooms' image bases. The daemon's stays on pilot's Fedora major, so that its podman-remote
-  # matches pilot's podman: raise the cap once pilot runs Fedora 46 (homelab#4075).
-  - package-ecosystem: docker
-    directories:
-      - /rooms
-      - /rooms/daemon
-    schedule:
-      interval: weekly
-    ignore:
-      - dependency-name: fedora-minimal
-        versions: [">=46"]
   # Image pins: the bases of the images built here and silhouette's manifests (homelab#4241).
   - package-ecosystem: docker
     directories:
@@ -44,8 +33,15 @@ updates:
       - /deploy/silhouette/host-stack
       - /deploy/silhouette/grafana-gate
       - /deploy/silhouette/factory-runs/proxy
+      - /rooms
+      - /rooms/daemon
     schedule:
       interval: weekly
+    ignore:
+      # The rooms' daemon stays on pilot's Fedora major, so that its podman-remote matches pilot's
+      # podman: raise the cap once pilot runs Fedora 46 (homelab#4075).
+      - dependency-name: fedora-minimal
+        versions: [">=46"]
   # silhouette's Terraform providers (homelab#4224). The Talos, Kubernetes and chart versions
   # are variable defaults, which no updater reads: bumped by hand (infra/silhouette/README.md).
   - package-ecosystem: terraform
