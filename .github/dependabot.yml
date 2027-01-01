@@ -40,7 +40,7 @@ updates:
     ignore:
       # The rooms' daemon stays on pilot's Fedora major, so that its podman-remote matches pilot's
       # podman: raise the cap once pilot runs Fedora 46 (homelab#4075).
-      - dependency-name: fedora-minimal
+      - dependency-name: fedora/fedora-minimal
         versions: [">=46"]
   # silhouette's Terraform providers (homelab#4224). The Talos, Kubernetes and chart versions
   # are variable defaults, which no updater reads: bumped by hand (infra/silhouette/README.md).

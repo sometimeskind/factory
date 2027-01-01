@@ -6,8 +6,9 @@
 # (the rooms' channel speaks the same protocol). The context is rooms/. What it copies in is
 # DAEMON_SOURCES in room-session.py. Fedora 45, as pilot, so podman-remote matches pilot's podman:
 # .github/dependabot.yml holds the major. The base is pinned by digest, and Fedora's packages are
-# what its repositories have at the build.
-FROM registry.fedoraproject.org/fedora-minimal:45@sha256:77fd6e6463c1df5eca341aac4cb32540927c7c2bb8eb7f2119862a682116bdf1
+# what its repositories have at the build. From quay.io, where the same image is: Dependabot may not
+# reach registry.fedoraproject.org.
+FROM quay.io/fedora/fedora-minimal:45@sha256:77fd6e6463c1df5eca341aac4cb32540927c7c2bb8eb7f2119862a682116bdf1
 
 RUN microdnf install -y --setopt=install_weak_deps=0 git-core podman-remote python3 \
   && microdnf clean all
