@@ -8,3 +8,83 @@ vulnerabilities:
       Not reachable. Setuptools is not installed: pip bundles only pkg_resources from 70.3.0, and
       the flaw is in setuptools' package_index module, which pip does not ship.
     expired_at: 2027-06-22
+
+  # homelab-ci: programs GitHub's actions-runner image brings (2.339.1, the newest on 2027-01-01).
+  # Only a new release of it can fix them. First npm's own copy of node-tar.
+  - id: CVE-2026-140118
+    paths: &npm-tar
+      - home/runner/externals/node24/lib/node_modules/npm/node_modules/tar/package.json
+    statement: &npm-unused >-
+      Not reachable. This is the tar inside the npm of the runner's own Node, which is not on PATH,
+      and no step of homelab's jobs, the image's only user, calls npm.
+    expired_at: 2027-04-01
+  - {id: CVE-2026-140119, paths: *npm-tar, statement: *npm-unused, expired_at: 2027-04-01}
+  - {id: CVE-2026-140229, paths: *npm-tar, statement: *npm-unused, expired_at: 2027-04-01}
+  - {id: CVE-2026-140230, paths: *npm-tar, statement: *npm-unused, expired_at: 2027-04-01}
+  - {id: CVE-2026-140231, paths: *npm-tar, statement: *npm-unused, expired_at: 2027-04-01}
+  - {id: CVE-2026-140234, paths: *npm-tar, statement: *npm-unused, expired_at: 2027-04-01}
+  - {id: CVE-2026-140235, paths: *npm-tar, statement: *npm-unused, expired_at: 2027-04-01}
+  - {id: CVE-2026-140236, paths: *npm-tar, statement: *npm-unused, expired_at: 2027-04-01}
+  - {id: CVE-2026-140238, paths: *npm-tar, statement: *npm-unused, expired_at: 2027-04-01}
+  - {id: CVE-2026-140239, paths: *npm-tar, statement: *npm-unused, expired_at: 2027-04-01}
+  - {id: CVE-2026-140240, paths: *npm-tar, statement: *npm-unused, expired_at: 2027-04-01}
+  - {id: CVE-2026-140241, paths: *npm-tar, statement: *npm-unused, expired_at: 2027-04-01}
+  - {id: CVE-2026-140242, paths: *npm-tar, statement: *npm-unused, expired_at: 2027-04-01}
+  - {id: CVE-2026-140244, paths: *npm-tar, statement: *npm-unused, expired_at: 2027-04-01}
+  - {id: CVE-2026-140245, paths: *npm-tar, statement: *npm-unused, expired_at: 2027-04-01}
+  - {id: CVE-2026-140246, paths: *npm-tar, statement: *npm-unused, expired_at: 2027-04-01}
+  - {id: CVE-2026-140247, paths: *npm-tar, statement: *npm-unused, expired_at: 2027-04-01}
+  - {id: CVE-2026-140248, paths: *npm-tar, statement: *npm-unused, expired_at: 2027-04-01}
+  - {id: CVE-2026-140249, paths: *npm-tar, statement: *npm-unused, expired_at: 2027-04-01}
+  - {id: CVE-2026-140250, paths: *npm-tar, statement: *npm-unused, expired_at: 2027-04-01}
+  - {id: CVE-2026-140251, paths: *npm-tar, statement: *npm-unused, expired_at: 2027-04-01}
+  - {id: CVE-2026-140252, paths: *npm-tar, statement: *npm-unused, expired_at: 2027-04-01}
+
+  # homelab-ci, the same base image: Docker's programs.
+  - id: CVE-2026-97044
+    paths:
+      - usr/bin/containerd
+      - usr/bin/containerd-shim-runc-v2
+      - usr/bin/ctr
+      - usr/bin/runc
+      - usr/local/lib/docker/cli-plugins/docker-buildx
+    statement: &docker-unused >-
+      Never run. A job pod can't start a container: it runs as a non-root user with no capability
+      and no privilege escalation (deploy/silhouette/ci-runner/job-template.yaml), and no step of
+      homelab's jobs, the image's only user, calls Docker.
+    expired_at: 2027-04-01
+  - id: CVE-2026-78661
+    paths:
+      - usr/bin/containerd
+      - usr/bin/containerd-shim-runc-v2
+      - usr/bin/ctr
+      - usr/bin/runc
+    statement: *docker-unused
+    expired_at: 2027-04-01
+  - {id: CVE-2026-39821, paths: [usr/bin/runc], statement: *docker-unused, expired_at: 2027-04-01}
+  - {id: CVE-2026-46600, paths: [usr/bin/runc], statement: *docker-unused, expired_at: 2027-04-01}
+  - {id: CVE-2026-78669, paths: [usr/bin/runc], statement: *docker-unused, expired_at: 2027-04-01}
+  - id: CVE-2026-17106
+    paths: &buildx [usr/local/lib/docker/cli-plugins/docker-buildx]
+    statement: *docker-unused
+    expired_at: 2027-04-01
+  - {id: CVE-2026-97048, paths: *buildx, statement: *docker-unused, expired_at: 2027-04-01}
+  - {id: CVE-2026-97049, paths: *buildx, statement: *docker-unused, expired_at: 2027-04-01}
+  - {id: CVE-2026-97050, paths: *buildx, statement: *docker-unused, expired_at: 2027-04-01}
+  - {id: CVE-2026-97053, paths: *buildx, statement: *docker-unused, expired_at: 2027-04-01}
+
+  # factory-run: kubectl 1.36.7. For two weeks only, until it is bumped.
+  - id: CVE-2026-39821
+    paths: &kubectl [usr/local/bin/kubectl]
+    statement: &kubectl-bump >-
+      Waits for a bump of KUBECTL_VERSION in images/factory-run/Containerfile to a release built
+      with Go 1.26.12 or later and the fixed golang.org/x modules (sometimeskind/homelab#4887).
+      Until then no run uses this image: no stage has runs_on = "silhouette".
+    expired_at: 2027-01-15
+  - {id: CVE-2026-56851, paths: *kubectl, statement: *kubectl-bump, expired_at: 2027-01-15}
+  - {id: CVE-2026-78661, paths: *kubectl, statement: *kubectl-bump, expired_at: 2027-01-15}
+  - {id: CVE-2026-78669, paths: *kubectl, statement: *kubectl-bump, expired_at: 2027-01-15}
+  - {id: CVE-2026-97044, paths: *kubectl, statement: *kubectl-bump, expired_at: 2027-01-15}
+  - {id: CVE-2026-97048, paths: *kubectl, statement: *kubectl-bump, expired_at: 2027-01-15}
+  - {id: CVE-2026-97049, paths: *kubectl, statement: *kubectl-bump, expired_at: 2027-01-15}
+  - {id: CVE-2026-97053, paths: *kubectl, statement: *kubectl-bump, expired_at: 2027-01-15}
