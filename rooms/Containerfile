@@ -12,7 +12,7 @@
 # A room's Grafana MCP, run over stdio inside the session container. Dependabot bumps it and the base.
 FROM docker.io/grafana/mcp-grafana:1.2.0@sha256:cfae68f893dbe40cb6df69579f78beb226f973ded4436d47c844f91d2f00dc53 AS mcp-grafana
 
-FROM docker.io/library/debian:trixie-slim@sha256:110eb7328fd5fe79e6ffe98b9049db1d444f645f6978f5b3575aefdf998d4dea
+FROM docker.io/library/debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 
 # Debian's packages are what its repositories have at the build.
 RUN apt-get update \
