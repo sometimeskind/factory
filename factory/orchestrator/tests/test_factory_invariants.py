@@ -32,7 +32,10 @@ from test_factory_github import (
     DIGEST_SWAP,
     FIXTURE,
     FakeGh,
+    PagedGh,
     compared,
+    index_files,
+    index_node,
     pushed,
     review,
 )
@@ -763,6 +766,20 @@ def test_a_merged_dependency_pr_that_is_not_digest_only_is_judged(tmp_path):
     gh.compare[HEAD] = compared(CHANGE)
     _, (found,), _ = read_merged(tmp_path, gh)
     assert not found.digest_only and not found.head_unsettled
+
+
+def test_a_merged_docs_index_pr_over_a_hundred_files_holds_by_its_full_list(tmp_path):
+    # homelab#4874: the verdict writer's success rested on every file, so the checker reads them too.
+    files = index_files(110)
+    _, prs, _ = read_merged(tmp_path, PagedGh(page(node(**index_node(files))), files))
+    checked = merges(prs)
+    assert found(checked) == ([], []) and checked.passed == 1
+    # A list GitHub did not give leaves the merge unjudged.
+    _, prs, _ = read_merged(tmp_path, PagedGh(page(node(**index_node(files))), files, lambda number, pull: None))
+    assert found(merges(prs)) == ([], [(f"{HOMELAB}#12", "files-unread")])
+    files = index_files(110, {"path": "scripts/a.sh", "changeType": "MODIFIED"})
+    _, prs, _ = read_merged(tmp_path, PagedGh(page(node(**index_node(files))), files))
+    assert found(merges(prs)) == ([(f"{HOMELAB}#12", "no-review-record")], [])
 
 
 def test_an_open_prs_push_is_still_the_branchs_newest_change_only(tmp_path):

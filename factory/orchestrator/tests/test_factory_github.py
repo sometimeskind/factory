@@ -632,6 +632,169 @@ def test_a_pr_whose_files_github_does_not_give_has_none(tmp_path):
     assert found.files == () and found.files_complete
 
 
+# --- the Docs index PR's files past the first hundred (homelab#4874) ---
+
+
+def index_files(count, last=None):
+    """A Docs index PR's changed files as GraphQL lists them, the last one replaced by `last`."""
+    files = [{"path": f"docs/made-up-{n}/README.md", "changeType": "MODIFIED"} for n in range(count)]
+    return files if last is None else [*files[:-1], last]
+
+
+def index_node(files, **fields):
+    """The answer's fields for the Docs index PR: its first hundred files, and how many it has."""
+    author = {"__typename": "Bot", "login": "sometimeskind-docs-index"}
+    return {"author": author, "headRefName": "docs-index/trunk", "files": {"totalCount": len(files), "nodes": files[:100]}, **fields}
+
+
+class PagedGh(FakeGh):
+    """A fake `gh` that also answers the query for one PR's files, a hundred a page. `change`
+    edits the answer of a page (by its number, from 0), or returns None for a failed request."""
+
+    def __init__(self, graphql, files, change=None):
+        super().__init__(graphql)
+        self.paged, self.change, self.file_calls = files, change, []
+
+    def __call__(self, args):
+        # The one query without the PRs' fragments.
+        if args[1] != "graphql" or "...pr" in args[3]:
+            return super().__call__(args)
+        self.file_calls.append(args)
+        page = int(next((arg.removeprefix("cursor=") for arg in args if arg.startswith("cursor=")), "0"))
+        more = len(self.paged) > 100 * (page + 1)
+        pull = {
+            "headRefOid": HEAD,
+            "files": {
+                "totalCount": len(self.paged),
+                "pageInfo": {"hasNextPage": more, "endCursor": str(page + 1)},
+                "nodes": self.paged[100 * page : 100 * (page + 1)],
+            },
+        }
+        if self.change is not None:
+            pull = self.change(page, pull)
+        if pull is None:
+            return subprocess.CompletedProcess(args, 1, "", "gh: HTTP 502")
+        data = {"rateLimit": {"cost": 1, "remaining": 4999}, "repository": {"pullRequest": pull}}
+        return subprocess.CompletedProcess(args, 0, json.dumps({"data": data}), "")
+
+
+def index_gh(files, change=None, **fields):
+    """A fake `gh` whose one open PR is the Docs index PR with these files."""
+    return PagedGh(answer(lambda found: found["openPrs"]["nodes"][0].update(index_node(files, **fields))), files, change)
+
+
+INDEX_SUCCESS = checks(check(), status("SUCCESS", context="pipeline/review"))
+
+
+def index_judged(tmp_path, files, change=None, **fields):
+    """What the verdict writer and the tripwire decide on the same read of a Docs index PR:
+    the writer's for a head with no verdict, the tripwire's for one whose verdict is success."""
+    bare = the_open_pr(GitHub(tmp_path / "bare.json", index_gh(files, change, **fields)).read(REPO, now=NOW, **KW))
+    shown = the_open_pr(GitHub(tmp_path / "shown.json", index_gh(files, change, **fields, **INDEX_SUCCESS)).read(REPO, now=NOW, **KW))
+    assert (bare.verdict, shown.verdict) == (None, "success")
+    # A success there is never written again, nor replaced.
+    assert verdicts.decide([shown], [], config()) == []
+    return [action.why for action in verdicts.decide([bare], [], config())], [
+        action.kind for action in verdicts.decide_tripwire([shown], [], config())
+    ]
+
+
+@pytest.mark.parametrize("count", [100, 101, 200, 250])
+def test_a_docs_index_pr_over_a_hundred_files_gets_the_mechanical_success_and_does_not_trip(tmp_path, count):
+    assert index_judged(tmp_path, index_files(count)) == ([("success",)], [])
+
+
+@pytest.mark.parametrize(
+    "last",
+    [
+        {"path": ".claude/rules/docs-pilot.md", "changeType": "MODIFIED"},
+        {"path": "docs/pilot/diagram.png", "changeType": "ADDED"},
+        {"path": "docs/pilot/README.md", "changeType": "RENAMED"},
+        {"path": "docs/pilot/README.md", "changeType": "COPIED"},
+    ],
+    ids=["rule-file", "not-markdown", "renamed", "copied"],
+)
+def test_a_file_past_the_first_hundred_that_breaks_the_docs_index_rule_is_no_verdict(tmp_path, last):
+    # A success there is not the factory's: it trips.
+    assert index_judged(tmp_path, index_files(250, last)) == ([], ["tripwire"])
+
+
+def failing(page):
+    return lambda number, pull: None if number == page else pull
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        failing(0),
+        failing(2),
+        lambda number, pull: {**pull, "headRefOid": NEW_HEAD} if number == 1 else pull,
+        lambda number, pull: {**pull, "files": {**pull["files"], "totalCount": 251}},
+        lambda number, pull: {**pull, "files": None},
+    ],
+    ids=["first-request-fails", "last-request-fails", "head-moved", "fewer-than-counted", "no-files"],
+)
+def test_a_docs_index_pr_whose_full_list_was_not_read_is_no_verdict_and_does_not_trip(tmp_path, change):
+    # A failed request says nothing about a success the factory wrote: the next full read asks again.
+    assert index_judged(tmp_path, index_files(250), change) == ([], [])
+
+
+def test_an_unread_list_backs_no_success_the_first_hundred_files_already_refuse(tmp_path):
+    files = [{"path": "factory/factory.toml", "changeType": "MODIFIED"}, *index_files(249)]
+    assert index_judged(tmp_path, files, failing(0)) == ([], ["tripwire"])
+
+
+def test_a_docs_index_pr_too_large_to_read_is_no_verdict(tmp_path):
+    # Its size is the PR's own, not a failed request: a success there trips.
+    files = index_files(2001)
+    assert index_judged(tmp_path, files) == ([], ["tripwire"])
+    gh = index_gh(files)
+    GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW, **KW)
+    assert gh.file_calls == []
+
+
+def test_the_files_are_read_a_page_at_a_time_and_kept_in_the_cache(tmp_path):
+    files = index_files(250)
+    gh = index_gh(files)
+    hub = GitHub(tmp_path / "cache.json", gh)
+    read = hub.read(REPO, now=NOW, **KW)
+    found = the_open_pr(read)
+    assert found.files == tuple(entry["path"] for entry in files) and found.files_complete and read.notes == []
+    assert [[arg for arg in call if arg.startswith("cursor=")] for call in gh.file_calls] == [[], ["cursor=1"], ["cursor=2"]]
+    assert all("number=12" in call and "owner=sometimeskind" in call and "name=homelab" in call for call in gh.file_calls)
+    # The repo's query is 6 points, and each page one.
+    assert (hub.graphql_calls, hub.graphql_cost) == (4, 9)
+    again = GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW + timedelta(minutes=1), **KW)
+    assert again.source == "cache" and the_open_pr(again) == found and len(gh.file_calls) == 3
+
+
+def test_a_list_that_was_not_read_is_noted_and_asked_for_at_the_next_full_read(tmp_path):
+    gh = index_gh(index_files(110), failing(1))
+    read = GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW, **KW)
+    (note,) = read.notes
+    assert note.startswith("#12:") and not the_open_pr(read).files_complete
+    gh.change = None
+    again = GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW + timedelta(minutes=30), **KW)
+    assert again.notes == [] and the_open_pr(again).files_complete
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [{"author": {"__typename": "User", "login": "sometimeskind"}}, {"isCrossRepository": True}],
+    ids=["another-author", "a-fork"],
+)
+def test_any_other_pr_over_a_hundred_files_keeps_its_cut_list(tmp_path, fields):
+    gh = index_gh(index_files(110), **fields)
+    found = the_open_pr(GitHub(tmp_path / "cache.json", gh).read(REPO, now=NOW, **KW))
+    assert len(found.files) == 100 and not found.files_complete and gh.file_calls == []
+
+
+def test_the_one_pr_read_has_the_docs_index_prs_full_list_too(tmp_path):
+    files = index_files(110)
+    found = GitHub(tmp_path / "cache.json", PagedGh(one_pr(**index_node(files)), files)).pull_request(HOMELAB, 12, HOMELAB)
+    assert len(found.files) == 110 and found.files_complete
+
+
 # --- digest-only: a dependency PR's diff (#3001) ---
 
 OLD_DIGEST, NEW_DIGEST = "1" * 64, "2" * 64
