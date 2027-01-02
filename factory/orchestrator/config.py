@@ -4,7 +4,7 @@ key is an error: a typo must not become a default."""
 import re
 import tomllib
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import time, timedelta
 from pathlib import Path
 from types import MappingProxyType
@@ -30,6 +30,15 @@ PILOT, SILHOUETTE = "pilot", "silhouette"
 RUNS_ON = (PILOT, SILHOUETTE)
 # The run image, by digest: a tag could be another image for the next run.
 RUN_IMAGE = re.compile(r"ghcr\.io/sometimeskind/factory-run(:[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}")
+# The usage pools a run may spend (homelab#4814): the Claude subscription's, which every run of
+# Claude Code is in, and the two of the Google account `agy` signs in to, its Claude models' and
+# its Gemini models'.
+CLAUDE_POOL = "claude"
+AGY_CLAUDE, AGY_GEMINI = "agy-claude", "agy-gemini"
+AGY_POOLS = (AGY_CLAUDE, AGY_GEMINI)
+# The one stage that may run in an `agy` pool: its role has `agy` settings, and it works without
+# the Grafana gate, an MCP server and a resumed session, which no `agy` run gets.
+AGY_STAGE = "review"
 # The stages a stage.toml may define: the board's stage kinds but `merge`, which is a script
 # in the tick and takes no seat. A misspelt directory must not leave a stage unread. `plan`
 # (homelab#4078, the board's since factory-board#63) writes an issue's `## Order` list.
@@ -277,6 +286,18 @@ class ShadowArm:
 
 
 @dataclass(frozen=True)
+class Pool:
+    """One of AGY_POOLS (homelab#4814): `[dispatcher.pools.<name>]`."""
+
+    # No run starts in the pool while this share of its 5-hour window, or that share of its
+    # weekly one, is used.
+    five_hour_share: float
+    seven_day_share: float
+    # The model a run in the pool starts on, as `agy` names it. None: no stage may list the pool.
+    model: str | None = None
+
+
+@dataclass(frozen=True)
 class Config:
     board_url: str
     reconciler_token: str
@@ -355,11 +376,20 @@ class Config:
     # `[health] dry_run` (homelab#4674): while it holds, a health run files no issue and writes
     # no operator item. A definition that does not say is dry.
     health_dry_run: bool = True
+    # The `agy` pools, by name (homelab#4814). The `claude` pool's shares are the ones above.
+    pools: Mapping[str, Pool] = field(default_factory=dict)
+    # The pools a stage's runs may start in, in the order they are tried (`pools_of`).
+    stage_pools: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
 
     @property
     def issue_repo(self) -> str:
         """The repo whose issues PRs reference: the first with issues = true."""
         return next(repo.name for repo in self.repos if repo.issues)
+
+    def pools_of(self, stage: str) -> tuple[str, ...]:
+        """The pools a run of the stage may start in, in order: `claude` alone unless
+        `[dispatcher.stage_pools]` names the stage."""
+        return self.stage_pools.get(stage, (CLAUDE_POOL,))
 
 
 def _take(table: dict, name: str, keys: dict[str, type], optional: frozenset[str] = frozenset()) -> dict:
@@ -433,6 +463,10 @@ RUN_HARNESSES = ("claude", "claude-bg")
 TOOL = re.compile(r"[A-Z][A-Za-z]+")
 SHADOW_HARNESSES = {"claude": MODEL, "agy": re.compile(r"gemini-[a-z0-9]+(?:-[a-z0-9]+){0,6}")}
 SHADOW_NAME = re.compile(r"[a-z]{1,20}")
+# The model IDs an `agy` pool's runs may start on. AGY_CLAUDE has none yet: how `agy` names its
+# Claude models has to be read from `agy` itself first (homelab#4814), and until it is here the
+# pool takes no model, so no stage can list it.
+POOL_MODELS: Mapping[str, re.Pattern[str]] = MappingProxyType({AGY_GEMINI: SHADOW_HARNESSES["agy"]})
 
 
 def _shadows(where: str, entries: object) -> tuple[ShadowArm, ...]:
@@ -530,6 +564,57 @@ def _stage(name: str, table: dict) -> Stage:
         table.get("harness", "claude"), table.get("gateway", False),
         tuple(table.get("tools", ())), table.get("static_system_prompt", False), table.get("runs_on", PILOT),
     )
+
+
+def _pools(table: dict) -> dict[str, Pool]:
+    """[dispatcher.pools.<pool>]: the shares and the model of each `agy` pool."""
+    pools = {}
+    for name, entry in table.items():
+        where = f"dispatcher.pools.{name}"
+        if name not in AGY_POOLS:
+            raise ConfigError(f"[{where}] is not a pool with shares of its own: {', '.join(AGY_POOLS)}")
+        if type(entry) is not dict:
+            raise ConfigError(f"[{where}] must be a table")
+        _take(entry, where, {"five_hour_share": float, "seven_day_share": float, "model": str}, optional=frozenset({"model"}))
+        for share in ("five_hour_share", "seven_day_share"):
+            if not 0 < entry[share] <= 1:
+                raise ConfigError(f"[{where}] {share} is a share of the window, above 0 and at most 1.0")
+        if "model" in entry:
+            if name not in POOL_MODELS:
+                raise ConfigError(f"[{where}] takes no model yet: its model IDs in agy are not checked (homelab#4814)")
+            if not POOL_MODELS[name].fullmatch(entry["model"]):
+                raise ConfigError(f"[{where}] {entry['model']!r} is not a model ID of the pool")
+        pools[name] = Pool(entry["five_hour_share"], entry["seven_day_share"], entry.get("model"))
+    return pools
+
+
+def _stage_pools(table: dict, pools: Mapping[str, Pool], stages: Mapping[str, Stage]) -> dict[str, tuple[str, ...]]:
+    """[dispatcher.stage_pools]: the pools of a stage's runs, in the order they are tried. The
+    last is `claude`, under the gates every other stage has: a stage never waits on `agy`."""
+    found = {}
+    for name, listed in table.items():
+        where = f"[dispatcher.stage_pools] {name}"
+        if name not in stages:
+            raise ConfigError(f"{where} has no stages/{name}/stage.toml")
+        known = (*AGY_POOLS, CLAUDE_POOL)
+        if type(listed) is not list or not all(isinstance(pool, str) and pool in known for pool in listed):
+            raise ConfigError(f"{where} must be a list of pools: {', '.join(known)}")
+        if len(set(listed)) != len(listed):
+            raise ConfigError(f"{where} names a pool twice")
+        if not listed or listed[-1] != CLAUDE_POOL:
+            raise ConfigError(f"{where} must end with {CLAUDE_POOL}, which a run falls back to")
+        agy = listed[:-1]
+        if agy and name != AGY_STAGE:
+            raise ConfigError(f"{where} names {agy[0]}: only the {AGY_STAGE} stage runs in an agy pool")
+        for pool in agy:
+            if pool not in pools or pools[pool].model is None:
+                raise ConfigError(f"{where} names {pool}, which has no [dispatcher.pools.{pool}] with a model")
+        if agy and stages[name].runs_on != PILOT:
+            raise ConfigError(f"{where} names {agy[0]}: an agy run is a unit on {PILOT} only")
+        if agy and stages[name].token is None:
+            raise ConfigError(f"{where} names {agy[0]}: an agy run reads GitHub with a read-only copy of the stage's token, and it has none")
+        found[name] = tuple(listed)
+    return found
 
 
 def _chain(table: dict, repos: list[Repo]) -> Chain:
@@ -660,8 +745,10 @@ def parse(data: dict, stages: dict[str, dict]) -> Config:
             "own_seven_day_share": float,
             "usage_reading_minutes": int,
             "pilot_seats": dict,
+            "pools": dict,
+            "stage_pools": dict,
         },
-        optional=frozenset({"urgent_five_hour_share", "own_five_hour_share", "own_seven_day_share"}),
+        optional=frozenset({"urgent_five_hour_share", "own_five_hour_share", "own_seven_day_share", "pools", "stage_pools"}),
     )
     if disp["mode"] not in DISPATCHER_MODES:
         raise ConfigError(f"[dispatcher] mode must be one of: {', '.join(DISPATCHER_MODES)}")
@@ -697,6 +784,8 @@ def parse(data: dict, stages: dict[str, dict]) -> Config:
             raise ConfigError(f"[dispatcher] switched_on names {name!r}, which has no stages/{name}/stage.toml")
     if len(set(disp["switched_on"])) != len(disp["switched_on"]):
         raise ConfigError("[dispatcher] switched_on names a stage twice")
+    pools = _pools(disp.get("pools", {}))
+    stage_pools = _stage_pools(disp.get("stage_pools", {}), pools, defined)
 
     repos = []
     for entry in github["repos"]:
@@ -825,6 +914,8 @@ def parse(data: dict, stages: dict[str, dict]) -> Config:
         health_at=health_at,
         digest_at=digest_at,
         health_dry_run=health.get("dry_run", True),
+        pools=MappingProxyType(pools),
+        stage_pools=MappingProxyType(stage_pools),
     )
 
 

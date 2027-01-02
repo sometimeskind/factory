@@ -138,6 +138,23 @@ moves back still has its last runs collected. What differs:
 - **It is always removed, never parked.** A pod takes the run's directory with it, so a ticket's run
   there starts with a new session and the ticket's handoff note. The directory that an earlier run of
   the ticket parked on pilot is kept until the issue closes.
+
+**A review in an `agy` pool** (homelab#4814; the dispatcher picks the pool, and the config lists
+none yet) is a run like any other: the item's claim and seat, the stage's cap and result schema, the
+same checks and submit. Its record says its `pool`, and that says what differs:
+
+- **The harness is `agy`** (agy.py), whatever the stage names, on the pool's model, with the role's
+  `agy-settings.json`. It gets no Grafana gate, no tool gateway, no cluster and no resumed session.
+- **It writes nothing to GitHub.** `agy` runs none of the role's egress hooks, so its token only
+  reads (`__main__.py` narrows it) and its prompt says to leave the comment in `comment.md`. Once the
+  result checks, the runner checks that comment as the hooks would (`egress.verdict`), posts it with
+  `core`'s `gh`, and puts its ID in the close. A comment that is missing or fails the check is
+  released as `result-refused`, logged as `outcome=comment-refused`, and one GitHub does not take as
+  `outcome=comment-failed`. Nothing is submitted in either case.
+- **Its usage limit is its pool's.** The pool backs off until the limit resets (`_pool_limit`), and
+  the next start goes to the stage's next pool. The factory's flag and the models' back-off are left
+  alone. The end is believed as any other, once a day per item, for how the claim is released.
+- **No reading of the Claude windows** is taken for it, and nothing goes in the factory's ledger.
 """
 
 import asyncio
@@ -159,6 +176,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from . import (
+    agy,
     bg_end,
     claude_bg,
     claude_code,
@@ -174,14 +192,14 @@ from . import (
 )
 from . import usage as usage_module
 from .board import DispatcherBoard, RunBoard
-from .config import SILHOUETTE, Config, Repo, Seat
+from .config import CLAUDE_POOL, SILHOUETTE, Config, Repo, Seat
 from .dispatcher import (
     START_FAILURES_FILE,
     USAGE_LIMIT_FLAG,
     clear_start_failures,
     record_start_failure,
 )
-from .github import DEPENDENCY_AUTHORS, Merge
+from .github import DEPENDENCY_AUTHORS, GitHubError, Merge
 from .secret import Secret
 from .tokens import GitHubToken, Mint
 
@@ -258,6 +276,13 @@ USAGE_LIMIT_ENDS = "usage-limit-ends.json"
 MODEL_BACKOFF_FILE = "model-backoff.json"
 MODEL_BACKOFF = timedelta(hours=6)
 MODEL_BACKOFF_MAX = timedelta(days=8)
+# The same for an `agy` pool whose limit ended a run (homelab#4814), when neither the end nor the
+# pool's last reading says when it resets: its shorter window.
+POOL_BACKOFF = timedelta(hours=5)
+# The comment an `agy` run leaves for the runner to post, and the most of one that is posted:
+# GitHub's limit in characters, here in bytes, which also keeps it one argument of `gh`.
+COMMENT_FILE = "comment.md"
+COMMENT_MAX_BYTES = 65_536
 ROLE_FILES = ("AGENTS.md", claude_code.ROLE_SETTINGS)
 # The stages whose kit has `issue-items.json` (the board's `my_issue_items`): assess, and plan,
 # which reads what was done about its issue before it writes the issue's Order list (homelab#4078).
@@ -340,6 +365,8 @@ class Run:
     gateway_token: Secret | None = None
     # The hash the claim carried, which the item's failed starts are counted under (homelab#4154).
     input_hash: str | None = None
+    # The usage pool it starts in (homelab#4814): one of the config's AGY_POOLS runs on `agy`.
+    pool: str = CLAUDE_POOL
 
 
 class Runner(Protocol):
@@ -435,6 +462,11 @@ def on_silhouette(record: dict[str, Any]) -> bool:
     return record.get("runs_on") == SILHOUETTE
 
 
+def _pool(record: dict[str, Any]) -> str:
+    """The usage pool the record's run is in. A record from before homelab#4814 names none."""
+    return record.get("pool") or CLAUDE_POOL
+
+
 # The wrapper's call: its arguments and stdin in, its stdout out.
 Sudo = Callable[[list[str], bytes | None], bytes]
 Show = Callable[[str], UnitState]
@@ -457,6 +489,9 @@ PrAuthor = Callable[[str, int], str | None]
 PrLines = Callable[[str, int], int | None]
 # A merged PR's merge time and paths (github.pr_merge), or None when GitHub did not say.
 PrMerge = Callable[[str, int], Merge | None]
+# Posts a comment on a PR as `core` (github.post_comment), and answers its ID. Raises when GitHub
+# did not take it.
+PostComment = Callable[[str, int, str], int]
 # Told of a review whose close the board took: its record (with the item it reviewed) and its
 # run line's fields (shadow.py queues the PR for the shadow arms, #3410).
 OnReview = Callable[[dict[str, Any], dict[str, Any]], None]
@@ -877,6 +912,15 @@ def prompt(manifest: dict[str, Any]) -> str:
             else ""
         )
         + (
+            # A review in an `agy` pool (homelab#4814): agy has no egress hooks, so the runner
+            # checks the comment and posts it (`_comment`).
+            " Your GitHub token only reads, so do not post the comment, whatever your role says:"
+            " write comment.md as your role says and leave it there. The runner posts it for you"
+            " once your result checks, and fills in its number: your result's `comment` is 1."
+            if manifest.get("harness") == agy.NAME and not manifest.get("shadow")
+            else ""
+        )
+        + (
             # #3410: in agy a command that is neither allowed nor denied falls through to Ask,
             # and Ask ends the turn at once, so the run must not reach for one.
             " Read files with read_file. The only other commands you may"
@@ -1115,6 +1159,7 @@ class SystemdRunner:
         pr_author: PrAuthor = lambda repo, number: None,
         pr_lines: PrLines = lambda repo, number: None,
         pr_merge: PrMerge = lambda repo, number: None,
+        post_comment: PostComment | None = None,
         usage_probe: usage_module.Probe | None = None,
         on_review: OnReview | None = None,
         grafana_counts: Path = GRAFANA_COUNTS,
@@ -1142,6 +1187,8 @@ class SystemdRunner:
         self._pr_author = pr_author
         self._pr_lines = pr_lines
         self._pr_merge = pr_merge
+        # How an `agy` run's comment is posted. None posts none, and such a run is refused.
+        self._post_comment = post_comment
         self._cfg = cfg
         self._state_dir = state_dir
         self._records = state_dir / "runs"
@@ -1153,8 +1200,9 @@ class SystemdRunner:
         self._show = show
         self._harness = harness
         # By the name a stage's `harness` and a run's record give: `harness` is the `claude -p`
-        # one (the tests pass another), `claude-bg` the background session (#3242).
-        self._harnesses = {claude_code.NAME: harness, claude_bg.NAME: claude_bg}
+        # one (the tests pass another), `claude-bg` the background session (#3242). No stage names
+        # `agy`: a run is on it by its pool (homelab#4814).
+        self._harnesses = {claude_code.NAME: harness, claude_bg.NAME: claude_bg, agy.NAME: agy}
         self._sha = sha
         # The runs `finish` removed in this tick (a tick is one process): `release_lost`
         # leaves their claims alone, as a capped run's is listed until it expires.
@@ -1177,19 +1225,20 @@ class SystemdRunner:
         except (OSError, ValueError, KeyError, TypeError):
             return "-"
 
-    def _stage_harness(self, stage: str) -> Any:
-        return self._harnesses[self._cfg.stages[stage].harness]
+    def _stage_harness(self, stage: str, pool: str = CLAUDE_POOL) -> Any:
+        """The harness a run of the stage starts on: the stage's own, or `agy` in its pools."""
+        return self._harnesses[self._cfg.stages[stage].harness if pool == CLAUDE_POOL else agy.NAME]
 
     def _record_harness(self, record: dict[str, Any]) -> Any:
         """The harness a run started with: its end is that harness's to read, whatever its
         stage names now. A record from before #3242 names `claude`."""
         return self._harnesses.get(record.get("harness") or claude_code.NAME, self._harness)
 
-    def _role_problem(self, stage: str, role: Path) -> None:
+    def _role_problem(self, stage: str, role: Path, pool: str = CLAUDE_POOL) -> None:
         """Refuse a role its stage's harness can't run (#3242: `--bg` needs the role to keep its
         edits in its clones). At the start only: a role changed since does not hold up a
         collect."""
-        harness = self._stage_harness(stage)
+        harness = self._stage_harness(stage, pool)
         check = getattr(harness, "role_problem", None)
         if check is None:
             return
@@ -1201,11 +1250,11 @@ class SystemdRunner:
         if problem:
             raise RunnerError(f"the {stage} role can't run on {harness.NAME}: {problem}")
 
-    def _role(self, stage: str) -> Path:
+    def _role(self, stage: str, pool: str = CLAUDE_POOL) -> Path:
         """The stage's role directory (factory/roles/<stage>: one role per stage until
         stage.toml names one)."""
         role = self._definition / "roles" / stage
-        needed = ("AGENTS.md", self._stage_harness(stage).ROLE_SETTINGS)
+        needed = ("AGENTS.md", self._stage_harness(stage, pool).ROLE_SETTINGS)
         missing = [str(path) for path in (role / name for name in needed) if not path.is_file()]
         if missing:
             raise RunnerError(f"the {stage} stage has no {', '.join(missing)}")
@@ -1248,8 +1297,8 @@ class SystemdRunner:
         stage = run.item["kind"]
         if not RUN_ID.fullmatch(run.run_id) or not run.run_id.startswith(f"{stage}-"):
             raise RunnerError(f"{run.run_id} is not a run ID of the {stage} stage")
-        role = self._role(stage)
-        self._role_problem(stage, role)
+        role = self._role(stage, run.pool)
+        self._role_problem(stage, role, run.pool)
         async with self._open_board(run.run_token) as board:
             item = await board.my_item()
             # An assess or a plan run reads what was done about its issue, and never sees the board.
@@ -1295,7 +1344,9 @@ class SystemdRunner:
         with a new one; or in a directory of its own with a new session. Whether it is past its
         setup, as `start` answers."""
         stage = run.item["kind"]
-        harness = self._stage_harness(stage)
+        harness = self._stage_harness(stage, run.pool)
+        # What a run on `agy` never gets, whatever its stage has (homelab#4814).
+        in_agy = harness.NAME == agy.NAME
         home = ticket.get("home") if ticket else None
         # A continuation's arm, for the run line: the config's, or by the issue under `split`.
         arm = tickets.arm(self._cfg.continuation, ticket) if home and ticket else None
@@ -1308,19 +1359,8 @@ class SystemdRunner:
         else:
             session_id = str(uuid.uuid4())
         run_dir = f"{FACTORY_RUNS}/{home or run.run_id}"
-        role_model = own = _role_setting(role, "model")
-        if self._dependency_pr(run.item):
-            # A dependency PR's review needs far less than the role's model (#3411): the
-            # dependency model stands in for it, the fallback included.
-            own = self._cfg.stages[stage].dependency_model
-        elif self._small_pr(run.item):
-            # A code review of a small PR (#3429): the small model stands in for the role's,
-            # the fallback included. The review stage sets none since #3701: its role's own
-            # model is the one its small model was.
-            own = self._cfg.stages[stage].small_model
-        fallback = self._cfg.stages[stage].fallback_model
-        swapped = fallback is not None and fallback != own and own in self.models_backing_off(datetime.now(UTC))
-        model = fallback if swapped else own
+        role_model = _role_setting(role, "model")
+        model = self._model(run.item, role_model, run.pool)
         manifest = {
             "run_id": run.run_id,
             "item_id": run.item["id"],
@@ -1331,16 +1371,19 @@ class SystemdRunner:
             "cap_minutes": run.cap_minutes,
             "session_id": session_id,
             "harness": harness.NAME,
+            # The usage pool it spends (homelab#4814), which its end is handled by.
+            "pool": run.pool,
             "definition": self._sha,
             "clone": [] if run.github_token is None else list(run.github_token.repositories),
-            "kubectl": self._cfg.stages[stage].kubectl,
+            "kubectl": self._cfg.stages[stage].kubectl and not in_agy,
             # The model the run starts on: the role's (or, for a dependency PR's review, the
             # stage's dependency model; for another review of a PR of at most small_lines, its
-            # small model), or the stage's fallback while that one is past its limit. The run
-            # line and the usage-limit end read it.
+            # small model), or the stage's fallback while that one is past its limit; in an
+            # `agy` pool the pool's. The run line and the usage-limit end read it.
             "model": model,
-            # With `model` and `harness`, the variant the run is of (homelab#3107).
-            "effort": _role_setting(role, "effortLevel"),
+            # With `model` and `harness`, the variant the run is of (homelab#3107). agy's model
+            # names say the effort themselves.
+            "effort": "" if in_agy else _role_setting(role, "effortLevel"),
             "role_sha": role_sha(role),
         }
         if run.read_token is not None:
@@ -1372,10 +1415,10 @@ class SystemdRunner:
             # the ticket's own count, so a resumed run is told its earlier runs' points.
             manifest["ticket_points_cap"] = self._cfg.ticket_points
             manifest["ticket_points_used"] = ticket_caps.used(ticket)
-        grafana = self._cfg.stages[stage].grafana
+        grafana = self._cfg.stages[stage].grafana and not in_agy
         manifest["grafana"] = grafana
         # The tool gateway, for a stage that has it and a claim that came with its token.
-        gateway = self._cfg.stages[stage].gateway and run.gateway_token is not None
+        gateway = self._cfg.stages[stage].gateway and run.gateway_token is not None and not in_agy
         manifest["gateway"] = gateway
         in_pod = self._cfg.stages[stage].runs_on == SILHOUETTE
         grafana_mcp = GRAFANA_MCP_POD if in_pod else GRAFANA_MCP
@@ -1388,7 +1431,8 @@ class SystemdRunner:
             prompt=prompt(manifest),
             session_id=session_id or "",
             resume=resume,
-            model=None if model == role_model else model,
+            # agy reads no model from the role: it is always told its own.
+            model=None if model == role_model and not in_agy else model,
             mcp_config=f"{run_dir}/kit/mcp.json" if mcp else None,
             tools=self._cfg.stages[stage].tools,
             static_system_prompt=self._cfg.stages[stage].static_system_prompt,
@@ -1458,8 +1502,9 @@ class SystemdRunner:
             # The ticket's issue, so the run's end knows whose it is.
             whose = {} if ticket is None else {"ticket": ticket["issue"]}
             # The item a review read, for its shadow runs (#3410): they start from it once the
-            # review is closed, and the board item is closed by then.
-            reviewed = {"item": item} if self._cfg.stages[stage].shadows else {}
+            # review is closed, and the board item is closed by then. And for a run on agy, whose
+            # comment the runner posts on the item's PR (homelab#4814).
+            reviewed = {"item": item} if self._cfg.stages[stage].shadows or in_agy else {}
             release = {} if refused is None else {"release_refused": refused}
             # An alert-born or a bug-seen item's key, for the keys of the operator items it
             # writes (#3700, homelab#3983).
@@ -1661,6 +1706,34 @@ class SystemdRunner:
         merged_at = merge.merged_at.isoformat(timespec="seconds") if merge is not None else None
         return {"pr": pr, "merged_at": merged_at, "probes": probes}
 
+    def _model(self, item: dict[str, Any], role_model: str, pool: str) -> str:
+        """The model a run on the item starts on: in an `agy` pool the pool's (homelab#4814),
+        else the role's own, or what stands in for it."""
+        if pool != CLAUDE_POOL:
+            model = self._cfg.pools[pool].model
+            if model is None:
+                raise RunnerError(f"the {pool} pool has no model")
+            return model
+        stage = self._cfg.stages[item["kind"]]
+        own = role_model
+        if self._dependency_pr(item):
+            # A dependency PR's review needs far less than the role's model (#3411): the
+            # dependency model stands in for it, the fallback included.
+            own = stage.dependency_model
+        elif self._small_pr(item):
+            # A code review of a small PR (#3429): the small model stands in for the role's,
+            # the fallback included. The review stage sets none since #3701: its role's own
+            # model is the one its small model was.
+            own = stage.small_model
+        fallback = stage.fallback_model
+        swapped = fallback is not None and fallback != own and own in self.models_backing_off(datetime.now(UTC))
+        return fallback if swapped else own
+
+    def model_for(self, item: dict[str, Any], pool: str) -> str:
+        """The model a start on the item would have now, for the dispatcher's line: what `start`
+        works out again. "" when the role names none."""
+        return self._model(item, _role_setting(self._definition / "roles" / item["kind"], "model"), pool)
+
     def _dependency_pr(self, item: dict[str, Any]) -> bool:
         """Whether the item is a review of a Renovate or Dependabot PR, in a stage that names a
         model for those. A PR whose author GitHub did not give is not one: the role's model,
@@ -1764,8 +1837,11 @@ class SystemdRunner:
         in this tick the same reading. The operator's sessions move the windows too: the
         difference is the run's only when nothing else ran. With both readings the run's
         points go to the factory's own ledger (#3753, `usage.spend`), which `own-share` reads;
-        the end's alone still lowers a ledger above it (homelab#4281, `usage.capped`)."""
+        the end's alone still lowers a ledger above it (homelab#4281, `usage.capped`). A run in
+        an `agy` pool spent none of them (homelab#4814): nothing is read, and nothing counted."""
         said: dict[str, str] = {}
+        if _pool(record) != CLAUDE_POOL:
+            return said
         start: usage_module.Reading | None = None
         try:
             start = usage_module.from_json(record["usage_start"])
@@ -2047,6 +2123,69 @@ class SystemdRunner:
             _write_whole(self._state_dir / USAGE_LIMIT_FLAG, {"item_id": item_id})
         return True
 
+    def _pool_limit(self, pool: str, item_id: str, resets_at: datetime | None) -> bool:
+        """Back an `agy` pool off after a run in it ended on the usage limit (homelab#4814): until
+        the reset the end named, else the one its last reading has for the window that is used the
+        most, else for POOL_BACKOFF. A faked end only sends reviews to the stage's next pool, so
+        the pool backs off every time. Answers whether the end is believed, as `_usage_limit`
+        does and counted beside its ends: that decides how the claim is released."""
+        now = datetime.now(UTC)
+        if resets_at is None:
+            reading = usage_module.load_pool(self._state_dir, pool)
+            resets_at = None if reading is None else reading.fuller_resets()
+        until = resets_at if resets_at is not None and now < resets_at <= now + MODEL_BACKOFF_MAX else now + POOL_BACKOFF
+        usage_module.back_off(self._state_dir, pool, until, now)
+        _line(event="pool-backoff", pool=pool, until=until.isoformat(timespec="seconds"), item=item_id)
+        ends = self._usage_ends(now)
+        key = f"{pool} {item_id}"
+        if key in ends or sum(name.rpartition(" ")[0] == pool for name in ends) >= USAGE_LIMIT_DAILY_MAX:
+            return False
+        ends[key] = now.isoformat(timespec="seconds")
+        _write_whole(self._state_dir / USAGE_LIMIT_ENDS, ends)
+        return True
+
+    async def _comment(self, record: dict[str, Any]) -> tuple[int | None, str]:
+        """Post the comment an `agy` run left (homelab#4814), on the PR of the item the board
+        gave it: its ID, or None with the outcome that says why there is none. What the role's
+        hooks check before a Claude run's comment goes out is checked here. The ID is kept in the
+        record first, so a run that is handled again posts no second one."""
+        run_id = record["run_id"]
+        posted = record.get("comment_posted")
+        if type(posted) is int:
+            return posted, ""
+
+        def refused(outcome: str, why: str) -> tuple[None, str]:
+            _line(event="error", error=json.dumps(f"run {run_id}: {outcome}: {self._scrub(why, run_id)[:200]}"))
+            return None, outcome
+
+        fields = (record.get("item") or {}).get("fields") or {}
+        repo, number = fields.get("repo"), fields.get("number")
+        if not isinstance(repo, str) or type(number) is not int:
+            return refused("comment-refused", "its item names no pull request")
+        if self._post_comment is None:
+            return refused("comment-failed", "this runner has no call that posts one")
+        try:
+            left = await asyncio.to_thread(self._sudo, ["out", run_id, COMMENT_FILE], None)
+        except RunnerError as exc:
+            return refused("comment-refused", str(exc))
+        text = left.decode("utf-8", "replace").strip()
+        if not text:
+            return refused("comment-refused", f"it left no {COMMENT_FILE}")
+        if len(left) > COMMENT_MAX_BYTES or "\0" in text:
+            return refused("comment-refused", f"{COMMENT_FILE} is over {COMMENT_MAX_BYTES} bytes, or no text")
+        # Nothing it read is recorded, since agy has no hooks: it can read no log line either.
+        why = egress.verdict(text, set(), set(), prose=True)
+        if why is not None:
+            return refused("comment-refused", why)
+        try:
+            posted = await asyncio.to_thread(self._post_comment, repo, number, text)
+        except (GitHubError, OSError, subprocess.SubprocessError) as exc:
+            # The command line of a call that timed out has the comment in it: the kind is enough.
+            return refused("comment-failed", str(exc) if isinstance(exc, GitHubError) else type(exc).__name__)
+        record["comment_posted"] = posted
+        self._keep_record(record)
+        return posted, ""
+
     async def _session_from(self, harness: Any, record: dict[str, Any], fields: dict[str, Any]) -> None:
         """Read the session a capped run's harness named, if it named one. Best effort: a
         collect that fails leaves the session the run started with."""
@@ -2057,7 +2196,7 @@ class SystemdRunner:
             return
         session = harness.ending(files.get("harness.tail", b"")).session_id
         if session:
-            record["session_id"] = fields["session"] = session
+            record["session_id"] = fields["session"] = _word(session)
 
     async def _tools(self, record: dict[str, Any], harness: Any, end: claude_code.AgentEnd) -> dict[str, list[int]] | None:
         """The run's answered tool calls by tool, `[calls, failed]`: from its end, or for a
@@ -2083,6 +2222,7 @@ class SystemdRunner:
         # The variant the run started as (homelab#3107), however it ended.
         for field, key in (("model", "model"), ("effort", "effort"), ("harness_name", "harness"), ("role_sha", "role_sha")):
             fields[field] = record.get(key) or "-"
+        fields["pool"] = pool = _pool(record)
         # The unit's state first: systemd's, which nothing the run left can change.
         if state.gone:
             fields["outcome"] = "stopped"
@@ -2118,7 +2258,7 @@ class SystemdRunner:
             return fields
         end = harness.ending(files.get("harness.tail", b""))
         if getattr(harness, "SESSION_FROM_END", False) and end.session_id:
-            record["session_id"] = fields["session"] = end.session_id
+            record["session_id"] = fields["session"] = _word(end.session_id)
         fields["harness"] = _word(end.outcome + (f":{end.detail}" if end.detail else ""))
         if end.cost_usd is not None:
             fields["cost_usd"] = f"{end.cost_usd:.2f}"
@@ -2126,16 +2266,19 @@ class SystemdRunner:
         for name in claude_code.TOKENS:
             count = getattr(end, name)
             fields[name] = "-" if count is None else str(count)
-        if self._cfg.stages[record["stage"]].grafana:
+        if self._cfg.stages[record["stage"]].grafana and pool == CLAUDE_POOL:
             # calls/gated/refused through the Grafana gate, or `-` when the run made none.
             fields["grafana"] = self._grafana_line(run_id)
         tools = await self._tools(record, harness, end)
         # `-` when they could not be counted (homelab#3483).
         fields["tool_calls"] = "-" if tools is None else str(sum(calls for calls, _ in tools.values()))
         fields["tool_errors"] = "-" if tools is None else str(sum(failed for _, failed in tools.values()))
-        believed = end.outcome == "usage-limit" and self._usage_limit(
-            item_id, record.get("model") or "", self._cfg.stages[record["stage"]].fallback_model, end.resets_at
-        )
+        if pool == CLAUDE_POOL:
+            believed = end.outcome == "usage-limit" and self._usage_limit(
+                item_id, record.get("model") or "", self._cfg.stages[record["stage"]].fallback_model, end.resets_at
+            )
+        else:
+            believed = end.outcome == "usage-limit" and self._pool_limit(pool, item_id, end.resets_at)
         dead = dead_tools(tools)
         if dead and ("result.json" in files or end.outcome != "usage-limit"):
             # A run that worked blind: its result is not to be trusted, however it reads, so the
@@ -2212,6 +2355,14 @@ class SystemdRunner:
             fields["outcome"] = "token-gone"
             fields["released"] = await self._release(board, item_id, STOPPED)
             return fields
+        if pool != CLAUDE_POOL and isinstance(close, dict):
+            # The run could not post its comment itself: its close says where the runner did.
+            posted, why_not = await self._comment(record)
+            if posted is None:
+                fields["outcome"] = why_not
+                fields["released"] = await self._release(board, item_id, REFUSED)
+                return fields
+            data = {**data, "close": {**close, "comment": posted}}
         created: list[str] = []
         try:
             fields["outcome"] = await self._submit(run_id, data, created, schema, record.get("page_key"))

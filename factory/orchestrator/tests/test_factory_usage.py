@@ -1,7 +1,9 @@
 """usage.py: a reading of the subscription's usage windows (#3240)."""
 
+import copy
 import json
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 
@@ -126,14 +128,198 @@ def test_a_tick_s_probe_is_asked_once_and_says_what_it_read_and_cost():
     once = usage.once(probe, lambda **fields: lines.append(fields))
     first = once(NOW)
     assert once(NOW + timedelta(seconds=30)) is first and asked == [NOW]
-    assert lines == [{"event": "usage-probe", "w5": "31", "w7": "20", "cost_usd": "0.0004"}]
+    assert lines == [{"event": "usage-probe", "pool": "claude", "w5": "31", "w7": "20", "cost_usd": "0.0004"}]
 
 
 def test_a_tick_s_probe_without_an_answer_is_not_asked_again():
     asked, lines = [], []
     once = usage.once(lambda now: asked.append(now), lambda **fields: lines.append(fields))
     assert once(NOW) is None and once(NOW) is None and len(asked) == 1
-    assert lines == [{"event": "usage-probe", "usage": "unknown"}]
+    assert lines == [{"event": "usage-probe", "pool": "claude", "usage": "unknown"}]
+
+
+# --- the agy pools (homelab#4814) ---
+
+# The shape of `agy usage --json` as homelab#4814 describes it, with made-up numbers: the weekly
+# Gemini window is used up, which disables its 5-hour one, and the other pool's 5-hour window has
+# not started.
+AGY_SAID = json.loads((Path(__file__).parent / "fixtures" / "agy-usage-shape.json").read_text())
+AGY_CLAUDE = Reading(0.0, 0.1, None, NOW, datetime(2026, 12, 16, 9, 0, tzinfo=UTC))
+AGY_GEMINI = Reading(None, 1.0, None, NOW, datetime(2026, 12, 14, 4, 40, tzinfo=UTC))
+
+
+def agy_said(change=lambda said: None):
+    said = copy.deepcopy(AGY_SAID)
+    change(said)
+    return json.dumps(said).encode()
+
+
+def buckets(said, pool=0):
+    return said["command"]["data"]["groups"][pool]["buckets"]
+
+
+def test_each_agy_pool_has_a_reading_of_its_own():
+    assert usage.parse_agy(agy_said(), NOW) == {"agy-claude": AGY_CLAUDE, "agy-gemini": AGY_GEMINI}
+
+
+def test_a_disabled_window_holds_nothing_and_the_pool_is_held_by_the_other():
+    gemini = usage.parse_agy(agy_said(), NOW)["agy-gemini"]
+    assert gemini.five_hour is None and gemini.over(0.85, 0.85) and not gemini.over(0.85, 1.01)
+    assert usage.points(gemini) == {"w5": "-", "w7": "100"}
+    # It is the weekly window's reset that the pool waits for.
+    assert gemini.fuller_resets() == AGY_GEMINI.seven_day_resets
+
+    def weekly_off(said):
+        buckets(said)[0] = {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 1, "disabled": True}
+        buckets(said)[1] = {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.5, "reset_time": RESETS.isoformat()}
+
+    gemini = usage.parse_agy(agy_said(weekly_off), NOW)["agy-gemini"]
+    assert gemini == Reading(0.5, None, RESETS, NOW, None) and gemini.over(0.5, 0.1) and not gemini.over(0.6, 0.1)
+    assert gemini.fuller_resets() == RESETS
+
+
+def test_a_window_that_has_not_started_has_no_reset_time():
+    claude = usage.parse_agy(agy_said(), NOW)["agy-claude"]
+    assert claude.five_hour == 0.0 and claude.five_hour_resets is None
+    # So it does not read as one that started again since.
+    assert claude.fresh(NOW + timedelta(minutes=9), timedelta(minutes=10))
+
+
+def test_a_group_is_known_by_its_buckets_ids_and_not_by_its_name():
+    def renamed(said):
+        groups = said["command"]["data"]["groups"]
+        groups.reverse()
+        for group in groups:
+            group["name"] = "Something else"
+            group["limits"] = group.pop("buckets")
+
+    assert usage.parse_agy(agy_said(renamed), NOW) == {"agy-claude": AGY_CLAUDE, "agy-gemini": AGY_GEMINI}
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda b: b[0].update(window="5h"),
+        lambda b: b[0].update(remaining_fraction="none"),
+        lambda b: b[0].update(remaining_fraction=True),
+        lambda b: b[0].update(remaining_fraction=1.2),
+        lambda b: b[0].pop("remaining_fraction"),
+        lambda b: b[0].update(reset_time="soon"),
+        lambda b: b[0].update(reset_time="2026-12-14T04:40:00"),
+        lambda b: b[0].update(reset_time=1765687200),
+        lambda b: b[1].update(disabled="yes"),
+        lambda b: b.pop(0),
+        lambda b: b.append(dict(b[0])),
+        lambda b: b.append({"id": "gemini-monthly", "window": "monthly", "remaining_fraction": 0.1}),
+        lambda b: b[0].update(disabled=True),
+        lambda b: b.clear(),
+    ],
+    ids=["window", "text", "bool", "above-one", "no-fraction", "no-time", "no-zone", "a-number", "disabled-text", "one-window", "twice", "unknown-bucket",
+         "both-disabled", "empty"],
+)
+def test_a_pool_of_another_shape_has_no_reading_and_the_other_keeps_its_own(change):
+    assert usage.parse_agy(agy_said(lambda said: change(buckets(said))), NOW) == {"agy-claude": AGY_CLAUDE, "agy-gemini": None}
+
+
+def test_a_pool_that_is_missing_or_there_twice_has_no_reading():
+    gone = agy_said(lambda said: said["command"]["data"]["groups"].pop(0))
+    assert usage.parse_agy(gone, NOW) == {"agy-claude": AGY_CLAUDE, "agy-gemini": None}
+    twice = agy_said(lambda said: said["command"]["data"]["groups"].append(said["command"]["data"]["groups"][0]))
+    assert usage.parse_agy(twice, NOW) == {"agy-claude": AGY_CLAUDE, "agy-gemini": None}
+
+
+@pytest.mark.parametrize(
+    "said",
+    [
+        b"",
+        b"not json",
+        b"\xff\xfe",
+        b"null",
+        b"[]",
+        agy_said()[:-20],
+        agy_said(lambda said: said.update(status="ERROR")),
+        agy_said(lambda said: said.pop("status")),
+        agy_said(lambda said: said.pop("command")),
+        agy_said(lambda said: said["command"]["data"].update(groups={"a": 1})),
+        agy_said(lambda said: said["command"]["data"].update(groups=[None, "x", []])),
+    ],
+)
+def test_an_answer_that_is_not_one_has_no_reading_of_either_pool(said):
+    assert usage.parse_agy(said, NOW) == {"agy-claude": None, "agy-gemini": None}
+
+
+def test_the_agy_probe_is_the_wrapper_s_other_verb(monkeypatch):
+    seen = {}
+
+    def run(argv, **kwargs):
+        seen.update(kwargs, argv=argv)
+        return usage.subprocess.CompletedProcess(argv, 0, agy_said())
+
+    monkeypatch.setattr(usage.subprocess, "run", run)
+    assert usage.probe_agy(NOW) == {"agy-claude": AGY_CLAUDE, "agy-gemini": AGY_GEMINI}
+    assert seen["argv"] == ("sudo", "-n", "/usr/local/libexec/factory/factory-run", "probe-agy")
+    assert seen["stdin"] is usage.subprocess.DEVNULL and seen["timeout"] == usage.PROBE_SECONDS
+
+
+@pytest.mark.parametrize("error", [FileNotFoundError("sudo"), usage.subprocess.TimeoutExpired("sudo", 15)])
+def test_an_agy_probe_that_fails_or_runs_out_of_time_has_no_reading(monkeypatch, error):
+    def run(argv, **kwargs):
+        raise error
+
+    monkeypatch.setattr(usage.subprocess, "run", run)
+    assert usage.probe_agy(NOW) == {"agy-claude": None, "agy-gemini": None}
+
+
+def test_a_tick_s_agy_probe_is_asked_once_with_a_line_for_each_pool():
+    asked, lines = [], []
+
+    def probe(now):
+        asked.append(now)
+        return {"agy-claude": None, "agy-gemini": AGY_GEMINI}
+
+    once = usage.once_agy(probe, lambda **fields: lines.append(fields))
+    assert once(NOW) is once(NOW + timedelta(seconds=30)) and asked == [NOW]
+    assert lines == [
+        {"event": "usage-probe", "pool": "agy-claude", "usage": "unknown"},
+        {"event": "usage-probe", "pool": "agy-gemini", "w5": "-", "w7": "100"},
+    ]
+
+
+def test_each_agy_pool_s_reading_is_kept_beside_the_claude_one_and_believed_for_as_long(tmp_path):
+    ten = timedelta(minutes=10)
+    assert usage.fresh_pools(tmp_path, NOW, ten) == {}
+    usage.store(tmp_path / "usage.json", Reading(0.4, 0.3, None, NOW))
+    for pool, reading in {"agy-claude": AGY_CLAUDE, "agy-gemini": AGY_GEMINI}.items():
+        usage.store(tmp_path / usage.POOL_READING_FILES[pool], reading)
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["usage-agy-claude.json", "usage-agy-gemini.json", "usage.json"]
+    assert usage.fresh_pools(tmp_path, NOW + timedelta(minutes=9), ten) == {"agy-claude": AGY_CLAUDE, "agy-gemini": AGY_GEMINI}
+    assert usage.fresh_pools(tmp_path, NOW + ten, ten) == {}
+
+
+@pytest.mark.parametrize(
+    "text", ["", "[]", '{"five_hour": null, "seven_day": null, "five_hour_resets": null, "at": "2026-11-29T12:00:00+00:00"}',
+             '{"five_hour": 0.1, "seven_day": 0.1, "five_hour_resets": null, "at": "2026-11-29T12:00:00"}'],
+)
+def test_an_agy_pool_s_stored_reading_that_does_not_parse_is_none(tmp_path, text):
+    (tmp_path / "usage-agy-gemini.json").write_text(text)
+    assert usage.fresh_pools(tmp_path, NOW, timedelta(minutes=10)) == {}
+
+
+def test_the_claude_reading_never_lacks_a_window(tmp_path):
+    usage.store(tmp_path / "usage.json", Reading(None, 0.3, None, NOW))
+    with pytest.raises(usage.Unreadable):
+        usage.load(tmp_path / "usage.json")
+
+
+def test_a_pool_backs_off_until_its_time_and_the_others_keep_theirs(tmp_path):
+    assert usage.backing_off(tmp_path, NOW) == {}
+    usage.back_off(tmp_path, "agy-gemini", RESETS, NOW)
+    usage.back_off(tmp_path, "agy-claude", NOW + timedelta(hours=1), NOW)
+    assert usage.backing_off(tmp_path, NOW) == {"agy-claude": NOW + timedelta(hours=1), "agy-gemini": RESETS}
+    assert usage.backing_off(tmp_path, NOW + timedelta(hours=1)) == {"agy-gemini": RESETS}
+    for text in ("", "[]", '{"agy-gemini": 5}', '{"agy-gemini": "2026-11-29T14:00:00"}'):
+        (tmp_path / usage.POOL_BACKOFF_FILE).write_text(text)
+        assert usage.backing_off(tmp_path, NOW) == {}
 
 
 # --- the factory's own points (#3753) ---

@@ -1,9 +1,10 @@
 """Reads issue and PR facts from GitHub through pilot's `gh` (the App's token; no credential here),
-and writes five things there: the verdict, a commit status (`write_verdict`, for verdicts.py),
+and writes six things there: the verdict, a commit status (`write_verdict`, for verdicts.py),
 the operator's review request on a PR that gets a `pr-approve` item (`request_review`, for
 pull_requests.py), a re-run of a failed workflow run's failed jobs (`rerun_failed_jobs`, for
 pull_requests.py, #3416: the App needs actions: write), Renovate's rebase asked for on its
-red PR (`ask_rebase`, for pull_requests.py, #3539: pull requests write), and a
+red PR (`ask_rebase`, for pull_requests.py, #3539: pull requests write), the comment of a
+review run that can't post its own (`post_comment`, for runner.py, homelab#4814), and a
 merge (`merge`, for merge.py, which reads the one PR again first: `pull_request`).
 
 A full read of a repo is one GraphQL query a page, which costs rate-limit points. So between
@@ -529,6 +530,23 @@ def pr_lines(repo: str, number: int, run: Run = _run) -> int | None:
     if any(type(count) is not int or count < 0 for count in (additions, deletions)):
         return None
     return additions + deletions
+
+
+def post_comment(repo: str, number: int, text: str, run: Run = _run) -> int:
+    """Comment on a pull request as whoever `gh` is (on pilot the App), and answer the comment's
+    ID: what the runner does for a review run that can't post its own (homelab#4814). Raises
+    with GitHub's message when it was not taken. `-f` sends the text as it is, whatever it
+    starts with."""
+    done = run(["api", "-X", "POST", f"repos/{repo}/issues/{number}/comments", "-f", f"body={text}"])
+    if done.returncode != 0:
+        raise GitHubError(f"{repo}#{number} comment: {done.stderr.strip()[:200]}")
+    try:
+        posted = json.loads(done.stdout)["id"]
+    except (ValueError, KeyError, TypeError) as exc:
+        raise GitHubError(f"{repo}#{number} comment: no ID in the answer") from exc
+    if type(posted) is not int:
+        raise GitHubError(f"{repo}#{number} comment: no ID in the answer")
+    return posted
 
 
 @dataclass(frozen=True)

@@ -105,6 +105,7 @@ from .github import (
     issue_files,
     issue_text,
     kit_issue_files,
+    post_comment,
     pr_author,
     pr_branch,
     pr_lines,
@@ -133,7 +134,7 @@ from .runner import (
     show_unit,
     sudo_wrapper,
 )
-from .shadow import IDLE_GATES, ShadowRunner
+from .shadow import IDLE_GATES, READ_ONLY, ShadowRunner
 
 
 @dataclass(frozen=True)
@@ -156,6 +157,12 @@ class Starter:
     # the board's status (homelab#4121). None: the status lists no seats. An answer of None is a
     # run whose counts nothing reads, one on silhouette (homelab#4677): its seat is left out.
     progress: Callable[[str], bytes | None] | None = None
+    # How a new reading of the `agy` pools is taken (homelab#4814). None: none is, and a review
+    # starts in one only on a stored reading that is still fresh.
+    agy_probe: usage.AgyProbe | None = None
+    # The model a start on the item would have in a pool, for the `event=dispatch` line. None:
+    # the line names none.
+    model_for: Callable[[dict, str], str] | None = None
 
 
 # The board's rules for the tick's status (factory-board kinds.py `TickStatus`, homelab#4121):
@@ -254,9 +261,15 @@ async def _start(
             starts = starts.with_name(dispatcher.DEPLOY_CHECK_STARTS_FILE)
         dispatcher.record_start(starts, now)
         step = "mint"
-        github_token = tokens.mint(cfg.stages[item["kind"]], item, cfg, starter.mint)
+        stage = cfg.stages[item["kind"]]
+        if decision.pool != config_module.CLAUDE_POOL:
+            # agy runs none of the role's egress hooks, so its run can only read GitHub, and the
+            # runner posts its comment (homelab#4814). The config refuses a stage with no token.
+            assert stage.token is not None
+            stage = dataclasses.replace(stage, token=config_module.TokenSpec(stage.token.repos, READ_ONLY))
+        github_token = tokens.mint(stage, item, cfg, starter.mint)
         # A repo the run only reads, with a token of its own (homelab#4306).
-        read_token = tokens.mint_read(cfg.stages[item["kind"]], item, cfg, starter.mint)
+        read_token = tokens.mint_read(stage, item, cfg, starter.mint)
         step = "decision"
         answered = await decisions(item) if decisions is not None and item["kind"] == "review" else None
         step = "operator-done"
@@ -267,7 +280,7 @@ async def _start(
             Run(
                 item, run_id, claim.token, seat, github_token, decision.cap_minutes, reading, named,
                 decision=answered, read_token=read_token, gateway_token=claim.gateway_token,
-                input_hash=decision.input_hash, operator_done=done,
+                input_hash=decision.input_hash, operator_done=done, pool=decision.pool,
             )
         )
     except Exception as exc:  # noqa: BLE001 - every failure after the claim releases it
@@ -317,6 +330,32 @@ async def _with_reading(gates: dispatcher.Gates, starter: Starter, now: datetime
         # caught, it ended the dispatch with no `event=dispatch` line and no merges (#3248).
         _line(event="error", error=json.dumps(f"dispatcher: usage.json not written: {str(exc)[:120]}"))
     return _with_own(dataclasses.replace(gates, usage=reading), starter, reading, now)
+
+
+async def _with_pools(gates: dispatcher.Gates, starter: Starter, now: datetime) -> dispatcher.Gates:
+    """The gates with a reading of the `agy` pools taken in this tick (homelab#4814), and stored.
+    A pool the probe says nothing of keeps what the gates had of it."""
+    assert starter.agy_probe is not None
+    said = await asyncio.to_thread(starter.agy_probe, now)
+    read = {pool: reading for pool, reading in said.items() if reading is not None}
+    for pool, reading in read.items():
+        try:
+            usage.store(starter.starts_path.parent / usage.POOL_READING_FILES[pool], reading)
+        except OSError as exc:
+            # Still this tick's, as the Claude reading is.
+            _line(event="error", error=json.dumps(f"dispatcher: {usage.POOL_READING_FILES[pool]} not written: {str(exc)[:120]}"))
+    return dataclasses.replace(gates, pool_usage={**gates.pool_usage, **read})
+
+
+async def _named_model(starter: Starter, item: dict, pool: str) -> str:
+    """The model the start will have, for the `event=dispatch` line: `-` when it can't be said,
+    which never stops the start."""
+    assert starter.model_for is not None
+    try:
+        return await asyncio.to_thread(starter.model_for, item, pool) or "-"
+    except Exception as exc:  # noqa: BLE001 - the line is a log, and the start works it out again
+        _line(event="error", error=json.dumps(f"dispatcher: the model of {item['id']} not read: {type(exc).__name__}: {str(exc)[:120]}"))
+        return "-"
 
 
 def _with_own(gates: dispatcher.Gates, starter: Starter, reading: usage.Reading, now: datetime) -> dispatcher.Gates:
@@ -530,6 +569,9 @@ async def dispatch(
                         gates = dataclasses.replace(gates, usage_backoff=True)
                 except dispatcher.Unreadable:
                     gates = dataclasses.replace(gates, unreadable=(*gates.unreadable, "usage-backoff"))
+            if starter is not None and dispatcher.lists_agy(cfg):
+                # And one in an `agy` pool on that pool's limit (homelab#4814).
+                gates = dataclasses.replace(gates, pools_backing_off=frozenset(usage.backing_off(starter.starts_path.parent, now)))
             if starter is not None and "own-share" not in gates.unreadable:
                 # The runs collected just now added their points to the factory's own ledger
                 # (#3753) after the gates were read: read it again, as the back-off.
@@ -567,8 +609,14 @@ async def dispatch(
                 )
 
             decision = decided(gates)
+            if run_mode and starter is not None and starter.agy_probe is not None and dispatcher.pools_to_read(decision, gates, cfg):
+                # A review that an `agy` pool might take, and nothing fresh is known of it
+                # (homelab#4814): the tick's one reading of both, and the decision again.
+                gates = await _with_pools(gates, starter, now)
+                decision = decided(gates)
             if run_mode and starter is not None and starter.usage_path is not None:
-                if decision.does == "start":
+                # A start in an `agy` pool spends nothing of the windows read here.
+                if decision.does == "start" and decision.pool == config_module.CLAUDE_POOL:
                     # A real start: the tick's own reading of the windows, and the decision again.
                     gates = await _with_reading(gates, starter, now)
                     decision = decided(gates)
@@ -589,10 +637,14 @@ async def dispatch(
             elif decision.urgent_share:
                 # An urgent start past five_hour_share (#3453): the points it passed at.
                 said |= usage.points(gates.usage)
+            if run_mode and decision.does == "start" and decision.item is not None and starter is not None and starter.model_for is not None:
+                said["model"] = await _named_model(starter, decision.item, decision.pool)
             _line(event="dispatch", mode=cfg.dispatcher_mode, **said)
             status = finished
             if run_mode and decision.does == "start":
-                status |= await _start(cfg, board, decision, starter, now, gates.usage, alongside, decisions, dones)
+                # The Claude windows before the start, for a run that spends them.
+                reading = gates.usage if decision.pool == config_module.CLAUDE_POOL else None
+                status |= await _start(cfg, board, decision, starter, now, reading, alongside, decisions, dones)
             # The board's view of this pass for the overview page (homelab#4121), after the
             # start so it never holds one up. Neither a seat's call nor the report changes
             # `status`: the status is a view, never something the tick waits on.
@@ -1086,9 +1138,11 @@ async def _main(args: argparse.Namespace) -> int:
         issue_files=lambda item: _kit_issues(cfg, item),
         issue_closed=issue_closed,
         pr_branch=pr_branch,
-        pr_author=pr_author,
-        pr_lines=pr_lines,
+        # Asked once a tick for a PR: the dispatch line's model and the start both need them.
+        pr_author=functools.cache(pr_author),
+        pr_lines=functools.cache(pr_lines),
         pr_merge=pr_merge,
+        post_comment=post_comment,
         usage_probe=probe,
         on_review=shadows.queue,
         # The stage's result schema for a run's kit (homelab#4166), with the dispatcher's
@@ -1108,6 +1162,8 @@ async def _main(args: argparse.Namespace) -> int:
         usage_probe=probe,
         shadows=shadows if shadows.arms else None,
         progress=lambda run_id: None if runner.is_on_silhouette(run_id) else sudo_wrapper(["progress", run_id], None),
+        agy_probe=usage.once_agy(usage.probe_agy, _line),
+        model_for=runner.model_for,
     )
     async with board:
         return await tick(cfg, github, board, now, seen_path, dispatcher_board=queue, gates=gates, starter=starter)

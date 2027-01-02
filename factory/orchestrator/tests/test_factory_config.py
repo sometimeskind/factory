@@ -461,6 +461,77 @@ def test_the_own_shares_are_optional():
     assert (cfg.own_five_hour_share, cfg.own_seven_day_share) == (None, None)
 
 
+def test_the_committed_definition_starts_no_run_in_an_agy_pool():
+    # homelab#4814: routing ships switched off. Turning it on is a change of its own.
+    cfg = config.load()
+    assert all(cfg.pools_of(stage) == ("claude",) for stage in cfg.stages)
+    assert cfg.pools == {"agy-claude": config.Pool(0.85, 0.85), "agy-gemini": config.Pool(0.85, 0.85, "gemini-4-neon-high")}
+
+
+def pooled(**stage_pools):
+    data = raw()
+    data["dispatcher"]["stage_pools"] = stage_pools
+    return data
+
+
+def test_review_may_list_an_agy_pool_before_claude():
+    cfg = parse(pooled(review=["agy-gemini", "claude"]))
+    assert cfg.pools_of("review") == ("agy-gemini", "claude") and cfg.pools_of("work") == ("claude",)
+    data = raw()
+    del data["dispatcher"]["stage_pools"], data["dispatcher"]["pools"]
+    assert parse(data).pools_of("review") == ("claude",) and parse(data).pools == {}
+
+
+@pytest.mark.parametrize("stage", sorted(set(raw_stages()) - {"review"}))
+def test_no_other_stage_may_list_an_agy_pool(stage):
+    assert parse(pooled(**{stage: ["claude"]})).pools_of(stage) == ("claude",)
+    with pytest.raises(config.ConfigError, match="only the review stage"):
+        parse(pooled(**{stage: ["agy-gemini", "claude"]}))
+
+
+@pytest.mark.parametrize(
+    ("listed", "says"),
+    [
+        ([], "must end with claude"),
+        (["agy-gemini"], "must end with claude"),
+        (["claude", "agy-gemini"], "must end with claude"),
+        (["agy-gemini", "agy-gemini", "claude"], "twice"),
+        (["gemini", "claude"], "a list of pools"),
+        ("claude", "a list of pools"),
+        # Its model ID in agy is not checked yet.
+        (["agy-claude", "claude"], "a model"),
+    ],
+)
+def test_wrong_pools_of_a_stage_are_refused(listed, says):
+    with pytest.raises(config.ConfigError, match=says):
+        parse(pooled(review=listed))
+
+
+def test_pools_of_a_stage_that_is_not_defined_are_refused():
+    with pytest.raises(config.ConfigError, match="stage.toml"):
+        parse(pooled(retro=["claude"]))
+
+
+@pytest.mark.parametrize(
+    ("change", "says"),
+    [
+        (lambda pools: pools["agy-gemini"].pop("five_hour_share"), "five_hour_share"),
+        (lambda pools: pools["agy-gemini"].update(seven_day_share=0.0), "above 0"),
+        (lambda pools: pools["agy-claude"].update(five_hour_share=1.5), "above 0"),
+        (lambda pools: pools["agy-gemini"].update(model="claude-opus-5-5"), "not a model ID"),
+        (lambda pools: pools["agy-claude"].update(model="claude-opus-5-5"), "takes no model yet"),
+        (lambda pools: pools["agy-gemini"].update(shares=1), "shares"),
+        (lambda pools: pools.update(claude={"five_hour_share": 0.5, "seven_day_share": 0.5}), "not a pool"),
+        (lambda pools: pools.update({"agy-gemini": 0.5}), "must be a table"),
+    ],
+)
+def test_wrong_shares_of_a_pool_are_refused(change, says):
+    data = raw()
+    change(data["dispatcher"]["pools"])
+    with pytest.raises(config.ConfigError, match=says):
+        parse(data)
+
+
 def test_the_committed_definition_runs_both_continuation_arms_side_by_side():
     # homelab#3693: `split` until each arm has its runs for the comparison.
     assert config.load().continuation == "split"
