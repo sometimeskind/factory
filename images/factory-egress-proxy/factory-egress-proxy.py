@@ -17,6 +17,9 @@ listed host can't be reached by its address: `CONNECT 140.82.112.3:443` is refus
 leading `*.` label is the only wildcard, and it matches one or more labels in front of the
 rest, never the rest alone.
 
+A name's IPv4 addresses are tried before its IPv6 ones, each for at most CONNECT_TIMEOUT: a host
+with no way out over IPv6 (silhouette, #4838) would otherwise wait that long first.
+
 One process serves every run of its stage. A run names itself by the username of the proxy
 credentials (`Proxy-Authorization: Basic`, from a proxy URL `http://<run ID>:<placeholder>@...`);
 the password is ignored. A request without a run ID there is decided by the same allowlist and
@@ -325,6 +328,20 @@ def _read_head(conn: socket.socket) -> tuple[bytes, bytes] | None:
     return head, rest
 
 
+def _connect(host: str, port: int) -> socket.socket:
+    """A connection to the first address of `host` that answers, its IPv4 ones before the others
+    and otherwise in the resolver's order, each tried for at most CONNECT_TIMEOUT. When none
+    answers, the error of the last one."""
+    found = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    error = OSError("the name has no address")
+    for *_, address in sorted(found, key=lambda info: info[0] != socket.AF_INET):
+        try:
+            return socket.create_connection(address[:2], timeout=CONNECT_TIMEOUT)
+        except OSError as exc:
+            error = exc
+    raise error
+
+
 def _relay(a: socket.socket, b: socket.socket) -> None:
     a.settimeout(None)
     b.settimeout(None)
@@ -408,7 +425,7 @@ class Handler(socketserver.BaseRequestHandler):
             self._refuse(403, "Forbidden", f"{dest} is not on this stage's allowlist", "unlisted", dest)
             return
         try:
-            upstream = socket.create_connection((host, port), timeout=CONNECT_TIMEOUT)
+            upstream = _connect(host, port)
         except OSError as exc:
             self.server.stats.record(self.run, "failed")
             self.server.log(
