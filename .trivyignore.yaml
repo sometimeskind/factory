@@ -73,18 +73,15 @@ vulnerabilities:
   - {id: CVE-2026-97050, paths: *buildx, statement: *docker-unused, expired_at: 2027-04-01}
   - {id: CVE-2026-97053, paths: *buildx, statement: *docker-unused, expired_at: 2027-04-01}
 
-  # factory-run: kubectl 1.36.7. For two weeks only, until it is bumped.
-  - id: CVE-2026-39821
+  # factory-run: kubectl 1.37.4, the newest patch on 2027-01-02. For two weeks only, until the next one.
+  - id: CVE-2026-97044
     paths: &kubectl [usr/local/bin/kubectl]
     statement: &kubectl-bump >-
-      Waits for a bump of KUBECTL_VERSION in images/factory-run/Containerfile to a release built
-      with Go 1.26.12 or later and the fixed golang.org/x modules (sometimeskind/homelab#4887).
-      Until then no run uses this image: no stage has runs_on = "silhouette".
-    expired_at: 2027-01-15
-  - {id: CVE-2026-56851, paths: *kubectl, statement: *kubectl-bump, expired_at: 2027-01-15}
-  - {id: CVE-2026-78661, paths: *kubectl, statement: *kubectl-bump, expired_at: 2027-01-15}
-  - {id: CVE-2026-78669, paths: *kubectl, statement: *kubectl-bump, expired_at: 2027-01-15}
-  - {id: CVE-2026-97044, paths: *kubectl, statement: *kubectl-bump, expired_at: 2027-01-15}
-  - {id: CVE-2026-97048, paths: *kubectl, statement: *kubectl-bump, expired_at: 2027-01-15}
-  - {id: CVE-2026-97049, paths: *kubectl, statement: *kubectl-bump, expired_at: 2027-01-15}
-  - {id: CVE-2026-97053, paths: *kubectl, statement: *kubectl-bump, expired_at: 2027-01-15}
+      Waits for the first kubectl 1.36 or 1.37 patch built with Go 1.26.12 or later and
+      golang.org/x/net 0.64.0 or later: 1.36.8 and 1.37.4, the newest on 2027-01-02, are built with
+      Go 1.26.11 (sometimeskind/homelab#4926). Until then no run uses this image: no stage has
+      runs_on = "silhouette".
+    expired_at: 2027-01-16
+  - {id: CVE-2026-97048, paths: *kubectl, statement: *kubectl-bump, expired_at: 2027-01-16}
+  - {id: CVE-2026-97049, paths: *kubectl, statement: *kubectl-bump, expired_at: 2027-01-16}
+  - {id: CVE-2026-97053, paths: *kubectl, statement: *kubectl-bump, expired_at: 2027-01-16}
