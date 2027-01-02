@@ -71,3 +71,12 @@ patches:
           memory: 32Mi
         limits:
           memory: 128Mi
+# Upstream sets no timeout, and on Kubernetes' default of 1 s a slow answer now and then became a
+# Warning event (homelab#4906).
+- target:
+    kind: Deployment
+    name: local-path-provisioner
+  patch: |-
+    - op: add
+      path: /spec/template/spec/containers/0/readinessProbe/timeoutSeconds
+      value: 5
