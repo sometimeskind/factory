@@ -91,6 +91,8 @@ jobs:
             type=raw,value=latest,enable=${{ github.ref == 'refs/heads/trunk' }}
             type=sha,format=short
 
+      # No cache from earlier runs: an old layer would keep old Ubuntu packages, while the
+      # vulnerability scan above, which builds from scratch, is green on newer ones (homelab#4911).
       - name: Build image
         id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -100,8 +102,6 @@ jobs:
           load: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
 
       # What Validate counts on, checked before anything is published: a non-root user that may
       # write /usr/local/bin, the tools, the tool-cache link, and Postgres with its cube extension
@@ -124,6 +124,7 @@ jobs:
             test -f /usr/share/postgresql/*/extension/cube.control
           '
 
+      # The same build again, from this job's own builder, so what is pushed is what was checked.
       # With push and no load, its digest is the one the registry serves and homelab pins. The
       # build step's above is not.
       - name: Push image
@@ -136,7 +137,6 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
 
   # Signed provenance for the pushed image: which commit and workflow run built the digest
   # (homelab#3152). A job of its own, so no pull request run and no build step holds id-token, and a

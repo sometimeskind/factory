@@ -101,6 +101,8 @@ jobs:
             type=raw,value=latest,enable=${{ github.ref == 'refs/heads/trunk' }}
             type=sha,format=short
 
+      # No cache from earlier runs: an old layer would keep old Debian packages, while the
+      # vulnerability scan above, which builds from scratch, is green on newer ones (homelab#4911).
       - name: Build image
         id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -110,8 +112,6 @@ jobs:
           load: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=${{ matrix.image }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.image }}
 
       # Before anything is published. As a pod runs it: no root, no capability, a read-only root
       # filesystem and an empty home.
@@ -151,6 +151,7 @@ jobs:
           test "$(connect https://github.com/)" = 200
           test "$(connect https://example.com/)" = 403
 
+      # The same build again, from this job's own builder, so what is pushed is what was checked.
       - name: Push image
         if: github.event_name == 'push' && github.ref == 'refs/heads/trunk'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -160,4 +161,3 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=${{ matrix.image }}
