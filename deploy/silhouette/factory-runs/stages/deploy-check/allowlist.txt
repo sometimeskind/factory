@@ -20,8 +20,11 @@ api.github.com:443
 *.blob.core.windows.net:443
 
 # The cluster's API server (talos/cluster.tf, cluster_endpoint), for the run's
-# read-only kubectl.
+# read-only kubectl: by its IPv6 address for a run on pilot, whose kubeconfig names that
+# one, and by its IPv4 address for a run that is a pod on silhouette, where the pod
+# network is IPv4 only (#4838).
 [fd00:0:0:11::32]:6443
+192.168.11.32:6443
 # silhouette's API server (#4354), for the same on the factory host: the server in the
 # kubeconfig scripts/agent-kubeconfig.sh silhouette-factory-agent mints.
 192.168.11.35:6443

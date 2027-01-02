@@ -107,6 +107,12 @@ def test_a_stage_that_reads_the_cluster_reaches_its_api_server(stage):
     assert "[fd00:0:0:11::32]:6443" in list_of(stage).splitlines()
 
 
+@pytest.mark.parametrize("server", ["192.168.11.32:6443", "[fd00:0:0:11::32]:6443"])
+def test_a_deploy_check_run_reaches_the_home_api_server_by_either_address(server):
+    """homelab#4919: a deploy-check pod's kubeconfig names the IPv4 address, pilot's the IPv6 one."""
+    assert server in list_of("deploy-check").splitlines()
+
+
 def test_there_is_no_proxy_without_a_list(rendered):
     want = {f"egress-proxy-{stage}" for stage in LISTED}
     assert set(of_kind(rendered, "Deployment")) == set(of_kind(rendered, "Service")) == want

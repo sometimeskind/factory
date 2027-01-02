@@ -151,8 +151,10 @@ run's pod to it. **No run starts here yet** (homelab#3913).
   are copies of homelab's `ucore/factory/allowlists/<stage>.txt`, which the dev box uses: a change
   is made there first, then here. A changed list rolls that stage's proxy, which ends its open
   connections.
-- **The home cluster's API server**, which some lists name by its IPv6 address, takes a proxy that has
-  an IPv6 address itself. A node built with IPv4 only gets there
+- **The home cluster's API server** is on the deploy-check list by both its addresses. A deploy-check
+  pod uses the IPv4 one, `192.168.11.32:6443`, so its proxy needs no IPv6 (homelab#4919). The other
+  lists that name the server have its IPv6 address alone, which takes a proxy that has an IPv6 address
+  itself. A node built with IPv4 only gets there
   [in a window](../../infra/silhouette/README.md#giving-a-running-node-ipv6), which restarts the proxies.
 - **To settle before the first stage runs here** (homelab#3913): a proxy with both families may try a
   name's IPv6 address first, and the router blocks silhouette from the IPv6 address of the home's
