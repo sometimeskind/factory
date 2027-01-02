@@ -19,9 +19,10 @@ on:
       - images/homelab-ci/**
       - .github/workflows/homelab-ci-image.yml
 
+# A run on trunk is left to finish: its image may be published and not yet attested.
 concurrency:
   group: homelab-ci-image-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
