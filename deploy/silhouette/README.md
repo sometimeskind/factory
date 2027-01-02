@@ -156,10 +156,10 @@ run's pod to it. **No run starts here yet** (homelab#3913).
   lists that name the server have its IPv6 address alone, which takes a proxy that has an IPv6 address
   itself. A node built with IPv4 only gets there
   [in a window](../../infra/silhouette/README.md#giving-a-running-node-ipv6), which restarts the proxies.
-- **To settle before the first stage runs here** (homelab#3913): a proxy with both families may try a
-  name's IPv6 address first, and the router blocks silhouette from the IPv6 address of the home's
-  private gateway. `gateway.prins.id`, on most lists, could then wait out the proxy's 10 s limit
-  before the IPv4 address is tried. Not tried yet.
+- **The proxy tries a name's IPv4 addresses first**, then its IPv6 ones, each for at most 10 s
+  (homelab#4919). The router blocks silhouette from the IPv6 address of the home's private gateway, so
+  a proxy with both families that began with IPv6 would wait out those 10 s on each connection to
+  `gateway.prins.id`, which is on most lists.
 - **The Services stay IPv4 only**, at the addresses above. The policies go by labels, names and
   entities and hold no address range, so they cover both families.
 - **A new stage** gets a directory under `stages/` with its list, the next free address and its name
