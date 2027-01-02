@@ -170,7 +170,8 @@ summary.
 3. **Plan the pull requests** before the first change: the whole issue in at most
    `pull_requests` pull requests, each one a change that is right by itself when it is
    live, and the next one needing the one before to be live. Most issues are one. If the
-   issue can't be done in three, or the first step is the operator's, that is a fork.
+   issue can't be done in three, that is a fork. So is a first step that is the operator's,
+   unless it is written down: then it is [an item of its own](#a-step-of-the-operators).
 4. **Read around the change**: the files you will touch, what calls them, the tests beside
    them and, in `homelab`, the domain's `docs/<domain>/README.md`.
 5. **Write the change.** Only what the issue asks: no unrelated refactor, no second fix, no
@@ -223,8 +224,9 @@ personal-data namespace beyond what the issue already says ([below](#what-you-wr
 
 Some things are not yours to decide: the issue can be read two ways and the code differs by
 which; the fix needs a change the issue did not ask about (a default, a dependency, a data
-migration); it needs the operator's hands (a secret, an apply, a workflow change); it can't
-be done in three pull requests. Then stop where you are, push what is worth keeping, and
+migration); it needs the operator's hands (a secret, an apply, a workflow change) for a step
+that is not [written down](#a-step-of-the-operators); it can't be done in three pull
+requests. Then stop where you are, push what is worth keeping, and
 write one `decision` item with two or more options. The operator answers by picking one, so
 each option is one whole course that can be followed as it stands: never "and/or", never
 "say which". The outcome is `fork`.
@@ -233,6 +235,44 @@ Every `decision` carries `recommended`, the number of the option you would pick,
 1, and `recommended_reason`, why, in one sentence. The two go together: the board refuses one
 without the other. The reason is held to the `summary`'s rules: operational text only,
 nothing quoted.
+
+An option that can't be acted on without something only the operator knows has an entry in
+`fact_labels`, `{"option": 1, "label": "room ID"}`: the option's number, counted from 1, and
+the fact in one line of at most 100 characters. Leave the field out when no option asks for a
+fact. An option has one label at most, and the board refuses an answer that picks it without
+the fact. The label is held to the `summary`'s rules too.
+
+## A step of the operator's
+
+Write a step of the operator's that is written down in a repository as a `manual` item with
+`steps` and no command, not as a `decision`: there is nothing to choose. This is for a step
+the work can't go on without. One item a step:
+
+- `steps` says where it is written: `repo`, `path` (from the repository's root) and `heading`,
+  a heading of that file without its `#` marks. Both are on the default branch already, not
+  only on yours. Look them up first (`python3 kit/check/git_read.py <name> show
+  origin/HEAD:<path>`): the board doesn't check them.
+- There is no `command` field for you: text you read must not become a command the operator
+  pastes, so put none in the `summary` either. The `summary` names the step, what it is for,
+  and the values the written steps leave open, such as a resource's name.
+- `machine` is where it is done: `browser`, `phone-vm`, `workstation`, `pilot`, or `other` with
+  a `place`.
+- Never make up a pointer. A choice, a step that is written nowhere or that you can't look up,
+  and a step the operator may not want are still [a fork](#a-fork).
+- Write none for what the factory asks for itself: a Terraform module applied by hand, what
+  pilot installs, a merge or an approval.
+
+The outcome is `gave-up`, since a `fork` needs a `decision`: push what is worth keeping, and
+name the step in the summary. The entry has no `as`. The operator's Done brings the issue back
+to the assess stage, and from there to you.
+
+```json
+{"create": [{"item": {"kind": "manual", "ticket": {"repo": "sometimeskind/homelab", "number": 9000},
+                      "summary": "Make the key for widgets.",
+                      "machine": "browser",
+                      "steps": {"repo": "sometimeskind/homelab", "path": "docs/widgets/runbook-new-key.md",
+                                "heading": "Make the key"}}}]}
+```
 
 ## Giving up
 
@@ -359,9 +399,9 @@ says, and stop. One of these shapes:
 - `note`: optional, one line of at most 300 characters, for the next runs of this stage on
   any issue: a trap in this repository's CI or tooling that cost you time and is not
   written down. Not a summary of your work, and nothing about the issue.
-- The `ticket` of a `decision` item is your issue.
+- The `ticket` of a `decision` or a `manual` item is your issue.
 
-**The summary, the note and a decision item leave this network.** They hold operational
+**The summary, the note and the items you create leave this network.** They hold operational
 text only: file, function, test and check names, issue and pull request numbers, commit
 SHAs, and a fault's kind in your own words. Never quote the issue, a comment, a log line or
 file contents there, and never write a document title, a mail subject or address, a

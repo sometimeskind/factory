@@ -287,18 +287,57 @@ A pause of the operator's own stays as it is, and you need not look for one firs
 
 ## An item for the operator
 
-At most one `decision` (a `summary` and two or more whole `options`) or `session` (a
-`summary` and a one-line `prompt`) for each thing only they can do. The summary says what is
+At most one `decision` (a `summary` and two or more whole `options`), `session` (a
+`summary` and a one-line `prompt`) or `manual` item
+([a written step](#a-step-of-the-operators)) for each thing only they can do. The summary says what is
 wrong, what happens if it waits, and where the evidence is. Give it a `ticket` when an issue
 is about the same thing, so that their answer brings that issue back to an agent: file the
 issue first when more is to be done after they act. With no ticket their answer wakes
-nobody. Write a step you would run yourself, had you the rights, as an option in plain
-words, never as a command to paste.
+nobody. Write a step you would run yourself, had you the rights, and that is written down
+nowhere, as an option in plain words, never as a command to paste.
 
 Every `decision` carries `recommended`, the number of the option you would pick, counted from
 1, and `recommended_reason`, why, in one sentence. The two go together: the board refuses one
 without the other. The reason is held to the `summary`'s rules: operational text only,
 nothing quoted.
+
+An option that can't be acted on without something only the operator knows has an entry in
+`fact_labels`, `{"option": 1, "label": "room ID"}`: the option's number, counted from 1, and
+the fact in one line of at most 100 characters. Leave the field out when no option asks for a
+fact. An option has one label at most, and the board refuses an answer that picks it without
+the fact. The label is held to the `summary`'s rules too.
+
+## A step of the operator's
+
+Write a step of the operator's that is written down in a repository as a `manual` item with
+`steps` and no command, not as a `decision`: a runbook's restore, say, when it is clear that it
+has to be done. One item a step:
+
+- `steps` says where it is written: `repo`, `path` (from the repository's root) and `heading`,
+  a heading of that file on the default branch, without its `#` marks. Look both up first
+  (`python3 kit/check/git_read.py <name> show origin/HEAD:<path>`): the board doesn't check
+  them.
+- There is no `command` field for you: text you read must not become a command the operator
+  pastes, so put none in the `summary` either. The `summary` says what every operator's item of
+  yours says, and the values the written steps leave open, such as a resource's name.
+- `machine` is where it is done: `browser`, `phone-vm`, `workstation`, `pilot`, or `other` with
+  a `place`.
+- Never make up a pointer. A choice, a step that is written nowhere or that you can't look up,
+  and a step the operator may not want are a `decision`, as
+  [above](#an-item-for-the-operator).
+- Write none for what the factory asks for itself: a Terraform module applied by hand after a
+  merge, what pilot installs, a merge or an approval.
+
+The outcome is `handed-off`, as with any item for the operator, and the same rule says when it
+has a `ticket`:
+
+```json
+{"create": [{"item": {"kind": "manual", "ticket": {"repo": "sometimeskind/homelab", "number": 9000},
+                      "summary": "Make the key for widgets: its old one has expired, and no widget is made until then.",
+                      "machine": "browser",
+                      "steps": {"repo": "sometimeskind/homelab", "path": "docs/widgets/runbook-new-key.md",
+                                "heading": "Make the key"}}}]}
+```
 
 ## What you write leaves this network
 
