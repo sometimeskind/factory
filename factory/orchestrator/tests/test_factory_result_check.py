@@ -53,7 +53,7 @@ def test_every_role_s_stage_has_a_fixture_schema_with_its_source():
         assert result_check.parse_schema(json.loads((RESULTS / f"{stage}.json").read_text()), stage, stage)["stage"] == stage
     data = json.loads((RESULTS / "deploy-check.json").read_text())
     assert data["board"]["repo"] == "sometimeskind/factory-board" and len(data["board"]["commit"]) == 40
-    assert set(data["creates"]) == {"decision"} and data["releases"] == {"not-live": {"not_before": True}}
+    assert set(data["creates"]) == {"decision", "manual"} and data["releases"] == {"not-live": {"not_before": True}}
     # Only an assess run writes a work item.
     assert data["work"] is None and json.loads((RESULTS / "review.json").read_text())["work"] is None
 
@@ -109,9 +109,9 @@ def test_a_release_with_a_reason_the_stage_may_not_give_or_without_its_time_is_r
 
 
 def test_a_created_item_must_be_a_kind_the_stage_may_write_and_fit_its_model():
-    manual = copy.deepcopy(STUCK)
-    manual["create"][0]["item"] = {"kind": "manual", "summary": "x", "command": "ls", "machine": "pilot"}
-    assert any("creates decision, not 'manual'" in p for p in result_check.check(manual, schema()))
+    session = copy.deepcopy(STUCK)
+    session["create"][0]["item"] = {"kind": "session", "summary": "x", "prompt": "Do it."}
+    assert any("creates decision, manual, not 'session'" in p for p in result_check.check(session, schema()))
     one_option = copy.deepcopy(STUCK)
     one_option["create"][0]["item"]["options"] = ["only"]
     assert any("/create/0/item/options: at least 2" in p for p in result_check.check(one_option, schema()))
@@ -651,3 +651,76 @@ def test_the_assess_role_recommends_the_pick_of_its_reasoning_comment_and_among_
     assert "where this role fixes the options' wording (step 9)" in text.split(RECOMMENDS, 1)[1]
     reasoning = text.split("## The reasoning for a decision", 1)[1].split("## Closing an issue", 1)[0]
     assert "which you would pick and why (the item's `recommended` names the same pick)" in reasoning
+
+
+# --- a step of the operator's, and the fact an option asks for (homelab#4931) ---
+
+# The two rules in each role's words, the same in all of them.
+STEPS = (
+    "Write a step of the operator's that is written down in a repository as a `manual` item with `steps` "
+    "and no command, not as a `decision`"
+)
+FACTS = (
+    "An option that can't be acted on without something only the operator knows has an entry in `fact_labels`, "
+    '`{"option": 1, "label": "room ID"}`: the option\'s number, counted from 1, and the fact in one line of at most '
+    "100 characters. Leave the field out when no option asks for a fact."
+)
+STEP = {
+    "kind": "manual",
+    "ticket": TICKET,
+    "summary": "Make the key for widgets.",
+    "machine": "browser",
+    "steps": {"repo": "sometimeskind/homelab", "path": "docs/widgets/runbook-new-key.md", "heading": "Make the key"},
+}
+
+
+@pytest.mark.parametrize("stage", sorted(DECIDES))
+def test_every_role_that_writes_a_decision_says_when_to_write_a_step_and_when_to_ask_for_a_fact(stage):
+    text = " ".join(role_text(stage).split())
+    assert [rule for rule in (STEPS, FACTS) if rule not in text] == []
+    assert "ever make up a pointer" in text.split(STEPS, 1)[1]
+
+
+@pytest.mark.parametrize("stage", sorted(DECIDES))
+def test_a_decision_that_asks_for_a_fact_and_a_written_step_check_for_every_stage(stage):
+    result = copy.deepcopy(DECIDES[stage])
+    result["create"][0]["item"]["fact_labels"] = [{"option": 2, "label": "room ID"}]
+    # An assess close lists every item it wrote; the others' names its decision alone.
+    result["create"].append({"item": copy.deepcopy(STEP)} | ({"as": "items"} if stage == "assess" else {}))
+    assert result_check.check(result, schema(stage)) == []
+    for at, change, said in (
+        (0, {"fact_labels": [{"option": 0, "label": "room ID"}]}, "/create/0/item/fact_labels/0/option: at least 1"),
+        (0, {"fact_labels": [{"option": 1, "label": "x" * 101}]}, "/create/0/item/fact_labels/0/label: at most 100 characters"),
+        (0, {"fact_labels": [{"option": 1, "label": "two\nlines"}]}, "/create/0/item/fact_labels/0/label: control or format character"),
+        (0, {"fact_labels": [{"option": 1}]}, "/create/0/item/fact_labels/0/label: required"),
+        (1, {"command": "true"}, "/create/1/item/command: unknown field"),
+        (1, {"steps": {"repo": "sometimeskind/homelab", "path": "docs/widgets/README.md"}}, "/create/1/item/steps/heading: required"),
+    ):
+        bad = copy.deepcopy(result)
+        bad["create"][at]["item"].update(change)
+        problems = result_check.check(bad, schema(stage))
+        assert any(said in problem for problem in problems), problems
+    del result["create"][1]["item"]["steps"]
+    assert "/create/1/item/steps: required" in result_check.check(result, schema(stage))
+
+
+# The close each role gives a step, where it shows one: the board takes `fork`, `operator` and
+# `stuck` with a `decision` of the run's alone, so a step stands beside another close, or beside
+# the decision.
+STEP_CLOSES = {
+    "deploy-check": STUCK,
+    "incident": {**DECIDES["incident"], "create": []},
+    "plan": {"close": {"outcome": "planned", "summary": "Why."}},
+    "work": {"close": {"outcome": "gave-up", "summary": "Why."}},
+}
+
+
+@pytest.mark.parametrize("stage", sorted(STEP_CLOSES))
+def test_each_role_s_example_of_a_step_checks_with_the_close_it_goes_with(stage):
+    section = role_text(stage).split("\n## A step of the operator's\n", 1)[1].split("\n## ", 1)[0]
+    example = json.loads(section.split("```json\n", 1)[1].split("```", 1)[0])
+    assert [entry["item"]["kind"] for entry in example["create"]] == ["manual"] and "as" not in example["create"][0]
+    close = STEP_CLOSES[stage]
+    assert f"`{close['close']['outcome']}`" in section
+    result = {**close, "create": [*close.get("create", []), *example["create"]]}
+    assert result_check.check(result, schema(stage)) == []
