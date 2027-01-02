@@ -108,6 +108,16 @@ The rules (docs/how-it-works.md, "The loop"; docs/README.md, "The factory's tick
     running claim from before seats has no type and counts as normal. An `approver` item
     takes a seat of type `approver` and nothing else does (homelab#4574, the board's rule
     too), so it starts while the normal and the urgent seats are held.
+- The pool (homelab#4814): a run starts in one usage pool, and `[dispatcher.stage_pools]` lists
+  a stage's, in the order they are tried. Every stage has `claude` alone but `review`, which may
+  list the two pools of `agy`'s account before it. A review goes to the first of those that is not
+  backing off and whose fresh reading is under that pool's own shares (`[dispatcher.pools]`), and
+  to `claude` when there is none: no reading is no start there. The gates that are about the
+  Claude subscription (`usage-backoff`, `usage-share`, `own-share`) hold a run in the `claude`
+  pool alone; every other one holds a run in any pool. The pool doesn't change which item is
+  decided on: a review behind an item that one of those gates holds waits with it. A start's line
+  names its `pool`, `harness` and, in `run` mode, `model`. The tick takes a reading of the `agy`
+  pools only for a review that could start in one it knows nothing fresh of (`pools_to_read`).
 - A gate whose file is missing is open: that is the state before anything wrote it. A
   gate whose file is there and can't be read or parsed is closed, and the line names it
   under `unreadable`: a corrupt `starts.json` (or `deploy-check-starts.json`) must not lift
@@ -141,9 +151,17 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from . import health
+from . import agy, health
 from . import usage as usage_module
-from .config import APPROVER, APPROVER_SEAT, Config, Seat, Stage
+from .config import (
+    AGY_POOLS,
+    APPROVER,
+    APPROVER_SEAT,
+    CLAUDE_POOL,
+    Config,
+    Seat,
+    Stage,
+)
 
 INFRA_WINDOW = "infra-session"
 USAGE_LIMIT_FLAG = "usage-limit"
@@ -165,6 +183,8 @@ MEMINFO = Path("/proc/meminfo")
 # or the factory's own points are (`own-share`).
 STARTS_WHEN_PAUSED = frozenset({"health", "digest"})
 USAGE_SHARES = frozenset({"usage-share", "own-share"})
+# The gates that are about the Claude subscription: they hold no run in another pool.
+CLAUDE_GATES = USAGE_SHARES | {"usage-backoff"}
 # The stages whose item on an issue is claimed with the issue's current hash, whatever the item
 # carries (homelab#4078 for `plan`), but for the exception below.
 CLAIMED_WITH_THE_HASH = frozenset({"assess", "plan"})
@@ -198,6 +218,10 @@ class Gates:
     # The items in their start back-off now (homelab#4154), each with the hash its failed
     # starts were claimed with (None: claimed without one).
     start_backoff: Mapping[str, str | None] = dataclasses.field(default_factory=dict)
+    # The fresh readings of the `agy` pools, by pool, and the ones past their usage limit
+    # (homelab#4814). Read only while a stage lists such a pool.
+    pool_usage: Mapping[str, usage_module.Reading] = dataclasses.field(default_factory=dict)
+    pools_backing_off: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -228,6 +252,9 @@ class Decision:
     off: int = 0
     # An urgent item started past `five_hour_share`, under `urgent_five_hour_share` (#3453).
     urgent_share: bool = False
+    # The usage pool the run would spend (homelab#4814), and the harness it would run on.
+    pool: str = CLAUDE_POOL
+    harness: str | None = None
 
 
 @dataclass(frozen=True)
@@ -413,6 +440,37 @@ def own_points(path: Path, now: datetime) -> tuple[int, int]:
         raise Unreadable from exc
 
 
+def lists_agy(cfg: Config) -> bool:
+    """Whether any stage may start in an `agy` pool: with none, nothing about them is read."""
+    return any(pool in AGY_POOLS for stage in cfg.stages for pool in cfg.pools_of(stage))
+
+
+def pool_for(kind: str, gates: Gates, cfg: Config) -> str:
+    """The pool a run of stage `kind` would start in (homelab#4814): the first of the stage's that
+    is not backing off and whose fresh reading is under its shares, and `claude`, whose own gates
+    are `decide`'s, when no `agy` pool is."""
+    for pool in cfg.pools_of(kind):
+        if pool == CLAUDE_POOL:
+            break
+        reading, shares = gates.pool_usage.get(pool), cfg.pools[pool]
+        if pool in gates.pools_backing_off or reading is None:
+            continue
+        if not reading.over(shares.five_hour_share, shares.seven_day_share):
+            return pool
+    return CLAUDE_POOL
+
+
+def pools_to_read(decision: Decision, gates: Gates, cfg: Config) -> tuple[str, ...]:
+    """The `agy` pools whose reading could change the decision: the ones the item's stage would
+    try before the pool it has, with no fresh reading and no back-off. None for an item that
+    neither starts nor waits on the Claude subscription: something else holds it in any pool."""
+    if decision.item is None or not (decision.does == "start" or decision.gate in CLAUDE_GATES):
+        return ()
+    pools = cfg.pools_of(decision.item["kind"])
+    ahead = pools[: pools.index(decision.pool)]
+    return tuple(pool for pool in ahead if pool not in gates.pool_usage and pool not in gates.pools_backing_off)
+
+
 def read_gates(cfg: Config, state_dir: Path, runtime_dir: Path, now: datetime, meminfo: Path = MEMINFO) -> Gates:
     """The gates as pilot has them now. `runtime_dir` is /run/user/<uid>, `state_dir` the
     factory's state directory. A missing file leaves its gate open; one that is there and
@@ -436,6 +494,9 @@ def read_gates(cfg: Config, state_dir: Path, runtime_dir: Path, now: datetime, m
             values[field] = read()
         except Unreadable:
             unreadable.append(gate)
+    if lists_agy(cfg):
+        values["pool_usage"] = usage_module.fresh_pools(state_dir, now, cfg.usage_reading)
+        values["pools_backing_off"] = frozenset(usage_module.backing_off(state_dir, now))
     return Gates(
         infra_window=(runtime_dir / INFRA_WINDOW).is_dir(),
         unreadable=tuple(unreadable),
@@ -614,8 +675,10 @@ def decide(
         if work is not None:
             (item, input_hash), alternated = work, True
 
+    pool = pool_for(item["kind"], gates, cfg)
+
     def stopped(gate: str) -> Decision:
-        return Decision("none", gate, item, **counts, skipped=tuple(skipped), alternated=alternated, off=off)
+        return Decision("none", gate, item, **counts, skipped=tuple(skipped), alternated=alternated, off=off, pool=pool)
 
     stage = cfg.stages[item["kind"]]
     urgent = bool(item.get("urgent"))
@@ -642,6 +705,8 @@ def decide(
     for gate, is_closed in closed.items():
         if gate in USAGE_SHARES and item["kind"] in STARTS_WHEN_PAUSED:
             continue
+        if gate in CLAUDE_GATES and pool != CLAUDE_POOL:
+            continue
         if is_closed or gate in gates.unreadable:
             return stopped(gate)
     return Decision(
@@ -655,7 +720,9 @@ def decide(
         skipped=tuple(skipped),
         alternated=alternated,
         off=off,
-        urgent_share=urgent_share and item["kind"] not in STARTS_WHEN_PAUSED,
+        urgent_share=urgent_share and item["kind"] not in STARTS_WHEN_PAUSED and pool == CLAUDE_POOL,
+        pool=pool,
+        harness=stage.harness if pool == CLAUDE_POOL else agy.NAME,
     )
 
 
@@ -677,6 +744,8 @@ def fields(decision: Decision, *, dry_run: bool) -> dict[str, object]:
         out |= {"seat": decision.seat.name, "seat_type": decision.seat.type}
     if decision.cap_minutes is not None:
         out["cap_minutes"] = decision.cap_minutes
+    if decision.does == "start":
+        out |= {"pool": decision.pool, "harness": decision.harness}
     if decision.input_hash is not None:
         out["hash"] = decision.input_hash[:12]
     if decision.alternated:

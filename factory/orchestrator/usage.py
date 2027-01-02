@@ -34,6 +34,26 @@ A usage reset can come before the window ends, and the window's end time then ne
 is above it to the reading (`capped`), and the next runs add to that. While `own-share` holds
 every start there is soon no run to collect either, so the tick takes a reading for it, one
 per `usage_reading_minutes`. A probe with no answer changes nothing.
+
+**The `agy` pools** (homelab#4814). All of the above is the `claude` pool. The Google account that
+`agy` signs in to has two more, `agy-claude` and `agy-gemini`, each with a 5-hour and a weekly
+window. `probe_agy` asks for both in one call, `agy usage --json` through the wrapper's
+`probe-agy` verb, which takes no model turn, and `parse_agy` gives a reading or None for each. A
+pool's reading is kept in a file of its own (`POOL_READING_FILES`) and is good for
+`usage_reading_minutes`. A tick asks once at most (`once_agy`), and only for a review that may
+start in one of them. What the answer says:
+
+- A bucket says what is left of its window, so the used share is one minus it.
+- A disabled bucket says that all of it is left, which is not headroom: the window doesn't apply
+  (None in the reading), and the pool is held by its other window alone.
+- A reset time at the epoch is a window that has not started: no reset time.
+- Anything else the parser does not know (another status, a pool or a window that is missing or
+  is there twice, a bucket of another shape) is no reading of that pool, and no run starts there.
+
+Nothing here touches the `claude` pool's reading, and only its runs count in the ledger.
+
+`pool-backoff.json` holds the `agy` pools past their limit, each with the time it may be tried
+again: the runner writes it when a run ended on the limit (`back_off`), the dispatcher reads it.
 """
 
 import json
@@ -45,7 +65,12 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from .config import AGY_CLAUDE, AGY_GEMINI, AGY_POOLS, CLAUDE_POOL
+
 READING_FILE = "usage.json"
+# The `agy` pools' last readings (homelab#4814), and the pools past their limit.
+POOL_READING_FILES = {pool: f"usage-{pool}.json" for pool in AGY_POOLS}
+POOL_BACKOFF_FILE = "pool-backoff.json"
 # The factory's own points per window (#3753).
 OWN_FILE = "own-usage.json"
 # The tick probes once at most (`once`), and its cap (factory-tick.service) counts this
@@ -55,13 +80,23 @@ OWN_FILE = "own-usage.json"
 PROBE_SECONDS = 15
 # The wrapper's verb takes no arguments: the session's command line is the wrapper's.
 PROBE_ARGV = ("sudo", "-n", "/usr/local/libexec/factory/factory-run", "probe")
+# The same for the `agy` pools, with the same bounds: one call answers for both.
+PROBE_AGY_ARGV = ("sudo", "-n", "/usr/local/libexec/factory/factory-run", "probe-agy")
+# Each `agy` pool's buckets, by ID, with the window each has to say it is.
+FIVE_HOUR, WEEKLY = "5h", "weekly"
+AGY_BUCKETS = {
+    AGY_CLAUDE: {"3p-5h": FIVE_HOUR, "3p-weekly": WEEKLY},
+    AGY_GEMINI: {"gemini-5h": FIVE_HOUR, "gemini-weekly": WEEKLY},
+}
+EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
 
 @dataclass(frozen=True)
 class Reading:
-    # Shares of the windows that are used, 0 to 1.
-    five_hour: float
-    seven_day: float
+    # Shares of the windows that are used, 0 to 1. None, in an `agy` pool's reading only: the
+    # window doesn't apply now, and holds nothing.
+    five_hour: float | None
+    seven_day: float | None
     # When the 5-hour window starts again. A reading from before it says nothing after it.
     five_hour_resets: datetime | None
     at: datetime
@@ -76,14 +111,23 @@ class Reading:
         return timedelta(0) <= now - self.at < max_age
 
     def over(self, five_hour_share: float, seven_day_share: float) -> bool:
-        return self.five_hour >= five_hour_share or self.seven_day >= seven_day_share
+        over_five_hour = self.five_hour is not None and self.five_hour >= five_hour_share
+        return over_five_hour or (self.seven_day is not None and self.seven_day >= seven_day_share)
+
+    def fuller_resets(self) -> datetime | None:
+        """When the window that is used the most starts again, or None when it does not say."""
+        if self.seven_day is None or (self.five_hour is not None and self.five_hour > self.seven_day):
+            return self.five_hour_resets
+        return self.seven_day_resets
 
 
 Probe = Callable[[datetime], Reading | None]
+# The `agy` pools' probe: a reading or None for each of AGY_POOLS.
+AgyProbe = Callable[[datetime], dict[str, Reading | None]]
 
 
 class Unreadable(Exception):
-    """usage.json is there and could not be read or parsed."""
+    """A reading's file is there and could not be read or parsed."""
 
 
 def _share(value: Any) -> float:
@@ -145,10 +189,108 @@ def probe(now: datetime) -> Reading | None:
     return parse(done.stdout, now)
 
 
+def _agy_bucket(bucket: dict[str, Any]) -> tuple[float | None, datetime | None]:
+    """A bucket's used share and when its window starts again; neither for a disabled one.
+    Raises ValueError, KeyError or TypeError on another shape."""
+    disabled = bucket.get("disabled", False)
+    if type(disabled) is not bool:
+        raise ValueError(disabled)
+    if disabled:
+        return None, None
+    left = bucket["remaining_fraction"]
+    if isinstance(left, bool) or not isinstance(left, (int, float)) or not 0 <= left <= 1:
+        raise ValueError(left)
+    said = bucket.get("reset_time")
+    resets = None if said is None else datetime.fromisoformat(said)
+    if resets is not None and resets.tzinfo is None:
+        raise ValueError(said)
+    # Rounded: 1 - 0.9 is a hair under 0.1.
+    return round(1 - left, 6), None if resets == EPOCH else resets
+
+
+def _agy_pool(group: Any, now: datetime) -> tuple[str | None, Reading | None]:
+    """The pool a group of the answer is, by its buckets' IDs, and its reading. The group's name
+    is for people, and so is the list its buckets are in: every list is looked through."""
+    lists = [value for value in group.values() if isinstance(value, list)] if isinstance(group, dict) else []
+    buckets = [
+        entry for entries in lists for entry in entries
+        if isinstance(entry, dict) and ("window" in entry or "remaining_fraction" in entry)
+    ]
+    pools = [pool for pool, windows in AGY_BUCKETS.items() if any(str(bucket.get("id")) in windows for bucket in buckets)]
+    if len(pools) != 1:
+        return None, None
+    (pool,) = pools
+    found: dict[str, tuple[float | None, datetime | None]] = {}
+    try:
+        for bucket in buckets:
+            # A bucket the pool is not known to have might be a limit: no reading, not a guess.
+            window = AGY_BUCKETS[pool][bucket["id"]]
+            if bucket["window"] != window or window in found:
+                raise ValueError(window)
+            found[window] = _agy_bucket(bucket)
+        (five_hour, five_hour_resets), (weekly, weekly_resets) = found[FIVE_HOUR], found[WEEKLY]
+    except (ValueError, KeyError, TypeError):
+        return pool, None
+    if five_hour is None and weekly is None:
+        return pool, None
+    return pool, Reading(five_hour, weekly, five_hour_resets, now, weekly_resets)
+
+
+def parse_agy(said: bytes, now: datetime) -> dict[str, Reading | None]:
+    """What `agy usage --json` printed, as a reading or None for each of AGY_POOLS."""
+    readings: dict[str, Reading | None] = dict.fromkeys(AGY_POOLS)
+    try:
+        answer = json.loads(said)
+        groups = answer["command"]["data"]["groups"] if answer["status"] == "SUCCESS" else []
+    except (ValueError, KeyError, TypeError):
+        return readings
+    seen = set()
+    for group in groups if isinstance(groups, list) else []:
+        pool, reading = _agy_pool(group, now)
+        if pool is not None:
+            # A pool in two groups: which one holds is not known.
+            readings[pool] = None if pool in seen else reading
+            seen.add(pool)
+    return readings
+
+
+def probe_agy(now: datetime) -> dict[str, Reading | None]:
+    """Ask `agy` where its account's pools stand, through the wrapper's `probe-agy` verb
+    (homelab#4814), which takes no model turn. None for each pool it did not say."""
+    try:
+        done = subprocess.run(
+            PROBE_AGY_ARGV,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=PROBE_SECONDS,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return dict.fromkeys(AGY_POOLS)
+    return parse_agy(done.stdout, now)
+
+
+def once_agy(probe: AgyProbe, line: Callable[..., None]) -> AgyProbe:
+    """A tick's probe of the `agy` pools, asked once as `once`'s is, with an `event=usage-probe`
+    line for each pool."""
+    answers: list[dict[str, Reading | None]] = []
+
+    def asked(now: datetime) -> dict[str, Reading | None]:
+        if not answers:
+            answers.append(probe(now))
+            for pool, reading in answers[0].items():
+                line(event="usage-probe", pool=pool, **(points(reading) or {"usage": "unknown"}))
+        return answers[0]
+
+    return asked
+
+
 def once(probe: Probe, line: Callable[..., None]) -> Probe:
     """A tick's probe: asked once, however many runs the tick collects and whatever it
     starts, so the probes take one PROBE_SECONDS of the tick at most. The one that is made
-    has an `event=usage-probe` line: the windows it read, or `usage=unknown`, and its cost."""
+    has an `event=usage-probe` line: its pool (`claude`), the windows it read, or
+    `usage=unknown`, and its cost."""
     answers: list[Reading | None] = []
 
     def asked(now: datetime) -> Reading | None:
@@ -158,7 +300,7 @@ def once(probe: Probe, line: Callable[..., None]) -> Probe:
             said = points(reading) or {"usage": "unknown"}
             if reading is not None and reading.cost_usd is not None:
                 said["cost_usd"] = f"{reading.cost_usd:.4f}"
-            line(event="usage-probe", **said)
+            line(event="usage-probe", pool=CLAUDE_POOL, **said)
         return answers[0]
 
     return asked
@@ -177,19 +319,67 @@ def as_json(reading: Reading) -> dict[str, Any]:
     }
 
 
-def from_json(data: Any) -> Reading:
-    """Raises ValueError, KeyError or TypeError on anything that is not a reading."""
+def from_json(data: Any, *, may_lack: bool = False) -> Reading:
+    """Raises ValueError, KeyError or TypeError on anything that is not a reading. `may_lack`:
+    one of the two windows may be null, as in an `agy` pool's reading. In the `claude` pool's
+    that is no reading, since it would hold nothing."""
 
     def when(text: Any) -> datetime | None:
         return None if text is None else datetime.fromisoformat(text)
 
+    five_hour, seven_day = data["five_hour"], data["seven_day"]
+    if five_hour is None and seven_day is None:
+        raise ValueError("no window")
     return Reading(
-        _share(data["five_hour"]),
-        _share(data["seven_day"]),
+        None if may_lack and five_hour is None else _share(five_hour),
+        None if may_lack and seven_day is None else _share(seven_day),
         when(data["five_hour_resets"]),
         datetime.fromisoformat(data["at"]),
         when(data.get("seven_day_resets")),
     )
+
+
+def load_pool(state_dir: Path, pool: str) -> Reading | None:
+    """An `agy` pool's stored reading. One that can't be read or parsed is none: the pool is
+    asked about again and the file written over, and no gate rests on it."""
+    try:
+        return from_json(json.loads((state_dir / POOL_READING_FILES[pool]).read_text()), may_lack=True)
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def fresh_pools(state_dir: Path, now: datetime, max_age: timedelta) -> dict[str, Reading]:
+    """The stored readings of the `agy` pools that are still believed, by pool."""
+    found = {pool: load_pool(state_dir, pool) for pool in AGY_POOLS}
+    return {pool: reading for pool, reading in found.items() if reading is not None and _believed(reading, now, max_age)}
+
+
+def _believed(reading: Reading, now: datetime, max_age: timedelta) -> bool:
+    """Whether a stored reading is fresh; one whose times have no zone is not."""
+    try:
+        return reading.fresh(now, max_age)
+    except TypeError:
+        return False
+
+
+def backing_off(state_dir: Path, now: datetime) -> dict[str, datetime]:
+    """The `agy` pools past their usage limit, each with the time it may be tried again. A
+    missing or unreadable file reads as none: trying too soon costs one run."""
+    try:
+        data = json.loads((state_dir / POOL_BACKOFF_FILE).read_text())
+        until = {pool: datetime.fromisoformat(data[pool]) for pool in AGY_POOLS if pool in data}
+        return {pool: at for pool, at in until.items() if at > now}
+    except (OSError, ValueError, TypeError, KeyError):
+        return {}
+
+
+def back_off(state_dir: Path, pool: str, until: datetime, now: datetime) -> None:
+    """Start nothing in the `agy` pool until then. Written whole and renamed, as `store`."""
+    backing = backing_off(state_dir, now) | {pool: until}
+    state_dir.mkdir(parents=True, exist_ok=True)
+    partial = (state_dir / POOL_BACKOFF_FILE).with_suffix(".tmp")
+    partial.write_text(json.dumps({name: at.isoformat(timespec="seconds") for name, at in backing.items()}))
+    os.replace(partial, state_dir / POOL_BACKOFF_FILE)
 
 
 def load(path: Path) -> Reading | None:
@@ -211,10 +401,15 @@ def store(path: Path, reading: Reading) -> None:
 
 
 def points(reading: Reading | None) -> dict[str, str]:
-    """A reading as two fields of a log line, in whole points of each window."""
+    """A reading as two fields of a log line, in whole points of each window; `-` for a window
+    that doesn't apply."""
     if reading is None:
         return {}
-    return {"w5": str(round(reading.five_hour * 100)), "w7": str(round(reading.seven_day * 100))}
+
+    def whole(share: float | None) -> str:
+        return "-" if share is None else str(round(share * 100))
+
+    return {"w5": whole(reading.five_hour), "w7": whole(reading.seven_day)}
 
 
 @dataclass(frozen=True)

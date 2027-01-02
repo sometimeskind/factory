@@ -1,0 +1,24 @@
+{
+  "status": "SUCCESS",
+  "response": "Made up: the same numbers as text, which nothing reads.",
+  "command": {
+    "data": {
+      "groups": [
+        {
+          "name": "Gemini Models",
+          "buckets": [
+            {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0, "reset_time": "2026-12-14T04:40:00Z"},
+            {"id": "gemini-5h", "window": "5h", "remaining_fraction": 1, "disabled": true}
+          ]
+        },
+        {
+          "name": "Claude and GPT models",
+          "buckets": [
+            {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 0.9, "reset_time": "2026-12-16T09:00:00Z"},
+            {"id": "3p-5h", "window": "5h", "remaining_fraction": 1, "reset_time": "1970-01-01T00:00:00Z"}
+          ]
+        }
+      ]
+    }
+  }
+}

@@ -590,6 +590,8 @@ def test_the_log_line_names_the_item_and_never_its_text():
         "seat": "lisbon",
         "seat_type": "normal",
         "cap_minutes": 40,
+        "pool": "claude",
+        "harness": "claude",
         "hash": CURRENT[:12],
         "skipped": "ass00009:no-hash",
     }

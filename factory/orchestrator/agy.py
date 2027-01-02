@@ -1,6 +1,7 @@
 """The runner's adapter for Antigravity CLI, `agy` (#3410): the harness of the Gemini shadow
-reviewer. The same two functions as `claude_code.py`, `argv` and `ending`, and the harness's
-name `agy` for the launcher's list (`ucore/factory/factory-run-unit.sh`, where it is not yet).
+reviewer, and of a review that starts in one of the `agy` pools (homelab#4814; none is switched
+on yet). The same two functions as `claude_code.py`, `argv` and `ending`, and the harness's name
+`agy` for the launcher's list (`ucore/factory/factory-run-unit.sh`).
 
 Read from Google's docs on 2026-12-06 and 07 (antigravity.google/docs: `cli/reference`,
 `cli/headless`, `permissions`, `rules`; the CLI's CHANGELOG.md to 1.5.25). Headless `-p` and
@@ -26,8 +27,11 @@ done-when 5):
   MCP config. agy has no `--strict-mcp-config`; the launcher's empty per-run HOME holds no
   `~/.gemini/config/mcp_config.json`, and a run directory holds no `.agents/`.
 - No resume: agy assigns the conversation's ID itself (`--conversation` takes only an ID it
-  printed), so the runner's `session_id` can't name it, and a shadow run never resumes.
-  `argv` refuses a resumed job.
+  printed), so the runner's `session_id` can't name it, and no run on it resumes. `argv`
+  refuses a resumed job, and the run's end names its session (`SESSION_FROM_END`).
+- No hook: agy runs none of the role's egress hooks, so a run on it writes nothing out itself.
+  Its GitHub token only reads, and the runner checks the comment it wrote and posts it
+  (`SystemdRunner._comment`).
 
 What agy has no flag for, the launcher puts in the unit's per-run HOME before the start:
 
@@ -53,6 +57,8 @@ NAME = "agy"
 DEFAULT_MODEL = "gemini-4-neon-high"
 # The role's agy settings (its permissions), beside its AGENTS.md.
 ROLE_SETTINGS = "agy-settings.json"
+# agy names its own conversation, and `ending` says which (the runner then keeps it).
+SESSION_FROM_END = True
 # Under the unit's HOME: where the launcher puts the system prompt and the role's settings.
 SYSTEM_PROMPT_PATH = ".gemini/AGENTS.md"
 SETTINGS_PATH = ".gemini/antigravity-cli/settings.json"

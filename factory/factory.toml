@@ -427,6 +427,27 @@ normal = 1
 urgent = 1
 approver = 1
 
+# The usage pools beside the Claude subscription (homelab#4814): the two of the Google account
+# agy signs in to. Each has shares of its own windows, as five_hour_share and seven_day_share
+# above are the Claude pool's, and the model its runs start on, by agy's name for it. agy-claude
+# has no model: its ID in agy is not checked yet, so the config refuses one, and refuses a stage
+# that lists the pool.
+[dispatcher.pools.agy-claude]
+five_hour_share = 0.85
+seven_day_share = 0.85
+
+[dispatcher.pools.agy-gemini]
+five_hour_share = 0.85
+seven_day_share = 0.85
+model = "gemini-4-neon-high"
+
+# The pools a stage's runs may start in, in the order they are tried; claude is always the last,
+# and the only one of a stage that is not named here. Only review may name an agy pool.
+# Switched off: no agy pool is listed until homelab's AGENTS.md lets an agy run give a verdict on
+# a pull request (homelab#3646). The list is then agy-claude, agy-gemini, claude.
+[dispatcher.stage_pools]
+review = ["claude"]
+
 # The merge script (factory/orchestrator/merge.py), which runs in the tick after the
 # dispatcher's read of the pause and merges nothing while the factory is paused, but for the
 # PRs an incident's pause lets through (homelab#4654).
