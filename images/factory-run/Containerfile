@@ -26,11 +26,11 @@ ARG CLAUDE_VERSION=2.1.358
 ARG CLAUDE_SHA256=b4867406bbf4053e627d466a46dde08b509962e4f0cd240deefc08ed440617d5
 ARG GH_VERSION=2.108.0
 ARG GH_SHA256=09e70fd99387e52be0194131aafbac111d3404970ccc0a936f77654bba5f691e
-ARG KUBECTL_VERSION=1.36.7
-ARG KUBECTL_SHA256=b08f96b43904747897fe569b3c51056b00ddfc67847f6db1bf9fe0c9583a2d26
+ARG KUBECTL_VERSION=1.37.4
+ARG KUBECTL_SHA256=0000000000000000000000000000000000000000000000000000000000000000
 RUN set -eu; \
   cd /tmp; \
-  get() { curl -fsSL --retry 5 --retry-delay 20 --retry-all-errors -o "$1" "$2"; echo "$3  $1" | sha256sum -c -; }; \
+  get() { curl -fsSL --retry 5 --retry-delay 20 --retry-all-errors -o "$1" "$2"; sha256sum "$1"; echo "$3  $1" | sha256sum -c -; }; \
   get claude "https://downloads.claude.ai/claude-code-releases/$CLAUDE_VERSION/linux-x64/claude" "$CLAUDE_SHA256"; \
   get gh.tar.gz "https://github.com/cli/cli/releases/download/v$GH_VERSION/gh_${GH_VERSION}_linux_amd64.tar.gz" "$GH_SHA256"; \
   get kubectl "https://dl.k8s.io/release/v$KUBECTL_VERSION/bin/linux/amd64/kubectl" "$KUBECTL_SHA256"; \
