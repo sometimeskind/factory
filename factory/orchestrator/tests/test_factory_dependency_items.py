@@ -452,11 +452,7 @@ def test_fix_first_writes_one_assess_item_on_the_pr_and_no_work_item():
 
 def test_fix_first_holds_nothing_of_the_next_bump():
     block = reviewed_item("block", 12, item_id="rev00012")
-    written = {
-        "id": "ass00012", "kind": "assess", "subject": f"pr {HOMELAB}#12", "open": True,
-        "fields": {"kind": "assess", "issue": None, "pr": {"repo": HOMELAB, "number": 12}, "note": f"Blocked {HEAD[:12]} fix first"},
-    }
-    items = [block, block_decision(is_open=False, option=FIX_FIRST), written]
+    items = [block, block_decision(is_open=False, option=FIX_FIRST), fix_first_assess()]
     assert what([bump(12, verdict="failure"), bump(13)], items) == [("review", 13, ("dependency",))]
 
 
@@ -660,6 +656,71 @@ def test_a_red_bump_does_not_hold_the_repo():
 def test_a_trusted_authors_red_pr_gets_no_assess_item():
     found = pr(checks="failed", failed_since=RED)
     assert red_ci(decide([found], [], OWNERS, CFG, now=NOW)) == []
+
+
+# homelab#4916: a red-CI item names its head as a Fix first one does, and settles no Fix first
+# answer on that head.
+
+
+def on_the_board(action, item_id, *, is_open=False):
+    """The assess item this action wrote on #12, as the board lists it: with no reasons."""
+    item = {
+        "id": item_id, "kind": "assess", "subject": f"pr {HOMELAB}#12", "open": is_open, "held_by": None, "reasons": [],
+        "fields": {"kind": "assess", "issue": None, "pr": action.item["pr"], "note": action.item["note"]},
+    }
+    if not is_open:
+        item |= {"closed_at": (NOW - timedelta(hours=2)).isoformat(), "resolution": "done", "result": {"outcome": "none"}}
+    return item
+
+
+def red_ci_item(*, is_open=False):
+    """The red-CI item of #12's head, as the clock writes it."""
+    (action,) = decide([bump(checks="failed", failed_since=RED)], [], OWNERS, CFG, now=NOW)
+    assert action.why == ("red-ci",)
+    return on_the_board(action, "ass00011", is_open=is_open)
+
+
+def answered_fix_first():
+    """#12's head, green after a re-run: the review that blocked it, and the operator's Fix first."""
+    return [reviewed_item("block", item_id="rev00012"), block_decision(is_open=False, option=FIX_FIRST)]
+
+
+def fix_first_item(*, is_open=False):
+    """The Fix first item of #12's head, as the answer writes it."""
+    (action,) = actions([bump(verdict="failure")], answered_fix_first())
+    assert action.why == ("fix-first",)
+    return on_the_board(action, "ass00012", is_open=is_open)
+
+
+@pytest.mark.parametrize("found", [bump(verdict="failure"), bump(head_sha=NEW_HEAD)], ids=["same-head", "moved-head"])
+def test_a_closed_red_ci_item_on_the_head_settles_no_later_fix_first_answer(found):
+    # On the head the bot moved to as well: the item for the answer, and no review.
+    (action,) = actions([found], [red_ci_item(), *answered_fix_first()])
+    assert (action.kind, action.number, action.why) == ("assess-pr", 12, ("fix-first",))
+    assert f" {HEAD[:12]} " in action.item["note"]
+
+
+@pytest.mark.parametrize("is_open", [True, False], ids=["open", "closed"])
+def test_after_a_red_ci_item_too_fix_first_writes_its_item_once(is_open):
+    items = [red_ci_item(), *answered_fix_first(), fix_first_item(is_open=is_open)]
+    for found in (bump(verdict="failure"), bump(head_sha=NEW_HEAD), bump(head_sha=THIRD_HEAD)):
+        assert red_ci(decide([found], items, OWNERS, CFG, now=NOW)) == []
+
+
+def test_a_fix_first_answer_waits_for_the_open_red_ci_item_to_close():
+    # The board keeps one open assess item a PR, and a write into it changes nothing of it: none
+    # is asked for while it is open, the PR stays held, and the answer gets its item after it.
+    for found in (bump(verdict="failure"), bump(head_sha=NEW_HEAD)):
+        assert what([found], [red_ci_item(is_open=True), *answered_fix_first()]) == []
+        assert what([found], [red_ci_item(), *answered_fix_first()]) == [("assess-pr", 12, ("fix-first",))]
+
+
+@pytest.mark.parametrize("is_open", [True, False], ids=["open", "closed"])
+@pytest.mark.parametrize("written", [red_ci_item, fix_first_item], ids=["red-ci", "fix-first"])
+def test_the_red_ci_clock_writes_no_second_item_for_a_head_either_kind_names(written, is_open):
+    answer = answered_fix_first() if written is fix_first_item else []
+    red = bump(checks="failed", failed_since=RED)
+    assert decide([red], [*answer, written(is_open=is_open)], OWNERS, CFG, now=NOW) == []
 
 
 def test_the_assess_item_on_a_pr_is_written_with_no_reasons():
@@ -922,12 +983,9 @@ def test_a_bump_whose_fix_is_in_flight_gets_no_block_decision():
 
 
 def test_an_open_fix_first_assess_item_holds_the_bumps_reviews_until_the_issue_is_filed():
-    written = {
-        "id": "ass00012", "kind": "assess", "subject": f"pr {HOMELAB}#12", "open": True, "held_by": None,
-        "fields": {"kind": "assess", "issue": None, "pr": {"repo": HOMELAB, "number": 12}, "note": f"Blocked {HEAD[:12]} fix first"},
-    }
     old = block_decision(is_open=False, option=FIX_FIRST)
-    found = decide([bump(12, head_sha=NEW_HEAD), bump(13)], [reviewed_item("block", 12, item_id="rev00012"), old, written], OWNERS, CFG)
+    items = [reviewed_item("block", 12, item_id="rev00012"), old, fix_first_assess()]
+    found = decide([bump(12, head_sha=NEW_HEAD), bump(13)], items, OWNERS, CFG)
     assert [(action.kind, action.number) for action in found] == [("review", 13)]
 
 
