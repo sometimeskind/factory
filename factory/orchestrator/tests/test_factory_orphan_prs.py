@@ -194,12 +194,13 @@ def test_an_orphaned_assessment_of_a_head_takes_no_other_item_s_place():
     assert f" {HEAD[:12]} " in action.item["note"]
     red = bump(checks="failed", failed_since=NOW - timedelta(hours=25))
     assert [found.why for found in pull_requests.decide([red], [closed], {}, CFG, now=NOW)] == [("red-ci",)]
-    # The operator's Fix first on that head is due as well, once the open assessment closed.
+    # The operator's Fix first on that head stays due, while the assessment is open too: only an
+    # item of its own settles it (homelab#4916).
     answer = {"id": "dec00012", "kind": "decision", "open": False, "resolution": "answered", "key": f"dependency-block:homelab:12:{HEAD[:12]}",
               "closed_at": NOW.isoformat(), "result": {"answer": pull_requests.FIX_FIRST}, "fields": {"kind": "decision"}}
     assert pull_requests._fix_first_due([closed, answer]) == answer
     still = closed | {"open": True}
-    assert pull_requests._fix_first_due([still, answer]) is None
+    assert pull_requests._fix_first_due([still, answer]) == answer
     assert pull_requests.decide([red], [still], {}, CFG, now=NOW) == []
 
 
