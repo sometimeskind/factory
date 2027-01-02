@@ -6,8 +6,13 @@ what is scraped exists and may be read, and nothing is exposed or secret.
 homelab#4840: its alert rules pass promtool, and each has a severity and a test of both its states.
 
 homelab#4845: its Alertmanager's routes, asked of the real amtool, and the real Alertmanager started
-without its two Secrets, which it reads when it sends."""
+without its two Secrets, which it reads when it sends.
 
+homelab#4917: its vmalert, started from the pinned image beside those of VictoriaMetrics and the
+Alertmanager: the heartbeat arrives, the alert state outlives a restart, and without VictoriaMetrics
+the heartbeat stops."""
+
+import datetime
 import hashlib
 import http.server
 import json
@@ -15,13 +20,16 @@ import os
 import platform
 import queue
 import re
+import shutil
 import socket
 import subprocess
 import tarfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
+import uuid
 from pathlib import Path
 
 import pytest
@@ -75,7 +83,7 @@ def gib(size):
 
 
 STATEFUL = ("alertmanager", "grafana","victoria-logs", "victoria-metrics")
-STATELESS = ("kube-state-metrics", "node-exporter")
+STATELESS = ("kube-state-metrics", "node-exporter", "vmalert")
 WORKLOADS = STATEFUL + STATELESS
 
 
@@ -307,7 +315,7 @@ def test_the_scrapers_read_metrics_and_no_more():
     assert sorted(resource for _, resource in grants) == sorted(listed)
     assert "secrets" not in listed
     assert all(verbs == {"list", "watch"} for verbs in grants.values())
-    for name in ("alertmanager", "grafana", "node-exporter", "victoria-logs"):
+    for name in ("alertmanager", "grafana", "node-exporter", "victoria-logs", "vmalert"):
         assert pod(name)["automountServiceAccountToken"] is False
 
 
@@ -595,3 +603,154 @@ def test_it_starts_without_the_secrets_and_reads_them_when_it_sends(alertmanager
             assert (sent["receiver"], sent["status"]) == ("heartbeat", "firing")
         finally:
             process.terminate()
+
+
+# --- vmalert (homelab#4917) --------------------------------------------------------------------
+
+
+def test_vmalert_reads_the_rules_and_keeps_its_state_in_victoria_metrics():
+    (generated,) = [
+        g for g in read(STACK / "kustomization.yaml")["configMapGenerator"] if g["files"] == ["rules.yaml"]
+    ]
+    (volume,) = pod("vmalert")["volumes"]
+    assert volume["configMap"]["name"] == generated["name"]
+    (mount,) = container("vmalert")["volumeMounts"]
+    assert mount["name"] == volume["name"]
+
+    ports = {name: s["spec"]["ports"][0]["port"] for name, s in of_kind("Service").items()}
+    metrics = f"http://victoria-metrics:{ports['victoria-metrics']}"
+    assert flags("vmalert") == {
+        "rule": f"{mount['mountPath']}/rules.yaml",
+        "datasource.url": metrics,
+        "notifier.url": f"http://alertmanager:{ports['alertmanager']}",
+        "remoteWrite.url": metrics,
+        "remoteRead.url": metrics,
+        # What the rules are tested at.
+        "evaluationInterval": read(STACK / "rules.test.yaml")["evaluation_interval"],
+    }
+
+
+class Containers:
+    """The stack's pinned images, each under its Service's name on a network of their own."""
+
+    def __init__(self, engine, network):
+        self.engine, self.network, self.names = engine, network, []
+
+    def __call__(self, *args):
+        return run(self.engine, *args).strip()
+
+    def own(self, name):
+        return f"{self.network}-{name}"
+
+    def start(self, name, args, *options):
+        """As the manifest runs it: its image, its user, no capability, a read-only root."""
+        image, port = container(name)["image"], container(name)["ports"][0]["containerPort"]
+        user = pod(name)["securityContext"]["runAsUser"]
+        for left in (2, 1, 0):
+            pulled = subprocess.run([self.engine, "pull", image], capture_output=True, text=True, check=False)
+            if pulled.returncode == 0:
+                break
+            if not left:
+                no_containers(f"{image}: {pulled.stderr}")
+            time.sleep(10)
+        self.names.append(name)
+        self(
+            "run", "-d", "--name", self.own(name), "--network", self.network, "--network-alias", name,
+            "-p", f"127.0.0.1::{port}", "--user", f"{user}:{user}", "--read-only", "--cap-drop=ALL",
+            "--security-opt", "label=disable", *options, image, *args,
+        )
+
+    def get(self, name, path, **query):
+        port = container(name)["ports"][0]["containerPort"]
+        address = self("port", self.own(name), str(port)).splitlines()[0]
+        url = f"http://{address}{path}?{urllib.parse.urlencode(query)}"
+        with urllib.request.urlopen(url, timeout=5) as answer:
+            return answer.read().decode()
+
+    def wait(self, what, check):
+        """What `check` returns, once it is true."""
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            try:
+                if found := check():
+                    return found
+            except OSError:  # It does not listen yet.
+                pass
+            time.sleep(0.5)
+        logs = ""
+        for name in self.names:
+            done = subprocess.run([self.engine, "logs", "--tail", "40", self.own(name)],
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False)
+            logs += f"\n--- {name}\n{done.stdout}"
+        pytest.fail(f"not within 60 s: {what}{logs}")
+
+
+def no_containers(why):
+    if os.environ.get("CI"):
+        pytest.fail(f"CI can't run the stack's images, so nothing shows that vmalert works: {why}")
+    pytest.skip(f"no containers: {why}")
+
+
+@pytest.fixture
+def containers():
+    engine = shutil.which("docker") or shutil.which("podman")
+    if not engine:
+        no_containers("neither docker nor podman is here")
+    network = f"host-stack-{uuid.uuid4().hex[:8]}"
+    made = subprocess.run([engine, "network", "create", network], capture_output=True, text=True, check=False)
+    if made.returncode:
+        no_containers(made.stderr)
+    stack = Containers(engine, network)
+    try:
+        yield stack
+    finally:
+        for name in stack.names:
+            subprocess.run([engine, "rm", "-f", stack.own(name)], capture_output=True, check=False)
+        subprocess.run([engine, "network", "rm", network], capture_output=True, check=False)
+
+
+def test_vmalert_sends_and_restores_and_stops_without_victoria_metrics(containers):
+    """With the manifest's own flags but the interval. VictoriaMetrics scrapes nothing here, so
+    VictoriaMetricsDown is pending from the start, for the 5 minutes of its `for`."""
+    data = flags("victoria-metrics")["storageDataPath"]
+    containers.start("victoria-metrics", [f"-storageDataPath={data}"], "--tmpfs", f"{data}:mode=1777")
+    config, data = flags("alertmanager")["config.file"], flags("alertmanager")["storage.path"]
+    containers.start("alertmanager", container("alertmanager")["args"], "--tmpfs", f"{data}:mode=1777",
+                     "-v", f"{ROUTING}:{config}:ro")
+    for name in ("victoria-metrics", "alertmanager"):
+        path = container(name)["readinessProbe"]["httpGet"]["path"]
+        containers.wait(f"{name} is ready", lambda name=name, path=path: containers.get(name, path) or True)
+
+    args = [f"-{name}={value}" for name, value in (flags("vmalert") | {"evaluationInterval": "1s"}).items()]
+    containers.start("vmalert", args, "-v", f"{STACK / 'rules.yaml'}:{flags('vmalert')['rule']}:ro")
+    path = container("vmalert")["readinessProbe"]["httpGet"]["path"]
+    containers.wait("vmalert is ready", lambda: containers.get("vmalert", path) or True)
+
+    def sent():
+        alerts = json.loads(containers.get("alertmanager", "/api/v2/alerts", active="true"))
+        return {alert["labels"]["alertname"] for alert in alerts}
+
+    def active_since():
+        """By vmalert: when VictoriaMetricsDown began, in whole seconds as its state keeps it."""
+        for alert in json.loads(containers.get("vmalert", "/api/v1/alerts"))["data"]["alerts"]:
+            if alert["name"] == "VictoriaMetricsDown":
+                assert alert["state"] == "pending"
+                return int(datetime.datetime.fromisoformat(alert["activeAt"]).timestamp())
+        return None
+
+    def written():
+        """The same from VictoriaMetrics, once it holds more than two seconds of samples."""
+        series = 'ALERTS_FOR_STATE{alertname="VictoriaMetricsDown"}'
+        lines = containers.get("victoria-metrics", "/api/v1/export", **{"match[]": series}).splitlines()
+        values = [value for line in lines for value in json.loads(line)["values"]]
+        return set(values) if len(values) > 3 else None
+
+    containers.wait("the heartbeat is at the Alertmanager", lambda: "Watchdog" in sent())
+    since = containers.wait("vmalert has the pending alert", active_since)
+    assert containers.wait("the alert state is in VictoriaMetrics", written) == {since}
+
+    containers("restart", containers.own("vmalert"))
+    containers.wait("the restarted vmalert has the alert's old start", lambda: active_since() == since)
+
+    containers("stop", containers.own("victoria-metrics"))
+    containers.wait("the heartbeat stops without VictoriaMetrics", lambda: "Watchdog" not in sent())

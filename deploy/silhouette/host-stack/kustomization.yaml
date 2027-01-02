@@ -13,6 +13,7 @@ resources:
 - node-exporter.yaml
 - kube-state-metrics.yaml
 - alertmanager.yaml
+- vmalert.yaml
 configMapGenerator:
 - name: alertmanager-config
   files:
@@ -23,3 +24,6 @@ configMapGenerator:
 - name: victoria-metrics-scrape
   files:
   - scrape.yaml
+- name: vmalert-rules
+  files:
+  - rules.yaml

@@ -19,7 +19,7 @@ Every PR here needs the operator's approval, and whatever merges here runs on th
 | `factory-agent/` | The read-only account of the factory's runs (below) |
 | `factory-runs/` | The namespace of the factory's run pods, defined there and nowhere else, the account that will start them, each stage's egress proxy, and the policies that make the proxy a run's exit (below). No run starts in it yet (homelab#3913) |
 | `grafana-gate/` | The Grafana gate of the factory's run pods, in a namespace of its own (below) |
-| `host-stack/` | silhouette's own metrics, logs and alerts: VictoriaMetrics, VictoriaLogs, a Grafana and an Alertmanager (below) |
+| `host-stack/` | silhouette's own metrics, logs and alerts: VictoriaMetrics, VictoriaLogs, a Grafana, vmalert and an Alertmanager (below) |
 
 ## The CI runner (homelab#4241)
 
@@ -440,8 +440,9 @@ With the token sealed and the three points above in place, by the operator:
 ## The metrics and logs stack (homelab#4318)
 
 `host-stack/` is how silhouette is observed without the home cluster: VictoriaMetrics,
-VictoriaLogs, a Grafana with both as datasources, and an [Alertmanager](#the-alertmanager-homelab4845),
-in the namespace `host-stack`.
+VictoriaLogs, a Grafana with both as datasources, `vmalert` with the
+[alert rules](#the-alert-rules-homelab4840), and an [Alertmanager](#the-alertmanager-homelab4845), in the
+namespace `host-stack`.
 **VictoriaLogs is empty yet**: nothing ships logs into it until homelab#4162's chunk 9.
 
 | Store | Keeps | Disk bound |
@@ -457,7 +458,7 @@ What VictoriaMetrics scrapes (`scrape.yaml`):
 | `kubelet` | The kubelet itself |
 | `node-exporter` | The node's CPU, memory, pressure, disks and temperature, every 15 s |
 | `kube-state-metrics` | Pods and workloads: requests, limits, phase, restarts |
-| `victoria-metrics`, `victoria-logs`, `grafana`, `alertmanager` | The stack itself |
+| `victoria-metrics`, `victoria-logs`, `grafana`, `alertmanager`, `vmalert` | The stack itself |
 
 node-exporter has no access to the host, so the node's network counters are not there, and the
 free space of the two volumes is `node_filesystem_avail_bytes` (EPHEMERAL) and
@@ -475,8 +476,8 @@ rate(node_pressure_cpu_waiting_seconds_total[1m])
 - **The bounds are the stores' own flags.** local-path enforces no size, so a claim's is only a
   number, and the volume is shared with the CI workspaces: a full one stops the metrics.
 - **The data is not backed up.** Losing it is accepted, as for everything on local-path.
-- **Only pods of `host-stack` can connect** (`networkpolicy.yaml`): the stores and the Alertmanager
-  have no login, and CI jobs run a pull request's code on this node.
+- **Only pods of `host-stack` can connect** (`networkpolicy.yaml`): the stores, `vmalert` and the
+  Alertmanager have no login, and CI jobs run a pull request's code on this node.
 - **Grafana** is reached by a port-forward from the workstation, then `http://localhost:3000`. The
   first login is `admin` / `admin` and asks for a new password, which its volume keeps:
 
@@ -487,7 +488,7 @@ rate(node_pressure_cpu_waiting_seconds_total[1m])
 - **Bumps**: Dependabot has the images. The VictoriaLogs plugin's version, in `grafana.yaml`,
   is bumped by hand. Grafana downloads it at its first start, so that start needs the internet.
 
-After the first sync, and again after a reboot of the node, six pods are Ready and four claims
+After the first sync, and again after a reboot of the node, seven pods are Ready and four claims
 Bound:
 
 ```
@@ -496,9 +497,10 @@ kubectl --kubeconfig ~/.kube/silhouette.yaml -n host-stack get pods,pvc
 
 ### The alert rules (homelab#4840)
 
-`host-stack/rules.yaml` holds silhouette's alert rules, in the Prometheus rule file format. **Nothing
-evaluates them yet**, and no manifest reads the file: `vmalert`, which will send them to the
-[Alertmanager](#the-alertmanager-homelab4845), is a later chunk of homelab#4754.
+`host-stack/rules.yaml` holds silhouette's alert rules, in the Prometheus rule file format. `vmalert`
+(`host-stack/vmalert.yaml`, homelab#4917) evaluates them every minute against VictoriaMetrics, and sends
+what fires to the [Alertmanager](#the-alertmanager-homelab4845). What has to happen before any of it
+reaches the phone is there.
 
 | Alerts | Fire on |
 |--------|---------|
@@ -509,13 +511,21 @@ evaluates them yet**, and no manifest reads the file: `vmalert`, which will send
 | `NodeMemoryLow`, `NodeMemoryCritical` | Under 10% and 5% of the memory available |
 | `KubePodCrashLooping`, `KubePodNotReady` | A pod in that state for 15 minutes |
 
+- **A changed rule** rolls `vmalert`, which reads the file when it starts.
+- **Its alert state** is in VictoriaMetrics, as the series `ALERTS` and `ALERTS_FOR_STATE`. `vmalert` reads
+  it back once, at its start, so a restart doesn't resolve a firing alert and send it again. When
+  VictoriaMetrics doesn't answer at that moment, each alert waits out its `for` again.
+- **Without VictoriaMetrics** no rule is evaluated, so nothing fires and the heartbeat stops.
 - **The labels** follow the home cluster's routing: `severity: critical` pages, and a
   `severity: warning` reaches the phone only with `push: "true"`, which every warning here has.
 - **The tests** are in `host-stack/rules.test.yaml`, for `promtool test rules`: each alert when it fires
   and when it doesn't. `pytest factory` runs them, and `promtool check rules`, with the promtool that
   `factory/orchestrator/tests/test_factory_silhouette_host_stack.py` pins and downloads. Without it the
-  test fails in CI, and is skipped elsewhere.
-- **Its version** is bumped by hand, with its SHA-256 (`sha256sums.txt` of the Prometheus release).
+  test fails in CI, and is skipped elsewhere. Its version is bumped by hand, with its SHA-256
+  (`sha256sums.txt` of the Prometheus release).
+- **The same file runs the images** of `vmalert`, VictoriaMetrics and the Alertmanager, as the manifests pin
+  them, with docker or podman: the heartbeat arrives, a restart keeps the alert state, and the heartbeat
+  stops without VictoriaMetrics. Where neither program works it fails in CI, and is skipped elsewhere.
 
 ### The Alertmanager (homelab#4845)
 
@@ -530,8 +540,8 @@ evaluates them yet**, and no manifest reads the file: `vmalert`, which will send
 | Anything else | The Alertmanager's UI only |
 
 **Nothing reaches the phone until the operator has [sealed both Secrets](#sealing-its-two-secrets) and
-made the UptimeRobot monitor.** Until then the Alertmanager is ready, and what it tries to send fails.
-It has no alerts to send either, until `vmalert` runs.
+made the UptimeRobot monitor.** Until then the alerts are in the Alertmanager's UI only: it is ready, and
+what it tries to send fails, the heartbeat included.
 
 - **An alert is sent once** when it fires and once when it resolves: the repeat interval is a year.
   What was sent is on the claim, so a restart sends nothing again. `--data.retention` has to stay longer
@@ -561,7 +571,7 @@ By the operator, on the workstation, in a checkout of this repo. Both are in the
 
 1. In the UptimeRobot account, make a heartbeat monitor for silhouette, with an interval of 5 minutes, and
    copy its URL. Not home's monitor: the home cluster's heartbeat would hide silhouette's silence. It
-   shows as down until `vmalert` runs, so pause it until then.
+   shows as down until the sealed URL is merged and synced, so pause it until then.
 2. Fetch silhouette's sealing certificate to `/tmp/silhouette-seal.pem`: step 1 of
    [the gate's token](#sealing-its-token).
 3. Seal both. The values are read without echo and are in no command line or file:

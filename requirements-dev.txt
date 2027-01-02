@@ -1,7 +1,8 @@
 # CI's tools, pinned so a new release can't turn CI red on an unrelated PR; Dependabot keeps
 # them current. PyYAML reads deploy/silhouette/ in the test_factory_silhouette_*.py; the other
 # tests need nothing else: the board, gh and the harness are fakes. The host-stack's tests also
-# download a promtool, an amtool and an Alertmanager, pinned there.
+# download a promtool, an amtool and an Alertmanager, pinned there, and run the stack's own images
+# with docker or podman.
 ruff==0.17.8
 pytest==9.2.0
 pyyaml==6.0.5
