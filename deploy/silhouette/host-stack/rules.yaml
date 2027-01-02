@@ -1,6 +1,6 @@
-# silhouette's alert rules (homelab#4840), in the Prometheus rule file format. Nothing evaluates
-# them yet: vmalert is a later chunk of homelab#4754. The promtool tests are in rules.test.yaml, which
-# `pytest factory` runs.
+# silhouette's alert rules (homelab#4840), in the Prometheus rule file format. vmalert (vmalert.yaml)
+# evaluates them and sends what fires to the Alertmanager. kustomization.yaml makes a ConfigMap of the
+# file, so a change rolls vmalert. The promtool tests are in rules.test.yaml, which `pytest factory` runs.
 #
 # Labels follow the routes in alertmanager-config.yaml: `severity: critical` pages, and a
 # `severity: warning` reaches the phone only with `push: "true"`.
