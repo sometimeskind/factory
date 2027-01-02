@@ -597,9 +597,10 @@ def _rebase(pr: PullRequest, now: datetime | None, rebased: Mapping[tuple[str, i
 
 def _assessed_head(items: list[dict[str, Any]], head: str) -> bool:
     """An assess item on the PR, open or closed, names this head in its note (its first 12
-    characters, as a word): one a head, the red-CI clock's or a block's Fix first. The
-    orphaned sweep's (homelab#3662) counts only while it is open: it files no fix, so once it
-    closed the head still gets the item of its own."""
+    characters, as a word), the red-CI clock's or a block's Fix first: the clock then writes
+    none for the head. A Fix first answer asks `_fix_first_written` instead. The orphaned
+    sweep's (homelab#3662) counts only while it is open: it files no fix, so once it closed
+    the head still gets the item of its own."""
     marker = f" {head[:12]} "
     return any(
         item["kind"] == "assess"
@@ -648,9 +649,26 @@ def _answered_for_the_pr(items: list[dict[str, Any]], label: str) -> list[dict[s
 
 def _fix_first_due(items: list[dict[str, Any]]) -> dict[str, Any] | None:
     """The block decision on the PR, on any head, answered Fix first, whose `assess` item is
-    not written yet (no assess item on the PR, open or closed, names its head:
-    `_assessed_head`), or None. Once an answer: a head the bot moves to writes none again."""
-    return next((item for item in _answered_for_the_pr(items, FIX_FIRST) if not _assessed_head(items, _block_head(item))), None)
+    not written yet (`_fix_first_written`), or None. Once an answer: a head the bot moves to
+    writes none again."""
+    return next((item for item in _answered_for_the_pr(items, FIX_FIRST) if not _fix_first_written(items, _block_head(item))), None)
+
+
+def _fix_first_said(head: str) -> str:
+    """How the note of the assess item a Fix first answer writes starts, with the 12 characters
+    of the head the review blocked. The board keeps no reason on that item, so these words alone
+    tell it from every other assess item that names the head (homelab#4916)."""
+    return f"The review blocked {head} and the operator answered {FIX_FIRST}"
+
+
+def _fix_first_written(items: list[dict[str, Any]], head: str) -> bool:
+    """An assess item on the PR, open or closed, is the one a Fix first answer on this head
+    wrote. Another that names the head, as the red-CI clock's or the orphaned sweep's, is not
+    (homelab#4916): it was about something else."""
+    return any(
+        item["kind"] == "assess" and str((item.get("fields") or {}).get("note") or "").startswith(_fix_first_said(head))
+        for item in items
+    )
 
 
 def _block_on(items: list[dict[str, Any]], head: str) -> dict[str, Any] | None:
@@ -708,12 +726,12 @@ def _block_question(pr: PullRequest, record: dict[str, Any], cfg: Config) -> dic
 
 def _fix_first(pr: PullRequest, head: str, record: dict[str, Any] | None) -> dict[str, Any]:
     """The assess item a block's Fix first writes on the PR (#3458), as the red-CI clock's: its
-    note names the head the review blocked (which settles the answer, `_assessed_head`), which
+    note names the head the review blocked (which settles the answer, `_fix_first_written`), which
     may be one the bot has since moved from (homelab#4181), and carries the block's reason
     (`record`, the review that blocked it, when the board still lists it)."""
     said = _block_said(record) if record is not None else "its comment on the PR says why."
     note = _single_line(
-        f"The review blocked {head} and the operator answered Fix first: file the issue for the fix, "
+        f"{_fix_first_said(head)}: file the issue for the fix, "
         f"which the factory's own PR ships with the bump. The block: {said}",
         500,
     )
@@ -1225,8 +1243,12 @@ def _fixing(pr: PullRequest, items: list[dict[str, Any]], fixing: frozenset[tupl
     answered Fix first and its assess item is not written yet (`_fix_first_due`,
     homelab#4181: the pass that reads the answer writes it). An `assess` item that a wait
     left (`DATED` among its reasons) fixes nothing and doesn't count (homelab#4889)."""
-    assessing = any(item["kind"] == "assess" and item.get("open") and DATED not in (item.get("reasons") or []) for item in items)
-    return (pr.repo, pr.number) in fixing or assessing or _fix_first_due(items) is not None
+    return (pr.repo, pr.number) in fixing or _assessing(items) or _fix_first_due(items) is not None
+
+
+def _assessing(items: list[dict[str, Any]]) -> bool:
+    """An `assess` item on the PR is open that is not one a wait left (`DATED`)."""
+    return any(item["kind"] == "assess" and item.get("open") and DATED not in (item.get("reasons") or []) for item in items)
 
 
 def _starts(
@@ -1494,9 +1516,11 @@ def _bot_writes(
     decision = _block_decision(items, pr)
     answer = _block_answer(decision)
     due = _fix_first_due(items)
-    if due is not None:
+    if due is not None and not _assessing(items):
         # Fix first on any head of the PR (homelab#4181), once an answer: assess files the
-        # fix's issue; nothing goes to the bot's branch, so no work item.
+        # fix's issue; nothing goes to the bot's branch, so no work item. While another assess
+        # item is open the board would keep that one's note, so the answer waits for its close,
+        # still due (homelab#4916). A dated one is written into: that makes it due at once.
         head = _block_head(due)
         actions.append(act("assess-pr", "fix-first", item=_fix_first(pr, head, _block_on(items, head))))
     asks = going and pr.checks == "green" and not approved and approve is None and not rejected
