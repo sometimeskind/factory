@@ -278,7 +278,8 @@ the cluster's state.
      (`date -u -d '+30 minutes' +%Y-%m-%dT%H:%M:%S+00:00`).
    - 24 hours or more: close as `stuck`, and create one `decision` item for the operator that
      names the Application, what holds it (out of sync, a failed sync and its message, a step
-     only the operator can do) and two or more options.
+     only the operator can do) and two or more options. A step that is written down is
+     [an item of its own](#a-step-of-the-operators) beside it.
    A change only the operator can make live (a path under `talos/`, `helm/` or another
    Terraform directory, applied by hand) is not live until the cluster shows it. Look for
    what the change would show (a resource, a field, a version) and treat it the same way.
@@ -572,20 +573,58 @@ shell redirect or heredoc is refused), check it as your prompt says, and stop. O
   did not answer); then judge on the rest and name `metrics` in `wanted` (not for
   [a factory merge](#a-factory-merge-silhouette-not-the-home-cluster)). Leave it out for
   `stuck`.
-- The `ticket` of a `decision` item is the first of `fields.issues`; leave it out when there
-  is none.
+- The `ticket` of a `decision` or a `manual` item is the first of `fields.issues`; leave it out
+  when there is none.
 - Every `decision` carries `recommended`, the number of the option you would pick, counted
   from 1, and `recommended_reason`, why, in one sentence. The two go together: the board
   refuses one without the other. The reason is held to the `summary`'s rules: operational
   text only, nothing quoted.
+- An option that can't be acted on without something only the operator knows has an entry in
+  `fact_labels`, `{"option": 1, "label": "room ID"}`: the option's number, counted from 1, and
+  the fact in one line of at most 100 characters. Leave the field out when no option asks for
+  a fact. An option has one label at most, and the board refuses an answer that picks it
+  without the fact. The label is held to the `summary`'s rules too.
 - `summary`: one or two sentences, at most 500 characters. What is live where, and what you
   found.
 - `evidence`: 1 to 10 lines, each a pointer a person can follow: the query or command you
   ran, the resource, the pod and container, the time. For example
   `Loki {namespace="music", pod=~"navidrome-.*"} |~ "(?i)panic", 2026-01-31 08:00 to 08:30 UTC: a panic at start, three times`.
 
-The summary, the evidence and a decision item are what leaves this network here:
+The summary, the evidence and the items you create are what leaves this network here:
 point at where a fault is, the reader has the cluster.
+
+## A step of the operator's
+
+Write a step of the operator's that is written down in a repository as a `manual` item with
+`steps` and no command, not as a `decision`. It is for a step that a change not live a day
+after its merge still waits for, so it goes with `stuck` alone. One item a step:
+
+- `steps` says where it is written: `repo`, `path` (from the repository's root) and `heading`,
+  a heading of that file on the default branch, without its `#` marks. Look both up first
+  (`python3 kit/check/git_read.py <name> show origin/HEAD:<path>`): the board doesn't check
+  them.
+- There is no `command` field for you: text you read must not become a command the operator
+  pastes, so put none in the `summary` either. The `summary` names the step, what it is for,
+  and the values the written steps leave open, such as a resource's name.
+- `machine` is where it is done: `browser`, `phone-vm`, `workstation`, `pilot`, or `other` with
+  a `place`.
+- Never make up a pointer. A choice, a step that is written nowhere or that you can't look up,
+  and a step the operator may not want stay in the `decision`, as
+  [step 4](#steps) says.
+- Write none for what the factory asks for itself: a module under `hand_applied`, what pilot
+  installs, a merge or an approval.
+
+`stuck` still needs its `decision`. That one doesn't ask for the step again: it asks what
+becomes of the change, such as keeping it until the step is done or taking it back. Only the
+`decision` has an `as`; the step's entry in `create`, beside it, has none:
+
+```json
+{"create": [{"item": {"kind": "manual", "ticket": {"repo": "sometimeskind/homelab", "number": 9000},
+                      "summary": "Make the key for widgets.",
+                      "machine": "browser",
+                      "steps": {"repo": "sometimeskind/homelab", "path": "docs/widgets/runbook-new-key.md",
+                                "heading": "Make the key"}}}]}
+```
 
 ## What you write leaves this network
 

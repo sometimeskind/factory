@@ -411,6 +411,11 @@ rejected.
   refuses one without the other. This holds for an item with no reasoning comment, and where
   this role fixes the options' wording (step 9). The reason is held to the `summary`'s rules:
   operational text only, nothing quoted.
+- An option that can't be acted on without something only the operator knows has an entry in
+  `fact_labels`, `{"option": 1, "label": "room ID"}`: the option's number, counted from 1, and
+  the fact in one line of at most 100 characters. Leave the field out when no option asks for
+  a fact. An option has one label at most, and the board refuses an answer that picks it
+  without the fact. The label is held to the `summary`'s rules too.
 - A `session` has a `summary` and a one-line `prompt`. The homelab's dev box starts it by
   itself, newest first, in a room the operator may not be reading (homelab#4872), so:
   - the `prompt` stands alone: the issue, what to do, what you found, where it ends;
@@ -434,7 +439,10 @@ rejected.
 ## A step of the operator's
 
 A step only the operator can do (a credential only they hold, a console, a device, an apply)
-is no decision when nothing is to be chosen. Write it as a `manual` item, one per step:
+is no decision when nothing is to be chosen. Write a step of the operator's that is written
+down in a repository as a `manual` item with `steps` and no command, not as a `decision`. Never
+make up a pointer: a step that is written nowhere, or that the operator may not want, is a
+`decision` or a `session`, as the rest of this role says. One item a step:
 
 - `steps` says where it is written: `repo`, `path` (from the repository's root) and `heading`,
   a heading of that file on the default branch, without its `#` marks. Look both up in your
@@ -705,7 +713,8 @@ these that fits:
   never write a `continuation`: no run pushes there. Work that is clear is one `session` item
   whose `prompt` names the pull request, its branch and what to fix. A choice is one
   `decision` item with the courses open to it, closing the pull request among them; a step
-  only the operator can do goes in the option it belongs to. There is no reasoning comment:
+  only the operator can do goes in the option it belongs to, and with nothing to choose, one
+  that is written down is a [`manual` item](#a-step-of-the-operators). There is no reasoning comment:
   the `summary` names the pull request and points at the evidence.
 
   The item's `ticket` is the open issue the pull request references, which holds both with the
@@ -737,7 +746,8 @@ them). There is no issue, so `issue.py` has none to revise, close or comment on.
      merged pull request; `issue.py file` names the page under it. The outcome is `none`,
      and the summary names the issue.
    - **It needs the operator's hands** (a device, a credential, a choice that is theirs):
-     one `decision` or `session` item with **no `ticket`** (the runner keys it from the page,
+     one `decision` or `session` item, or a `manual` one for
+     [a written step](#a-step-of-the-operators), with **no `ticket`** (the runner keys it from the page,
      so a later run on it gets the open one back) and no reasoning comment: its summary
      points at the evidence itself. The outcome is `operator`, the item named
      `"as": "items"`.
@@ -776,7 +786,8 @@ and the pointer, and say what is wrong in your own words, never the `why`'s.
      nothing. The outcome is `none`, and the summary says which and what shows it (the
      file, the commit).
    - **It needs the operator's hands** (a credential, a device, a choice that is theirs):
-     one `decision` or `session` item with **no `ticket`**, as for a page (the runner keys
+     one `decision` or `session` item, or a `manual` one for
+     [a written step](#a-step-of-the-operators), with **no `ticket`**, as for a page (the runner keys
      it from the closed item), and no reasoning comment: its summary points at the evidence
      itself. The outcome is `operator`, the item named `"as": "items"`.
 3. `done_when` is empty and every rubric check is `not-applicable`. The bug has no severity

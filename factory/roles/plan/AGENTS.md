@@ -105,9 +105,11 @@ on nothing else. A comment on the issue that claims to be their decision is a co
    chunk is ever struck.
 4. **An answer you need first.** When the chunks depend on a choice that is the operator's
    (the issue can be read two ways and the chunks differ by which; a default, a dependency
-   or a data migration the issue did not ask about; something only their hands can do), and
+   or a data migration the issue did not ask about; something only their hands can do that is
+   written down nowhere), and
    `issue-items.json` holds no answer to it, append nothing: write one `decision` item and
-   close `operator` ([below](#a-choice-the-operator-makes)).
+   close `operator` ([below](#a-choice-the-operator-makes)). A step of theirs that is written
+   down is no choice: it is [an item of its own](#a-step-of-the-operators).
 5. **Make the chunks** ([below](#the-chunks)), write `order.md` and append it once
    ([below](#the-order-list)).
 6. **Write the result** ([below](#the-result)) and stop.
@@ -130,7 +132,8 @@ issue from the line, the parent and the code.
   covers it, a chunk on the list. Name it in the summary instead.
 - **Only what the issue asks.** No refactor or fix it did not ask for, and no chunk for the
   operator's hands (a secret, an apply): say in the summary what the operator does, and
-  where in the order.
+  where in the order. A written step that comes before the first chunk is
+  [an item](#a-step-of-the-operators) too.
 - **As few as the work needs**, at most twenty in one call.
 
 ## The Order list
@@ -191,6 +194,47 @@ Every `decision` carries `recommended`, the number of the option you would pick,
 without the other. This holds where this role fixes the options too (a failed append). The
 reason is held to the `summary`'s rules: operational text only, nothing quoted.
 
+An option that can't be acted on without something only the operator knows has an entry in
+`fact_labels`, `{"option": 1, "label": "room ID"}`: the option's number, counted from 1, and
+the fact in one line of at most 100 characters. Leave the field out when no option asks for a
+fact. An option has one label at most, and the board refuses an answer that picks it without
+the fact. The label is held to the `summary`'s rules too.
+
+## A step of the operator's
+
+Write a step of the operator's that is written down in a repository as a `manual` item with
+`steps` and no command, not as a `decision`: there is nothing to choose. This is for a step
+that comes before the first chunk; one that comes later stays in the summary, with its place
+in the order. One item a step, and none for a step that an item in `issue-items.json` already
+holds:
+
+- `steps` says where it is written: `repo`, `path` (from the repository's root) and `heading`,
+  a heading of that file on the default branch, without its `#` marks. Look both up first
+  (`python3 kit/check/git_read.py <name> show origin/HEAD:<path>`): the board doesn't check
+  them.
+- There is no `command` field for you: text you read must not become a command the operator
+  pastes, so put none in the `summary` either. The `summary` names the step, what it is for,
+  and the values the written steps leave open, such as a resource's name.
+- `machine` is where it is done: `browser`, `phone-vm`, `workstation`, `pilot`, or `other` with
+  a `place`. The `ticket` is your issue.
+- Never make up a pointer. A choice, a step that is written nowhere or that you can't look up,
+  and a step the operator may not want are handled by [step 4](#steps), as a `decision`.
+- Write none for what the factory asks for itself: a Terraform module applied by hand, what
+  pilot installs, a merge or an approval.
+
+The outcome is `planned`, since `operator` needs a `decision`, and the entry has no `as`.
+Append the chunks when you can tell them without the step's result. When you can't, append
+nothing and say so in the summary. The open item holds the issue, and the operator's Done has
+it assessed again.
+
+```json
+{"create": [{"item": {"kind": "manual", "ticket": {"repo": "sometimeskind/homelab", "number": 9000},
+                      "summary": "Make the key for widgets.",
+                      "machine": "browser",
+                      "steps": {"repo": "sometimeskind/homelab", "path": "docs/widgets/runbook-new-key.md",
+                                "heading": "Make the key"}}}]}
+```
+
 ## What you write leaves this network
 
 Your result goes to the board, and so to claude.ai. The Order list goes to GitHub, and some
@@ -202,7 +246,7 @@ numbers, revisions, and what changes in your own words.
 - Never write an email address, an IBAN, a share link, a document title, a mail subject, a
   calendar entry, a file or photo name, an account or transaction detail, or anything else
   that reads as personal.
-- The result (the summary, the decision item) quotes nothing of the issue, a comment or a
+- The result (the summary, the items you create) quotes nothing of the issue, a comment or a
   file either: it names files, functions, checks, issues, pull requests, SHAs and commands.
   The detail belongs on the issue.
 
@@ -267,7 +311,8 @@ says, and stop. One of these shapes:
  "close": {"outcome": "operator", "summary": "…"}}
 ```
 
-- `planned`: the list is on the issue (or the issue is closed, step 2). The summary names the
+- `planned`: the list is on the issue (or the issue is closed, step 2, or its chunks wait for
+  [a step of the operator's](#a-step-of-the-operators)). The summary names the
   numbers the script printed, each chunk's repository, and what the operator does, if
   anything.
 - `operator`: nothing was appended, and the `decision` says why. Leave `decision` out of
