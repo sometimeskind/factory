@@ -38,6 +38,19 @@ RUN set -eu; \
   install -m 755 claude gh kubectl /usr/local/bin/; \
   rm -f claude gh gh.tar.gz kubectl
 
+# Temporary, for this draft: which newer kubectl patches exist, and the Go each is built with.
+RUN set -u; \
+  cd /tmp; \
+  for v in 1.36.7 1.36.8 1.36.9 1.37.4 1.37.5 1.37.6; do \
+    code=$(curl -sSL -o candidate -w '%{http_code}' "https://dl.k8s.io/release/v$v/bin/linux/amd64/kubectl"); \
+    echo "candidate $v http=$code"; \
+    if [ "$code" = 200 ]; then \
+      sha256sum candidate; \
+      grep -a -o -E 'go1\.2[0-9]\.[0-9]+' candidate | sort | uniq -c; \
+    fi; \
+    rm -f candidate; \
+  done
+
 # The user and home of a run on the dev box. A pod may mount an empty volume over the home, so
 # nothing it needs is in there.
 RUN groupadd --gid 1000 factory \
